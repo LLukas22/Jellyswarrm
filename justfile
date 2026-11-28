@@ -86,9 +86,12 @@ http-test-normal:
 http-test-merged:
     cargo test --locked --package jellyswarrm-proxy --lib merged_libraries
 
-# Run the proxy tests with every plugin compiled out (default routing only).
-test-no-plugins:
-    cargo test --locked --package jellyswarrm-proxy --no-default-features
+# Build the WebAssembly plugins (target wasm32-wasip2). The ones the official
+# image ships (plugins/bundled) go to plugins/dist, where the tests load them.
+plugins:
+    cd plugins && cargo build --locked --release
+    mkdir -p plugins/dist && rm -f plugins/dist/*.wasm
+    for plugin in $(cat plugins/bundled); do cp "plugins/target/wasm32-wasip2/release/$plugin.wasm" plugins/dist/; done
 
 # Refresh the client call-site inventory after installing the UI dependencies.
 http-routes-update:

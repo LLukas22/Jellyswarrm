@@ -1,0 +1,10 @@
+[package]
+name = "kodi-sync-queue"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+publish = false
+description = "The KodiSyncQueue backend plugin: incremental library sync for Jellyfin for Kodi"
+
+[dependencies]
+jellyswarrm-plugin-sdk = { workspace = true }

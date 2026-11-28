@@ -11,7 +11,6 @@ pub(super) enum Shape {
     List,
     Bare,
     Detail,
-    #[cfg(feature = "plugin-intro-skipper")]
     Segments,
     Theme,
     Filters,
@@ -70,7 +69,6 @@ contracts! {
     playlist_items: "/Playlists/{item}/Items?UserId={user}&StartIndex=0&Limit=100", List;
     playlist_detail: "/Playlists/{item}?UserId={user}", Playlist;
     playlist_user: "/Playlists/{item}/Users/{user}", PlaylistUser;
-    #[cfg(feature = "plugin-intro-skipper")]
     media_segments: "/MediaSegments/{item}?includeSegmentTypes=Intro,Outro", Segments;
     lyrics: "/Audio/{item}/Lyrics", Lyrics;
     image_info: "/Items/{item}/Images", ImageInfo;
@@ -101,7 +99,6 @@ async fn read_contract(route: &str, shape: Shape) {
         Shape::List => json!({"Items":[item],"TotalRecordCount":1,"StartIndex":0}),
         Shape::Bare => json!([item]),
         Shape::Detail => item,
-        #[cfg(feature = "plugin-intro-skipper")]
         Shape::Segments => {
             json!({"Items":[{"Id":"11111111111111111111111111111111","ItemId":original,"Type":"Intro","StartTicks":100,"EndTicks":200}],"TotalRecordCount":1})
         }
@@ -158,7 +155,6 @@ async fn read_contract(route: &str, shape: Shape) {
         }
         Shape::Bare => assert_eq!(result[0]["Id"], f.items[owner]),
         Shape::Detail => assert_eq!(result["Id"], f.items[owner]),
-        #[cfg(feature = "plugin-intro-skipper")]
         Shape::Segments => {
             assert_eq!(result["Items"][0]["ItemId"], f.items[owner]);
             assert_eq!(result["Items"][0]["EndTicks"], 200);
@@ -196,12 +192,11 @@ async fn read_contract(route: &str, shape: Shape) {
         .contains(&format!("backend-token-{owner}")));
 }
 
-/// Compiled out, `/MediaSegments/{id}` takes the catch-all: it is forwarded to
+/// Without the intro-skipper plugin, `/MediaSegments/{id}` takes the catch-all: it is forwarded to
 /// one backend with the virtual ID untranslated, so no segments are found.
-#[cfg(not(feature = "plugin-intro-skipper"))]
 #[tokio::test]
 async fn media_segments_without_plugin_are_forwarded_untranslated() {
-    let f = Fixture::for_scenario(Scenario::NormalServers).await;
+    let f = Fixture::without_plugins(Scenario::NormalServers).await;
     f.healthy().await;
     let expected_path = format!("/MediaSegments/{}", f.items[1]);
     let response = f

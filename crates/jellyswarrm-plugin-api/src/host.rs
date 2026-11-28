@@ -1,10 +1,5 @@
-//! What a plugin's own handlers may ask of the proxy.
-use std::sync::Arc;
-
-use axum::{
-    extract::{FromRef, FromRequestParts},
-    http::{request::Parts, StatusCode},
-};
+//! What a plugin may ask of the proxy.
+use axum::http::request::Parts;
 
 /// A decrypted value and its revision, scoped to one plugin, caller and key.
 /// Read the value in memory and pass the revision back for a conditional write.
@@ -95,9 +90,8 @@ pub trait Host: Send + Sync + 'static {
     ) -> Result<bool, HostError>;
 }
 
-/// A signed-in proxy user. Extract it in a handler to require sign-in: the
-/// request is rejected with 401 otherwise. Read-only API keys are already
-/// limited to `GET` and `HEAD` by the proxy before a plugin sees the request.
+/// A signed-in proxy user. Read-only API keys are already limited to `GET`
+/// and `HEAD` by the proxy before a plugin sees the request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Caller {
     /// The proxy (virtual) user ID, not a backend user ID.
@@ -112,22 +106,6 @@ pub struct Caller {
 pub enum CredentialKind {
     Login,
     ReadOnlyApiKey,
-}
-
-impl<S> FromRequestParts<S> for Caller
-where
-    Arc<dyn Host>: FromRef<S>,
-    S: Send + Sync,
-{
-    type Rejection = StatusCode;
-
-    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        match Arc::<dyn Host>::from_ref(state).caller(parts).await {
-            Ok(Some(caller)) => Ok(caller),
-            Ok(None) => Err(StatusCode::UNAUTHORIZED),
-            Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
-        }
-    }
 }
 
 impl dyn Host {

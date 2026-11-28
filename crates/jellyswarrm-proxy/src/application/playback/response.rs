@@ -286,32 +286,39 @@ mod tests {
         (MediaFixture::new(pool, config), server)
     }
 
-    /// `Trickplay` is keyed by media source ID. The trickplay plugin owns that
-    /// rule; compiled out, the keys stay upstream IDs.
+    /// `Trickplay` is keyed by media source ID. The trickplay plugin adds that
+    /// rule; without it, the keys stay backend IDs.
     #[tokio::test]
     async fn trickplay_keys_follow_the_trickplay_plugin() {
-        let (state, server) = create_test_state().await;
-        let source_id = "19191919191919191919191919191919";
-        let mut item = json!({
-            "Id": "11111111111111111111111111111111",
-            "Trickplay": {source_id: {"320": {"Width": 320}}}
-        });
-        state
-            .process_response_json(
-                &mut item,
-                &server,
-                ResponseProcessingProfile::Media,
-                Some("proxy-token"),
-            )
-            .await
-            .unwrap();
-        let keys = item["Trickplay"].as_object().unwrap();
-        assert_eq!(keys.len(), 1);
-        assert_eq!(
-            keys.contains_key(source_id),
-            cfg!(not(feature = "plugin-trickplay")),
-            "{item}"
-        );
+        for with_plugin in [false, true] {
+            let (state, server) = create_test_state().await;
+            if with_plugin {
+                state
+                    .url_selection
+                    .id_rules()
+                    .install(&[&jellyswarrm_wasm_host::Conventions {
+                        media_id_map_key_fields: vec!["Trickplay".into()],
+                        ..Default::default()
+                    }]);
+            }
+            let source_id = "19191919191919191919191919191919";
+            let mut item = json!({
+                "Id": "11111111111111111111111111111111",
+                "Trickplay": {source_id: {"320": {"Width": 320}}}
+            });
+            state
+                .process_response_json(
+                    &mut item,
+                    &server,
+                    ResponseProcessingProfile::Media,
+                    Some("proxy-token"),
+                )
+                .await
+                .unwrap();
+            let keys = item["Trickplay"].as_object().unwrap();
+            assert_eq!(keys.len(), 1);
+            assert_eq!(keys.contains_key(source_id), !with_plugin, "{item}");
+        }
     }
 
     #[tokio::test]

@@ -1,5 +1,5 @@
 //! Jellyfin route/query identity conventions shared by routing and translation.
-/// Core media-ID path tags; plugins add theirs via `crate::plugins::conventions()`.
+/// Core media-ID path tags; loaded plugins add theirs via `crate::plugins::IdRules`.
 pub(crate) static CORE_MEDIA_ID_PATH_TAGS: &[&str] = &[
     "Items",
     "Items/RemoteSearch/Apply",
@@ -49,7 +49,7 @@ pub(crate) static MEDIA_ID_QUERY_TAGS: &[&str] = &[
     "ExcludeArtistIds",
 ];
 pub(crate) static API_KEY_QUERY_TAGS: &[&str] = &["api_key", "ApiKey"];
-/// Core user-ID path tags; plugins add theirs via `crate::plugins::conventions()`.
+/// Core user-ID path tags; loaded plugins add theirs via `crate::plugins::IdRules`.
 pub(crate) static CORE_USER_ID_PATH_TAGS: &[&str] = &["Users"];
 pub(crate) static USER_ID_QUERY_TAGS: &[&str] = &["UserId"];
 

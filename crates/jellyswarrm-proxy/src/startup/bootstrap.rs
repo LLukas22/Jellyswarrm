@@ -15,7 +15,6 @@ pub(crate) async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let loaded_config = crate::config::load_config(&paths)?;
     let startup = loaded_config.startup_config();
     info!("Loaded configuration: {:?}", loaded_config);
-    crate::plugins::log_compiled_plugins();
 
     let pool = crate::persistence::database::connect(&paths).await?;
 
@@ -135,6 +134,7 @@ pub(crate) async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    let default_plugin_dir = paths.data.join("plugins");
     let app_state = super::composition::adapter_state(
         super::composition::HttpClients {
             api: reqwest_client,
@@ -172,7 +172,35 @@ pub(crate) async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    let app = crate::http::router::build_router(app_state, &startup, pool, session_store, addr);
+    // Shipped plugins next to the executable (/app/plugins in the image), then
+    // the admin's own, which replace shipped ones with the same name.
+    let plugin_dirs = if startup.plugin_dirs.is_empty() {
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join("plugins")))
+            .into_iter()
+            .chain([default_plugin_dir])
+            .collect()
+    } else {
+        startup.plugin_dirs.clone()
+    };
+    let wasm_plugins = crate::plugins::wasm::load(
+        &plugin_dirs,
+        &startup.plugins,
+        &axum::extract::FromRef::from_ref(&app_state),
+        &startup.session_key,
+    )
+    .await;
+    wasm_plugins.install_id_rules(&axum::extract::FromRef::from_ref(&app_state));
+
+    let app = crate::http::router::build_router(
+        app_state,
+        &startup,
+        pool,
+        session_store,
+        addr,
+        Arc::new(wasm_plugins),
+    );
 
     // Start the server
     let listener = match tokio::net::TcpListener::bind(addr).await {

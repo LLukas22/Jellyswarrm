@@ -27,9 +27,7 @@ contracts! {
     audio_segment: "/Audio/{item}/hls1/main/0.ts";
     subtitle: "/Videos/{item}/{item}/Subtitles/2/Stream.vtt";
     attachment: "/Videos/{item}/{item}/Attachments/0";
-    #[cfg(feature = "plugin-trickplay")]
     trickplay_manifest: "/Videos/{item}/Trickplay/320/tiles.m3u8";
-    #[cfg(feature = "plugin-trickplay")]
     trickplay_tile: "/Videos/{item}/Trickplay/320/0.jpg";
     artwork: "/Items/{item}/Images/Primary";
     chapter_artwork: "/Items/{item}/Images/Chapter/0";
@@ -125,7 +123,6 @@ async fn resource_contract(route: &str) {
 /// The trickplay plugin forwards tiles as opaque resources under every spelling
 /// core routes accept (`lowercase_routes!` lowercases the `/Videos` nest and its
 /// routes independently), never through playlist handling.
-#[cfg(feature = "plugin-trickplay")]
 #[tokio::test]
 async fn trickplay_manifest_forwards_under_every_route_spelling() {
     for route in [
@@ -138,12 +135,11 @@ async fn trickplay_manifest_forwards_under_every_route_spelling() {
     }
 }
 
-/// Compiled out, trickplay takes default routing: the generic video resource
+/// Without the trickplay plugin, trickplay takes default routing: the generic video resource
 /// route still reaches the owning backend, but as a media stream.
-#[cfg(not(feature = "plugin-trickplay"))]
 #[tokio::test]
 async fn trickplay_without_plugin_falls_through_to_video_resources() {
-    let f = Fixture::for_scenario(Scenario::NormalServers).await;
+    let f = Fixture::without_plugins(Scenario::NormalServers).await;
     f.healthy().await;
     let original = f.original(1).await;
     Mock::given(method("GET"))

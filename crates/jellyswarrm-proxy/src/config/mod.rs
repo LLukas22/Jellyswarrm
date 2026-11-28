@@ -375,10 +375,16 @@ pub(crate) struct AppConfig {
     )]
     pub(crate) catalog_cache_max_age_secs: u64,
 
-    /// Per-plugin settings, `[plugins.<id>]`. Each compiled-in plugin reads
-    /// its own table at startup; tables of plugins not in this build are kept.
+    /// Per-plugin settings, `[plugins.<id>]`. Each loaded plugin reads its
+    /// own table at startup; tables of plugins that aren't loaded are kept.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) plugins: BTreeMap<String, toml::Table>,
+
+    /// Directories with WebAssembly plugins (`*.wasm`), in override order.
+    /// Empty: `plugins/` next to the executable (the shipped plugins), then
+    /// `<data>/plugins`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) plugin_dirs: Vec<std::path::PathBuf>,
 }
 
 impl Default for AppConfig {
@@ -409,6 +415,7 @@ impl Default for AppConfig {
             catalog_cache_fresh_secs: default_catalog_cache_fresh_secs(),
             catalog_cache_max_age_secs: default_catalog_cache_max_age_secs(),
             plugins: BTreeMap::new(),
+            plugin_dirs: Vec::new(),
         }
     }
 }
@@ -452,6 +459,7 @@ impl fmt::Debug for AppConfig {
             )
             // Plugin tables may hold service URLs or keys; log only which exist.
             .field("plugins", &self.plugins.keys().collect::<Vec<_>>())
+            .field("plugin_dirs", &self.plugin_dirs)
             .finish()
     }
 }

@@ -26,14 +26,16 @@ use tracing::info;
 
 use crate::{config::StartupConfig, ui::Backend};
 
-/// Callers prepare/migrate storage and own task lifetimes. Tests and startup use
-/// the same routes, middleware order, session policy, prefix and health wiring.
+/// Callers prepare/migrate storage, load the WebAssembly plugins and own task
+/// lifetimes. Tests and startup use the same routes, middleware order, session
+/// policy, prefix and health wiring.
 pub(crate) fn build_router(
     state: AppState,
     startup: &StartupConfig,
     pool: sqlx::SqlitePool,
     session_store: SqliteStore,
     addr: SocketAddr,
+    wasm_plugins: std::sync::Arc<crate::plugins::wasm::WasmPlugins>,
 ) -> Router {
     let session_layer = SessionManagerLayer::new(session_store)
         .with_secure(false)
@@ -44,13 +46,14 @@ pub(crate) fn build_router(
     let backend = Backend::new(management.credentials, management.user_authorization);
     let auth_layer = AuthManagerLayerBuilder::new(backend, session_layer).build();
 
-    let plugins = crate::plugins::routes::router(
-        crate::plugins::PLUGINS,
-        &crate::application::media_services::MediaServices::from_ref(&state),
-        &startup.plugins,
-        &startup.session_key,
-    );
-    let app = routes(plugins)
+    // Inside the URL prefix and the session and read-only key layers, like
+    // the core routes; ahead of routing, so a plugin's prefix wins over the
+    // catch-all.
+    let app = crate::plugins::routes::mount_proxied(routes(), &wasm_plugins)
+        .layer(middleware::from_fn_with_state(
+            wasm_plugins,
+            crate::plugins::wasm::dispatch,
+        ))
         .nest(&format!("/{}", startup.ui_route), crate::ui::ui_routes())
         .layer(
             ServiceBuilder::new()
@@ -75,7 +78,7 @@ pub(crate) fn build_router(
     )
 }
 
-fn routes(plugins: Router<AppState>) -> Router<AppState> {
+fn routes() -> Router<AppState> {
     lowercase_routes! {
         Router::new()
             .merge(client_sessions::router())
@@ -114,7 +117,6 @@ fn routes(plugins: Router<AppState>) -> Router<AppState> {
                 .route("/SetShuffleMode", post(syncplay::set_shuffle_mode))
                 .route("/Ping", post(syncplay::ping)))
             .merge(super::client_routes::router())
-            .merge(plugins)
             .route("/{*path}", any(forwarding::forward))
             .fallback(forwarding::forward)
     }

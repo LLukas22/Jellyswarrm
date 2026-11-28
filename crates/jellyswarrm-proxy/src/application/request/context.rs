@@ -121,7 +121,7 @@ impl RequestContext {
     ) -> Result<(), super::routing::RoutingError> {
         use crate::protocol::routes::MEDIA_ID_QUERY_TAGS;
         if let Some(scope) = &self.access_scope {
-            for tag in &crate::plugins::conventions().media_id_path_tags {
+            for tag in &urls.id_rules().get().media_id_path_tags {
                 if let Some(id) = crate::protocol::url::contains_id(url, tag) {
                     urls.validate_media_access(&id.into(), scope).await?;
                 }

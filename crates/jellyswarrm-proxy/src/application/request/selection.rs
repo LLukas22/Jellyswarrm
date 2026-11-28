@@ -21,6 +21,7 @@ pub(crate) struct UrlSelection {
     media: Arc<MediaStorageService>,
     servers: Arc<ServerStorageService>,
     libraries: Arc<VirtualLibraryService>,
+    id_rules: crate::plugins::IdRules,
 }
 impl UrlSelection {
     pub(crate) fn new(
@@ -32,7 +33,18 @@ impl UrlSelection {
             media,
             servers,
             libraries,
+            id_rules: crate::plugins::IdRules::default(),
         }
+    }
+
+    /// Share the app's ID rules instead of the core-only default.
+    pub(crate) fn with_id_rules(mut self, id_rules: crate::plugins::IdRules) -> Self {
+        self.id_rules = id_rules;
+        self
+    }
+
+    pub(crate) fn id_rules(&self) -> &crate::plugins::IdRules {
+        &self.id_rules
     }
 
     pub(crate) async fn validate_media_access(
@@ -61,7 +73,7 @@ impl UrlSelection {
         scope: Option<&VirtualLibraryAccessScope>,
     ) -> Result<Option<Server>> {
         if let Some(scope) = scope {
-            for tag in &crate::plugins::conventions().media_id_path_tags {
+            for tag in &self.id_rules.get().media_id_path_tags {
                 if let Some(id) = contains_id(url, tag) {
                     self.validate_media_access(&id.into(), scope).await?;
                 }
@@ -76,7 +88,7 @@ impl UrlSelection {
         }
         if let Some(source) = selected_media_source(url).map_err(RoutingError::InvalidSelection)? {
             let mut aggregate = None;
-            for tag in &crate::plugins::conventions().media_id_path_tags {
+            for tag in &self.id_rules.get().media_id_path_tags {
                 if let Some(id) = contains_id(url, tag) {
                     if let Some(group) = self.media.get_media_version_group(&id.into()).await? {
                         aggregate = Some(group);
@@ -106,7 +118,7 @@ impl UrlSelection {
                 return Ok(Some(server));
             }
         }
-        for tag in &crate::plugins::conventions().media_id_path_tags {
+        for tag in &self.id_rules.get().media_id_path_tags {
             if let Some(id) = contains_id(url, tag) {
                 if let Some(server) = self.server_from_media_id(&id.into(), scope).await? {
                     return Ok(Some(server));

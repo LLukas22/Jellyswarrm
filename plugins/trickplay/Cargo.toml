@@ -1,0 +1,10 @@
+[package]
+name = "trickplay"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+publish = false
+description = "Trickplay (scrubbing previews): Jellyfin 10.9+ tiles and their item IDs"
+
+[dependencies]
+jellyswarrm-plugin-sdk = { workspace = true }

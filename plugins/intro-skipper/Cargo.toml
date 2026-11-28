@@ -1,0 +1,10 @@
+[package]
+name = "intro-skipper"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+publish = false
+description = "Media segments (Intro Skipper and other providers): skip intro and outro buttons"
+
+[dependencies]
+jellyswarrm-plugin-sdk = { workspace = true }

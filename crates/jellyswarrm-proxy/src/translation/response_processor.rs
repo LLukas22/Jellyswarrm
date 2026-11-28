@@ -24,6 +24,7 @@ pub(crate) struct ResponseProcessor {
     media_storage: Arc<MediaStorageService>,
     user_authorization: Arc<UserAuthorizationService>,
     delivery: DeliveryUrlTranslator,
+    id_rules: crate::plugins::IdRules,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -45,7 +46,14 @@ impl ResponseProcessor {
             delivery: DeliveryUrlTranslator::new(media_storage.clone()),
             media_storage,
             user_authorization,
+            id_rules: crate::plugins::IdRules::default(),
         }
+    }
+
+    /// Share the app's ID rules instead of the core-only default.
+    pub(crate) fn with_id_rules(mut self, id_rules: crate::plugins::IdRules) -> Self {
+        self.id_rules = id_rules;
+        self
     }
 
     async fn virtual_media_id(&self, id: &str, server: &Server) -> anyhow::Result<String> {
@@ -207,7 +215,9 @@ impl JsonProcessor<ResponseProcessingContext> for ResponseProcessor {
 
         if context.rewrites_media_fields()
             && json_context.is_array_item
-            && (crate::plugins::conventions()
+            && (self
+                .id_rules
+                .get()
                 .media_id_array_fields
                 .contains(last_segment(&json_context.parent_path))
                 || MEDIA_ID_LIST_PARENT_FIELDS.contains(last_segment(&json_context.parent_path)))
@@ -239,7 +249,9 @@ impl JsonProcessor<ResponseProcessingContext> for ResponseProcessor {
             return result;
         }
 
-        if context.rewrites_media_fields() && should_remap_map_key(&json_context.parent_path) {
+        if context.rewrites_media_fields()
+            && should_remap_map_key(self.id_rules.get(), &json_context.parent_path)
+        {
             match self
                 .virtual_media_id(&json_context.key, &context.server)
                 .await
@@ -315,8 +327,8 @@ fn should_remap_map_value(parent_path: &str) -> bool {
     MEDIA_ID_MAP_VALUE_FIELDS.contains(last_segment(parent_path))
 }
 
-fn should_remap_map_key(parent_path: &str) -> bool {
-    crate::plugins::conventions()
+fn should_remap_map_key(rules: &crate::plugins::ActiveConventions, parent_path: &str) -> bool {
+    rules
         .media_id_map_key_fields
         .contains(last_segment(parent_path))
         || parent_contains_nested_map_key_field(parent_path)

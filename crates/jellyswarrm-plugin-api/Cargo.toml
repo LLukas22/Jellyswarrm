@@ -7,7 +7,7 @@ publish = false
 authors.workspace = true
 license = "MIT OR Apache-2.0"
 repository.workspace = true
-description = "Contract between Jellyswarrm and its compile-time plugins"
+description = "What Jellyswarrm provides to its WebAssembly plugins, on the host side"
 
 [lints]
 workspace = true

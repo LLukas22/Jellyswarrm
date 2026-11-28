@@ -49,7 +49,7 @@ pub(crate) async fn validate(
             return Err(unavailable.into());
         }
     }
-    for tag in &crate::plugins::conventions().media_id_path_tags {
+    for tag in &urls.id_rules().get().media_id_path_tags {
         if let Some(id) = contains_id(url, tag) {
             if urls
                 .mapping_on_server(&id.into(), scope, Some(server_id))

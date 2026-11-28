@@ -1,43 +1,47 @@
-//! Moonfin's Seerr integration (`SeerrProxyController`), ported from the
-//! `moonfin-seerr` branch of asenmitrev/Jellyswarrm.
+//! Moonfin's Seerr integration (`SeerrProxyController`), originally ported
+//! from the `moonfin-seerr` branch of asenmitrev/Jellyswarrm.
 //!
 //! A user signs in to Seerr once with their Jellyswarrm credentials (Seerr
 //! must use Jellyswarrm as its Jellyfin server). The Seerr session cookie is
-//! kept server-side, encrypted, so every Moonfin client of that user can make
-//! Seerr requests through `/Moonfin/Seerr/Api/*`.
-use std::{
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+//! kept by Jellyswarrm, encrypted, so every Moonfin client of that user can
+//! make Seerr requests through `/Moonfin/Seerr/Api/*`.
+//!
+//! Each request runs in a fresh instance, so the Seerr configuration is read
+//! from the settings per request. Outgoing requests only reach the hosts the
+//! admin allowed (by default, the host of `seerr_url`), and redirects are not
+//! followed.
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::{
-    body::{Body, Bytes},
-    extract::State,
+    body::Bytes,
     http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri},
     response::Response,
     routing::{delete, get, post},
-    Extension, Json, Router,
+    Json, Router,
 };
-use jellyswarrm_plugin_api::{Caller, Host, HostError, SecretRevision};
+use jellyswarrm_plugin_sdk::{
+    log,
+    secrets::{self, Revision},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tracing::{info, warn};
+use wstd::http::{Body as OutgoingBody, Client, Request as OutgoingRequest};
 
 use crate::{error, Failure, LoginUser, User};
 
-/// The `Host` secret holding a user's [`Session`].
+/// The stored value holding a user's [`Session`].
 const SESSION_KEY: &str = "seerr_session";
 /// Seerr gets rechecked at most this often when a client asks for status.
 const SESSION_FRESHNESS_MS: i64 = 5 * 60 * 1000;
 const CSRF_COOKIES: [&str; 2] = ["XSRF-TOKEN", "_csrf"];
 
-pub(crate) fn routes() -> Router<Arc<dyn Host>> {
+pub(crate) fn routes() -> Router {
     let methods = get(api_proxy)
         .post(api_proxy)
         .put(api_proxy)
         .delete(api_proxy)
         .head(|| async { StatusCode::METHOD_NOT_ALLOWED });
-    jellyswarrm_macros::lowercase_routes! {
+    jellyswarrm_plugin_sdk::lowercase_routes! {
         Router::new()
             .route("/Config", get(config))
             .route("/Login", post(login))
@@ -51,9 +55,9 @@ pub(crate) fn routes() -> Router<Arc<dyn Host>> {
 /// `[plugins.moonfin]`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Settings {
-    pub(crate) seerr_url: Option<String>,
-    pub(crate) seerr_display_name: Option<String>,
+struct Settings {
+    seerr_url: Option<String>,
+    seerr_display_name: Option<String>,
 }
 
 /// The configured Seerr instance.
@@ -61,12 +65,27 @@ pub(crate) struct Seerr {
     /// The configured base URL; [`Seerr::url`] gives it without a trailing slash.
     url: url::Url,
     display_name: String,
-    client: reqwest::Client,
+    client: Client,
 }
 
 impl Seerr {
-    /// `None`, logged, when `seerr_url` is missing or not an http(s) URL.
-    pub(crate) fn new(settings: &Settings) -> Option<Self> {
+    /// The Seerr from `[plugins.moonfin]`; a logged failure when it is
+    /// missing or invalid.
+    pub(crate) fn configured() -> Result<Self, Failure> {
+        let settings = match jellyswarrm_plugin_sdk::settings::<Settings>() {
+            Ok(settings) => settings.unwrap_or_default(),
+            Err(cause) => {
+                log::error(&format!(
+                    "invalid [plugins.moonfin] settings: {cause}; Moonfin is not mounted"
+                ));
+                return Err(StatusCode::SERVICE_UNAVAILABLE.into());
+            }
+        };
+        Self::new(&settings).ok_or_else(|| StatusCode::SERVICE_UNAVAILABLE.into())
+    }
+
+    /// `None`, logged, when `seerr_url` is missing or not an http(s) base URL.
+    fn new(settings: &Settings) -> Option<Self> {
         let trimmed = |value: &Option<String>| {
             value
                 .as_deref()
@@ -75,7 +94,7 @@ impl Seerr {
                 .map(str::to_owned)
         };
         let Some(configured) = trimmed(&settings.seerr_url) else {
-            info!("Moonfin: plugins.moonfin.seerr_url is not set; /Moonfin requests use default routing");
+            log::info("plugins.moonfin.seerr_url is not set; /Moonfin requests use normal routing");
             return None;
         };
         let url = match url::Url::parse(&configured) {
@@ -91,21 +110,15 @@ impl Seerr {
             }
             // Don't echo the value: a URL can carry credentials.
             _ => {
-                tracing::error!(
-                    "Moonfin: plugins.moonfin.seerr_url must be an HTTP(S) base URL without credentials, query or fragment; Moonfin is not mounted"
+                log::error(
+                    "plugins.moonfin.seerr_url must be an HTTP(S) base URL without credentials, query or fragment; Moonfin is not mounted",
                 );
                 return None;
             }
         };
-        // Redirects are not followed: a redirected login means the Seerr URL is
-        // wrong, and following one would send the session cookie elsewhere.
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(30))
-            .user_agent("Jellyswarrm-Moonfin")
-            .build()
-            .inspect_err(|error| tracing::error!("Moonfin: cannot build the Seerr client: {error}"))
-            .ok()?;
+        let mut client = Client::new();
+        client.set_connect_timeout(Duration::from_secs(10));
+        client.set_first_byte_timeout(Duration::from_secs(30));
         Some(Self {
             url,
             display_name: trimmed(&settings.seerr_display_name)
@@ -125,6 +138,27 @@ impl Seerr {
             self.url.path().trim_end_matches('/')
         ));
         target
+    }
+
+    fn request(&self, method: Method, url: &url::Url) -> axum::http::request::Builder {
+        OutgoingRequest::builder()
+            .method(method)
+            .uri(url.as_str())
+            .header(header::USER_AGENT, "Jellyswarrm-Moonfin")
+    }
+
+    async fn send(
+        &self,
+        request: axum::http::request::Builder,
+        body: impl Into<OutgoingBody>,
+    ) -> Result<wstd::http::Response<OutgoingBody>, String> {
+        let request = request
+            .body(body.into())
+            .map_err(|cause| cause.to_string())?;
+        self.client
+            .send(request)
+            .await
+            .map_err(|cause| cause.to_string())
     }
 }
 
@@ -160,8 +194,9 @@ struct SeerrUser {
 }
 
 impl SeerrUser {
-    async fn from_response(response: reqwest::Response) -> Option<Self> {
+    async fn from_response(response: &mut wstd::http::Response<OutgoingBody>) -> Option<Self> {
         response
+            .body_mut()
             .json::<Self>()
             .await
             .ok()
@@ -169,13 +204,13 @@ impl SeerrUser {
     }
 }
 
-/// A session and the stored value it came from, for conditional updates.
+/// A session and the revision it was read at, for conditional updates.
 struct Stored {
-    revision: SecretRevision,
+    revision: Revision,
     session: Session,
 }
 
-pub(crate) fn now_ms() -> i64 {
+fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| {
@@ -183,8 +218,8 @@ pub(crate) fn now_ms() -> i64 {
         })
 }
 
-/// The host has already logged the cause.
-fn storage_error(_: HostError) -> Failure {
+/// Jellyswarrm has already logged the cause.
+fn storage_error(_: secrets::Error) -> Failure {
     StatusCode::INTERNAL_SERVER_ERROR.into()
 }
 
@@ -198,12 +233,8 @@ impl Seerr {
         (session.seerr_url == self.url()).then_some(session)
     }
 
-    async fn load(&self, host: &dyn Host, caller: &Caller) -> Result<Option<Stored>, Failure> {
-        let Some(secret) = host
-            .user_secret(caller, SESSION_KEY)
-            .await
-            .map_err(storage_error)?
-        else {
+    fn load(&self) -> Result<Option<Stored>, Failure> {
+        let Some(secret) = secrets::get(SESSION_KEY).map_err(storage_error)? else {
             return Ok(None);
         };
         Ok(self.decode_session(&secret.value).map(|session| Stored {
@@ -214,29 +245,16 @@ impl Seerr {
 
     /// Replace (`Some`) or remove (`None`) `stored`, unless another request
     /// changed it since it was read. Returns whether it applied.
-    async fn update(
-        &self,
-        host: &dyn Host,
-        caller: &Caller,
-        stored: &Stored,
-        next: Option<&Session>,
-    ) -> Result<bool, Failure> {
+    fn update(&self, stored: &Stored, next: Option<&Session>) -> Result<bool, Failure> {
         let next = next.map(encode);
-        host.replace_user_secret(caller, SESSION_KEY, &stored.revision, next.as_deref())
-            .await
-            .map_err(storage_error)
+        secrets::replace(SESSION_KEY, &stored.revision, next.as_deref()).map_err(storage_error)
     }
 
     /// The stored session, confirmed with Seerr when it was last validated
     /// more than `max_age_ms` ago (always when `None`). A dead session is
     /// removed. If a login or logout happened meanwhile, that result wins.
-    async fn current(
-        &self,
-        host: &dyn Host,
-        caller: &Caller,
-        max_age_ms: Option<i64>,
-    ) -> Result<Option<Session>, Failure> {
-        let Some(stored) = self.load(host, caller).await? else {
+    async fn current(&self, max_age_ms: Option<i64>) -> Result<Option<Session>, Failure> {
+        let Some(stored) = self.load()? else {
             return Ok(None);
         };
         let now = now_ms();
@@ -258,26 +276,27 @@ impl Seerr {
             SessionCheck::Unknown if max_age_ms.is_some() => return Ok(Some(stored.session)),
             SessionCheck::Unknown => return Err(StatusCode::BAD_GATEWAY.into()),
         };
-        if self.update(host, caller, &stored, next.as_ref()).await? {
+        if self.update(&stored, next.as_ref())? {
             Ok(next)
         } else {
-            Ok(self.load(host, caller).await?.map(|stored| stored.session))
+            Ok(self.load()?.map(|stored| stored.session))
         }
     }
 
     async fn check(&self, session: &Session) -> SessionCheck {
         let request = self
-            .client
-            .get(self.api("auth/me"))
+            .request(Method::GET, &self.api("auth/me"))
             .header(header::COOKIE, session.cookie());
-        match request.send().await {
-            Ok(response) if response.status().is_success() => SeerrUser::from_response(response)
-                .await
-                .map_or(SessionCheck::Unknown, SessionCheck::Alive),
+        match self.send(request, ()).await {
+            Ok(mut response) if response.status().is_success() => {
+                SeerrUser::from_response(&mut response)
+                    .await
+                    .map_or(SessionCheck::Unknown, SessionCheck::Alive)
+            }
             Ok(response)
                 if matches!(
                     response.status(),
-                    reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
                 ) =>
             {
                 SessionCheck::Dead
@@ -290,7 +309,10 @@ impl Seerr {
     /// on any API response and must be echoed back as cookies plus a header.
     async fn csrf(&self) -> CsrfTokens {
         // auth/me answers 403 without a session but still issues the cookies.
-        let Ok(response) = self.client.get(self.api("auth/me")).send().await else {
+        let Ok(response) = self
+            .send(self.request(Method::GET, &self.api("auth/me")), ())
+            .await
+        else {
             return CsrfTokens::default();
         };
         let cookies: Vec<(String, String)> = set_cookies(response.headers())
@@ -324,9 +346,9 @@ struct CsrfTokens {
 impl CsrfTokens {
     fn apply(
         &self,
-        mut builder: reqwest::RequestBuilder,
+        mut builder: axum::http::request::Builder,
         session: Option<&Session>,
-    ) -> reqwest::RequestBuilder {
+    ) -> axum::http::request::Builder {
         if let Some(token) = &self.token {
             builder = builder
                 .header("X-XSRF-TOKEN", token)
@@ -379,14 +401,15 @@ fn session_cookie(headers: &HeaderMap) -> Option<(String, String)> {
 }
 
 /// `MoonfinController.GetSeerrConfig`.
-async fn config(Extension(seerr): Extension<Arc<Seerr>>, _user: User) -> Json<Value> {
-    Json(json!({
+async fn config(_user: User) -> Result<Json<Value>, Failure> {
+    let seerr = Seerr::configured()?;
+    Ok(Json(json!({
         "enabled": true,
         "url": seerr.url(),
         "displayName": seerr.display_name,
         "variant": "seerr",
         "userEnabled": true,
-    }))
+    })))
 }
 
 #[derive(Deserialize)]
@@ -401,11 +424,10 @@ struct LoginRequest {
 
 /// `SeerrProxyController.Login`. A failed login keeps any earlier session.
 async fn login(
-    State(host): State<Arc<dyn Host>>,
-    Extension(seerr): Extension<Arc<Seerr>>,
     LoginUser(caller): LoginUser,
     Json(request): Json<LoginRequest>,
 ) -> Result<Json<Value>, Failure> {
+    let seerr = Seerr::configured()?;
     let unauthorized = |message: String| {
         error(
             StatusCode::UNAUTHORIZED,
@@ -444,16 +466,17 @@ async fn login(
 
     let csrf = seerr.csrf().await;
     let builder = seerr
-        .client
-        .post(seerr.api(endpoint))
+        .request(Method::POST, &seerr.api(endpoint))
         .header(header::ORIGIN, seerr.url.origin().ascii_serialization())
         .header(header::REFERER, format!("{}/", seerr.url()))
-        .json(&payload);
-    let response = match csrf.apply(builder, None).send().await {
+        .header(header::CONTENT_TYPE, "application/json");
+    let mut response = match seerr
+        .send(csrf.apply(builder, None), payload.to_string())
+        .await
+    {
         Ok(response) => response,
         Err(cause) => {
-            let cause = cause.without_url();
-            warn!("Moonfin: cannot reach Seerr: {cause}");
+            log::warn(&format!("cannot reach Seerr: {cause}"));
             return Err(unauthorized(format!("Cannot reach Seerr: {cause}")));
         }
     };
@@ -464,8 +487,8 @@ async fn login(
         ));
     }
     if !status.is_success() {
-        warn!("Moonfin: Seerr login failed for {username}: {status}");
-        return Err(unauthorized(if status == reqwest::StatusCode::FORBIDDEN {
+        log::warn(&format!("Seerr login failed for {username}: {status}"));
+        return Err(unauthorized(if status == StatusCode::FORBIDDEN {
             "Access denied. Make sure you have a Seerr account.".into()
         } else {
             format!("Authentication failed: {status}")
@@ -474,12 +497,14 @@ async fn login(
     let Some((cookie_name, cookie_value)) = session_cookie(response.headers()) else {
         return Err(unauthorized("No session cookie received from Seerr".into()));
     };
-    let user = SeerrUser::from_response(response).await.ok_or_else(|| {
-        error(
-            StatusCode::BAD_GATEWAY,
-            json!({ "error": "Invalid user in Seerr login response", "success": false }),
-        )
-    })?;
+    let user = SeerrUser::from_response(&mut response)
+        .await
+        .ok_or_else(|| {
+            error(
+                StatusCode::BAD_GATEWAY,
+                json!({ "error": "Invalid user in Seerr login response", "success": false }),
+            )
+        })?;
     let now = now_ms();
     let session = Session {
         seerr_url: seerr.url().to_owned(),
@@ -492,13 +517,11 @@ async fn login(
         created_at: now,
         last_validated: now,
     };
-    host.set_user_secret(&caller, SESSION_KEY, &encode(&session))
-        .await
-        .map_err(storage_error)?;
-    info!(
-        "Moonfin: Seerr session created for {} (Seerr user {})",
+    secrets::set(SESSION_KEY, &encode(&session)).map_err(storage_error)?;
+    log::info(&format!(
+        "Seerr session created for {} (Seerr user {})",
         caller.user_name, session.seerr_user_id
-    );
+    ));
     Ok(Json(json!({
         "success": true,
         "seerrUserId": session.seerr_user_id,
@@ -510,14 +533,9 @@ async fn login(
 }
 
 /// `SeerrProxyController.Status`.
-async fn status(
-    State(host): State<Arc<dyn Host>>,
-    Extension(seerr): Extension<Arc<Seerr>>,
-    LoginUser(caller): LoginUser,
-) -> Result<Json<Value>, Failure> {
-    let session = seerr
-        .current(&*host, &caller, Some(SESSION_FRESHNESS_MS))
-        .await?;
+async fn status(_user: LoginUser) -> Result<Json<Value>, Failure> {
+    let seerr = Seerr::configured()?;
+    let session = seerr.current(Some(SESSION_FRESHNESS_MS)).await?;
     Ok(Json(json!({
         "enabled": true,
         "authenticated": session.is_some(),
@@ -533,36 +551,25 @@ async fn status(
 }
 
 /// `SeerrProxyController.Validate`: always asks Seerr.
-async fn validate(
-    State(host): State<Arc<dyn Host>>,
-    Extension(seerr): Extension<Arc<Seerr>>,
-    LoginUser(caller): LoginUser,
-) -> Result<Json<Value>, Failure> {
-    let session = seerr.current(&*host, &caller, None).await?;
+async fn validate(_user: LoginUser) -> Result<Json<Value>, Failure> {
+    let seerr = Seerr::configured()?;
+    let session = seerr.current(None).await?;
     Ok(Json(json!({
         "valid": session.is_some(),
         "lastValidated": session.map(|s| s.last_validated),
     })))
 }
 
-/// `SeerrProxyController.Logout`.
-async fn logout(
-    State(host): State<Arc<dyn Host>>,
-    Extension(seerr): Extension<Arc<Seerr>>,
-    LoginUser(caller): LoginUser,
-) -> Result<Json<Value>, Failure> {
-    let removed = host
-        .take_user_secret(&caller, SESSION_KEY)
-        .await
-        .map_err(storage_error)?;
+/// `SeerrProxyController.Logout`. The session is removed first, so a slow
+/// Seerr can't leave the user signed in.
+async fn logout(_user: LoginUser) -> Result<Json<Value>, Failure> {
+    let seerr = Seerr::configured()?;
+    let removed = secrets::take(SESSION_KEY).map_err(storage_error)?;
     if let Some(session) = removed.and_then(|secret| seerr.decode_session(&secret.value)) {
         let csrf = seerr.csrf().await;
-        let builder = seerr.client.post(seerr.api("auth/logout"));
-        if let Err(cause) = csrf.apply(builder, Some(&session)).send().await {
-            warn!(
-                "Moonfin: Seerr logout request failed: {}",
-                cause.without_url()
-            );
+        let builder = seerr.request(Method::POST, &seerr.api("auth/logout"));
+        if let Err(cause) = seerr.send(csrf.apply(builder, Some(&session)), ()).await {
+            log::warn(&format!("Seerr logout request failed: {cause}"));
         }
     }
     Ok(Json(
@@ -573,15 +580,14 @@ async fn logout(
 /// `SeerrProxyController.Proxy*`: `/Api/{path}` → Seerr `/api/v1/{path}`
 /// with the user's session.
 async fn api_proxy(
-    State(host): State<Arc<dyn Host>>,
-    Extension(seerr): Extension<Arc<Seerr>>,
-    LoginUser(caller): LoginUser,
+    _user: LoginUser,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, Failure> {
-    let Some(stored) = seerr.load(&*host, &caller).await? else {
+    let seerr = Seerr::configured()?;
+    let Some(stored) = seerr.load()? else {
         return Err(error(
             StatusCode::UNAUTHORIZED,
             json!({ "error": "Not authenticated with Seerr", "code": "NO_SESSION" }),
@@ -606,24 +612,24 @@ async fn api_proxy(
     } else {
         seerr.csrf().await
     };
-    let mut builder = seerr.client.request(method, target);
+    let mut builder = seerr.request(method, &target);
     if !body.is_empty() {
         let content_type = headers
             .get(header::CONTENT_TYPE)
             .cloned()
             .unwrap_or_else(|| HeaderValue::from_static("application/json"));
-        builder = builder
-            .header(header::CONTENT_TYPE, content_type)
-            .body(body);
+        builder = builder.header(header::CONTENT_TYPE, content_type);
     }
     if let Some(accept) = headers.get(header::ACCEPT) {
         builder = builder.header(header::ACCEPT, accept.clone());
     }
-    let response = match csrf.apply(builder, Some(&stored.session)).send().await {
+    let mut response = match seerr
+        .send(csrf.apply(builder, Some(&stored.session)), body)
+        .await
+    {
         Ok(response) => response,
         Err(cause) => {
-            let cause = cause.without_url();
-            warn!("Moonfin: failed to proxy a Seerr request: {cause}");
+            log::warn(&format!("failed to proxy a Seerr request: {cause}"));
             return Err(error(
                 StatusCode::BAD_GATEWAY,
                 json!({ "error": format!("Cannot reach Seerr: {cause}") }),
@@ -634,12 +640,10 @@ async fn api_proxy(
     let status = response.status();
     // Seerr answers 403 both for permission denials and for sessions it no
     // longer knows; only drop the session once Seerr confirms it is dead.
-    if matches!(
-        status,
-        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
-    ) && matches!(seerr.check(&stored.session).await, SessionCheck::Dead)
+    if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+        && matches!(seerr.check(&stored.session).await, SessionCheck::Dead)
     {
-        seerr.update(&*host, &caller, &stored, None).await?;
+        seerr.update(&stored, None)?;
         return Err(error(
             StatusCode::UNAUTHORIZED,
             json!({ "error": "Seerr session expired", "code": "SESSION_EXPIRED" }),
@@ -653,20 +657,21 @@ async fn api_proxy(
                     ..stored.session.clone()
                 };
                 // Best effort: the request itself succeeded either way.
-                let _ = seerr.update(&*host, &caller, &stored, Some(&rotated)).await;
+                let _ = seerr.update(&stored, Some(&rotated));
             }
         }
     }
 
     let content_type = response.headers().get(header::CONTENT_TYPE).cloned();
-    let bytes = response.bytes().await.map_err(|cause| {
-        warn!(
-            "Moonfin: failed to read a Seerr response: {}",
-            cause.without_url()
-        );
-        Failure::from(StatusCode::BAD_GATEWAY)
-    })?;
-    let mut proxied = Response::new(Body::from(bytes));
+    let bytes = response
+        .body_mut()
+        .bytes_contents()
+        .await
+        .map_err(|cause| {
+            log::warn(&format!("failed to read a Seerr response: {cause}"));
+            Failure::from(StatusCode::BAD_GATEWAY)
+        })?;
+    let mut proxied = Response::new(axum::body::Body::from(bytes));
     *proxied.status_mut() = status;
     if let Some(content_type) = content_type {
         proxied
@@ -674,63 +679,4 @@ async fn api_proxy(
             .insert(header::CONTENT_TYPE, content_type);
     }
     Ok(proxied)
-}
-
-#[cfg(test)]
-mod unit_tests {
-    use super::*;
-
-    #[test]
-    fn session_cookie_prefers_connect_sid_and_skips_csrf() {
-        let mut headers = HeaderMap::new();
-        for value in [
-            "XSRF-TOKEN=a; Path=/",
-            "custom.sid=b; Path=/",
-            "connect.sid=c; Path=/; HttpOnly",
-        ] {
-            headers.append(header::SET_COOKIE, value.parse().unwrap());
-        }
-        assert_eq!(
-            session_cookie(&headers),
-            Some(("connect.sid".into(), "c".into()))
-        );
-
-        headers.remove(header::SET_COOKIE);
-        headers.append(header::SET_COOKIE, "_csrf=x".parse().unwrap());
-        headers.append(header::SET_COOKIE, "sb.sid=y".parse().unwrap());
-        assert_eq!(
-            session_cookie(&headers),
-            Some(("sb.sid".into(), "y".into()))
-        );
-    }
-
-    #[test]
-    fn seerr_url_is_normalized_and_validated() {
-        let seerr = |url: &str| {
-            Seerr::new(&Settings {
-                seerr_url: Some(url.into()),
-                ..Settings::default()
-            })
-        };
-        assert_eq!(
-            seerr("http://seerr:5055/").unwrap().url(),
-            "http://seerr:5055"
-        );
-        assert_eq!(
-            seerr("https://example.com/seerr/").unwrap().url(),
-            "https://example.com/seerr"
-        );
-        for invalid in [
-            "",
-            "  ",
-            "seerr:5055",
-            "ftp://seerr",
-            "https://user:pw@seerr",
-            "https://seerr/?key=x",
-            "https://seerr/#fragment",
-        ] {
-            assert!(seerr(invalid).is_none(), "{invalid:?}");
-        }
-        assert!(Seerr::new(&Settings::default()).is_none());
-    }
 }

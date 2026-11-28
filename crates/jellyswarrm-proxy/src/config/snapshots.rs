@@ -31,6 +31,8 @@ pub(crate) struct StartupConfig {
     pub(crate) catalog_cache: CatalogCacheSettings,
     /// `[plugins.<id>]` tables, read once when plugin routers are built.
     pub(crate) plugins: std::collections::BTreeMap<String, serde_json::Value>,
+    /// WebAssembly plugin directories as configured; empty means the default.
+    pub(crate) plugin_dirs: Vec<std::path::PathBuf>,
     login_idle_expiry_days: u32,
     preserve_upstream_device_ids: bool,
     username: String,
@@ -150,6 +152,7 @@ impl AppConfig {
                         .map(|value| (id.clone(), value))
                 })
                 .collect(),
+            plugin_dirs: self.plugin_dirs.clone(),
             username: self.username.clone(),
             password: self.password.clone(),
             login_idle_expiry_days: self.login_idle_expiry_days,

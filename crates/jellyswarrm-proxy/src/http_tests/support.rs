@@ -60,6 +60,22 @@ pub(crate) fn auth(user: &LocalUser, id: &str) -> String {
     }
     .to_header_value()
 }
+/// The plugins the official image ships, as `just plugins` builds them.
+pub(super) fn bundled_plugins() -> std::path::PathBuf {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/dist");
+    assert!(
+        dir.join("trickplay.wasm").exists(),
+        "{} has no plugins: run `just plugins`",
+        dir.display()
+    );
+    dir
+}
+
+/// A plugin directory that doesn't exist, so nothing is loaded.
+pub(super) fn no_plugins() -> Vec<std::path::PathBuf> {
+    vec![std::env::temp_dir().join("jellyswarrm-tests-without-plugins")]
+}
+
 impl Fixture {
     pub(crate) async fn new() -> Self {
         // Existing focused regressions may override individual settings themselves.
@@ -70,6 +86,17 @@ impl Fixture {
         Self::with_config(AppConfig {
             merge_libraries: scenario.merged(),
             deduplicate_media: scenario.merged(),
+            ..Default::default()
+        })
+        .await
+    }
+
+    /// No plugins loaded: only the proxy's own routing.
+    pub(super) async fn without_plugins(scenario: Scenario) -> Self {
+        Self::with_config(AppConfig {
+            merge_libraries: scenario.merged(),
+            deduplicate_media: scenario.merged(),
+            plugin_dirs: no_plugins(),
             ..Default::default()
         })
         .await
@@ -166,12 +193,28 @@ impl Fixture {
         let session_store = tower_sessions_sqlx_store::SqliteStore::new(pool.clone());
         session_store.migrate().await.unwrap();
         let startup = state.config.read().await.startup_config();
+        let app_state = state.app_state().await;
+        // Like production: the shipped plugins, unless a test names others.
+        let plugin_dirs = if startup.plugin_dirs.is_empty() {
+            vec![bundled_plugins()]
+        } else {
+            startup.plugin_dirs.clone()
+        };
+        let wasm_plugins = crate::plugins::wasm::load(
+            &plugin_dirs,
+            &startup.plugins,
+            &axum::extract::FromRef::from_ref(&app_state),
+            &startup.session_key,
+        )
+        .await;
+        wasm_plugins.install_id_rules(&axum::extract::FromRef::from_ref(&app_state));
         let app = crate::http::router::build_router(
-            state.app_state().await,
+            app_state,
             &startup,
             pool.clone(),
             session_store,
             addr,
+            std::sync::Arc::new(wasm_plugins),
         );
         let task = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();

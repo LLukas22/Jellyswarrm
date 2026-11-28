@@ -1,0 +1,34 @@
+[package]
+name = "jellyswarrm-wasm-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+authors.workspace = true
+license = "MIT OR Apache-2.0"
+repository.workspace = true
+description = "Loads and runs Jellyswarrm plugins compiled to WebAssembly components"
+
+[lints]
+workspace = true
+
+[features]
+# `testing::Harness`: load a built plugin on the plugin API's `TestHost`.
+testing = ["jellyswarrm-plugin-api/testing"]
+
+[dependencies]
+http-body-util = { workspace = true }
+jellyswarrm-plugin-api = { workspace = true }
+percent-encoding = { workspace = true }
+hyper = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync"] }
+tracing = { workspace = true }
+wasmtime = { workspace = true }
+wasmtime-wasi = { workspace = true }
+wasmtime-wasi-http = { workspace = true }
+
+[dev-dependencies]
+jellyswarrm-wasm-host = { path = ".", features = ["testing"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+serde_json = { workspace = true }
+wiremock = { workspace = true }

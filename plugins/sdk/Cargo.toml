@@ -1,0 +1,19 @@
+[package]
+name = "jellyswarrm-plugin-sdk"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+publish = false
+description = "Write Jellyswarrm plugins in Rust: bindings, host calls and axum helpers"
+
+[features]
+default = ["axum"]
+# `Caller` as an axum extractor, and `lowercase_routes!`.
+axum = ["dep:axum", "dep:jellyswarrm-macros"]
+
+[dependencies]
+axum = { workspace = true, optional = true }
+jellyswarrm-macros = { path = "../../crates/jellyswarrm-macros", optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+wit-bindgen = { workspace = true }

@@ -1,0 +1,130 @@
+/// The contract between Jellyswarrm and its WebAssembly plugins.
+///
+/// A plugin is a WASI p2 component targeting the `plugin` world. Plugins that
+/// serve their own HTTP API additionally export
+/// `wasi:http/incoming-handler@0.2.x` (in Rust: `wstd`/`wstd-axum`), and may
+/// import `wasi:http/outgoing-handler`, which Jellyswarrm limits to the hosts
+/// an admin allowed for the plugin.
+package jellyswarrm:plugin@0.1.0;
+
+interface types {
+  enum method { get, post, put, delete }
+
+  /// Existing Jellyswarrm behaviour a proxied route delegates to.
+  enum behavior {
+    /// Like the catch-all: route by the IDs in the request, translate both ways.
+    forward,
+    /// An item-scoped list from the backend that owns the item.
+    item-list,
+  }
+
+  /// A route Jellyswarrm serves with an existing behaviour. Declare it once;
+  /// Jellyswarrm also registers the lowercase spellings of `nest` and `path`.
+  record proxied-route {
+    method: method,
+    /// Optional prefix such as "/Videos": starts with "/", doesn't end with one.
+    nest: option<string>,
+    /// Axum path syntax relative to `nest`, e.g. "/{id}/Trickplay/{*path}".
+    path: string,
+    behavior: behavior,
+  }
+
+  /// Where media and user IDs appear, so Jellyswarrm translates them.
+  record conventions {
+    /// Path segments followed by a media ID, e.g. "MediaSegments".
+    media-id-path-tags: list<string>,
+    /// Path segments followed by a user ID.
+    user-id-path-tags: list<string>,
+    /// Response arrays whose string items are media IDs.
+    media-id-array-fields: list<string>,
+    /// Response objects keyed by media ID.
+    media-id-map-key-fields: list<string>,
+  }
+
+  record manifest {
+    /// Lowercase letters, digits and "-"; must equal the file name without
+    /// ".wasm". Keys the plugin's settings and stored values.
+    id: string,
+    name: string,
+    conventions: conventions,
+    proxied-routes: list<proxied-route>,
+    /// Path prefixes the plugin's HTTP handler serves, matched on whole
+    /// segments and case-insensitively, e.g. "/Moonfin/Ping". List only what
+    /// the plugin implements: anything else keeps Jellyswarrm's normal
+    /// routing. Empty when the plugin has no handler or isn't configured.
+    handles: list<string>,
+  }
+
+  /// How the current request authenticated.
+  enum credential {
+    /// A user's sign-in.
+    login,
+    /// A read-only API key. Jellyswarrm already limits it to GET and HEAD;
+    /// plugins should not act on a user's behalf with it otherwise.
+    read-only-api-key,
+  }
+
+  /// The signed-in Jellyswarrm user of the current request.
+  record caller {
+    user-id: string,
+    user-name: string,
+    credential: credential,
+  }
+
+  /// A stored value and its revision, for conditional updates.
+  record secret {
+    value: string,
+    revision: string,
+  }
+}
+
+/// What a plugin may ask of Jellyswarrm.
+interface host {
+  use types.{caller, secret};
+
+  enum level { error, warn, info, debug }
+
+  /// Write to Jellyswarrm's log, tagged with the plugin's ID. Never log
+  /// credentials, cookies or configured URLs.
+  log: func(level: level, message: string);
+
+  /// The signed-in user of the current request. Jellyswarrm resolves it and
+  /// removes its own credentials before the plugin sees the request.
+  current-caller: func() -> option<caller>;
+
+  /// This plugin's `[plugins.<id>]` table as JSON, without the keys
+  /// Jellyswarrm itself uses (`enabled`, `allowed_hosts`).
+  settings: func() -> option<string>;
+
+  server-name: func() -> string;
+
+  /// The URL prefix Jellyswarrm is served under, without slashes.
+  url-prefix: func() -> option<string>;
+
+  /// The current caller's value for `key`, encrypted at rest and deleted with
+  /// the user. Errors without a signed-in caller.
+  user-secret: func(key: string) -> result<option<secret>, string>;
+
+  /// Create or overwrite the current caller's value for `key`.
+  set-user-secret: func(key: string, value: string) -> result<_, string>;
+
+  /// Remove the current caller's value for `key` and return what it was, in
+  /// one step, so nothing written in between survives (e.g. a logout).
+  take-user-secret: func(key: string) -> result<option<secret>, string>;
+
+  /// Replace the value, or delete it with `none`, only if `revision` is still
+  /// current. Returns false when another request changed it in the meantime.
+  replace-user-secret: func(key: string, revision: string, value: option<string>) -> result<bool, string>;
+}
+
+interface metadata {
+  use types.{manifest};
+
+  /// Called once when Jellyswarrm loads the plugin. Settings are available.
+  describe: func() -> manifest;
+}
+
+world plugin {
+  import host;
+  export metadata;
+}

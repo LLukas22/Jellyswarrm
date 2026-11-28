@@ -1,6 +1,6 @@
 # Plan: plugin crates
 
-Status: PRs 1–4 implemented on `plugin-support` (PRs 1–2 committed as 9545b96), 2026-11-27. PR 5 (settings sync) is later work.
+Status: superseded by [wasm-plugins.md](wasm-plugins.md) (2026-11-28): plugins are WebAssembly components now; the crates and Cargo features described here were removed.
 Related issues: #195 (Moonfin), #244 (web UI injection), #225 (plugin manager).
 
 ## 1. Goal

@@ -8,7 +8,6 @@ use wiremock::{
 
 const BACKEND_USER: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const ITEM: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-#[cfg(feature = "plugin-kodi-sync-queue")]
 const REMOVED: &str = "cccccccccccccccccccccccccccccccc";
 const CLIENT: &str = "MediaBrowser Client=Jellyfin%20for%20Kodi, Device=Kodi%20Linux, DeviceId=kodi-device, Version=2.2.0";
 
@@ -342,7 +341,6 @@ async fn placeholder_and_user_agent_devices_use_only_unexpired_token_owner_sessi
     assert!(f.upstreams[1].received_requests().await.unwrap().is_empty());
 }
 
-#[cfg(feature = "plugin-kodi-sync-queue")]
 #[tokio::test]
 async fn kodi_sync_queue_translates_user_and_changed_item_ids() {
     let f = Fixture::new().await;
@@ -426,12 +424,15 @@ async fn kodi_sync_queue_translates_user_and_changed_item_ids() {
     assert!(f.upstreams[0].received_requests().await.unwrap().is_empty());
 }
 
-/// Compiled out, the queue request still takes default routing, but neither the
+/// Without the plugin, the queue request still takes default routing, but neither the
 /// user ID in the path nor the bare item IDs in the response are translated.
-#[cfg(not(feature = "plugin-kodi-sync-queue"))]
 #[tokio::test]
 async fn kodi_sync_queue_without_plugin_is_forwarded_untranslated() {
-    let f = Fixture::new().await;
+    let f = Fixture::with_config(crate::config::AppConfig {
+        plugin_dirs: super::support::no_plugins(),
+        ..Default::default()
+    })
+    .await;
     f.healthy().await;
     let (authorization, user) = quick_connect(&f).await;
     Mock::given(method("GET"))

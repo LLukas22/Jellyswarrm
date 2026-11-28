@@ -1,24 +1,23 @@
-//! Moonfin's contract against the plugin API's in-memory `TestHost` and a mock
-//! Seerr. Wiring into the production router is covered by the proxy's
-//! `http_tests::moonfin`.
-use std::sync::Arc;
-
-use axum::{
-    body::{to_bytes, Body},
-    http::{HeaderMap, Method, Request, StatusCode},
-    Router,
+//! The Moonfin plugin (plugins/moonfin) as a built component, through the
+//! real host and sandbox, against a mock Seerr. Build it first with
+//! `just plugins`. Wiring into the production router is covered by the
+//! proxy's `http_tests::moonfin`.
+use std::{
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
 };
-use jellyswarrm_plugin_api::{testing::TestHost, Caller, CredentialKind, Host, Plugin};
+
+use hyper::body::Bytes;
+use jellyswarrm_plugin_api::{testing::TestHost, Caller, CredentialKind};
+use jellyswarrm_wasm_host::{testing::Harness, Policy};
 use serde_json::{json, Value};
-use tower::ServiceExt;
 use wiremock::{
     matchers::{body_json, header, method, path, query_param},
     Mock, MockServer, Respond, ResponseTemplate,
 };
 
-use crate::PLUGIN;
-
 const TOKEN: &str = "proxy-token";
+const READ_ONLY_TOKEN: &str = "read-only-token";
 
 fn alice() -> Caller {
     Caller {
@@ -28,16 +27,30 @@ fn alice() -> Caller {
     }
 }
 
-/// Alice signs in with `TOKEN`.
-fn host(settings: Option<Value>) -> Arc<TestHost> {
+/// Alice signs in with `TOKEN`, or with a read-only API key.
+fn host(settings: Option<Value>) -> TestHost {
     let host = TestHost::new()
         .with_server_name("Swarm")
         .with_url_prefix("jellyfin")
-        .with_user(TOKEN, alice());
-    Arc::new(match settings {
+        .with_user(TOKEN, alice())
+        .with_user(
+            READ_ONLY_TOKEN,
+            Caller {
+                credential: CredentialKind::ReadOnlyApiKey,
+                ..alice()
+            },
+        );
+    match settings {
         Some(settings) => host.with_settings(settings),
         None => host,
-    })
+    }
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
 }
 
 /// Alice's stored Seerr session.
@@ -58,27 +71,31 @@ impl SessionStore for TestHost {
 
 struct Fixture {
     seerr: MockServer,
+    harness: Harness,
     host: Arc<TestHost>,
-    router: Router,
 }
 
 impl Fixture {
     async fn new() -> Self {
         let seerr = MockServer::start().await;
         // A trailing slash is accepted and normalized away.
-        let host = host(Some(json!({ "seerr_url": format!("{}/", seerr.uri()) })));
-        let dyn_host: Arc<dyn Host> = host.clone();
-        let router = PLUGIN.router(dyn_host).unwrap();
+        let settings = json!({ "seerr_url": format!("{}/", seerr.uri()) });
+        let policy = Policy {
+            allowed_hosts: vec![seerr.uri().trim_start_matches("http://").to_owned()],
+            ..Policy::default()
+        };
+        let harness = Harness::load("moonfin", host(Some(settings)), policy).await;
+        let host = harness.host.clone();
         Self {
             seerr,
+            harness,
             host,
-            router,
         }
     }
 
     /// A session as `login` would store it.
     fn store_session(&self, cookie: &str, validated_ago_ms: i64) -> Value {
-        let now = crate::seerr::now_ms();
+        let now = now_ms();
         let session = json!({
             "seerr_url": self.seerr.uri(),
             "cookie_name": "connect.sid",
@@ -95,66 +112,134 @@ impl Fixture {
         session
     }
 
-    async fn send(
+    async fn send_as(
         &self,
-        method: Method,
+        token: Option<&str>,
+        method: &str,
         uri: &str,
         body: Option<Value>,
-    ) -> (StatusCode, HeaderMap, Value) {
-        let builder = Request::builder()
-            .method(method)
-            .uri(uri)
-            .header("authorization", format!("MediaBrowser Token=\"{TOKEN}\""));
+    ) -> (u16, hyper::HeaderMap, Value) {
+        let builder = Harness::request(method, uri, token);
         let request = match body {
             Some(body) => builder
                 .header("content-type", "application/json")
-                .body(Body::from(body.to_string())),
-            None => builder.body(Body::empty()),
+                .body(Bytes::from(body.to_string())),
+            None => builder.body(Bytes::new()),
         }
         .unwrap();
-        let response = self.router.clone().oneshot(request).await.unwrap();
-        let (parts, body) = response.into_parts();
-        let body = to_bytes(body, usize::MAX).await.unwrap();
+        let reply = self.harness.send(request).await.unwrap();
         (
-            parts.status,
-            parts.headers,
-            serde_json::from_slice(&body).unwrap_or(Value::Null),
+            reply.status,
+            reply.headers,
+            serde_json::from_slice(&reply.body).unwrap_or(Value::Null),
         )
     }
 
-    async fn get(&self, uri: &str) -> (StatusCode, Value) {
-        let (status, _, body) = self.send(Method::GET, uri, None).await;
+    async fn send(
+        &self,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (u16, hyper::HeaderMap, Value) {
+        self.send_as(Some(TOKEN), method, uri, body).await
+    }
+
+    async fn get(&self, uri: &str) -> (u16, Value) {
+        let (status, _, body) = self.send("GET", uri, None).await;
         (status, body)
     }
 }
 
-#[test]
-fn moonfin_mounts_only_with_a_usable_seerr_url() {
+#[tokio::test(flavor = "multi_thread")]
+async fn moonfin_serves_only_with_a_usable_seerr_url() {
     for settings in [
         None,
         Some(json!({})),
         Some(json!({"seerr_url": "  "})),
         Some(json!({"seerr_url": "seerr:5055"})),
         Some(json!({"seerr_url": "ftp://seerr"})),
+        Some(json!({"seerr_url": "https://user:pw@seerr"})),
+        Some(json!({"seerr_url": "https://seerr/?key=x"})),
         // Misspelled keys and wrong types are reported, not ignored.
         Some(json!({"serr_url": "http://seerr:5055"})),
         Some(json!({"seerr_url": 5055})),
     ] {
-        assert!(
-            PLUGIN.router(host(settings.clone())).is_none(),
-            "{settings:?}"
-        );
+        let harness = Harness::load("moonfin", host(settings.clone()), Policy::default()).await;
+        assert!(!harness.plugin.serves_http(), "{settings:?}");
     }
-    assert!(PLUGIN
-        .router(host(Some(json!({"seerr_url": "http://seerr:5055"}))))
-        .is_some());
+    let harness = Harness::load(
+        "moonfin",
+        host(Some(json!({"seerr_url": "https://example.com/seerr/"}))),
+        Policy::default(),
+    )
+    .await;
+    assert!(harness.plugin.serves_http());
+    assert_eq!(
+        harness.plugin.manifest().handles,
+        [
+            "/Moonfin/Ping",
+            "/Moonfin/Discovery",
+            "/Moonfin/Seerr",
+            "/Moonfin/Jellyseerr"
+        ]
+    );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
+async fn moonfin_requires_sign_in_with_a_reason() {
+    let f = Fixture::new().await;
+    let (status, _, body) = f.send_as(None, "GET", "/Moonfin/Seerr/Status", None).await;
+    assert_eq!(status, 401);
+    // Moonfin only shows a reason when the body carries `error`.
+    assert_eq!(body["error"], "User not authenticated");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn read_only_keys_can_read_ping_and_config_but_not_use_the_session() {
+    let f = Fixture::new().await;
+    f.store_session("s%3Aabc", 0);
+    for uri in ["/Moonfin/Ping", "/Moonfin/Seerr/Config"] {
+        assert_eq!(
+            f.send_as(Some(READ_ONLY_TOKEN), "GET", uri, None).await.0,
+            200,
+            "{uri}"
+        );
+    }
+    for uri in ["/Moonfin/Seerr/Status", "/Moonfin/Seerr/Api/request"] {
+        let (status, _, body) = f.send_as(Some(READ_ONLY_TOKEN), "GET", uri, None).await;
+        assert_eq!(status, 403, "{uri}");
+        assert_eq!(body["error"], "A user login is required");
+    }
+    assert!(f.seerr.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn discovery_is_anonymous_and_reports_the_public_address() {
+    let f = Fixture::new().await;
+    let request = Harness::request("GET", "/moonfin/discovery/discover", None)
+        .header("host", "internal:3000")
+        .header("x-forwarded-host", "media.example")
+        .header("x-forwarded-proto", "https")
+        .body(Bytes::new())
+        .unwrap();
+    let reply = f.harness.send(request).await.unwrap();
+    assert_eq!(reply.status, 200);
+    assert!(reply.headers["cache-control"]
+        .to_str()
+        .unwrap()
+        .contains("no-store"));
+    let body: Value = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(
+        body,
+        json!([{"id": "jellyfin-local", "name": "Swarm", "address": "https://media.example/jellyfin", "type": "Jellyfin"}])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn ping_and_config_report_seerr() {
     let f = Fixture::new().await;
     let (status, ping) = f.get("/Moonfin/Ping").await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, 200);
     assert_eq!(ping["installed"], true);
     assert_eq!(ping["serverName"], "Swarm");
     assert_eq!(ping["seerrEnabled"], true);
@@ -168,7 +253,7 @@ async fn ping_and_config_report_seerr() {
         "/moonfin/seerr/config",
     ] {
         let (status, config) = f.get(uri).await;
-        assert_eq!(status, StatusCode::OK, "{uri}");
+        assert_eq!(status, 200, "{uri}");
         assert_eq!(
             config,
             json!({
@@ -182,44 +267,7 @@ async fn ping_and_config_report_seerr() {
     }
 }
 
-#[tokio::test]
-async fn moonfin_requires_sign_in_with_a_reason() {
-    let f = Fixture::new().await;
-    let request = Request::get("/Moonfin/Seerr/Status")
-        .body(Body::empty())
-        .unwrap();
-    let response = f.router.clone().oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    let body: Value =
-        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
-    // Moonfin only shows a reason when the body carries `error`.
-    assert_eq!(body["error"], "User not authenticated");
-}
-
-#[tokio::test]
-async fn discovery_is_anonymous_and_reports_the_public_address() {
-    let f = Fixture::new().await;
-    let request = Request::get("/moonfin/discovery/discover")
-        .header("host", "internal:3000")
-        .header("x-forwarded-host", "media.example")
-        .header("x-forwarded-proto", "https")
-        .body(Body::empty())
-        .unwrap();
-    let response = f.router.clone().oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    assert!(response.headers()["cache-control"]
-        .to_str()
-        .unwrap()
-        .contains("no-store"));
-    let body: Value =
-        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
-    assert_eq!(
-        body,
-        json!([{"id": "jellyfin-local", "name": "Swarm", "address": "https://media.example/jellyfin", "type": "Jellyfin"}])
-    );
-}
-
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn login_stores_one_session_with_csrf_and_returns_the_seerr_user() {
     let f = Fixture::new().await;
     Mock::given(method("GET"))
@@ -252,12 +300,12 @@ async fn login_stores_one_session_with_csrf_and_returns_the_seerr_user() {
 
     let (status, _, body) = f
         .send(
-            Method::POST,
+            "POST",
             "/Moonfin/Seerr/Login",
             Some(json!({ "Username": "alice", "Password": "pw" })),
         )
         .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, 200);
     assert_eq!(
         body,
         json!({
@@ -275,7 +323,7 @@ async fn login_stores_one_session_with_csrf_and_returns_the_seerr_user() {
     assert_eq!(session["seerr_url"], f.seerr.uri());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn failed_login_keeps_any_earlier_session() {
     let f = Fixture::new().await;
     Mock::given(method("POST"))
@@ -286,19 +334,18 @@ async fn failed_login_keeps_any_earlier_session() {
 
     let login = json!({ "username": "alice", "password": "wrong" });
     let (status, _, body) = f
-        .send(Method::POST, "/Moonfin/Seerr/Login", Some(login.clone()))
+        .send("POST", "/Moonfin/Seerr/Login", Some(login.clone()))
         .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(status, 401);
     assert_eq!(body["success"], false);
     assert!(f.host.session().is_none());
 
     let earlier = f.store_session("s%3Aearlier", 0);
-    f.send(Method::POST, "/Moonfin/Seerr/Login", Some(login))
-        .await;
+    f.send("POST", "/Moonfin/Seerr/Login", Some(login)).await;
     assert_eq!(f.host.session(), Some(earlier));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn invalid_login_responses_preserve_the_previous_session() {
     for response in [
         ResponseTemplate::new(200).set_body_raw("<html>Sign in</html>", "text/html"),
@@ -316,33 +363,33 @@ async fn invalid_login_responses_preserve_the_previous_session() {
 
         let (status, _, body) = f
             .send(
-                Method::POST,
+                "POST",
                 "/Moonfin/Seerr/Login",
                 Some(json!({ "username": "alice", "password": "pw" })),
             )
             .await;
-        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(status, 502);
         assert_eq!(body["success"], false);
         assert_eq!(f.host.session(), Some(previous));
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn quick_connect_login_is_refused_without_contacting_seerr() {
     let f = Fixture::new().await;
     let (status, _, body) = f
         .send(
-            Method::POST,
+            "POST",
             "/Moonfin/Seerr/Login",
             Some(json!({ "authType": "quickconnect" })),
         )
         .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(status, 401);
     assert_eq!(body["errorCode"], "sso_unsupported");
     assert!(f.seerr.received_requests().await.unwrap().is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn api_proxy_forwards_path_query_and_cookie() {
     let f = Fixture::new().await;
     f.store_session("s%3Aabc", 0);
@@ -359,11 +406,11 @@ async fn api_proxy_forwards_path_query_and_cookie() {
     let (status, body) = f
         .get("/Moonfin/Seerr/Api/search?query=the%20matrix&page=1")
         .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, 200);
     assert_eq!(body, json!({ "results": [] }));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn nested_api_preserves_encoded_paths_and_legacy_alias() {
     let f = Fixture::new().await;
     f.store_session("session", 0);
@@ -372,14 +419,14 @@ async fn nested_api_preserves_encoded_paths_and_legacy_alias() {
         .mount(&f.seerr)
         .await;
     let (status, _) = f.get("/moonfin/jellyseerr/api/search/a%2Fb%20c").await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, 200);
     assert_eq!(
         f.seerr.received_requests().await.unwrap()[0].url.path(),
         "/api/v1/search/a%2Fb%20c"
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn api_proxy_forwards_post_body_and_status() {
     let f = Fixture::new().await;
     f.store_session("s%3Aabc", 0);
@@ -393,24 +440,24 @@ async fn api_proxy_forwards_post_body_and_status() {
 
     let (status, _, body) = f
         .send(
-            Method::POST,
+            "POST",
             "/Moonfin/Jellyseerr/Api/request",
             Some(json!({ "mediaType": "movie", "mediaId": 603 })),
         )
         .await;
-    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(status, 201);
     assert_eq!(body["id"], 1);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn api_proxy_without_session_is_unauthorized() {
     let f = Fixture::new().await;
     let (status, body) = f.get("/Moonfin/Seerr/Api/auth/me").await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(status, 401);
     assert_eq!(body["code"], "NO_SESSION");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_session_for_another_seerr_is_never_sent() {
     let f = Fixture::new().await;
     let mut session = f.store_session("s%3Aold", 0);
@@ -418,14 +465,14 @@ async fn a_session_for_another_seerr_is_never_sent() {
     f.host.put(&alice(), "seerr_session", &session.to_string());
 
     let (status, body) = f.get("/Moonfin/Seerr/Api/auth/me").await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(status, 401);
     assert_eq!(body["code"], "NO_SESSION");
     let (_, status) = f.get("/Moonfin/Seerr/Status").await;
     assert_eq!(status["authenticated"], false);
     assert!(f.seerr.received_requests().await.unwrap().is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn permission_denial_keeps_a_live_session() {
     let f = Fixture::new().await;
     let session = f.store_session("s%3Aabc", 0);
@@ -441,14 +488,12 @@ async fn permission_denial_keeps_a_live_session() {
         .mount(&f.seerr)
         .await;
 
-    let (status, _, _) = f
-        .send(Method::DELETE, "/Moonfin/Seerr/Api/request/9", None)
-        .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = f.send("DELETE", "/Moonfin/Seerr/Api/request/9", None).await;
+    assert_eq!(status, 403);
     assert_eq!(f.host.session(), Some(session));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn an_expired_session_is_reported_and_cleared() {
     let f = Fixture::new().await;
     f.store_session("s%3Aold", 0);
@@ -464,12 +509,12 @@ async fn an_expired_session_is_reported_and_cleared() {
         .await;
 
     let (status, body) = f.get("/Moonfin/Seerr/Api/request").await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(status, 401);
     assert_eq!(body["code"], "SESSION_EXPIRED");
     assert!(f.host.session().is_none());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_rotated_cookie_replaces_the_stored_one() {
     let f = Fixture::new().await;
     f.store_session("s%3Aold", 0);
@@ -484,11 +529,11 @@ async fn a_rotated_cookie_replaces_the_stored_one() {
         .await;
 
     let (status, _) = f.get("/Moonfin/Seerr/Api/request").await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, 200);
     assert_eq!(f.host.session().unwrap()["cookie_value"], "s%3Anew");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn stale_dead_session_status_is_reported_and_cleared() {
     let f = Fixture::new().await;
     f.store_session("s%3Aold", 10 * 60 * 1000);
@@ -504,7 +549,7 @@ async fn stale_dead_session_status_is_reported_and_cleared() {
     assert!(f.host.session().is_none());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn fresh_session_status_skips_seerr() {
     let f = Fixture::new().await;
     f.store_session("s%3Aabc", 0);
@@ -520,7 +565,7 @@ async fn fresh_session_status_skips_seerr() {
     assert_eq!(status["displayName"], "Alice");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn validation_refreshes_the_seerr_user() {
     let f = Fixture::new().await;
     f.store_session("s%3Aabc", 0);
@@ -552,7 +597,7 @@ impl Respond for LoginDuringCheck {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_slow_validation_never_overwrites_or_clears_a_newer_login() {
     for status in [200, 403] {
         let f = Fixture::new().await;
@@ -581,7 +626,7 @@ async fn a_slow_validation_never_overwrites_or_clears_a_newer_login() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn logout_signs_out_of_seerr_and_clears_the_session() {
     let f = Fixture::new().await;
     f.store_session("s%3Aabc", 0);
@@ -593,13 +638,13 @@ async fn logout_signs_out_of_seerr_and_clears_the_session() {
         .mount(&f.seerr)
         .await;
 
-    let (status, _, body) = f.send(Method::DELETE, "/Moonfin/Seerr/Logout", None).await;
-    assert_eq!(status, StatusCode::OK);
+    let (status, _, body) = f.send("DELETE", "/Moonfin/Seerr/Logout", None).await;
+    assert_eq!(status, 200);
     assert_eq!(body["success"], true);
     assert!(f.host.session().is_none());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn validation_during_upstream_logout_sees_the_user_signed_out() {
     let f = Fixture::new().await;
     f.store_session("old", 0);
@@ -622,7 +667,7 @@ async fn validation_during_upstream_logout_sees_the_user_signed_out() {
         .mount(&f.seerr)
         .await;
 
-    let logout = f.send(Method::DELETE, "/Moonfin/Seerr/Logout", None);
+    let logout = f.send("DELETE", "/Moonfin/Seerr/Logout", None);
     tokio::pin!(logout);
     // Pause the local handler at its upstream request while validation runs.
     tokio::select! {
@@ -631,13 +676,13 @@ async fn validation_during_upstream_logout_sees_the_user_signed_out() {
         _ = &mut logout => panic!("logout finished before the upstream request"),
     }
     let (status, validation) = f.get("/Moonfin/Seerr/Validate").await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, 200);
     assert_eq!(validation["valid"], false);
-    assert_eq!(logout.await.0, StatusCode::OK);
+    assert_eq!(logout.await.0, 200);
     assert!(f.host.session().is_none());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn logout_preserves_a_concurrent_login() {
     let f = Fixture::new().await;
     let newer = f.store_session("new", 0);
@@ -651,16 +696,11 @@ async fn logout_preserves_a_concurrent_login() {
         })
         .mount(&f.seerr)
         .await;
-    assert_eq!(
-        f.send(Method::DELETE, "/Moonfin/Seerr/Logout", None)
-            .await
-            .0,
-        StatusCode::OK
-    );
+    assert_eq!(f.send("DELETE", "/Moonfin/Seerr/Logout", None).await.0, 200);
     assert_eq!(f.host.session(), Some(newer));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn inconclusive_validation_preserves_cached_status() {
     for status in [200, 503] {
         let f = Fixture::new().await;
@@ -670,10 +710,7 @@ async fn inconclusive_validation_preserves_cached_status() {
             .respond_with(ResponseTemplate::new(status).set_body_string("unavailable"))
             .mount(&f.seerr)
             .await;
-        assert_eq!(
-            f.get("/Moonfin/Seerr/Validate").await.0,
-            StatusCode::BAD_GATEWAY
-        );
+        assert_eq!(f.get("/Moonfin/Seerr/Validate").await.0, 502);
         assert_eq!(
             f.get("/Moonfin/Seerr/Status").await.1["authenticated"],
             true
@@ -682,7 +719,7 @@ async fn inconclusive_validation_preserves_cached_status() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn jellyswarrm_credentials_never_reach_seerr() {
     let f = Fixture::new().await;
     f.store_session("s%3Aabc", 0);
@@ -695,7 +732,7 @@ async fn jellyswarrm_credentials_never_reach_seerr() {
     let (status, _) = f
         .get("/Moonfin/Seerr/Api/search?api_key=a&APIKEY=b&ApiKey=c&query=x")
         .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, 200);
     let requests = f.seerr.received_requests().await.unwrap();
     assert_eq!(requests[0].url.query(), Some("query=x"));
     assert!(!requests[0].headers.contains_key("authorization"));

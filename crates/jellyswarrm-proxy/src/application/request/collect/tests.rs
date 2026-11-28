@@ -54,7 +54,9 @@ fn media_id_tags_cover_audio_paths_and_item_id_queries() {
     ))
     .unwrap();
 
-    let matched_path_id = crate::plugins::conventions()
+    let rules = crate::plugins::IdRules::default();
+    let matched_path_id = rules
+        .get()
         .media_id_path_tags
         .iter()
         .find_map(|path_segment| contains_id(&audio_url, path_segment));

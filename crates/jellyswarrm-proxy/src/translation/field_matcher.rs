@@ -84,7 +84,7 @@ pub(crate) static SERVER_ID_FIELDS: LazyLock<FieldMatcher> =
     LazyLock::new(|| FieldMatcher::new(&["ServerId"]));
 
 /// Core response arrays of bare media IDs; plugins add theirs via
-/// `crate::plugins::conventions()`.
+/// `crate::plugins::IdRules`.
 pub(crate) static CORE_MEDIA_ID_ARRAY_FIELDS: &[&str] =
     &["BackdropImageTags", "ParentBackdropImageTags"];
 
@@ -98,7 +98,7 @@ pub(crate) static MEDIA_ID_MAP_VALUE_FIELDS: LazyLock<FieldMatcher> =
     LazyLock::new(|| FieldMatcher::new(&["ImageTags"]));
 
 /// Core response objects keyed by media ID; plugins add theirs via
-/// `crate::plugins::conventions()`.
+/// `crate::plugins::IdRules`.
 pub(crate) static CORE_MEDIA_ID_MAP_KEY_FIELDS: &[&str] = &[];
 
 pub(crate) static MEDIA_ID_NESTED_MAP_KEY_FIELDS: LazyLock<FieldMatcher> =

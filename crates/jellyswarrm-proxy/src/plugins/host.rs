@@ -1,5 +1,7 @@
 //! The proxy side of [`Host`]: one instance per plugin, over the same services
 //! the core handlers use.
+use std::sync::Arc;
+
 use axum::http::request::Parts;
 use jellyswarrm_plugin_api::{Caller, CredentialKind, Host, HostError, SecretRevision, UserSecret};
 use sqlx::SqlitePool;
@@ -12,7 +14,7 @@ use crate::{
 };
 
 pub(crate) struct ProxyHost {
-    plugin_id: &'static str,
+    plugin_id: Arc<str>,
     media: MediaServices,
     settings: Option<serde_json::Value>,
     secrets: SecretStore,
@@ -20,7 +22,7 @@ pub(crate) struct ProxyHost {
 
 impl ProxyHost {
     pub(crate) fn new(
-        plugin_id: &'static str,
+        plugin_id: &str,
         media: MediaServices,
         settings: Option<serde_json::Value>,
         session_key: &[u8],
@@ -31,7 +33,7 @@ impl ProxyHost {
             session_key,
         );
         Self {
-            plugin_id,
+            plugin_id: plugin_id.into(),
             media,
             settings,
             secrets,
@@ -61,7 +63,10 @@ impl Host for ProxyHost {
         )
         .await
         .map_err(|error| {
-            tracing::error!(plugin = self.plugin_id, "Failed to resolve caller: {error}");
+            tracing::error!(
+                plugin = &*self.plugin_id,
+                "Failed to resolve caller: {error}"
+            );
             HostError::new(error.to_string())
         })?;
         Ok(identity
@@ -119,14 +124,14 @@ impl Host for ProxyHost {
 /// a version: every write uses a fresh nonce, so a conditional update on the
 /// ciphertext that was read applies only if nothing changed in between.
 struct SecretStore {
-    plugin_id: &'static str,
+    plugin_id: Arc<str>,
     pool: SqlitePool,
     /// `None` when the session key is unusable; every access then fails.
     key: Option<MappingEncryptionKey>,
 }
 
 impl SecretStore {
-    fn new(plugin_id: &'static str, pool: SqlitePool, session_key: &[u8]) -> Self {
+    fn new(plugin_id: &str, pool: SqlitePool, session_key: &[u8]) -> Self {
         let key = MappingEncryptionKey::for_plugin(session_key, plugin_id)
             .inspect_err(|error| {
                 tracing::error!(
@@ -136,7 +141,7 @@ impl SecretStore {
             })
             .ok();
         Self {
-            plugin_id,
+            plugin_id: plugin_id.into(),
             pool,
             key,
         }
@@ -150,7 +155,7 @@ impl SecretStore {
 
     fn storage_error(&self, error: sqlx::Error) -> HostError {
         tracing::error!(
-            plugin = self.plugin_id,
+            plugin = &*self.plugin_id,
             "Plugin secret storage failed: {error}"
         );
         HostError::new(error.to_string())
@@ -162,7 +167,7 @@ impl SecretStore {
         let stored: Option<String> = sqlx::query_scalar(
             "SELECT value FROM plugin_user_secrets WHERE plugin_id = ? AND user_id = ? AND key = ?",
         )
-        .bind(self.plugin_id)
+        .bind(&*self.plugin_id)
         .bind(user_id)
         .bind(key)
         .fetch_optional(&self.pool)
@@ -175,7 +180,7 @@ impl SecretStore {
         let stored: Option<String> = sqlx::query_scalar(
             "DELETE FROM plugin_user_secrets WHERE plugin_id = ? AND user_id = ? AND key = ? RETURNING value",
         )
-        .bind(self.plugin_id)
+        .bind(&*self.plugin_id)
         .bind(user_id)
         .bind(key)
         .fetch_optional(&self.pool)
@@ -195,7 +200,7 @@ impl SecretStore {
             })),
             Err(error) => {
                 tracing::warn!(
-                    plugin = self.plugin_id,
+                    plugin = &*self.plugin_id,
                     "Ignoring a plugin secret that no longer decrypts: {error}"
                 );
                 Ok(None)
@@ -217,7 +222,7 @@ impl SecretStore {
                  ON CONFLICT (plugin_id, user_id, key) \
                  DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
         )
-        .bind(self.plugin_id)
+        .bind(&*self.plugin_id)
         .bind(user_id)
         .bind(key)
         .bind(self.encrypt(value)?)
@@ -248,7 +253,7 @@ impl SecretStore {
             ),
         };
         let result = query
-            .bind(self.plugin_id)
+            .bind(&*self.plugin_id)
             .bind(user_id)
             .bind(key)
             .bind(expected.as_str())
