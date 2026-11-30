@@ -1,0 +1,77 @@
+{% if let Some(error) = error %}
+<div class="alert alert-error" role="alert">{{ error }}</div>
+{% endif %}
+
+{% if restart_pending %}
+<div class="alert" role="status">
+    <i class="fas fa-rotate" style="margin-right: 0.3rem;"></i>
+    Restart Jellyswarrm to apply your plugin changes.
+</div>
+{% endif %}
+
+{% if plugins.is_empty() %}
+<article>
+    <header><h4>No plugins found</h4></header>
+    <p>Jellyswarrm loads <code>*.wasm</code> files from <code>plugins/</code> next to the
+    executable and from <code>&lt;data&gt;/plugins</code>, or from <code>plugin_dirs</code>.</p>
+</article>
+{% else %}
+<table aria-label="Plugins">
+    <thead>
+        <tr>
+            <th>Plugin</th>
+            <th>Status</th>
+            <th>Serves</th>
+            <th style="text-align: center;">Enabled</th>
+        </tr>
+    </thead>
+    <tbody>
+        {% for plugin in plugins %}
+        <tr>
+            <td style="vertical-align: middle;">
+                <strong>{{ plugin.name }}</strong>
+                <br>
+                <small style="color: var(--pico-muted-color);"><code>{{ plugin.id }}</code> · {{ plugin.file }}</small>
+            </td>
+            <td style="vertical-align: middle;">
+                <span class="badge {{ plugin.badge }}">{{ plugin.status }}</span>
+                {% if plugin.restart_pending %}
+                <span class="badge warning">Restart to apply</span>
+                {% endif %}
+                {% if let Some(detail) = plugin.detail %}
+                <br><small style="color: var(--pico-muted-color);">{{ detail }}</small>
+                {% endif %}
+            </td>
+            <td style="vertical-align: middle;">
+                {% for prefix in plugin.handles %}
+                <code>{{ prefix }}</code>{% if !loop.last %} {% endif %}
+                {% endfor %}
+                {% if plugin.proxied_routes > 0 || plugin.id_rules > 0 %}
+                <br>
+                <small style="color: var(--pico-muted-color);">
+                    {% if plugin.proxied_routes > 0 %}{{ plugin.proxied_routes }} proxied route{% if plugin.proxied_routes != 1 %}s{% endif %}{% endif %}
+                    {% if plugin.proxied_routes > 0 && plugin.id_rules > 0 %} · {% endif %}
+                    {% if plugin.id_rules > 0 %}{{ plugin.id_rules }} ID rule{% if plugin.id_rules != 1 %}s{% endif %}{% endif %}
+                </small>
+                {% endif %}
+            </td>
+            <td style="text-align: center; vertical-align: middle;">
+                <form hx-post="/{{ ui_route }}/plugins/{{ plugin.id }}/enabled"
+                      hx-target="#plugin-list"
+                      hx-swap="innerHTML"
+                      hx-disabled-elt="this"
+                      style="margin-bottom: 0;">
+                    <input type="checkbox"
+                           role="switch"
+                           name="enabled"
+                           value="true"
+                           aria-label="Enable {{ plugin.name }}"
+                           hx-on:change="this.form.requestSubmit()"
+                           {% if plugin.enabled %}checked{% endif %}>
+                </form>
+            </td>
+        </tr>
+        {% endfor %}
+    </tbody>
+</table>
+{% endif %}

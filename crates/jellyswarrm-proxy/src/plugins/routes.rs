@@ -37,10 +37,13 @@ pub(crate) fn mount_proxied(
             candidate.merge(routes)
         })) {
             Ok(merged) => app = merged,
-            Err(_) => tracing::error!(
-                plugin = %manifest.id,
-                "Skipping the plugin's proxied routes: they clash with existing routes"
-            ),
+            Err(_) => {
+                tracing::error!(
+                    plugin = %manifest.id,
+                    "Skipping the plugin's proxied routes: they clash with existing routes"
+                );
+                plugins.mark_route_clash(&manifest.id);
+            }
         }
     }
     app

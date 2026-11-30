@@ -49,12 +49,13 @@ pub(crate) fn build_router(
     // Inside the URL prefix and the session and read-only key layers, like
     // the core routes; ahead of routing, so a plugin's prefix wins over the
     // catch-all.
+    let ui = crate::ui::ui_routes().layer(axum::Extension(wasm_plugins.clone()));
     let app = crate::plugins::routes::mount_proxied(routes(), &wasm_plugins)
         .layer(middleware::from_fn_with_state(
             wasm_plugins,
             crate::plugins::wasm::dispatch,
         ))
-        .nest(&format!("/{}", startup.ui_route), crate::ui::ui_routes())
+        .nest(&format!("/{}", startup.ui_route), ui)
         .layer(
             ServiceBuilder::new()
                 .layer(TraceLayer::new_for_http())

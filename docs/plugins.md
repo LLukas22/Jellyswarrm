@@ -51,6 +51,11 @@ Startup logs which plugins were loaded and what they serve. A plugin that
 fails to load, or would take over one of Jellyswarrm's own routes, is skipped
 with an error in the log.
 
+The admin UI's **Plugins** tab lists every plugin file found at startup with
+its status (active, not configured, disabled, or why it failed) and what it
+serves. Its switch sets `enabled` in `[plugins.<id>]` and keeps the plugin's
+other settings; the change applies after a restart.
+
 ## Trickplay
 
 Jellyfin 10.9+ generates trickplay tiles, and items list them in a `Trickplay`

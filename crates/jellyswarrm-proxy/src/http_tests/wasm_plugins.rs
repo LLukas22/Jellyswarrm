@@ -174,3 +174,78 @@ async fn a_file_whose_name_differs_from_its_manifest_id_is_not_loaded() {
     f.healthy().await;
     assert_eq!(get(&f, "/Hello/me").await.0, StatusCode::NOT_FOUND);
 }
+
+/// Sign in to the admin UI; returns the session cookie.
+async fn admin_session(f: &Fixture) -> (reqwest::Client, String) {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let response = client
+        .post(format!("{}/ui/login", f.url))
+        .form(&[("username", "admin"), ("password", "jellyswarrm")])
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_redirection(), "{}", response.status());
+    let cookie = response
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok()?.split(';').next())
+        .collect::<Vec<_>>()
+        .join("; ");
+    assert!(!cookie.is_empty());
+    (client, cookie)
+}
+
+#[tokio::test]
+async fn admins_see_the_loaded_plugins_and_toggle_them_for_the_next_start() {
+    let f = with_hello(None).await;
+    let (client, cookie) = admin_session(&f).await;
+    let list = |client: &reqwest::Client| {
+        client
+            .get(format!("{}/ui/plugins/list", f.url))
+            .header(reqwest::header::COOKIE, &cookie)
+            .send()
+    };
+
+    let html = list(&client).await.unwrap().text().await.unwrap();
+    assert!(html.contains("<strong>Hello</strong>"), "{html}");
+    assert!(html.contains("badge success"));
+    assert!(html.contains("<code>/Hello</code>"));
+    assert!(!html.contains("Restart to apply"));
+
+    let toggled = client
+        .post(format!("{}/ui/plugins/hello/enabled", f.url))
+        .header(reqwest::header::COOKIE, &cookie)
+        .form::<[(&str, &str); 0]>(&[])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(toggled.status(), StatusCode::OK);
+    let html = toggled.text().await.unwrap();
+    assert!(html.contains("Restart to apply"), "{html}");
+    // Still serving until the restart.
+    assert_eq!(get(&f, "/Hello/me").await.0, StatusCode::OK);
+
+    let unknown = client
+        .post(format!("{}/ui/plugins/nothing/enabled", f.url))
+        .header(reqwest::header::COOKIE, &cookie)
+        .form(&[("enabled", "true")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+
+    // Users who aren't admins don't get the page.
+    let anonymous = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+        .get(format!("{}/ui/plugins/list", f.url))
+        .send()
+        .await
+        .unwrap();
+    assert!(!anonymous.status().is_success());
+}

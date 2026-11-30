@@ -56,15 +56,63 @@ const CORE_ROOTS: &[&str] = &[
     "websocket",
 ];
 
-/// The loaded plugins, in the order their prefixes are matched.
+/// The loaded plugins, in the order their prefixes are matched, and what
+/// happened to every plugin file found at startup.
 #[derive(Default)]
 pub(crate) struct WasmPlugins {
     plugins: Vec<Plugin>,
+    reports: Vec<PluginReport>,
+    /// Plugins whose proxied routes were skipped because they clash with
+    /// existing routes; recorded while the router is built.
+    route_clashes: std::sync::Mutex<std::collections::BTreeSet<String>>,
+}
+
+/// What startup did with one plugin file.
+#[derive(Clone, Debug)]
+pub(crate) struct PluginReport {
+    pub(crate) id: String,
+    pub(crate) file: PathBuf,
+    pub(crate) status: LoadStatus,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LoadStatus {
+    Loaded,
+    /// `enabled = false` in `[plugins.<id>]`.
+    Disabled,
+    /// Not loaded, with the reason.
+    Failed(String),
 }
 
 impl WasmPlugins {
     pub(crate) fn iter(&self) -> impl Iterator<Item = &Plugin> {
         self.plugins.iter()
+    }
+
+    /// Every plugin file found at startup, by ID.
+    pub(crate) fn reports(&self) -> &[PluginReport] {
+        &self.reports
+    }
+
+    pub(crate) fn get(&self, id: &str) -> Option<&Plugin> {
+        self.plugins
+            .iter()
+            .find(|plugin| plugin.manifest().id == id)
+    }
+
+    pub(crate) fn mark_route_clash(&self, id: &str) {
+        self.route_clashes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id.to_owned());
+    }
+
+    /// Whether `id`'s proxied routes were skipped for clashing.
+    pub(crate) fn has_route_clash(&self, id: &str) -> bool {
+        self.route_clashes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(id)
     }
 
     /// Add the loaded plugins' ID rules to the app's. Call once, before the
@@ -153,37 +201,50 @@ pub(crate) async fn load(
     if files.is_empty() {
         return WasmPlugins::default();
     }
-    let Some(runtime) = runtime() else {
-        return WasmPlugins::default();
-    };
+    let runtime = runtime();
     let mut loaded = WasmPlugins::default();
     for (id, path) in files {
         let table = settings.get(&id);
-        if table
+        let status = if table
             .and_then(|table| table.get("enabled"))
             .and_then(Value::as_bool)
             == Some(false)
         {
             info!(plugin = %id, "Plugin disabled in [plugins.{id}]");
-            continue;
-        }
-        match load_one(&runtime, &id, &path, table, media, session_key).await {
-            Ok(plugin) => match clash(&loaded, &plugin) {
-                None => {
-                    let manifest = plugin.manifest();
-                    info!(
-                        plugin = %id,
-                        handles = ?manifest.handles,
-                        "Loaded plugin {} from {}",
-                        manifest.name,
-                        path.display()
-                    );
-                    loaded.plugins.push(plugin);
+            LoadStatus::Disabled
+        } else if let Some(runtime) = &runtime {
+            match load_one(runtime, &id, &path, table, media, session_key).await {
+                Ok(plugin) => match clash(&loaded, &plugin) {
+                    None => {
+                        let manifest = plugin.manifest();
+                        info!(
+                            plugin = %id,
+                            handles = ?manifest.handles,
+                            "Loaded plugin {} from {}",
+                            manifest.name,
+                            path.display()
+                        );
+                        loaded.plugins.push(plugin);
+                        LoadStatus::Loaded
+                    }
+                    Some(reason) => {
+                        error!(plugin = %id, "Skipping {}: {reason}", path.display());
+                        LoadStatus::Failed(reason)
+                    }
+                },
+                Err(cause) => {
+                    error!(plugin = %id, "Skipping {}: {cause:#}", path.display());
+                    LoadStatus::Failed(format!("{cause:#}"))
                 }
-                Some(reason) => error!(plugin = %id, "Skipping {}: {reason}", path.display()),
-            },
-            Err(cause) => error!(plugin = %id, "Skipping {}: {cause:#}", path.display()),
-        }
+            }
+        } else {
+            LoadStatus::Failed("WebAssembly plugins are unavailable".to_owned())
+        };
+        loaded.reports.push(PluginReport {
+            id,
+            file: path,
+            status,
+        });
     }
     loaded
 }
