@@ -207,3 +207,50 @@ async fn measure_load_and_request_cost() {
         started.elapsed() / requests
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plugins_are_checked_against_this_hosts_interface_before_install() {
+    use jellyswarrm_wasm_host::{testing::component, Runtime, INTERFACE_VERSION};
+    let runtime = Runtime::new().unwrap();
+    let wasm = std::fs::read(component("hello")).unwrap();
+    let inspect = |wasm: Vec<u8>| {
+        let runtime = runtime.clone();
+        async move {
+            runtime
+                .inspect(&wasm, std::sync::Arc::new(test_host()), Policy::default())
+                .await
+                .map_err(|cause| format!("{cause:#}"))
+        }
+    };
+
+    // The ID comes from the manifest.
+    assert_eq!(inspect(wasm.clone()).await.unwrap().id, "hello");
+
+    // Built for another interface version: same length, so the file stays valid.
+    let (major, minor, _) = {
+        let mut parts = INTERFACE_VERSION.split('.').map(|part| part.parse::<u64>().unwrap());
+        (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap())
+    };
+    let ours = format!("@{INTERFACE_VERSION}");
+    let theirs = format!("@{major}.{}.0", minor + 1);
+    assert_eq!(ours.len(), theirs.len());
+    let newer = replace_all(&wasm, ours.as_bytes(), theirs.as_bytes());
+    let error = inspect(newer).await.unwrap_err();
+    assert!(error.contains("update Jellyswarrm"), "{error}");
+
+    let mut core_module = b"\0asm\x01\0\0\0".to_vec();
+    core_module.extend_from_slice(&[0; 8]);
+    assert!(inspect(core_module).await.unwrap_err().contains("wasm32-wasip2"));
+    assert!(inspect(b"<html>".to_vec()).await.unwrap_err().contains("not a WebAssembly"));
+}
+
+fn replace_all(haystack: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+    let mut out = haystack.to_vec();
+    let mut at = 0;
+    while let Some(found) = out[at..].windows(from.len()).position(|window| window == from) {
+        let start = at + found;
+        out[start..start + from.len()].copy_from_slice(to);
+        at = start + from.len();
+    }
+    out
+}

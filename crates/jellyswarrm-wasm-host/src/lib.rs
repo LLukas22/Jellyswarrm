@@ -49,6 +49,13 @@ mod bindings {
     });
 }
 
+/// The version of the `jellyswarrm:plugin` interface this host provides. A
+/// plugin built for another version is rejected with a message saying so;
+/// within `0.x`, versions with the same minor version are compatible.
+pub const INTERFACE_VERSION: &str = "0.1.0";
+
+const INTERFACE: &str = "jellyswarrm:plugin/";
+
 /// How often the epoch advances; deadlines are counted in these ticks.
 const EPOCH_TICK: Duration = Duration::from_millis(100);
 
@@ -131,10 +138,45 @@ impl Runtime {
         host: Arc<dyn Host>,
         policy: Policy,
     ) -> Result<Plugin> {
+        self.open(Some(id), wasm, host, policy).await
+    }
+
+    /// Check a component that isn't installed yet: it must be built for this
+    /// host's interface, link, and report a valid manifest, whose ID it
+    /// would be installed under.
+    pub async fn inspect(
+        &self,
+        wasm: &[u8],
+        host: Arc<dyn Host>,
+        policy: Policy,
+    ) -> Result<Manifest> {
+        Ok(self.open(None, wasm, host, policy).await?.manifest)
+    }
+
+    async fn open(
+        &self,
+        expected: Option<&str>,
+        wasm: &[u8],
+        host: Arc<dyn Host>,
+        policy: Policy,
+    ) -> Result<Plugin> {
         let component = self.compile(wasm)?;
-        let pre = self.0.linker.instantiate_pre(&component)?;
+        let interface = check_interface(&self.0.engine, &component)?;
+        let pre = self.0.linker.instantiate_pre(&component).map_err(|cause| {
+            if newer(&interface) {
+                cause.context(format!(
+                    "the plugin needs plugin interface {interface}, newer than this \
+                     Jellyswarrm's {INTERFACE_VERSION}; update Jellyswarrm"
+                ))
+            } else {
+                cause
+            }
+        })?;
         let metadata = bindings::PluginPre::new(pre.clone())?;
         let handler = ProxyPre::new(pre).ok();
+        // Before the manifest is read, calls are attributed to the expected
+        // ID, or to "new" for a plugin being inspected.
+        let id = expected.unwrap_or("new");
         let mut plugin = Plugin {
             runtime: self.clone(),
             handler,
@@ -148,7 +190,7 @@ impl Runtime {
         };
         let manifest = plugin.describe(&metadata).await?;
         manifest.validate().map_err(wasmtime::Error::msg)?;
-        if manifest.id != id {
+        if expected.is_some_and(|id| manifest.id != id) {
             wasmtime::bail!("the manifest's id {:?} isn't {id:?}", manifest.id);
         }
         if !manifest.handles.is_empty() && plugin.handler.is_none() {
@@ -161,8 +203,69 @@ impl Runtime {
     }
 }
 
+/// The `jellyswarrm:plugin` version the component was built for, if it is
+/// one this host can run.
+fn check_interface(engine: &Engine, component: &Component) -> Result<String> {
+    let ty = component.component_type();
+    let names = ty
+        .imports(engine)
+        .map(|(name, _)| name)
+        .chain(ty.exports(engine).map(|(name, _)| name))
+        .filter_map(|name| name.strip_prefix(INTERFACE))
+        .collect::<Vec<_>>();
+    if !names
+        .iter()
+        .any(|name| name.split('@').next() == Some("metadata"))
+    {
+        wasmtime::bail!("not a Jellyswarrm plugin: it doesn't export {INTERFACE}metadata");
+    }
+    let mut version = None;
+    for name in names {
+        let found = name.split_once('@').map_or("", |(_, version)| version);
+        if !compatible(found) {
+            wasmtime::bail!(
+                "built for plugin interface {}, but this Jellyswarrm provides {INTERFACE_VERSION}{}",
+                if found.is_empty() { "without a version" } else { found },
+                if newer(found) { "; update Jellyswarrm" } else { "; the plugin needs an update" },
+            );
+        }
+        version.get_or_insert(found);
+    }
+    Ok(version.unwrap_or_default().to_owned())
+}
+
+/// `(major, minor, patch)` of a plain `x.y.z` version.
+fn semver(version: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = version.split('.').map(str::parse::<u64>);
+    let version = (parts.next()?.ok()?, parts.next()?.ok()?, parts.next()?.ok()?);
+    parts.next().is_none().then_some(version)
+}
+
+/// Semver-compatible with [`INTERFACE_VERSION`]: same major, and for `0.x`
+/// the same minor.
+fn compatible(version: &str) -> bool {
+    let (Some(ours), Some(theirs)) = (semver(INTERFACE_VERSION), semver(version)) else {
+        return false;
+    };
+    ours.0 == theirs.0 && (ours.0 != 0 || ours.1 == theirs.1)
+}
+
+fn newer(version: &str) -> bool {
+    matches!(
+        (semver(version), semver(INTERFACE_VERSION)),
+        (Some(theirs), Some(ours)) if theirs > ours
+    )
+}
+
 impl Runtime {
     fn compile(&self, wasm: &[u8]) -> Result<Component> {
+        match wasm.get(..8) {
+            Some([0, b'a', b's', b'm', 0x0d, 0, 0x01, 0]) => {}
+            Some([0, b'a', b's', b'm', 0x01, 0, 0, 0]) => wasmtime::bail!(
+                "this is a core WebAssembly module, not a component; build the plugin for wasm32-wasip2"
+            ),
+            _ => wasmtime::bail!("not a WebAssembly component"),
+        }
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         wasm.hash(&mut hasher);
         let key = hasher.finish();
@@ -306,5 +409,29 @@ impl Plugin {
                 ))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interface_version_matches_the_wit_package() {
+        let wit = include_str!("../../../wit/jellyswarrm-plugin.wit");
+        assert!(wit.contains(&format!("package jellyswarrm:plugin@{INTERFACE_VERSION};")));
+    }
+
+    #[test]
+    fn compatible_versions_follow_semver() {
+        assert!(compatible(INTERFACE_VERSION));
+        let (major, minor, patch) = semver(INTERFACE_VERSION).unwrap();
+        assert_eq!(compatible(&format!("{major}.{minor}.{}", patch + 1)), true);
+        assert!(!compatible(&format!("{major}.{}.0", minor + 1)));
+        assert!(!compatible(&format!("{}.0.0", major + 1)));
+        assert!(!compatible(""));
+        assert!(!compatible("0.1"));
+        assert!(newer(&format!("{major}.{}.0", minor + 1)));
+        assert!(!newer("0.0.1"));
     }
 }

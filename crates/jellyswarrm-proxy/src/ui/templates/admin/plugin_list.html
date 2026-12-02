@@ -3,75 +3,83 @@
 {% endif %}
 
 {% if restart_pending %}
-<div class="alert" role="status">
-    <i class="fas fa-rotate" style="margin-right: 0.3rem;"></i>
+<div class="plugin-restart-notice" role="status">
+    <i class="fas fa-rotate" aria-hidden="true"></i>
     Restart Jellyswarrm to apply your plugin changes.
 </div>
 {% endif %}
 
 {% if plugins.is_empty() %}
-<article>
-    <header><h4>No plugins found</h4></header>
+<div class="library-empty-state">
+    <i class="fas fa-puzzle-piece" aria-hidden="true"></i>
+    <h3>No plugins found</h3>
     <p>Jellyswarrm loads <code>*.wasm</code> files from <code>plugins/</code> next to the
-    executable and from <code>&lt;data&gt;/plugins</code>, or from <code>plugin_dirs</code>.</p>
-</article>
+    executable and from <code>&lt;data&gt;/plugins</code>.</p>
+</div>
 {% else %}
-<table aria-label="Plugins">
-    <thead>
-        <tr>
-            <th>Plugin</th>
-            <th>Status</th>
-            <th>Serves</th>
-            <th style="text-align: center;">Enabled</th>
-        </tr>
-    </thead>
-    <tbody>
-        {% for plugin in plugins %}
-        <tr>
-            <td style="vertical-align: middle;">
-                <strong>{{ plugin.name }}</strong>
-                <br>
-                <small style="color: var(--pico-muted-color);"><code>{{ plugin.id }}</code> · {{ plugin.file }}</small>
-            </td>
-            <td style="vertical-align: middle;">
+<div class="plugin-list">
+    {% for plugin in plugins %}
+    <article class="plugin-card{% if plugin.status == "Disabled" %} plugin-card--off{% endif %}">
+        <header class="plugin-card-header">
+            <div class="plugin-card-title">
+                <h2>{{ plugin.name }}</h2>
+                {% if plugin.name != plugin.id %}<code>{{ plugin.id }}</code>{% endif %}
                 <span class="badge {{ plugin.badge }}">{{ plugin.status }}</span>
                 {% if plugin.restart_pending %}
                 <span class="badge warning">Restart to apply</span>
                 {% endif %}
-                {% if let Some(detail) = plugin.detail %}
-                <br><small style="color: var(--pico-muted-color);">{{ detail }}</small>
-                {% endif %}
-            </td>
-            <td style="vertical-align: middle;">
-                {% for prefix in plugin.handles %}
-                <code>{{ prefix }}</code>{% if !loop.last %} {% endif %}
-                {% endfor %}
-                {% if plugin.proxied_routes > 0 || plugin.id_rules > 0 %}
-                <br>
-                <small style="color: var(--pico-muted-color);">
-                    {% if plugin.proxied_routes > 0 %}{{ plugin.proxied_routes }} proxied route{% if plugin.proxied_routes != 1 %}s{% endif %}{% endif %}
-                    {% if plugin.proxied_routes > 0 && plugin.id_rules > 0 %} · {% endif %}
-                    {% if plugin.id_rules > 0 %}{{ plugin.id_rules }} ID rule{% if plugin.id_rules != 1 %}s{% endif %}{% endif %}
-                </small>
-                {% endif %}
-            </td>
-            <td style="text-align: center; vertical-align: middle;">
-                <form hx-post="/{{ ui_route }}/plugins/{{ plugin.id }}/enabled"
-                      hx-target="#plugin-list"
-                      hx-swap="innerHTML"
-                      hx-disabled-elt="this"
-                      style="margin-bottom: 0;">
+            </div>
+            <form hx-post="/{{ ui_route }}/plugins/{{ plugin.id }}/enabled"
+                  hx-target="#plugin-list"
+                  hx-swap="innerHTML"
+                  hx-disabled-elt="find input"
+                  class="plugin-card-toggle">
+                <label>
                     <input type="checkbox"
                            role="switch"
                            name="enabled"
                            value="true"
-                           aria-label="Enable {{ plugin.name }}"
                            hx-on:change="this.form.requestSubmit()"
                            {% if plugin.enabled %}checked{% endif %}>
-                </form>
-            </td>
-        </tr>
-        {% endfor %}
-    </tbody>
-</table>
+                    <span class="sr-only">Enable {{ plugin.name }}</span>
+                </label>
+            </form>
+        </header>
+
+        {% if let Some(detail) = plugin.detail %}
+        <p class="plugin-card-detail">{{ detail }}</p>
+        {% endif %}
+
+        {% if !plugin.routes.is_empty() %}
+        <section class="plugin-card-section">
+            <h3>Routes</h3>
+            <ul class="plugin-rows">
+                {% for route in plugin.routes %}
+                <li>
+                    <span class="plugin-method">{{ route.method }}</span>
+                    <code class="plugin-path">{{ route.path }}</code>
+                    <span class="plugin-row-note">{{ route.action }}</span>
+                </li>
+                {% endfor %}
+            </ul>
+        </section>
+        {% endif %}
+
+        {% if !plugin.id_rules.is_empty() %}
+        <section class="plugin-card-section">
+            <h3>ID translation</h3>
+            <ul class="plugin-rows">
+                {% for rule in plugin.id_rules %}
+                <li>
+                    <span class="plugin-method">{{ rule.place }}</span>
+                    <code class="plugin-path">{{ rule.location }}</code>
+                    <span class="plugin-row-note">{{ rule.kind }}</span>
+                </li>
+                {% endfor %}
+            </ul>
+        </section>
+        {% endif %}
+    </article>
+    {% endfor %}
+</div>
 {% endif %}

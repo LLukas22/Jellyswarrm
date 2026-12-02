@@ -12,6 +12,8 @@ use axum::{
 use serde::Deserialize;
 use tracing::error;
 
+use jellyswarrm_plugin_api::{Behavior, Method};
+
 use crate::{
     http::state::SettingsState,
     plugins::wasm::{LoadStatus, WasmPlugins},
@@ -35,18 +37,88 @@ pub(crate) struct PluginListTemplate {
 pub(crate) struct PluginView {
     pub(crate) id: String,
     pub(crate) name: String,
-    pub(crate) file: String,
     pub(crate) status: &'static str,
     /// A `.badge` modifier.
     pub(crate) badge: &'static str,
     pub(crate) detail: Option<String>,
-    pub(crate) handles: Vec<String>,
-    pub(crate) proxied_routes: usize,
-    pub(crate) id_rules: usize,
+    pub(crate) routes: Vec<RouteView>,
+    pub(crate) id_rules: Vec<RuleView>,
     /// Whether the plugin loads at the next start.
     pub(crate) enabled: bool,
     /// The saved choice differs from what is running.
     pub(crate) restart_pending: bool,
+}
+
+/// A path the plugin adds, and what Jellyswarrm does with it.
+pub(crate) struct RouteView {
+    pub(crate) method: &'static str,
+    pub(crate) path: String,
+    pub(crate) action: &'static str,
+}
+
+/// Where the plugin has Jellyswarrm translate IDs.
+pub(crate) struct RuleView {
+    /// `PATH` or `BODY`.
+    pub(crate) place: &'static str,
+    pub(crate) kind: &'static str,
+    pub(crate) location: String,
+}
+
+fn routes(manifest: &jellyswarrm_wasm_host::Manifest) -> Vec<RouteView> {
+    let handled = manifest.handles.iter().map(|prefix| RouteView {
+        method: "ANY",
+        path: prefix.clone(),
+        action: "Handled by the plugin",
+    });
+    let proxied = manifest.proxied_routes.iter().map(|route| RouteView {
+        method: match route.method {
+            Method::Get => "GET",
+            Method::Post => "POST",
+            Method::Put => "PUT",
+            Method::Delete => "DELETE",
+        },
+        path: format!(
+            "{}{}",
+            route.nest.as_deref().unwrap_or_default(),
+            route.path
+        ),
+        action: match route.behavior {
+            Behavior::Forward => "Forwarded to the item's server",
+            Behavior::ItemList => "Item list from the item's server",
+        },
+    });
+    handled.chain(proxied).collect()
+}
+
+fn id_rules(rules: &jellyswarrm_wasm_host::Conventions) -> Vec<RuleView> {
+    let rule = |place, kind, location: String| RuleView {
+        place,
+        kind,
+        location,
+    };
+    rules
+        .media_id_path_tags
+        .iter()
+        .map(|tag| rule("PATH", "Item ID", format!("/{tag}/{{id}}")))
+        .chain(
+            rules
+                .user_id_path_tags
+                .iter()
+                .map(|tag| rule("PATH", "User ID", format!("/{tag}/{{userId}}"))),
+        )
+        .chain(
+            rules
+                .media_id_array_fields
+                .iter()
+                .map(|field| rule("BODY", "Item IDs in the list", format!("{field}[]"))),
+        )
+        .chain(
+            rules
+                .media_id_map_key_fields
+                .iter()
+                .map(|field| rule("BODY", "Item IDs as keys", format!("{field}{{id: …}}"))),
+        )
+        .collect()
 }
 
 impl PluginView {
@@ -58,13 +130,11 @@ impl PluginView {
         let mut view = Self {
             id: report.id.clone(),
             name: report.id.clone(),
-            file: report.file.display().to_string(),
             status: "Disabled",
             badge: "muted",
             detail: None,
-            handles: Vec::new(),
-            proxied_routes: 0,
-            id_rules: 0,
+            routes: Vec::new(),
+            id_rules: Vec::new(),
             enabled,
             restart_pending: enabled != (report.status != LoadStatus::Disabled),
         };
@@ -79,22 +149,18 @@ impl PluginView {
                 let Some(manifest) = plugins.get(&report.id).map(|plugin| plugin.manifest()) else {
                     return view;
                 };
-                let rules = &manifest.conventions;
                 view.name = manifest.name.clone();
-                view.handles = manifest.handles.clone();
-                view.proxied_routes = manifest.proxied_routes.len();
-                view.id_rules = rules.media_id_path_tags.len()
-                    + rules.user_id_path_tags.len()
-                    + rules.media_id_array_fields.len()
-                    + rules.media_id_map_key_fields.len();
+                view.routes = routes(manifest);
+                view.id_rules = id_rules(&manifest.conventions);
                 (view.status, view.badge) = if plugins.has_route_clash(&report.id) {
-                    view.detail = Some(
-                        "Its proxied routes clash with existing routes and were skipped".into(),
-                    );
+                    view.detail =
+                        Some("Its routes clash with existing ones and were skipped.".into());
                     ("Routes skipped", "warning")
-                } else if view.handles.is_empty() && view.proxied_routes == 0 && view.id_rules == 0
-                {
-                    view.detail = Some("Loaded, but serves nothing; check its settings".into());
+                } else if view.routes.is_empty() && view.id_rules.is_empty() {
+                    view.detail = Some(format!(
+                        "Loaded, but serves nothing. Check [plugins.{}] in the configuration.",
+                        report.id
+                    ));
                     ("Not configured", "secondary")
                 } else {
                     ("Active", "success")
@@ -196,26 +262,33 @@ mod tests {
         PluginView {
             id: id.into(),
             name: id.into(),
-            file: format!("/app/plugins/{id}.wasm"),
             status,
             badge,
             detail: None,
-            handles: Vec::new(),
-            proxied_routes: 0,
-            id_rules: 0,
+            routes: Vec::new(),
+            id_rules: Vec::new(),
             enabled,
             restart_pending: false,
         }
     }
 
     #[test]
-    fn list_shows_status_details_and_pending_restarts() {
-        let mut active = view("moonfin", "Active", "success", true);
-        active.name = "Moonfin".into();
-        active.handles = vec!["/Moonfin/Ping".into()];
+    fn list_shows_routes_rules_status_and_pending_restarts() {
+        let mut active = view("trickplay", "Active", "success", true);
+        active.name = "Trickplay".into();
+        active.routes = vec![RouteView {
+            method: "GET",
+            path: "/Videos/{stream_id}/Trickplay/{*path}".into(),
+            action: "Forwarded to the item's server",
+        }];
+        active.id_rules = vec![RuleView {
+            place: "BODY",
+            kind: "Item IDs as keys",
+            location: "Trickplay{id: …}".into(),
+        }];
         let mut failed = view("broken", "Failed", "danger", true);
         failed.detail = Some("manifest id <mismatch>".into());
-        let mut disabled = view("trickplay", "Disabled", "muted", true);
+        let mut disabled = view("moonfin", "Disabled", "muted", true);
         disabled.restart_pending = true;
         let html = PluginListTemplate {
             plugins: vec![active, failed, disabled],
@@ -225,13 +298,19 @@ mod tests {
         }
         .render()
         .unwrap();
-        assert!(html.contains("Moonfin"));
-        assert!(html.contains("/Moonfin/Ping"));
+        assert!(html.contains("Trickplay"));
+        assert!(html.contains("/Videos/{stream_id}/Trickplay/{*path}"));
+        assert!(
+            html.contains("Forwarded to the item&#39;s server"),
+            "{html}"
+        );
+        assert!(html.contains("Item IDs as keys"));
         assert!(html.contains("badge success"));
         assert!(html.contains("manifest id &#60;mismatch&#62;"), "{html}");
-        assert!(html.contains("hx-post=\"/ui/plugins/trickplay/enabled\""));
+        assert!(html.contains("hx-post=\"/ui/plugins/moonfin/enabled\""));
         assert!(html.contains("Restart Jellyswarrm"));
         assert_eq!(html.matches("Restart to apply").count(), 1);
+        assert!(!html.contains(".wasm"));
     }
 
     #[test]

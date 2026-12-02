@@ -211,9 +211,10 @@ async fn admins_see_the_loaded_plugins_and_toggle_them_for_the_next_start() {
     };
 
     let html = list(&client).await.unwrap().text().await.unwrap();
-    assert!(html.contains("<strong>Hello</strong>"), "{html}");
+    assert!(html.contains("<h2>Hello</h2>"), "{html}");
     assert!(html.contains("badge success"));
-    assert!(html.contains("<code>/Hello</code>"));
+    assert!(html.contains(">/Hello</code>"));
+    assert!(!html.contains(".wasm"));
     assert!(!html.contains("Restart to apply"));
 
     let toggled = client

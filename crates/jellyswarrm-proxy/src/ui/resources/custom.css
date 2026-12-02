@@ -1116,3 +1116,134 @@ i.danger {
 @media (prefers-reduced-motion: reduce) {
   .htmx-added, .htmx-swapping { animation: none; }
 }
+
+/* Plugins */
+.plugin-restart-notice {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-bottom: 1rem;
+  padding: 0.7rem 1rem;
+  border: 1px solid color-mix(in srgb, #ffc107 55%, transparent);
+  border-radius: var(--pico-border-radius);
+  background: color-mix(in srgb, #ffc107 12%, transparent);
+  font-size: 0.9rem;
+}
+
+.plugin-list {
+  display: grid;
+  gap: 1rem;
+}
+
+.plugin-card {
+  margin: 0;
+  padding: 1rem 1.25rem;
+}
+
+.plugin-card--off .plugin-card-title h2 {
+  color: var(--pico-muted-color);
+}
+
+.plugin-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+}
+
+.plugin-card-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.plugin-card-title h2 {
+  margin: 0;
+  font-size: 1.15rem;
+}
+
+.plugin-card-title code {
+  padding: 0.1rem 0.4rem;
+  font-size: 0.75rem;
+  color: var(--pico-muted-color);
+}
+
+.plugin-card-toggle,
+.plugin-card-toggle label,
+.plugin-card-toggle input {
+  margin: 0;
+}
+
+.plugin-card-detail {
+  margin: 0.6rem 0 0;
+  color: var(--pico-muted-color);
+  font-size: 0.88rem;
+}
+
+.plugin-card-section {
+  margin: 0.9rem 0 0;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--pico-muted-border-color);
+}
+
+.plugin-card-section h3 {
+  margin: 0 0 0.4rem;
+  color: var(--pico-muted-color);
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+/* One grid per list, so paths and notes line up across rows. */
+.plugin-rows {
+  display: grid;
+  grid-template-columns: 3.75rem minmax(0, max-content) minmax(0, 1fr);
+  gap: 0.55rem 1rem;
+  align-items: baseline;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.plugin-rows li {
+  display: contents;
+}
+
+.plugin-method {
+  font-family: var(--pico-font-family-monospace);
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: var(--pico-primary);
+}
+
+.plugin-path {
+  justify-self: start;
+  padding: 0.1rem 0.4rem;
+  font-size: 0.82rem;
+  overflow-wrap: anywhere;
+}
+
+.plugin-row-note {
+  color: var(--pico-muted-color);
+  font-size: 0.85rem;
+}
+
+@media (max-width: 760px) {
+  .plugin-rows {
+    grid-template-columns: 3.25rem minmax(0, 1fr);
+    gap: 0.2rem 0.6rem;
+  }
+
+  .plugin-row-note {
+    grid-column: 2;
+    margin-bottom: 0.4rem;
+    padding-left: 0.4rem;
+  }
+}

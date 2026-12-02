@@ -71,7 +71,6 @@ pub(crate) struct WasmPlugins {
 #[derive(Clone, Debug)]
 pub(crate) struct PluginReport {
     pub(crate) id: String,
-    pub(crate) file: PathBuf,
     pub(crate) status: LoadStatus,
 }
 
@@ -240,11 +239,7 @@ pub(crate) async fn load(
         } else {
             LoadStatus::Failed("WebAssembly plugins are unavailable".to_owned())
         };
-        loaded.reports.push(PluginReport {
-            id,
-            file: path,
-            status,
-        });
+        loaded.reports.push(PluginReport { id, status });
     }
     loaded
 }
