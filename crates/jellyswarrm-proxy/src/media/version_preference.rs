@@ -8,12 +8,8 @@
 //! transcoding still wins when it has the higher resolution: the backend that
 //! owns it transcodes as usual.
 use std::cmp::Reverse;
-use std::time::Duration;
 
-use crate::{
-    domain::ids::ServerId,
-    protocol::models::{MediaSource, MediaStream},
-};
+use crate::protocol::models::{MediaSource, MediaStream};
 
 /// Bitrates within one bucket count as equal, so two encodes that differ by a
 /// few Mbit/s fall back to server priority instead of flipping between servers.
@@ -91,39 +87,6 @@ fn dynamic_range_rank(stream: &MediaStream) -> u8 {
 /// which is server priority.
 pub(crate) fn order_by_quality(sources: &mut [MediaSource]) {
     sources.sort_by_key(|source| Reverse(quality_key(source)));
-}
-
-/// Which server held the best version of a merged item, learned from the last
-/// merged detail response. Playback negotiation uses it when a client starts
-/// the merged item without naming a version (for example from a home-screen
-/// card), so it lands on the same version the detail page pre-selects.
-pub(crate) struct BestVersionHints {
-    servers: moka::future::Cache<i64, ServerId>,
-}
-
-impl BestVersionHints {
-    pub(crate) fn new() -> Self {
-        Self {
-            servers: moka::future::Cache::builder()
-                .max_capacity(20_000)
-                .time_to_live(Duration::from_secs(12 * 60 * 60))
-                .build(),
-        }
-    }
-
-    pub(crate) async fn remember(&self, group_id: i64, server_id: ServerId) {
-        self.servers.insert(group_id, server_id).await;
-    }
-
-    pub(crate) async fn best_server(&self, group_id: i64) -> Option<ServerId> {
-        self.servers.get(&group_id).await
-    }
-}
-
-impl Default for BestVersionHints {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 #[cfg(test)]
@@ -255,15 +218,5 @@ mod tests {
         .unwrap();
         let sdr = source("sdr", 3840, 2160, None, 0);
         assert!(quality_key(&hdr) > quality_key(&sdr));
-    }
-
-    #[tokio::test]
-    async fn hints_remember_the_best_server_per_group() {
-        let hints = BestVersionHints::new();
-        assert_eq!(hints.best_server(7).await, None);
-        hints.remember(7, ServerId::new(2)).await;
-        assert_eq!(hints.best_server(7).await, Some(ServerId::new(2)));
-        hints.remember(7, ServerId::new(1)).await;
-        assert_eq!(hints.best_server(7).await, Some(ServerId::new(1)));
     }
 }

@@ -12,7 +12,7 @@ use crate::{
     client_sessions::ClientSessionService,
     config::SettingsView,
     libraries::VirtualLibraryService,
-    media::{version_preference::BestVersionHints, MediaStorageService},
+    media::MediaStorageService,
     playback::PlaybackRegistry,
     servers::{Server, ServerStorageService},
     translation::{
@@ -39,8 +39,6 @@ pub(crate) struct MediaServices {
     pub(crate) translation: Arc<ProxyProcessors>,
     pub(crate) client_sessions: Arc<ClientSessionService>,
     pub(crate) catalog_snapshots: Arc<CatalogSnapshots>,
-    /// Best version per merged item, learned from merged detail responses.
-    pub(crate) version_hints: Arc<BestVersionHints>,
     /// Fixed at startup, like the router mount it mirrors.
     pub(crate) url_prefix: Option<String>,
 }

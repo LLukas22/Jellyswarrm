@@ -12,6 +12,7 @@ use crate::{
     application::request::context::{RequestContext, TargetError},
     application::request::response::response_json_to_payload,
     auth::service::AuthorizationSession,
+    domain::ids::normalize_media_id,
     libraries::service::VirtualLibraryAccessScope,
     media::storage::{
         MediaMapping, MediaVersionGroup, MediaVersionMember, MediaVersionSourceObservation,
@@ -143,11 +144,11 @@ pub(crate) async fn merge_media_detail(
         .map(|hosted| hosted.member_mapping.id)
         .collect::<Vec<_>>();
     let (mut sources, mut observations) = merge_sources(&hosted_sources);
-    if hosted_sources.len() > 1 && state.prefer_best_version_enabled().await {
-        crate::media::version_preference::order_by_quality(&mut sources);
-        if let Some(server_id) = best_version_server(&sources, &hosted_sources) {
-            state.version_hints.remember(group.id, server_id).await;
-        }
+    if state.prefer_best_version_enabled().await {
+        preselect_version(
+            &mut sources,
+            (!is_aggregate).then_some(context.requested_item_id),
+        );
     }
     if !sources.is_empty() {
         item.media_source_count = Some(sources.len().min(i32::MAX as usize) as i32);
@@ -437,21 +438,19 @@ fn merge_sources(
     (sources, observations)
 }
 
-/// The server that hosts the first (best) of the merged sources.
-fn best_version_server(
-    sources: &[MediaSource],
-    hosted_sources: &[HostedMediaSources],
-) -> Option<crate::domain::ids::ServerId> {
-    let best = sources.first()?;
-    hosted_sources
-        .iter()
-        .find(|hosted| {
-            hosted
-                .sources
-                .iter()
-                .any(|source| source.id.eq_ignore_ascii_case(&best.id))
-        })
-        .map(|hosted| hosted.server.id)
+/// A detail reload can name an exact edition, including one of several on one server.
+fn preselect_version(sources: &mut [MediaSource], selected_id: Option<&str>) {
+    if let Some(selected_id) = selected_id {
+        let selected = normalize_media_id(selected_id);
+        if let Some(index) = sources
+            .iter()
+            .position(|source| normalize_media_id(&source.id) == selected)
+        {
+            sources[..=index].rotate_right(1);
+        }
+    } else {
+        crate::media::version_preference::order_by_quality(sources);
+    }
 }
 
 pub(crate) fn version_name(source: &MediaSource, server: &Server) -> String {
@@ -603,41 +602,19 @@ mod tests {
     }
 
     #[test]
-    fn best_version_ordering_moves_the_higher_resolution_server_first() {
-        let hosted = [(1, 1080), (2, 2160)]
-            .into_iter()
-            .map(|(id, height)| HostedMediaSources {
-                member_mapping: mapping(id, id),
-                server: server(id, &format!("svr{id}")),
-                sources: vec![source(&format!("source-{id}"), None, Some(height))],
-                user_data: None,
-                is_primary: id == 1,
-            })
-            .collect::<Vec<_>>();
-        let (mut sources, _) = merge_sources(&hosted);
+    fn explicit_edition_wins_after_quality_preselection() {
+        let mut sources = [
+            source("theatrical", None, Some(1080)),
+            source("directors", None, Some(720)),
+            source("uhd", None, Some(2160)),
+        ];
+        preselect_version(&mut sources, None);
+        assert_eq!(sources[0].id, "uhd");
+        preselect_version(&mut sources, Some("directors"));
         assert_eq!(
-            best_version_server(&sources, &hosted),
-            Some(ServerId::new(1))
+            sources.each_ref().map(|s| s.id.as_str()),
+            ["directors", "uhd", "theatrical"]
         );
-
-        crate::media::version_preference::order_by_quality(&mut sources);
-        assert_eq!(
-            sources
-                .iter()
-                .map(|source| source.id.as_str())
-                .collect::<Vec<_>>(),
-            ["source-2", "source-1"]
-        );
-        assert_eq!(
-            best_version_server(&sources, &hosted),
-            Some(ServerId::new(2))
-        );
-        // Only non-primary members are re-labelled as grouping sources.
-        assert_eq!(
-            sources[0].source_type.as_deref(),
-            Some(GROUPING_SOURCE_TYPE)
-        );
-        assert_eq!(sources[1].source_type, None);
     }
 
     #[test]
