@@ -78,6 +78,20 @@ pub(crate) struct PublicServerInfo {
     pub(crate) startup_wizard_completed: bool,
 }
 
+/// The anonymous `/Users/Public` view of a user: enough for a login tile, without
+/// a policy (SDK clients treat a present policy's fields as required).
+#[multi_case_struct(pascal, camel)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub(crate) struct PublicUser {
+    pub(crate) name: String,
+    pub(crate) server_id: String,
+    pub(crate) id: String,
+    pub(crate) has_password: bool,
+    pub(crate) has_configured_password: bool,
+    pub(crate) has_configured_easy_password: bool,
+    pub(crate) enable_auto_login: bool,
+}
+
 #[multi_case_struct(pascal, camel)]
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub(crate) struct CastReceiverApplication {

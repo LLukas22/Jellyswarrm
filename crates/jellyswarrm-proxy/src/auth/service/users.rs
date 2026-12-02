@@ -279,6 +279,48 @@ impl UserAuthorizationService {
         Ok(users)
     }
 
+    /// Users an administrator chose to show as profile tiles on client login screens.
+    pub(crate) async fn list_login_screen_users(&self) -> Result<Vec<LocalUser>, sqlx::Error> {
+        sqlx::query_as::<_, LocalUser>(
+            r#"
+            SELECT id, original_username, original_password_hash,
+                   local_credential_kind, created_at, updated_at
+            FROM users
+            WHERE show_on_login_screen
+            ORDER BY original_username COLLATE NOCASE
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
+    }
+
+    pub(crate) async fn is_shown_on_login_screen(
+        &self,
+        user_id: &UserId,
+    ) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar("SELECT show_on_login_screen FROM users WHERE id = ?")
+            .bind(user_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map(Option::unwrap_or_default)
+    }
+
+    /// Returns false when the user does not exist.
+    pub(crate) async fn set_shown_on_login_screen(
+        &self,
+        user_id: &str,
+        shown: bool,
+    ) -> Result<bool, sqlx::Error> {
+        let res = sqlx::query(
+            "UPDATE users SET show_on_login_screen = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+        )
+        .bind(shown)
+        .bind(UserId::new(user_id))
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
     /// Delete a user
     pub(crate) async fn delete_user(&self, user_id: &str) -> Result<bool, sqlx::Error> {
         let res = sqlx::query("DELETE FROM users WHERE id = ?")

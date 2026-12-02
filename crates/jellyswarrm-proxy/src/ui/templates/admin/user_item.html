@@ -4,6 +4,27 @@
         <small>Mappings: {{ uwm.mappings.len() }}</small>
     </header>
 
+    <form
+        hx-patch="/{{ ui_route }}/users/{{ uwm.user.id }}/login-screen"
+        hx-target="#user-{{ uwm.user.id }}"
+        hx-swap="outerHTML"
+        hx-disabled-elt="this"
+        style="margin-bottom:1rem;"
+    >
+        <label style="margin-bottom:0;">
+            <input
+                type="checkbox"
+                role="switch"
+                name="show_on_login_screen"
+                value="true"
+                hx-on:change="this.form.requestSubmit()"
+                {% if uwm.show_on_login_screen %}checked{% endif %}
+            >
+            Show on login screen
+        </label>
+        <small style="display:block; margin-top:0.35rem;">Clients that list users show this account as a profile tile. Hidden users sign in with Manual Login.</small>
+    </form>
+
     {% if !uwm.mappings.is_empty() %}
     <section>
         <h4 style="margin-bottom:.5rem;">Server mappings</h4>

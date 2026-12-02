@@ -18,7 +18,9 @@ use crate::{
         },
     },
     http::assets::JELLYFIN_UI_VERSION,
-    protocol::models::{AuthenticateRequest, PlaybackResponse, PublicServerInfo, ServerInfo, User},
+    protocol::models::{
+        AuthenticateRequest, PlaybackResponse, PublicServerInfo, PublicUser, ServerInfo, User,
+    },
     upstream::delivery::{DeliveryBody, DeliveryResponse},
 };
 use axum::{
@@ -131,8 +133,14 @@ async fn authenticate_by_name(
         .map(crate::http::client_sessions::authentication_response)
 }
 
-async fn public_users() -> Json<Vec<User>> {
-    Json(accounts::public_users())
+async fn public_users(State(state): State<AuthenticationService>) -> Json<Vec<PublicUser>> {
+    // The login screen must keep working (with manual login) if this lookup fails.
+    Json(
+        accounts::public_users(&state)
+            .await
+            .inspect_err(|e| tracing::error!("Failed to list login screen users: {e}"))
+            .unwrap_or_default(),
+    )
 }
 
 async fn me(

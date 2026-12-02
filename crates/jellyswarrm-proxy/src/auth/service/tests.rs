@@ -880,6 +880,36 @@ async fn test_login_resolution_never_adopts_a_different_existing_credential() {
 }
 
 #[tokio::test]
+async fn login_screen_visibility_defaults_to_hidden_and_can_be_toggled() {
+    let (_pool, service) = setup_service().await;
+    let shown = service.create_user("Shown", &"".into()).await.unwrap();
+    let hidden = service.create_user("hidden", &"".into()).await.unwrap();
+
+    assert!(!service.is_shown_on_login_screen(&shown.id).await.unwrap());
+    assert!(service.list_login_screen_users().await.unwrap().is_empty());
+
+    assert!(service
+        .set_shown_on_login_screen(&shown.id, true)
+        .await
+        .unwrap());
+    assert!(service.is_shown_on_login_screen(&shown.id).await.unwrap());
+    assert!(!service.is_shown_on_login_screen(&hidden.id).await.unwrap());
+    let listed = service.list_login_screen_users().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, shown.id);
+
+    assert!(service
+        .set_shown_on_login_screen(&shown.id, false)
+        .await
+        .unwrap());
+    assert!(service.list_login_screen_users().await.unwrap().is_empty());
+    assert!(!service
+        .set_shown_on_login_screen("missing", true)
+        .await
+        .unwrap());
+}
+
+#[tokio::test]
 async fn test_create_user_allows_empty_password() {
     let (_pool, service) = setup_service().await;
 

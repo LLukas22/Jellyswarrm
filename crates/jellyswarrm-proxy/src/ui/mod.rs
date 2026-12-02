@@ -65,6 +65,10 @@ pub(crate) fn ui_routes() -> axum::Router<AppState> {
             axum::routing::delete(admin::users::delete_mapping),
         )
         .route(
+            "/users/{user_id}/login-screen",
+            axum::routing::patch(admin::users::set_login_screen_visibility),
+        )
+        .route(
             "/users/{user_id}/sessions",
             axum::routing::delete(admin::users::delete_sessions),
         )
