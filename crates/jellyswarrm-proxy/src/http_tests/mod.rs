@@ -50,6 +50,7 @@ mod preferences;
 mod resources;
 mod sessions;
 pub(crate) mod support;
+mod unauthenticated;
 mod wasm_plugins;
 
 use crate::{config::MediaStreamingMode, protocol::authorization::Authorization};
