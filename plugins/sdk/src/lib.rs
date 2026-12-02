@@ -84,13 +84,15 @@ pub use bindings::export_plugin;
 pub use bindings::exports::jellyswarrm::plugin::metadata::Guest as Plugin;
 use bindings::jellyswarrm::plugin::host;
 pub use bindings::jellyswarrm::plugin::types::{
-    Behavior, Caller, Conventions, Credential, Manifest, Method, ProxiedRoute,
+    Behavior, Caller, Conventions, Credential, Manifest, Method, ProxiedRoute, WebInjection,
+    WebLocation,
 };
 #[cfg(feature = "axum")]
 pub use jellyswarrm_macros::lowercase_routes;
 
 impl Manifest {
-    /// A plugin with no ID rules, proxied routes or handled prefixes.
+    /// A plugin with no ID rules, proxied routes, handled prefixes or web
+    /// injections.
     pub fn new(id: impl Into<String>, name: impl Into<String>) -> Self {
         Self {
             id: id.into(),
@@ -98,6 +100,7 @@ impl Manifest {
             conventions: Conventions::default(),
             proxied_routes: Vec::new(),
             handles: Vec::new(),
+            web_injections: Vec::new(),
         }
     }
 
@@ -115,6 +118,16 @@ impl Manifest {
 
     pub fn proxied_route(mut self, route: ProxiedRoute) -> Self {
         self.proxied_routes.push(route);
+        self
+    }
+
+    /// Add `html` to the web client's `index.html`, before `</head>` or
+    /// `</body>`.
+    pub fn inject(mut self, location: WebLocation, html: impl Into<String>) -> Self {
+        self.web_injections.push(WebInjection {
+            location,
+            html: html.into(),
+        });
         self
     }
 }

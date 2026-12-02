@@ -2,7 +2,7 @@
 # A separate workspace, because everything here builds for wasm32-wasip2
 # (.cargo/config.toml). Build with `just plugins`.
 [workspace]
-members = ["hello", "intro-skipper", "kodi-sync-queue", "moonfin", "sdk", "trickplay"]
+members = ["hello", "intro-skipper", "kodi-sync-queue", "moonfin", "sdk", "trickplay", "web-extensions"]
 resolver = "2"
 
 [workspace.package]

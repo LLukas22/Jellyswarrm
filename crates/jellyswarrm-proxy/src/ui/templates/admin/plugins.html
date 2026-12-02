@@ -3,6 +3,31 @@
     <p>Extensions loaded at startup, the routes they add and the IDs they have Jellyswarrm translate. Changes apply after a restart.</p>
 </header>
 
+{% if can_install %}
+<article class="plugin-install">
+    <form hx-post="/{{ ui_route }}/plugins/check"
+          hx-target="#plugin-check"
+          hx-swap="innerHTML"
+          hx-disabled-elt="find button"
+          hx-on::before-request="this.querySelector('button').setAttribute('aria-busy', 'true')"
+          hx-on::after-request="this.querySelector('button').removeAttribute('aria-busy')">
+        <label for="plugin-source">Add a plugin</label>
+        <div role="group">
+            <input id="plugin-source"
+                   name="source"
+                   type="text"
+                   placeholder="owner/repo, a GitHub release or a .wasm URL"
+                   autocomplete="off"
+                   spellcheck="false"
+                   required>
+            <button type="submit">Check</button>
+        </div>
+        <small>Jellyswarrm downloads the plugin and checks that it works with this version before you install it.</small>
+    </form>
+    <div id="plugin-check" aria-live="polite"></div>
+</article>
+{% endif %}
+
 <section id="plugin-list" hx-get="/{{ ui_route }}/plugins/list" hx-trigger="load">
     <p aria-busy="true">Loading plugins…</p>
 </section>

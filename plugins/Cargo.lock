@@ -810,6 +810,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "web-extensions"
+version = "0.1.0"
+dependencies = [
+ "jellyswarrm-plugin-sdk",
+ "serde",
+ "url",
+ "wstd",
+]
+
+[[package]]
 name = "wit-bindgen"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

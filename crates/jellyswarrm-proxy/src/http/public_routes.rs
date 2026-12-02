@@ -151,6 +151,10 @@ fn path_segments(path: &str) -> Option<Vec<String>> {
         .collect()
 }
 
+pub(super) fn valid_plugin_path(path: &str) -> bool {
+    path_segments(path).is_some()
+}
+
 pub(crate) fn is_public_path(path: &str, patterns: &[RoutePattern]) -> bool {
     path_segments(path).is_some_and(|segments| patterns.iter().any(|p| p.matches(&segments)))
 }

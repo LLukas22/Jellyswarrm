@@ -25,6 +25,7 @@ impl Plugin for IntroSkipper {
                 nest: None,
                 path: "/MediaSegments/{item_id}".into(),
                 behavior: Behavior::ItemList,
+                public: false,
             })
     }
 }

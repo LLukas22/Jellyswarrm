@@ -45,37 +45,25 @@ The table below lists all available configuration options:
 
 ### Plugins
 
-Plugins are WebAssembly components loaded at startup; the official image ships Trickplay, Intro Skipper, KodiSyncQueue and Moonfin. See [plugins](plugins.md) for what each does and how to add your own. Each plugin reads its own `[plugins.<id>]` table at startup, so changes require a restart. A plugin that isn't loaded, or isn't configured, leaves its requests to normal routing.
+Plugins are WebAssembly components loaded at startup. The official image ships Trickplay, Intro Skipper, KodiSyncQueue, Moonfin and Web client extensions. See [plugins](plugins.md) for what each does and how to add your own. Each plugin reads its own `[plugins.<id>]` table at startup, so changes require a restart. A plugin that isn't loaded, or isn't configured, leaves its requests to normal routing.
 
 | Variable | Default Value | Description |
 |----------|---------------|-------------|
 | `plugin_dirs` | `plugins/` next to the executable, then `<data>/plugins` | Directories to load plugins (`*.wasm`) from. A later directory replaces a file with the same name. A plugin's file name, without `.wasm`, is its ID. |
 | `plugins.<id>.enabled` | `true` | Set to `false` to skip loading the plugin. Not passed to the plugin. |
 | `plugins.<id>.allowed_hosts` | the hosts of the plugin's `*_url` settings | Hosts (`host` or `host:port`) the plugin may send HTTP requests to; everything else is refused. Not passed to the plugin. |
-| `plugins.moonfin.seerr_url` | *(none)* | Seerr base URL as reachable from Jellyswarrm, including any sub-path. When set, Jellyswarrm serves Moonfin's Ping, Discovery and Seerr endpoints itself. When unset, `/Moonfin/*` requests are forwarded to a backend as before. Environment key `JELLYSWARRM_PLUGINS__MOONFIN__SEERR_URL`. |
+| `plugins.moonfin.seerr_url` | *(none)* | Seerr base URL as reachable from Jellyswarrm, including any sub-path. When set, Jellyswarrm serves Moonfin's Ping, Discovery and Seerr endpoints itself. When unset, `/Moonfin/*` requests are forwarded to a backend as before. Environment key `JELLYSWARRM_PLUGINS__MOONFIN__SEERR_URL`. See [plugins](plugins.md#moonfin). |
 | `plugins.moonfin.seerr_display_name` | `Seerr` | Name Moonfin clients show for Seerr. |
+| `plugins.web-extensions.source_url` | *(none)* | The backend, as reachable from Jellyswarrm, whose web client additions from Jellyfin plugins (Media Bar, JavaScript Injector, …) Jellyswarrm's web client shows. Use the highest-priority server. Read at startup. See [plugins](plugins.md#web-client-extensions). |
+| `plugins.web-extensions.ignore` | `[]` | Plugin paths to leave out, e.g. `["JavaScriptInjector"]`. |
 
 ```toml
 [plugins.moonfin]
 seerr_url = "http://seerr:5055"
+
+[plugins.web-extensions]
+source_url = "http://jellyfin-main:8096"
 ```
-
-----------|---------------|-----------------|-------------|
-| `plugins.moonfin.seerr_url` | *(none)* | `JELLYSWARRM_PLUGINS__MOONFIN__SEERR_URL` | Seerr base URL as reachable from Jellyswarrm, including any sub-path. When set, Jellyswarrm serves Moonfin's Ping, Discovery and Seerr endpoints itself. When unset, `/Moonfin/*` requests are forwarded to a backend as before. See [plugins](plugins.md#moonfin). |
-| `plugins.moonfin.seerr_display_name` | `Seerr` | `JELLYSWARRM_PLUGINS__MOONFIN__SEERR_DISPLAY_NAME` | Name Moonfin clients show for Seerr. |
-
-```toml
-[plugins.moonfin]
-seerr_url = "http://seerr:5055"
-```
-
-WebAssembly plugins (`*.wasm`) are loaded at startup from `<data>/plugins`, or from the directories listed in `plugin_dirs` (a later directory replaces a file with the same name). A plugin's file name, without `.wasm`, is its ID. Two keys in its `[plugins.<id>]` table configure Jellyswarrm and are not passed to the plugin:
-
-| Variable | Default Value | Description |
-|----------|---------------|-------------|
-| `plugin_dirs` | `["<data>/plugins"]` | Directories to load WebAssembly plugins from. |
-| `plugins.<id>.enabled` | `true` | Set to `false` to skip loading the plugin. |
-| `plugins.<id>.allowed_hosts` | `[]` | Hosts (`host` or `host:port`) the plugin may send HTTP requests to. Everything else is refused. |
 
 ---
 

@@ -250,3 +250,183 @@ async fn admins_see_the_loaded_plugins_and_toggle_them_for_the_next_start() {
         .unwrap();
     assert!(!anonymous.status().is_success());
 }
+
+#[tokio::test]
+async fn admins_check_install_and_remove_a_plugin_from_a_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = AppConfig {
+        plugin_dirs: vec![dir.path().to_owned()],
+        ..AppConfig::default()
+    };
+    // An installed hello with these settings would omit its /Hello route.
+    // The preview below must show the unconfigured manifest.
+    config
+        .plugins
+        .insert("hello".into(), toml::toml! {disabled = true});
+    let f = Fixture::with_config(config).await;
+    f.healthy().await;
+    let files = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::path("/hello.wasm"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_bytes(std::fs::read(built_plugins().join("hello.wasm")).unwrap()),
+        )
+        .mount(&files)
+        .await;
+    let (client, cookie) = admin_session(&f).await;
+    let post = |path: &str, form: Vec<(&str, String)>| {
+        client
+            .post(format!("{}/ui/plugins{path}", f.url))
+            .header(reqwest::header::COOKIE, &cookie)
+            .form(&form)
+            .send()
+    };
+
+    let checked = post(
+        "/check",
+        vec![("source", format!("{}/hello.wasm", files.uri()))],
+    )
+    .await
+    .unwrap()
+    .text()
+    .await
+    .unwrap();
+    assert!(checked.contains("<h2>Hello</h2>"), "{checked}");
+    assert!(checked.contains("Compatible"));
+    assert!(checked.contains(">/Hello</code>"));
+    let digest = checked
+        .split("name=\"digest\" value=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap()
+        .to_owned();
+
+    let installed = post("/install", vec![("digest", digest)])
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(installed.contains("Installed Hello"), "{installed}");
+    assert!(installed.contains("hx-swap-oob"));
+    assert!(installed.contains("Restart Jellyswarrm to load it."));
+    assert!(dir.path().join("hello.wasm").exists());
+    // Not loaded before a restart.
+    assert_ne!(get(&f, "/Hello/me").await.0, StatusCode::OK);
+
+    let removed = post("/hello/remove", Vec::new())
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!removed.contains("<h2>Hello</h2>"), "{removed}");
+    assert!(!dir.path().join("hello.wasm").exists());
+
+    let refused = post("/check", vec![("source", "file:///etc/passwd".into())])
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(refused.contains("Only http and https"), "{refused}");
+
+    let anonymous = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+        .post(format!("{}/ui/plugins/check", f.url))
+        .form(&[("source", format!("{}/hello.wasm", files.uri()))])
+        .send()
+        .await
+        .unwrap();
+    assert!(!anonymous.status().is_success());
+    assert_eq!(files.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_backends_web_client_extensions_reach_jellyswarrms_web_client() {
+    use wiremock::{matchers, Mock, ResponseTemplate};
+    // The backend whose web client has Media Bar Enhanced installed.
+    let source = wiremock::MockServer::start().await;
+    Mock::given(matchers::path("/web/index.html"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "<html><head><title>Jellyfin</title><link rel=\"stylesheet\" href=\"../MediaBarEnhanced/Resources/bar.css\"></head>\
+             <body><script defer src=\"main.jellyfin.bundle.js\"></script>\
+             <script src=\"../MediaBarEnhanced/Resources/bar.js\" defer></script></body></html>",
+        ))
+        .mount(&source)
+        .await;
+    let mut table = toml::Table::new();
+    table.insert("source_url".into(), source.uri().into());
+    let mut config = AppConfig {
+        plugin_dirs: vec![super::support::bundled_plugins()],
+        ..AppConfig::default()
+    };
+    config.plugins.insert("web-extensions".into(), table);
+    let f = Fixture::with_config(config).await;
+    f.healthy().await;
+    for upstream in &f.upstreams {
+        Mock::given(matchers::path("/MediaBarEnhanced/Resources/bar.js"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Content-Type", "application/javascript")
+                    .set_body_string("console.log('bar')"),
+            )
+            .mount(upstream)
+            .await;
+    }
+
+    let anonymous = reqwest::Client::new();
+    for page in ["/", "/web/index.html"] {
+        let html = anonymous
+            .get(format!("{}{page}", f.url))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            html.contains(
+                "<link rel=\"stylesheet\" href=\"../MediaBarEnhanced/Resources/bar.css\">"
+            ),
+            "{page}: {html}"
+        );
+        assert!(
+            html.contains("<script src=\"../MediaBarEnhanced/Resources/bar.js\" defer></script>")
+        );
+        // jellyfin-web's own files stay Jellyswarrm's.
+        assert!(!html.contains("<script defer src=\"main.jellyfin.bundle.js\">"));
+    }
+
+    // The browser loads the script without a token.
+    let script = anonymous
+        .get(format!("{}/MediaBarEnhanced/Resources/bar.js", f.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(script.status(), StatusCode::OK);
+    assert_eq!(script.text().await.unwrap(), "console.log('bar')");
+    // A public wildcard still requires structurally valid path segments.
+    let malformed = "/MediaBarEnhanced//bar.js";
+    let response = anonymous
+        .get(format!("{}{malformed}", f.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    for backend in &f.upstreams {
+        let requests = backend.received_requests().await.unwrap();
+        assert!(requests
+            .iter()
+            .all(|request| request.url.path() != malformed));
+    }
+    // Other unknown paths still need a token.
+    let other = anonymous
+        .get(format!("{}/SomethingElse/x.js", f.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other.status(), StatusCode::NOT_FOUND);
+}

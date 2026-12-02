@@ -1,0 +1,45 @@
+{#- Routes, ID rules and web client additions of `plugin`, a PluginView. -#}
+        {% if !plugin.routes.is_empty() %}
+        <section class="plugin-card-section">
+            <h3>Routes</h3>
+            <ul class="plugin-rows">
+                {% for route in plugin.routes %}
+                <li>
+                    <span class="plugin-method">{{ route.method }}</span>
+                    <code class="plugin-path">{{ route.path }}</code>
+                    <span class="plugin-row-note">{{ route.action }}</span>
+                </li>
+                {% endfor %}
+            </ul>
+        </section>
+        {% endif %}
+
+        {% if !plugin.id_rules.is_empty() %}
+        <section class="plugin-card-section">
+            <h3>ID translation</h3>
+            <ul class="plugin-rows">
+                {% for rule in plugin.id_rules %}
+                <li>
+                    <span class="plugin-method">{{ rule.place }}</span>
+                    <code class="plugin-path">{{ rule.location }}</code>
+                    <span class="plugin-row-note">{{ rule.kind }}</span>
+                </li>
+                {% endfor %}
+            </ul>
+        </section>
+        {% endif %}
+
+        {% if !plugin.web.is_empty() %}
+        <section class="plugin-card-section">
+            <h3>Web client</h3>
+            <ul class="plugin-rows">
+                {% for element in plugin.web %}
+                <li>
+                    <span class="plugin-method">{{ element.place }}</span>
+                    <code class="plugin-path">{{ element.summary }}</code>
+                    <span class="plugin-row-note">{{ element.kind }}</span>
+                </li>
+                {% endfor %}
+            </ul>
+        </section>
+        {% endif %}

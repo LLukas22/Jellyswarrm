@@ -4,6 +4,7 @@
 //! routing; the core keeps no plugin-specific fallbacks.
 mod conventions;
 mod host;
+pub(crate) mod install;
 pub(crate) mod routes;
 pub(crate) mod wasm;
 

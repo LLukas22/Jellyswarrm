@@ -7,6 +7,7 @@ use axum::{
     Router,
 };
 use jellyswarrm_plugin_api::{Behavior, Method};
+use jellyswarrm_wasm_host::Manifest;
 
 use crate::http::{client_routes, forwarding, state::AppState};
 
@@ -16,37 +17,68 @@ use crate::http::{client_routes, forwarding, state::AppState};
 pub(crate) fn mount_proxied(
     mut app: Router<AppState>,
     plugins: &super::wasm::WasmPlugins,
+    ui_route: &str,
 ) -> Router<AppState> {
     for plugin in plugins.iter() {
         let manifest = plugin.manifest();
-        if manifest.proxied_routes.is_empty() {
-            continue;
-        }
-        let mut routes = Router::new();
-        for route in &manifest.proxied_routes {
-            let handler = on_behavior(route.method, route.behavior);
-            for path in spellings(route.nest.as_deref(), &route.path) {
-                tracing::debug!(plugin = %manifest.id, "Registered route: {path}");
-                routes = routes.route(&path, handler.clone());
-            }
-        }
-        // Axum panics on a clash. Merge into a copy so a clash leaves the
-        // router as it was; the panic message is logged by the panic hook.
-        let candidate = app.clone();
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            candidate.merge(routes)
-        })) {
+        match try_mount(&app, manifest, ui_route) {
             Ok(merged) => app = merged,
-            Err(_) => {
-                tracing::error!(
-                    plugin = %manifest.id,
-                    "Skipping the plugin's proxied routes: they clash with existing routes"
-                );
+            Err(reason) => {
+                tracing::error!(plugin = %manifest.id, "Skipping proxied routes: {reason}");
                 plugins.mark_route_clash(&manifest.id);
             }
         }
     }
     app
+}
+
+/// Check the same expanded paths Axum will register, allowing an update to
+/// replace its own routes.
+pub(super) fn check_candidate(
+    plugins: &super::wasm::WasmPlugins,
+    candidate: &Manifest,
+    ui_route: &str,
+) -> anyhow::Result<()> {
+    if candidate.proxied_routes.is_empty() {
+        return Ok(());
+    }
+    let mut app = crate::http::router::routes();
+    for manifest in plugins.iter().map(|plugin| plugin.manifest()) {
+        if manifest.id != candidate.id && !plugins.has_route_clash(&manifest.id) {
+            app = try_mount(&app, manifest, ui_route)?;
+        }
+    }
+    try_mount(&app, candidate, ui_route).map(|_| ())
+}
+
+fn try_mount(
+    app: &Router<AppState>,
+    manifest: &Manifest,
+    ui_route: &str,
+) -> anyhow::Result<Router<AppState>> {
+    let candidate = app.clone();
+    if manifest.proxied_routes.is_empty() {
+        return Ok(candidate);
+    }
+    // Axum can panic during either registration or merge. Build on a copy
+    // so the entire plugin's route set is accepted or discarded together.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let mut routes = Router::new();
+        for route in &manifest.proxied_routes {
+            let handler = on_behavior(route.method, route.behavior, route.public);
+            for path in spellings(route.nest.as_deref(), &route.path) {
+                // These endpoints are attached outside the core route table.
+                if path.split('/').nth(1) == Some(ui_route)
+                    || matches!(path.as_str(), "/health" | "/ready" | "/GetUTCTime")
+                {
+                    anyhow::bail!("route {path} is reserved by Jellyswarrm");
+                }
+                routes = routes.route(&path, handler.clone());
+            }
+        }
+        Ok(candidate.merge(routes))
+    }))
+    .map_err(|_| anyhow::anyhow!("invalid or conflicting proxied routes for {}", manifest.id))?
 }
 
 /// The spellings the core routes accept: `nest` and `path` each as written
@@ -68,7 +100,7 @@ pub(crate) fn spellings(nest: Option<&str>, path: &str) -> Vec<String> {
         .collect()
 }
 
-fn on_behavior(method: Method, behavior: Behavior) -> MethodRouter<AppState> {
+fn on_behavior(method: Method, behavior: Behavior, public: bool) -> MethodRouter<AppState> {
     let filter = match method {
         Method::Get => MethodFilter::GET,
         Method::Post => MethodFilter::POST,
@@ -76,6 +108,8 @@ fn on_behavior(method: Method, behavior: Behavior) -> MethodRouter<AppState> {
         Method::Delete => MethodFilter::DELETE,
     };
     match behavior {
+        // The manifest check allows `public` only with `Forward`.
+        Behavior::Forward if public => on(filter, forwarding::forward_public),
         Behavior::Forward => on(filter, forwarding::forward),
         Behavior::ItemList => on(filter, client_routes::item_list),
     }
@@ -84,6 +118,39 @@ fn on_behavior(method: Method, behavior: Behavior) -> MethodRouter<AppState> {
 #[cfg(test)]
 mod tests {
     use super::spellings;
+
+    #[test]
+    fn plugin_check_rejects_invalid_patterns_alias_collisions_and_reserved_routes() {
+        use super::*;
+        use jellyswarrm_wasm_host::Route;
+        let plugins = crate::plugins::wasm::WasmPlugins::default();
+        let check = |paths: &[&str]| {
+            let manifest = Manifest {
+                id: "adapter".into(),
+                proxied_routes: paths
+                    .iter()
+                    .map(|path| Route {
+                        method: Method::Get,
+                        nest: None,
+                        path: (*path).into(),
+                        behavior: Behavior::Forward,
+                        public: false,
+                    })
+                    .collect(),
+                ..Manifest::default()
+            };
+            check_candidate(&plugins, &manifest, "manage")
+        };
+        assert!(check(&["/Adapter/{id}"]).is_ok());
+        for paths in [
+            &["/Adapter", "/adapter"][..],
+            &["/Adapter/{"],
+            &["/Branding/Configuration"],
+            &["/manage/users"],
+        ] {
+            assert!(check(paths).is_err(), "{paths:?}");
+        }
+    }
 
     #[test]
     fn routes_get_the_spellings_of_lowercase_routes() {

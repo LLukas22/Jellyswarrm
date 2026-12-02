@@ -15,7 +15,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use jellyswarrm_plugin_api::Host;
-use jellyswarrm_wasm_host::{Plugin, Policy, Runtime};
+use jellyswarrm_wasm_host::{Manifest, Plugin, Policy, Runtime};
 use serde_json::Value;
 use tracing::{error, info, warn};
 
@@ -62,6 +62,8 @@ const CORE_ROOTS: &[&str] = &[
 pub(crate) struct WasmPlugins {
     plugins: Vec<Plugin>,
     reports: Vec<PluginReport>,
+    /// Where plugins were loaded from, later ones overriding earlier ones.
+    dirs: Vec<PathBuf>,
     /// Plugins whose proxied routes were skipped because they clash with
     /// existing routes; recorded while the router is built.
     route_clashes: std::sync::Mutex<std::collections::BTreeSet<String>>,
@@ -71,6 +73,9 @@ pub(crate) struct WasmPlugins {
 #[derive(Clone, Debug)]
 pub(crate) struct PluginReport {
     pub(crate) id: String,
+    pub(crate) path: PathBuf,
+    /// SHA-256 of the file as loaded, unless it couldn't be read.
+    pub(crate) digest: Option<String>,
     pub(crate) status: LoadStatus,
 }
 
@@ -91,6 +96,35 @@ impl WasmPlugins {
     /// Every plugin file found at startup, by ID.
     pub(crate) fn reports(&self) -> &[PluginReport] {
         &self.reports
+    }
+
+    pub(crate) fn report(&self, id: &str) -> Option<&PluginReport> {
+        self.reports.iter().find(|report| report.id == id)
+    }
+
+    /// Where new plugins are installed: the last plugin directory, which
+    /// overrides the others.
+    pub(crate) fn install_dir(&self) -> Option<&Path> {
+        self.dirs.last().map(PathBuf::as_path)
+    }
+
+    /// No plugins loaded from `dirs`, for tests of what comes later.
+    #[cfg(test)]
+    pub(crate) fn in_dirs(dirs: Vec<PathBuf>) -> Self {
+        Self {
+            dirs,
+            ..Self::default()
+        }
+    }
+
+    /// Where plugin `id` is installed, overriding any shipped copy.
+    pub(crate) fn install_path(&self, id: &str) -> Option<PathBuf> {
+        Some(self.install_dir()?.join(format!("{id}.wasm")))
+    }
+
+    /// The plugin files there are now, which may differ from those loaded.
+    pub(crate) fn on_disk(&self) -> BTreeMap<String, PathBuf> {
+        discover(&self.dirs)
     }
 
     pub(crate) fn get(&self, id: &str) -> Option<&Plugin> {
@@ -196,14 +230,19 @@ pub(crate) async fn load(
     media: &MediaServices,
     session_key: &[u8],
 ) -> WasmPlugins {
+    let mut loaded = WasmPlugins {
+        dirs: dirs.to_vec(),
+        ..WasmPlugins::default()
+    };
     let files = discover(dirs);
     if files.is_empty() {
-        return WasmPlugins::default();
+        return loaded;
     }
     let runtime = runtime();
-    let mut loaded = WasmPlugins::default();
     for (id, path) in files {
         let table = settings.get(&id);
+        let wasm = std::fs::read(&path);
+        let digest = wasm.as_deref().ok().map(digest);
         let status = if table
             .and_then(|table| table.get("enabled"))
             .and_then(Value::as_bool)
@@ -212,8 +251,12 @@ pub(crate) async fn load(
             info!(plugin = %id, "Plugin disabled in [plugins.{id}]");
             LoadStatus::Disabled
         } else if let Some(runtime) = &runtime {
-            match load_one(runtime, &id, &path, table, media, session_key).await {
-                Ok(plugin) => match clash(&loaded, &plugin) {
+            let plugin = match &wasm {
+                Ok(wasm) => load_one(runtime, &id, wasm, table, media, session_key).await,
+                Err(cause) => Err(wasmtime::format_err!("cannot read the file: {cause}")),
+            };
+            match plugin {
+                Ok(plugin) => match clash(&loaded, plugin.manifest()) {
                     None => {
                         let manifest = plugin.manifest();
                         info!(
@@ -239,14 +282,19 @@ pub(crate) async fn load(
         } else {
             LoadStatus::Failed("WebAssembly plugins are unavailable".to_owned())
         };
-        loaded.reports.push(PluginReport { id, status });
+        loaded.reports.push(PluginReport {
+            id,
+            path,
+            digest,
+            status,
+        });
     }
     loaded
 }
 
 /// The process's runtime: one engine and epoch ticker, and a cache of compiled
 /// components, shared by every app in the process (tests build many).
-fn runtime() -> Option<Runtime> {
+pub(crate) fn runtime() -> Option<Runtime> {
     static RUNTIME: std::sync::OnceLock<Option<Runtime>> = std::sync::OnceLock::new();
     RUNTIME
         .get_or_init(|| {
@@ -257,7 +305,14 @@ fn runtime() -> Option<Runtime> {
         .clone()
 }
 
+/// Hex SHA-256, to tell plugin files apart.
+pub(crate) fn digest(wasm: &[u8]) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(wasm))
+}
+
 /// `(id, path)` per plugin, later directories overriding earlier ones.
+/// Hidden files, such as an install in progress, are skipped.
 fn discover(dirs: &[PathBuf]) -> BTreeMap<String, PathBuf> {
     let mut files = BTreeMap::new();
     for dir in dirs {
@@ -274,7 +329,11 @@ fn discover(dirs: &[PathBuf]) -> BTreeMap<String, PathBuf> {
                 .extension()
                 .is_some_and(|extension| extension == "wasm")
             {
-                if let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) {
+                if let Some(id) = path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .filter(|id| !id.starts_with('.'))
+                {
                     files.insert(id.to_owned(), path.clone());
                 }
             }
@@ -283,20 +342,17 @@ fn discover(dirs: &[PathBuf]) -> BTreeMap<String, PathBuf> {
     files
 }
 
-async fn load_one(
-    runtime: &Runtime,
-    id: &str,
-    path: &Path,
-    table: Option<&Value>,
-    media: &MediaServices,
-    session_key: &[u8],
-) -> wasmtime::Result<Plugin> {
-    let wasm = std::fs::read(path)?;
-    let policy = Policy {
+/// What a plugin may do, from its `[plugins.<id>]` table.
+fn policy(table: Option<&Value>) -> Policy {
+    Policy {
         allowed_hosts: allowed_hosts(table),
         ..Policy::default()
-    };
-    let plugin_settings = table.map(|table| {
+    }
+}
+
+/// `[plugins.<id>]` without the keys that configure Jellyswarrm.
+fn plugin_settings(table: Option<&Value>) -> Option<Value> {
+    table.map(|table| {
         let mut table = table.clone();
         if let Some(fields) = table.as_object_mut() {
             for key in HOST_KEYS {
@@ -304,7 +360,19 @@ async fn load_one(
             }
         }
         table
-    });
+    })
+}
+
+async fn load_one(
+    runtime: &Runtime,
+    id: &str,
+    wasm: &[u8],
+    table: Option<&Value>,
+    media: &MediaServices,
+    session_key: &[u8],
+) -> wasmtime::Result<Plugin> {
+    let policy = policy(table);
+    let plugin_settings = plugin_settings(table);
     let host: Arc<dyn Host> = Arc::new(ProxyHost::new(
         id,
         media.clone(),
@@ -312,7 +380,7 @@ async fn load_one(
         session_key,
     ));
     // The file name is the ID the manifest must carry.
-    runtime.load(id, &wasm, host, policy).await
+    runtime.load(id, wasm, host, policy).await
 }
 
 /// `allowed_hosts` if set; otherwise the hosts of the plugin's own `*_url`
@@ -344,9 +412,10 @@ fn allowed_hosts(table: Option<&Value>) -> Vec<String> {
         .collect()
 }
 
-/// Why `plugin` can't be loaded next to the core routes and `loaded`.
-fn clash(loaded: &WasmPlugins, plugin: &Plugin) -> Option<String> {
-    for prefix in &plugin.manifest().handles {
+/// Why a plugin with `manifest` can't be loaded next to the core routes and
+/// the other plugins in `loaded`.
+pub(crate) fn clash(loaded: &WasmPlugins, manifest: &Manifest) -> Option<String> {
+    for prefix in &manifest.handles {
         let root = prefix[1..].split('/').next().unwrap_or_default();
         if CORE_ROOTS
             .iter()
@@ -354,7 +423,11 @@ fn clash(loaded: &WasmPlugins, plugin: &Plugin) -> Option<String> {
         {
             return Some(format!("{prefix} is served by Jellyswarrm itself"));
         }
-        for other in loaded.plugins.iter() {
+        for other in loaded
+            .plugins
+            .iter()
+            .filter(|other| other.manifest().id != manifest.id)
+        {
             if let Some(taken) = other
                 .manifest()
                 .handles

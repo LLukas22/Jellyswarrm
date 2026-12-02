@@ -5,7 +5,7 @@ need translation Jellyswarrm doesn't do for every route. Jellyswarrm supports
 them through **plugins**: WebAssembly components it loads at startup. You can
 add, replace or remove them without rebuilding Jellyswarrm.
 
-The official Docker image ships these four, loaded by default:
+The official Docker image ships these, loaded by default:
 
 | Plugin | File | Configuration | What it does |
 | --- | --- | --- | --- |
@@ -13,6 +13,7 @@ The official Docker image ships these four, loaded by default:
 | [Intro Skipper](#intro-skipper) | `intro-skipper.wasm` | none | Skip intro/outro buttons |
 | [KodiSyncQueue](#kodisyncqueue) | `kodi-sync-queue.wasm` | none | Incremental library sync for Jellyfin for Kodi |
 | [Moonfin](#moonfin) | `moonfin.wasm` | `[plugins.moonfin]` | Moonfin's Seerr integration |
+| [Web client extensions](#web-client-extensions) | `web-extensions.wasm` | `[plugins.web-extensions]` | Web UI additions from a backend's Jellyfin plugins, such as Media Bar |
 
 A plugin that isn't loaded, or isn't configured, adds nothing: its requests
 take Jellyswarrm's normal routing, which forwards them to a backend.
@@ -51,10 +52,34 @@ Startup logs which plugins were loaded and what they serve. A plugin that
 fails to load, or would take over one of Jellyswarrm's own routes, is skipped
 with an error in the log.
 
-The admin UI's **Plugins** tab lists every plugin file found at startup with
-its status (active, not configured, disabled, or why it failed) and what it
-serves. Its switch sets `enabled` in `[plugins.<id>]` and keeps the plugin's
-other settings; the change applies after a restart.
+The admin UI's **Plugins** tab lists every plugin with its status (active,
+not configured, disabled, or why it failed), the routes it adds and the IDs it
+has Jellyswarrm translate. Its switch sets `enabled` in `[plugins.<id>]` and
+keeps the plugin's other settings. Changes apply after a restart.
+
+### Installing from the admin UI
+
+Under **Add a plugin**, enter one of:
+
+- a GitHub repository, `owner/repo` or its URL: the latest release's `.wasm`
+  file;
+- `owner/repo@tag` or a release URL (`…/releases/tag/v1.2.0`): that release;
+- the URL of a `.wasm` file, on GitHub or anywhere else.
+
+If a release has several `.wasm` files, you pick one. Jellyswarrm downloads
+it (up to 64 MiB), compares it with the SHA-256 checksum GitHub publishes for
+release files, and checks that it is a plugin for this version of Jellyswarrm:
+a WebAssembly component built for the same plugin interface, with a valid
+manifest whose routes don't clash with Jellyswarrm's or another plugin's. You
+then see its default manifest and choose **Install**. Inspection runs without
+your plugin settings or outbound HTTP access. At startup Jellyswarrm reads
+the configured manifest and checks its routes again.
+
+Plugins are installed into the last plugin directory (`<data>/plugins` by
+default) as `<id>.wasm`, where they replace a shipped plugin with the same ID.
+Plugins installed there can be removed again from the tab; shipped ones can
+only be turned off. Like any plugin change, installing or removing applies
+after a restart.
 
 ## Trickplay
 
@@ -125,6 +150,42 @@ to Seerr again. Quick Connect sign-in to Seerr is not supported. Read-only API
 keys can read Ping and Config. Seerr sign-in, status, validation, logout and
 API requests require a Jellyswarrm user login.
 
+## Web client extensions
+
+Some Jellyfin plugins change the web client: [Media Bar
+Enhanced](https://github.com/CodeDevMLH/jellyfin-plugin-media-bar-enhanced),
+[JavaScript Injector](https://github.com/n00bcodr/Jellyfin-JavaScript-Injector),
+[Jellyfin Enhanced](https://github.com/n00bcodr/Jellyfin-Enhanced) and others
+add scripts and styles to the `index.html` a backend serves. Jellyswarrm serves
+its own web client, so by default you don't see them.
+
+This plugin reads the web client of one backend at startup. It adds the same
+scripts, styles and marked blocks to Jellyswarrm's web client, and forwards
+the paths they load from, such as `/MediaBarEnhanced/…`. Scripts and styles are
+forwarded even without a sign-in, because browsers load them without one; the
+backend still decides what to answer.
+
+```toml
+[plugins.web-extensions]
+source_url = "http://jellyfin-main:8096"  # as reachable from Jellyswarrm, with any base path
+ignore = ["JavaScriptInjector"]           # optional: plugin paths to leave out
+```
+
+- **Use your highest-priority server** as `source_url`, and install the
+  plugins there. Requests without item IDs, which includes these plugins' API
+  calls, go to a user's highest-priority server.
+- **Restart Jellyswarrm after adding or removing a plugin on that server.**
+  The admin Plugins tab lists what was found under "Web client" and "Routes".
+- If the server can't be reached at startup, nothing is added and the log
+  says why.
+
+Plugins that patch the web client's own code can't be carried over, because
+their patches only fit the backend's exact web client build. These include
+[Home Screen Sections](https://github.com/IAmParadox27/jellyfin-plugin-home-sections),
+[Plugin Pages](https://github.com/IAmParadox27/jellyfin-plugin-pages) and
+Custom Tabs. Their scripts may still load, but the features they add to
+existing pages won't appear.
+
 ## Writing a plugin
 
 A plugin is a WebAssembly component (target `wasm32-wasip2`) for the WIT
@@ -148,6 +209,11 @@ SDK), with any combination of:
   once; Jellyswarrm registers the same case variants as its own routes
   ([trickplay](../plugins/trickplay/src/main.rs),
   [intro-skipper](../plugins/intro-skipper/src/main.rs)).
+- **Public proxied routes:** `public: true` on a `Forward` route also
+  forwards requests without a Jellyswarrm token, such as a browser loading a
+  script ([web-extensions](../plugins/web-extensions/src/main.rs)).
+- **Web injections:** HTML added before `</head>` or `</body>` of the web
+  client's `index.html` (`Manifest::inject`).
 - **Handled prefixes:** paths the plugin answers itself, with its own HTTP
   handler ([moonfin](../plugins/moonfin/src/main.rs)). List only what the
   plugin implements, e.g. `/Moonfin/Ping`; everything else keeps normal

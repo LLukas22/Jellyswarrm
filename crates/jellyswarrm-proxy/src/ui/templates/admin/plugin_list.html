@@ -13,8 +13,7 @@
 <div class="library-empty-state">
     <i class="fas fa-puzzle-piece" aria-hidden="true"></i>
     <h3>No plugins found</h3>
-    <p>Jellyswarrm loads <code>*.wasm</code> files from <code>plugins/</code> next to the
-    executable and from <code>&lt;data&gt;/plugins</code>.</p>
+    <p>Add one above, or put <code>*.wasm</code> files in <code>&lt;data&gt;/plugins</code>.</p>
 </div>
 {% else %}
 <div class="plugin-list">
@@ -25,10 +24,21 @@
                 <h2>{{ plugin.name }}</h2>
                 {% if plugin.name != plugin.id %}<code>{{ plugin.id }}</code>{% endif %}
                 <span class="badge {{ plugin.badge }}">{{ plugin.status }}</span>
-                {% if plugin.restart_pending %}
+                {% if plugin.restart_pending && plugin.change.is_none() %}
                 <span class="badge warning">Restart to apply</span>
                 {% endif %}
             </div>
+            <div class="plugin-card-actions">
+            {% if plugin.removable %}
+            <button type="button" class="icon-btn danger"
+                    hx-post="/{{ ui_route }}/plugins/{{ plugin.id }}/remove"
+                    hx-confirm="Remove the {{ plugin.name }} plugin? It stops working after a restart."
+                    hx-target="#plugin-list" hx-swap="innerHTML"
+                    title="Remove plugin">
+                <i class="fas fa-trash" aria-hidden="true"></i>
+                <span class="sr-only">Remove {{ plugin.name }}</span>
+            </button>
+            {% endif %}
             <form hx-post="/{{ ui_route }}/plugins/{{ plugin.id }}/enabled"
                   hx-target="#plugin-list"
                   hx-swap="innerHTML"
@@ -44,41 +54,17 @@
                     <span class="sr-only">Enable {{ plugin.name }}</span>
                 </label>
             </form>
+            </div>
         </header>
 
+        {% if let Some(change) = plugin.change %}
+        <p class="plugin-card-detail plugin-card-change"><i class="fas fa-rotate" aria-hidden="true"></i> {{ change }}</p>
+        {% endif %}
         {% if let Some(detail) = plugin.detail %}
         <p class="plugin-card-detail">{{ detail }}</p>
         {% endif %}
 
-        {% if !plugin.routes.is_empty() %}
-        <section class="plugin-card-section">
-            <h3>Routes</h3>
-            <ul class="plugin-rows">
-                {% for route in plugin.routes %}
-                <li>
-                    <span class="plugin-method">{{ route.method }}</span>
-                    <code class="plugin-path">{{ route.path }}</code>
-                    <span class="plugin-row-note">{{ route.action }}</span>
-                </li>
-                {% endfor %}
-            </ul>
-        </section>
-        {% endif %}
-
-        {% if !plugin.id_rules.is_empty() %}
-        <section class="plugin-card-section">
-            <h3>ID translation</h3>
-            <ul class="plugin-rows">
-                {% for rule in plugin.id_rules %}
-                <li>
-                    <span class="plugin-method">{{ rule.place }}</span>
-                    <code class="plugin-path">{{ rule.location }}</code>
-                    <span class="plugin-row-note">{{ rule.kind }}</span>
-                </li>
-                {% endfor %}
-            </ul>
-        </section>
-        {% endif %}
+        {% include "admin/plugin_sections.html" %}
     </article>
     {% endfor %}
 </div>

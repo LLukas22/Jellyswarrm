@@ -1247,3 +1247,109 @@ i.danger {
     padding-left: 0.4rem;
   }
 }
+
+.plugin-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  margin: 0;
+}
+
+.plugin-card-actions button {
+  margin: 0;
+}
+
+.plugin-card-change {
+  color: var(--pico-color);
+}
+
+.plugin-card-change i {
+  margin-right: 0.25rem;
+  color: #d39e00;
+}
+
+.plugin-install {
+  margin: 0 0 1.25rem;
+  padding: 1.1rem 1.25rem;
+}
+
+.plugin-install form {
+  margin: 0;
+}
+
+.plugin-install label {
+  font-weight: 700;
+}
+
+.plugin-install [role="group"] {
+  margin-bottom: 0.35rem;
+}
+
+.plugin-install small {
+  color: var(--pico-muted-color);
+}
+
+.plugin-check-message {
+  margin: 1rem 0 0;
+  font-size: 0.9rem;
+}
+
+.plugin-check-message--error {
+  color: var(--pico-del-color, #dc3545);
+}
+
+.plugin-check-message--ok {
+  color: var(--pico-ins-color, #2e7d32);
+}
+
+.plugin-check-choices {
+  margin-top: 1rem;
+}
+
+.plugin-check-choices p {
+  margin-bottom: 0.5rem;
+}
+
+.plugin-check-choices ul {
+  margin: 0;
+  padding: 0;
+}
+
+.plugin-check-choices li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.3rem 0;
+  list-style: none;
+}
+
+.plugin-check-choices form {
+  margin: 0 0 0 auto;
+}
+
+.plugin-check-choices button {
+  margin: 0;
+  padding: 0.3rem 0.8rem;
+  font-size: 0.85rem;
+}
+
+.plugin-candidate {
+  margin-top: 1rem;
+  padding: 1rem 1.25rem;
+  border: 1px solid color-mix(in srgb, var(--pico-primary-border) 45%, var(--pico-muted-border-color));
+  border-radius: var(--pico-border-radius);
+  background: var(--pico-card-sectioning-background-color);
+}
+
+.plugin-verified {
+  margin-left: 0.35rem;
+  color: var(--pico-ins-color, #2e7d32);
+  white-space: nowrap;
+}
+
+.plugin-candidate .plugin-card-actions button {
+  padding: 0.45rem 1rem;
+  font-size: 0.9rem;
+  white-space: nowrap;
+}

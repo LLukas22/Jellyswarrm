@@ -49,8 +49,13 @@ pub(crate) fn build_router(
     // Inside the URL prefix and the session and read-only key layers, like
     // the core routes; ahead of routing, so a plugin's prefix wins over the
     // catch-all.
-    let ui = crate::ui::ui_routes().layer(axum::Extension(wasm_plugins.clone()));
-    let app = crate::plugins::routes::mount_proxied(routes(), &wasm_plugins)
+    let installer = std::sync::Arc::new(crate::plugins::install::Installer::new(&startup.ui_route));
+    let ui = crate::ui::ui_routes()
+        .layer(axum::Extension(wasm_plugins.clone()))
+        .layer(axum::Extension(installer));
+    let web_index = super::assets::WebIndex::new(&wasm_plugins);
+    let app = crate::plugins::routes::mount_proxied(routes(), &wasm_plugins, &startup.ui_route)
+        .layer(axum::Extension(web_index))
         .layer(middleware::from_fn_with_state(
             wasm_plugins,
             crate::plugins::wasm::dispatch,
@@ -79,7 +84,7 @@ pub(crate) fn build_router(
     )
 }
 
-fn routes() -> Router<AppState> {
+pub(crate) fn routes() -> Router<AppState> {
     lowercase_routes! {
         Router::new()
             .merge(client_sessions::router())

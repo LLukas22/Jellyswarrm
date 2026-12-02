@@ -228,8 +228,14 @@ async fn plugins_are_checked_against_this_hosts_interface_before_install() {
 
     // Built for another interface version: same length, so the file stays valid.
     let (major, minor, _) = {
-        let mut parts = INTERFACE_VERSION.split('.').map(|part| part.parse::<u64>().unwrap());
-        (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap())
+        let mut parts = INTERFACE_VERSION
+            .split('.')
+            .map(|part| part.parse::<u64>().unwrap());
+        (
+            parts.next().unwrap(),
+            parts.next().unwrap(),
+            parts.next().unwrap(),
+        )
     };
     let ours = format!("@{INTERFACE_VERSION}");
     let theirs = format!("@{major}.{}.0", minor + 1);
@@ -240,14 +246,23 @@ async fn plugins_are_checked_against_this_hosts_interface_before_install() {
 
     let mut core_module = b"\0asm\x01\0\0\0".to_vec();
     core_module.extend_from_slice(&[0; 8]);
-    assert!(inspect(core_module).await.unwrap_err().contains("wasm32-wasip2"));
-    assert!(inspect(b"<html>".to_vec()).await.unwrap_err().contains("not a WebAssembly"));
+    assert!(inspect(core_module)
+        .await
+        .unwrap_err()
+        .contains("wasm32-wasip2"));
+    assert!(inspect(b"<html>".to_vec())
+        .await
+        .unwrap_err()
+        .contains("not a WebAssembly"));
 }
 
 fn replace_all(haystack: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
     let mut out = haystack.to_vec();
     let mut at = 0;
-    while let Some(found) = out[at..].windows(from.len()).position(|window| window == from) {
+    while let Some(found) = out[at..]
+        .windows(from.len())
+        .position(|window| window == from)
+    {
         let start = at + found;
         out[start..start + from.len()].copy_from_slice(to);
         at = start + from.len();

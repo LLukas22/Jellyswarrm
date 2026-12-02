@@ -25,6 +25,7 @@ impl Plugin for Trickplay {
                 nest: Some("/Videos".into()),
                 path: "/{stream_id}/Trickplay/{*path}".into(),
                 behavior: Behavior::Forward,
+                public: false,
             })
     }
 }

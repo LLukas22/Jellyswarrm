@@ -12,6 +12,21 @@ pub struct Manifest {
     pub proxied_routes: Vec<Route>,
     /// Path prefixes the plugin's HTTP handler serves.
     pub handles: Vec<String>,
+    /// HTML for the web client's `index.html`.
+    pub web_injections: Vec<WebInjection>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebLocation {
+    Head,
+    Body,
+}
+
+/// HTML added before `</head>` or `</body>` of the web client's `index.html`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebInjection {
+    pub location: WebLocation,
+    pub html: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -29,6 +44,8 @@ pub struct Route {
     pub nest: Option<String>,
     pub path: String,
     pub behavior: Behavior,
+    /// Forwarded without a Jellyswarrm token.
+    pub public: bool,
 }
 
 impl From<wit::Manifest> for Manifest {
@@ -59,9 +76,21 @@ impl From<wit::Manifest> for Manifest {
                         wit::Behavior::Forward => Behavior::Forward,
                         wit::Behavior::ItemList => Behavior::ItemList,
                     },
+                    public: route.public,
                 })
                 .collect(),
             handles: manifest.handles,
+            web_injections: manifest
+                .web_injections
+                .into_iter()
+                .map(|injection| WebInjection {
+                    location: match injection.location {
+                        wit::WebLocation::Head => WebLocation::Head,
+                        wit::WebLocation::Body => WebLocation::Body,
+                    },
+                    html: injection.html,
+                })
+                .collect(),
         }
     }
 }
@@ -98,6 +127,11 @@ impl Manifest {
             if !nest_ok || !path_ok {
                 return Err(format!("proxied route {route:?} has an invalid path"));
             }
+            if route.public && route.behavior != Behavior::Forward {
+                return Err(format!(
+                    "proxied route {route:?} can only be public with the forward behavior"
+                ));
+            }
         }
         Ok(())
     }
@@ -127,6 +161,7 @@ mod tests {
             conventions: Conventions::default(),
             proxied_routes: vec![],
             handles: handles.iter().map(|&prefix| prefix.into()).collect(),
+            web_injections: vec![],
         }
     }
 

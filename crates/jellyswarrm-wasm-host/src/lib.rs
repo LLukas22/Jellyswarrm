@@ -37,7 +37,7 @@ mod state;
 #[cfg(feature = "testing")]
 pub mod testing;
 
-pub use manifest::{Conventions, Manifest, Route};
+pub use manifest::{Conventions, Manifest, Route, WebInjection, WebLocation};
 use state::{AllowList, State};
 
 mod bindings {
@@ -52,7 +52,7 @@ mod bindings {
 /// The version of the `jellyswarrm:plugin` interface this host provides. A
 /// plugin built for another version is rejected with a message saying so;
 /// within `0.x`, versions with the same minor version are compatible.
-pub const INTERFACE_VERSION: &str = "0.1.0";
+pub const INTERFACE_VERSION: &str = "0.2.0";
 
 const INTERFACE: &str = "jellyswarrm:plugin/";
 
@@ -160,7 +160,7 @@ impl Runtime {
         host: Arc<dyn Host>,
         policy: Policy,
     ) -> Result<Plugin> {
-        let component = self.compile(wasm)?;
+        let component = self.compile(wasm, expected.is_some())?;
         let interface = check_interface(&self.0.engine, &component)?;
         let pre = self.0.linker.instantiate_pre(&component).map_err(|cause| {
             if newer(&interface) {
@@ -237,7 +237,11 @@ fn check_interface(engine: &Engine, component: &Component) -> Result<String> {
 /// `(major, minor, patch)` of a plain `x.y.z` version.
 fn semver(version: &str) -> Option<(u64, u64, u64)> {
     let mut parts = version.split('.').map(str::parse::<u64>);
-    let version = (parts.next()?.ok()?, parts.next()?.ok()?, parts.next()?.ok()?);
+    let version = (
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+    );
     parts.next().is_none().then_some(version)
 }
 
@@ -258,13 +262,16 @@ fn newer(version: &str) -> bool {
 }
 
 impl Runtime {
-    fn compile(&self, wasm: &[u8]) -> Result<Component> {
+    fn compile(&self, wasm: &[u8], cache: bool) -> Result<Component> {
         match wasm.get(..8) {
             Some([0, b'a', b's', b'm', 0x0d, 0, 0x01, 0]) => {}
             Some([0, b'a', b's', b'm', 0x01, 0, 0, 0]) => wasmtime::bail!(
                 "this is a core WebAssembly module, not a component; build the plugin for wasm32-wasip2"
             ),
             _ => wasmtime::bail!("not a WebAssembly component"),
+        }
+        if !cache {
+            return Component::new(&self.0.engine, wasm);
         }
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         wasm.hash(&mut hasher);
@@ -426,7 +433,7 @@ mod tests {
     fn compatible_versions_follow_semver() {
         assert!(compatible(INTERFACE_VERSION));
         let (major, minor, patch) = semver(INTERFACE_VERSION).unwrap();
-        assert_eq!(compatible(&format!("{major}.{minor}.{}", patch + 1)), true);
+        assert!(compatible(&format!("{major}.{minor}.{}", patch + 1)));
         assert!(!compatible(&format!("{major}.{}.0", minor + 1)));
         assert!(!compatible(&format!("{}.0.0", major + 1)));
         assert!(!compatible(""));
