@@ -138,6 +138,10 @@ fn default_catalog_cache_max_age_secs() -> u64 {
     6 * 60 * 60
 }
 
+fn default_prefer_best_version() -> bool {
+    false
+}
+
 mod base64_serde {
     use super::*;
     use serde::de::Error as DeError;
@@ -250,6 +254,11 @@ define_fallback_deserializer!(
     deserialize_catalog_cache_max_age_secs,
     u64,
     default_catalog_cache_max_age_secs
+);
+define_fallback_deserializer!(
+    deserialize_prefer_best_version,
+    bool,
+    default_prefer_best_version
 );
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -375,6 +384,14 @@ pub(crate) struct AppConfig {
     )]
     pub(crate) catalog_cache_max_age_secs: u64,
 
+    /// Order the versions of a merged item by quality (resolution, then HDR
+    /// format, then bitrate) for the initial version selector.
+    #[serde(
+        default = "default_prefer_best_version",
+        deserialize_with = "deserialize_prefer_best_version"
+    )]
+    pub(crate) prefer_best_version: bool,
+
     /// Per-plugin settings, `[plugins.<id>]`. Each loaded plugin reads its
     /// own table at startup; tables of plugins that aren't loaded are kept.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -414,6 +431,7 @@ impl Default for AppConfig {
             catalog_cache_size_mb: default_catalog_cache_size_mb(),
             catalog_cache_fresh_secs: default_catalog_cache_fresh_secs(),
             catalog_cache_max_age_secs: default_catalog_cache_max_age_secs(),
+            prefer_best_version: default_prefer_best_version(),
             plugins: BTreeMap::new(),
             plugin_dirs: Vec::new(),
         }
@@ -457,6 +475,7 @@ impl fmt::Debug for AppConfig {
                 "catalog_cache_max_age_secs",
                 &self.catalog_cache_max_age_secs,
             )
+            .field("prefer_best_version", &self.prefer_best_version)
             // Plugin tables may hold service URLs or keys; log only which exist.
             .field("plugins", &self.plugins.keys().collect::<Vec<_>>())
             .field("plugin_dirs", &self.plugin_dirs)

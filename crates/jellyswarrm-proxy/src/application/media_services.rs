@@ -60,6 +60,10 @@ impl MediaServices {
         self.config.read().await.deduplicate_media
     }
 
+    pub(crate) async fn prefer_best_version_enabled(&self) -> bool {
+        self.config.read().await.prefer_best_version
+    }
+
     pub(crate) async fn merge_libraries_enabled(&self) -> bool {
         self.config.read().await.merge_libraries
     }
