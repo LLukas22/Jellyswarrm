@@ -20,6 +20,15 @@ pub(crate) struct LocalUser {
     pub(crate) updated_at: chrono::DateTime<chrono::Utc>,
 }
 
+impl LocalUser {
+    /// Jellyfin Web inserts the login name into HTML text and a quoted attribute.
+    /// Keep the API name identical to the credential used by native clients.
+    pub(crate) fn supports_login_tile(&self) -> bool {
+        !self.original_username.contains(['<', '>', '"', '&', '\''])
+            && !self.original_username.chars().any(char::is_control)
+    }
+}
+
 impl<'r> FromRow<'r, SqliteRow> for LocalUser {
     fn from_row(row: &SqliteRow) -> Result<Self, sqlx::Error> {
         let password_hash = row.try_get("original_password_hash")?;
