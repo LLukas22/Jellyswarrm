@@ -880,6 +880,66 @@ async fn test_login_resolution_never_adopts_a_different_existing_credential() {
 }
 
 #[tokio::test]
+async fn login_screen_visibility_defaults_to_hidden_and_can_be_toggled() {
+    let (_pool, service) = setup_service().await;
+    let shown = service.create_user("Shown", &"".into()).await.unwrap();
+    let hidden = service.create_user("hidden", &"".into()).await.unwrap();
+
+    assert!(!service.is_shown_on_login_screen(&shown.id).await.unwrap());
+    assert!(service.list_login_screen_users().await.unwrap().is_empty());
+
+    assert!(service
+        .set_shown_on_login_screen(&shown.id, true)
+        .await
+        .unwrap());
+    assert!(service.is_shown_on_login_screen(&shown.id).await.unwrap());
+    assert!(!service.is_shown_on_login_screen(&hidden.id).await.unwrap());
+    let listed = service.list_login_screen_users().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, shown.id);
+
+    assert!(service
+        .set_shown_on_login_screen(&shown.id, false)
+        .await
+        .unwrap());
+    assert!(service.list_login_screen_users().await.unwrap().is_empty());
+    assert!(!service
+        .set_shown_on_login_screen("missing", true)
+        .await
+        .unwrap());
+}
+
+#[tokio::test]
+async fn unsafe_login_tile_names_remain_manual_only() {
+    let (pool, service) = setup_service().await;
+    for name in [
+        "Family <TV>",
+        "Room &amp; Board",
+        "A \"nickname\"",
+        "Line\nbreak",
+    ] {
+        let user = service.create_user(name, &"".into()).await.unwrap();
+        assert!(matches!(
+            service.set_shown_on_login_screen(&user.id, true).await,
+            Err(LoginScreenError::UnsafeName)
+        ));
+        assert!(!service.is_shown_on_login_screen(&user.id).await.unwrap());
+        // A visibility flag persisted by an earlier release must also be safe to read.
+        sqlx::query("UPDATE users SET show_on_login_screen = TRUE WHERE id = ?")
+            .bind(&user.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(service
+            .get_user_by_credentials(name, &"".into())
+            .await
+            .unwrap()
+            .is_some());
+    }
+    assert!(service.list_login_screen_users().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn test_create_user_allows_empty_password() {
     let (_pool, service) = setup_service().await;
 

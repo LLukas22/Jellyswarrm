@@ -79,10 +79,28 @@ async fn process_user(
     server_user
 }
 
-// http://foo:3000/users/public?)
-pub(crate) fn public_users() -> Vec<crate::protocol::models::User> {
-    // For now, return an empty list
-    vec![]
+/// Users shown as profile tiles on client login screens. Every user is hidden
+/// unless an administrator opts them in; hidden users still use manual login.
+pub(crate) async fn public_users(
+    state: &AuthenticationService,
+) -> Result<Vec<crate::protocol::models::PublicUser>, sqlx::Error> {
+    let users = state.user_authorization.list_login_screen_users().await?;
+    let server_id = state.settings.read().await.server_id.clone();
+    Ok(users
+        .into_iter()
+        .map(|user| {
+            let has_password = !matches!(user.local_credential, LocalCredential::Passwordless);
+            crate::protocol::models::PublicUser {
+                name: user.original_username,
+                server_id: server_id.clone(),
+                id: user.id.to_string(),
+                has_password,
+                has_configured_password: has_password,
+                has_configured_easy_password: false,
+                enable_auto_login: false,
+            }
+        })
+        .collect())
 }
 
 pub(crate) async fn get_me(
@@ -545,6 +563,50 @@ mod tests {
             version: "1.0.0".to_string(),
             token: None,
         }
+    }
+
+    #[tokio::test]
+    async fn public_users_lists_only_opted_in_users_with_password_state() {
+        use crate::{config::AppConfig, persistence::MIGRATOR, test_support::MediaFixture};
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        MIGRATOR.run(&pool).await.unwrap();
+        let state = MediaFixture::new(pool, AppConfig::default());
+        let accounts = state.user_authorization.clone();
+        let open = accounts.create_user("kids", &"".into()).await.unwrap();
+        let locked = accounts
+            .create_user("parent", &"secret".into())
+            .await
+            .unwrap();
+        accounts
+            .create_user("admin", &"secret".into())
+            .await
+            .unwrap();
+        for user in [&open, &locked] {
+            accounts
+                .set_shown_on_login_screen(&user.id, true)
+                .await
+                .unwrap();
+        }
+
+        let auth = state.authentication_service().await;
+        let users = super::public_users(&auth).await.unwrap();
+        let json = serde_json::to_value(&users).unwrap();
+        let server_id = state.config.read().await.server_id.clone();
+        assert_eq!(
+            json,
+            serde_json::json!([
+                {
+                    "Name": "kids", "ServerId": server_id, "Id": open.id.to_string(),
+                    "HasPassword": false, "HasConfiguredPassword": false,
+                    "HasConfiguredEasyPassword": false, "EnableAutoLogin": false,
+                },
+                {
+                    "Name": "parent", "ServerId": server_id, "Id": locked.id.to_string(),
+                    "HasPassword": true, "HasConfiguredPassword": true,
+                    "HasConfiguredEasyPassword": false, "EnableAutoLogin": false,
+                },
+            ])
+        );
     }
 
     #[test]

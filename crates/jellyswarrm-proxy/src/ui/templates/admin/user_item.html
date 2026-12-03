@@ -4,6 +4,27 @@
         <small>Mappings: {{ uwm.mappings.len() }}</small>
     </header>
 
+    {% if !uwm.user.supports_login_tile() %}
+    <p>Manual login only. This username contains characters that clients may interpret as HTML or control characters.</p>
+    {% else if let Some(shown) = uwm.show_on_login_screen %}
+    <form
+        hx-patch="/{{ ui_route }}/users/{{ uwm.user.id }}/login-screen"
+        hx-target="#user-{{ uwm.user.id }}"
+        hx-swap="outerHTML"
+        hx-disabled-elt="find button"
+        hx-on::after-request="if (!event.detail.successful) this.querySelector('[role=status]').textContent = 'Could not confirm the change. Reload to check visibility.'"
+    >
+        <input type="hidden" name="show_on_login_screen" value="{{ !shown }}">
+        <button type="submit" role="switch" aria-checked="{{ shown }}" class="outline">
+            Show on login screen
+        </button>
+        <span>{% if shown %}Shown{% else %}Hidden{% endif %}</span>
+        <small role="status"></small>
+    </form>
+    {% else %}
+    <p>Login screen visibility is unavailable. Reload to try again.</p>
+    {% endif %}
+
     {% if !uwm.mappings.is_empty() %}
     <section>
         <h4 style="margin-bottom:.5rem;">Server mappings</h4>
