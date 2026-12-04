@@ -1,0 +1,15 @@
+[package]
+name = "hello"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+publish = false
+description = "Reference and test plugin: every part of the Jellyswarrm plugin interface, via the SDK"
+
+[dependencies]
+axum = { workspace = true }
+serde = { workspace = true }
+wstd = { workspace = true }
+wstd-axum = { workspace = true }
+jellyswarrm-plugin-sdk = { workspace = true, features = ["axum"] }
+tracing = { workspace = true }

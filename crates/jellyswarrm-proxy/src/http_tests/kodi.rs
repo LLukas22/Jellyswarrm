@@ -423,3 +423,37 @@ async fn kodi_sync_queue_translates_user_and_changed_item_ids() {
     f.upstreams[1].verify().await;
     assert!(f.upstreams[0].received_requests().await.unwrap().is_empty());
 }
+
+/// Without the plugin, the queue request still takes default routing, but neither the
+/// user ID in the path nor the bare item IDs in the response are translated.
+#[tokio::test]
+async fn kodi_sync_queue_without_plugin_is_forwarded_untranslated() {
+    let f = Fixture::with_config(crate::config::AppConfig {
+        plugin_dirs: super::support::no_plugins(),
+        ..Default::default()
+    })
+    .await;
+    f.healthy().await;
+    let (authorization, user) = quick_connect(&f).await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/Jellyfin.Plugin.KodiSyncQueue/{user}/GetItems"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ItemsAdded":[ITEM]})))
+        .expect(1)
+        .mount(&f.upstreams[1])
+        .await;
+    let response = reqwest::Client::new()
+        .get(format!(
+            "{}/Jellyfin.Plugin.KodiSyncQueue/{user}/GetItems",
+            f.url
+        ))
+        .header("Authorization", &authorization)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let result: Value = response.json().await.unwrap();
+    assert_eq!(result["ItemsAdded"][0], ITEM);
+    f.upstreams[1].verify().await;
+}

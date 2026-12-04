@@ -18,6 +18,23 @@ RUN UI_VERSION=$(node -p "require('./package.json').version.replace(/^v/, '')") 
     printf 'UI_VERSION=%s\nUI_COMMIT=%s\n' "$UI_VERSION" "$UI_COMMIT" > dist/ui-version.env
 
 #################################
+# Build the bundled WebAssembly plugins
+#################################
+FROM rust:1.99.1-alpine AS plugin-build
+WORKDIR /app
+RUN rustup target add wasm32-wasip2
+# plugins/ uses the shared WIT interface and jellyswarrm-macros from crates/.
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY crates/ crates/
+COPY wit/ wit/
+COPY plugins/ plugins/
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    cd plugins && cargo build --locked --release && \
+    mkdir -p /app/bundled && \
+    for plugin in $(cat bundled); do cp "target/wasm32-wasip2/release/$plugin.wasm" /app/bundled/; done
+
+#################################
 # Prepare and cache Rust dependencies
 #################################
 FROM rust:1.99.1-alpine AS chef
@@ -40,6 +57,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # cargo-chef handles local crate fingerprints; no manual artifact deletion needed.
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates/ crates/
+# The WebAssembly plugin interface; the host's bindings are generated from it.
+COPY wit/ wit/
 COPY --from=ui-build /app/ui/dist/ crates/jellyswarrm-proxy/static/
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
@@ -54,6 +73,8 @@ WORKDIR /app
 ENV RUST_LOG=info
 RUN apk add --no-cache ca-certificates curl sqlite-libs && update-ca-certificates
 COPY --from=rust-build /app/jellyswarrm-proxy /app/jellyswarrm-proxy
+# Loaded from next to the executable; files in <data>/plugins replace them.
+COPY --from=plugin-build /app/bundled/ /app/plugins/
 EXPOSE 3000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \

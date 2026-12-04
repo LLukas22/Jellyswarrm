@@ -19,8 +19,7 @@ use crate::{
 use std::sync::Arc;
 
 use crate::protocol::routes::{
-    matches_case_insensitive, API_KEY_QUERY_TAGS, MEDIA_ID_PATH_TAGS, MEDIA_ID_QUERY_TAGS,
-    USER_ID_PATH_TAGS, USER_ID_QUERY_TAGS,
+    matches_case_insensitive, API_KEY_QUERY_TAGS, MEDIA_ID_QUERY_TAGS, USER_ID_QUERY_TAGS,
 };
 
 fn path_media_source_id(url: &url::Url) -> Option<String> {
@@ -87,6 +86,7 @@ pub(crate) struct UrlProcessor {
     playback_registry: Arc<PlaybackRegistry>,
     user_ids: super::user_ids::BackendUserIds,
     config: SettingsView,
+    id_rules: crate::plugins::IdRules,
 }
 
 impl UrlProcessor {
@@ -103,7 +103,18 @@ impl UrlProcessor {
             playback_registry,
             user_ids: super::user_ids::BackendUserIds::new(authorization),
             config,
+            id_rules: crate::plugins::IdRules::default(),
         }
+    }
+
+    /// Share the app's ID rules instead of the core-only default.
+    pub(crate) fn with_id_rules(mut self, id_rules: crate::plugins::IdRules) -> Self {
+        self.id_rules = id_rules;
+        self
+    }
+
+    pub(crate) fn id_rules(&self) -> &crate::plugins::IdRules {
+        &self.id_rules
     }
 
     pub(crate) async fn client_to_server_url(
@@ -241,7 +252,7 @@ impl UrlProcessor {
         session: Option<&AuthorizationSession>,
         server_id: Option<ServerId>,
     ) -> Result<()> {
-        for &tag in USER_ID_PATH_TAGS {
+        for tag in &self.id_rules.get().user_id_path_tags {
             if let (Some(user_id), Some(server_id)) = (contains_id(url, tag), server_id) {
                 match self.user_ids.resolve(&user_id, session, server_id).await {
                     Ok(upstream) => *url = replace_id(url.clone(), &user_id, &upstream),
@@ -263,7 +274,7 @@ impl UrlProcessor {
         // rewriting the item (item/source IDs may be identical on the backend).
         let source_id = path_media_source_id(url);
         let selected_source = selected_media_source(url)?;
-        for &path_segment in MEDIA_ID_PATH_TAGS {
+        for path_segment in &self.id_rules.get().media_id_path_tags {
             if let Some(media_id) = contains_id(url, path_segment) {
                 if let Some(source) = selected_source.as_deref() {
                     if let Some(group) = self
@@ -622,7 +633,13 @@ mod tests {
                 AppConfig::default(),
             ))),
         );
-        (processor, user, sessions)
+        // The kodi-sync-queue plugin's user-ID path tag, as a loaded plugin adds it.
+        let rules = crate::plugins::IdRules::default();
+        rules.install(&[&jellyswarrm_wasm_host::Conventions {
+            user_id_path_tags: vec!["Jellyfin.Plugin.KodiSyncQueue".into()],
+            ..Default::default()
+        }]);
+        (processor.with_id_rules(rules), user, sessions)
     }
 
     fn uuid_variants(value: &str) -> Vec<String> {

@@ -1,0 +1,71 @@
+{% if let Some(error) = error %}
+<div class="alert alert-error" role="alert">{{ error }}</div>
+{% endif %}
+
+{% if restart_pending %}
+<div class="plugin-restart-notice" role="status">
+    <i class="fas fa-rotate" aria-hidden="true"></i>
+    Restart Jellyswarrm to apply your plugin changes.
+</div>
+{% endif %}
+
+{% if plugins.is_empty() %}
+<div class="library-empty-state">
+    <i class="fas fa-puzzle-piece" aria-hidden="true"></i>
+    <h3>No plugins found</h3>
+    <p>Add one above, or put <code>*.wasm</code> files in <code>&lt;data&gt;/plugins</code>.</p>
+</div>
+{% else %}
+<div class="plugin-list">
+    {% for plugin in plugins %}
+    <article class="plugin-card{% if plugin.status == "Disabled" %} plugin-card--off{% endif %}">
+        <header class="plugin-card-header">
+            <div class="plugin-card-title">
+                <h2>{{ plugin.name }}</h2>
+                {% if plugin.name != plugin.id %}<code>{{ plugin.id }}</code>{% endif %}
+                <span class="badge {{ plugin.badge }}">{{ plugin.status }}</span>
+                {% if plugin.restart_pending && plugin.change.is_none() %}
+                <span class="badge warning">Restart to apply</span>
+                {% endif %}
+            </div>
+            <div class="plugin-card-actions">
+            {% if plugin.removable %}
+            <button type="button" class="icon-btn danger"
+                    hx-post="/{{ ui_route }}/plugins/{{ plugin.id }}/remove"
+                    hx-confirm="Remove the {{ plugin.name }} plugin? It stops working after a restart."
+                    hx-target="#plugin-list" hx-swap="innerHTML"
+                    title="Remove plugin">
+                <i class="fas fa-trash" aria-hidden="true"></i>
+                <span class="sr-only">Remove {{ plugin.name }}</span>
+            </button>
+            {% endif %}
+            <form hx-post="/{{ ui_route }}/plugins/{{ plugin.id }}/enabled"
+                  hx-target="#plugin-list"
+                  hx-swap="innerHTML"
+                  hx-disabled-elt="find input"
+                  class="plugin-card-toggle">
+                <label>
+                    <input type="checkbox"
+                           role="switch"
+                           name="enabled"
+                           value="true"
+                           hx-on:change="this.form.requestSubmit()"
+                           {% if plugin.enabled %}checked{% endif %}>
+                    <span class="sr-only">Enable {{ plugin.name }}</span>
+                </label>
+            </form>
+            </div>
+        </header>
+
+        {% if let Some(change) = plugin.change %}
+        <p class="plugin-card-detail plugin-card-change"><i class="fas fa-rotate" aria-hidden="true"></i> {{ change }}</p>
+        {% endif %}
+        {% if let Some(detail) = plugin.detail %}
+        <p class="plugin-card-detail">{{ detail }}</p>
+        {% endif %}
+
+        {% include "admin/plugin_sections.html" %}
+    </article>
+    {% endfor %}
+</div>
+{% endif %}

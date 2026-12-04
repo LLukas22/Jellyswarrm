@@ -1,0 +1,66 @@
+{% if let Some(error) = error %}
+<p class="plugin-check-message plugin-check-message--error" role="alert">
+    <i class="fas fa-circle-xmark" aria-hidden="true"></i> {{ error }}
+</p>
+{% endif %}
+
+{% if let Some(notice) = notice %}
+<p class="plugin-check-message plugin-check-message--ok" role="status">
+    <i class="fas fa-circle-check" aria-hidden="true"></i> {{ notice }}
+</p>
+{% endif %}
+
+{% if !assets.is_empty() %}
+<div class="plugin-check-choices">
+    <p>{{ release }} has several plugin files. Pick one to check:</p>
+    <ul>
+        {% for asset in assets %}
+        <li>
+            <code>{{ asset.name }}</code>
+            <span class="plugin-row-note">{{ asset.size }}</span>
+            <form hx-post="/{{ ui_route }}/plugins/check"
+                  hx-target="#plugin-check"
+                  hx-swap="innerHTML"
+                  hx-disabled-elt="find button">
+                <input type="hidden" name="source" value="{{ asset.url }}">
+                <input type="hidden" name="digest" value="{{ asset.digest }}">
+                <button type="submit" class="secondary outline">Check</button>
+            </form>
+        </li>
+        {% endfor %}
+    </ul>
+</div>
+{% endif %}
+
+{% if let Some(plugin) = plugin %}
+{% if let Some(candidate) = candidate %}
+<div class="plugin-card plugin-candidate">
+    <header class="plugin-card-header">
+        <div class="plugin-card-title">
+            <h2>{{ plugin.name }}</h2>
+            {% if plugin.name != plugin.id %}<code>{{ plugin.id }}</code>{% endif %}
+            <span class="badge {{ plugin.badge }}">{{ plugin.status }}</span>
+        </div>
+        <form hx-post="/{{ ui_route }}/plugins/install"
+              hx-target="#plugin-check"
+              hx-swap="innerHTML"
+              hx-disabled-elt="find button"
+              class="plugin-card-actions">
+            <input type="hidden" name="digest" value="{{ candidate.digest }}">
+            <button type="submit"><i class="fas fa-download" aria-hidden="true"></i> Install</button>
+        </form>
+    </header>
+    <p class="plugin-card-detail">
+        {{ candidate.source }} · {{ candidate.size }} · SHA-256 <code title="{{ candidate.digest }}">{{ candidate.short_digest }}…</code>
+        {% if candidate.verified %}<span class="plugin-verified"><i class="fas fa-shield-halved" aria-hidden="true"></i> matches the release</span>{% endif %}
+    </p>
+    {% if let Some(replaces) = candidate.replaces %}
+    <p class="plugin-card-detail plugin-card-change"><i class="fas fa-arrows-rotate" aria-hidden="true"></i> {{ replaces }}</p>
+    {% endif %}
+    {% if let Some(detail) = plugin.detail %}
+    <p class="plugin-card-detail">{{ detail }}</p>
+    {% endif %}
+    {% include "admin/plugin_sections.html" %}
+</div>
+{% endif %}
+{% endif %}

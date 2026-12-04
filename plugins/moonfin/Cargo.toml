@@ -1,0 +1,18 @@
+[package]
+name = "moonfin"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+publish = false
+description = "The Moonfin companion plugin API, served by Jellyswarrm: Ping, Discovery and Seerr"
+
+[dependencies]
+axum = { workspace = true }
+jellyswarrm-plugin-sdk = { workspace = true, features = ["axum"] }
+percent-encoding = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+wstd = { workspace = true }
+wstd-axum = { workspace = true }

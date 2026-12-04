@@ -1,8 +1,15 @@
+# Load the plugins `just plugins` builds, then any in data/plugins.
+plugin_dirs = ["plugins/dist", "data/plugins"]
+
 auto_create_users_on_login = true
 
 [debug_user]
 username = "test"
 password = "test"
+
+# Serve the Moonfin plugin against the dev stack's Seerr (dev/README.md).
+[plugins.moonfin]
+seerr_url = "http://localhost:5055"
 
 [[preconfigured_servers]]
 url = "http://localhost:8096"

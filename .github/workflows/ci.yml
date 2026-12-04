@@ -41,6 +41,11 @@ jobs:
     - name: Check Rust without UI assets
       run: cargo check --locked --workspace --all-targets --all-features
 
+    # WebAssembly plugins (plugins/, target wasm32-wasip2); the host and proxy
+    # tests load the built components.
+    - name: Build WebAssembly plugins
+      run: just plugins
+
     - name: Run tests without UI assets
       run: cargo test --locked --workspace --verbose
 
@@ -63,8 +68,11 @@ jobs:
     - name: Lint (clippy)
       run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
+    - name: Lint plugins (clippy)
+      run: cd plugins && cargo clippy --locked --release -- -D warnings
+
     - name: Format check
-      run: cargo fmt --all -- --check
+      run: cargo fmt --all -- --check && (cd plugins && cargo fmt --all -- --check)
 
   dependencies:
     name: Dependency advisories and licenses

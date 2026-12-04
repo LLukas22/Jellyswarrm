@@ -47,9 +47,72 @@ fn embedded_version() -> Option<JellyfinUiVersion> {
 pub(crate) static JELLYFIN_UI_VERSION: LazyLock<Option<JellyfinUiVersion>> =
     LazyLock::new(embedded_version);
 
+/// The web client's `index.html` with the loaded plugins' web injections,
+/// built once when the router is. A request extension on the core routes.
+#[derive(Clone)]
+pub(crate) struct WebIndex(Option<Arc<[u8]>>);
+
+impl WebIndex {
+    pub(crate) fn new(plugins: &crate::plugins::wasm::WasmPlugins) -> Self {
+        let injections: Vec<_> = plugins
+            .iter()
+            .flat_map(|plugin| plugin.manifest().web_injections.iter())
+            .collect();
+        if injections.is_empty() {
+            return Self(None);
+        }
+        let Some(index) = Asset::get("index.html") else {
+            return Self(None);
+        };
+        let html = inject(&String::from_utf8_lossy(&index.data), &injections);
+        Self(Some(Arc::from(html.into_bytes())))
+    }
+
+    fn html(request: &Request) -> Vec<u8> {
+        match request
+            .extensions()
+            .get::<Self>()
+            .and_then(|index| index.0.as_ref())
+        {
+            Some(html) => html.to_vec(),
+            None => Asset::get("index.html")
+                .map(|index| index.data.into_owned())
+                .unwrap_or_default(),
+        }
+    }
+}
+
+/// Insert each injection before the last `</head>` or `</body>`, keeping
+/// their order; at the end of the page if the tag is missing.
+fn inject(html: &str, injections: &[&jellyswarrm_wasm_host::WebInjection]) -> String {
+    use jellyswarrm_wasm_host::WebLocation;
+    let block = |location| {
+        injections
+            .iter()
+            .filter(|injection| injection.location == location)
+            .map(|injection| format!("{}\n", injection.html))
+            .collect::<String>()
+    };
+    let mut html = html.to_owned();
+    for (location, tag) in [
+        (WebLocation::Head, "</head>"),
+        (WebLocation::Body, "</body>"),
+    ] {
+        let block = block(location);
+        if block.is_empty() {
+            continue;
+        }
+        match html.to_ascii_lowercase().rfind(tag) {
+            Some(at) => html.insert_str(at, &block),
+            None => html.push_str(&block),
+        }
+    }
+    html
+}
+
 pub(super) async fn index_handler(
     State(state): State<Arc<ServerStorageService>>,
-    _req: Request,
+    req: Request,
 ) -> Result<Response<Body>, StatusCode> {
     let servers = state.list_servers().await.map_err(|e| {
         error!("Failed to list servers: {}", e);
@@ -68,10 +131,11 @@ pub(super) async fn index_handler(
             })?)
     } else {
         // Servers exist, return the index.html page
-        if let Some(content) = Asset::get("index.html") {
+        let content = WebIndex::html(&req);
+        if !content.is_empty() {
             Ok(Response::builder()
                 .header("Content-Type", "text/html")
-                .body(Body::from(content.data.into_owned()))
+                .body(Body::from(content))
                 .map_err(|e| {
                     error!("Failed to build index response: {}", e);
                     StatusCode::INTERNAL_SERVER_ERROR
@@ -117,6 +181,20 @@ pub(super) fn serve(req: &Request) -> Option<Result<Response<Body>, StatusCode>>
     };
     let path = if path.is_empty() { "index.html" } else { path };
     let decoded_path = normalize_asset_lookup_path(&percent_decode_str(path).decode_utf8_lossy());
+    let index = (decoded_path == "index.html")
+        .then(|| WebIndex::html(req))
+        .filter(|html| !html.is_empty());
+    if let Some(html) = index {
+        return Some(
+            Response::builder()
+                .header("Content-Type", "text/html")
+                .body(Body::from(html))
+                .map_err(|e| {
+                    error!("Failed to build index response: {}", e);
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }),
+        );
+    }
     if let Some(content) = Asset::get(&decoded_path) {
         let mime = mime_guess::from_path(&decoded_path).first_or_octet_stream();
         return Some(
@@ -131,6 +209,41 @@ pub(super) fn serve(req: &Request) -> Option<Result<Response<Body>, StatusCode>>
     }
 
     None
+}
+
+#[cfg(test)]
+mod web_index_tests {
+    use jellyswarrm_wasm_host::{WebInjection, WebLocation};
+
+    #[test]
+    fn injections_go_before_the_closing_tags_in_order() {
+        let css = WebInjection {
+            location: WebLocation::Head,
+            html: "<link rel=\"stylesheet\" href=\"../A/a.css\">".into(),
+        };
+        let first = WebInjection {
+            location: WebLocation::Body,
+            html: "<script src=\"../A/a.js\"></script>".into(),
+        };
+        let second = WebInjection {
+            location: WebLocation::Body,
+            html: "<script src=\"../B/b.js\"></script>".into(),
+        };
+        let html = super::inject(
+            "<html><HEAD><title>x</title></HEAD><body><p>x</p></BODY></html>",
+            &[&first, &css, &second],
+        );
+        assert_eq!(
+            html,
+            "<html><HEAD><title>x</title><link rel=\"stylesheet\" href=\"../A/a.css\">\n</HEAD>\
+             <body><p>x</p><script src=\"../A/a.js\"></script>\n\
+             <script src=\"../B/b.js\"></script>\n</BODY></html>"
+        );
+        assert_eq!(
+            super::inject("<p>", &[&first]),
+            "<p><script src=\"../A/a.js\"></script>\n"
+        );
+    }
 }
 
 #[cfg(test)]

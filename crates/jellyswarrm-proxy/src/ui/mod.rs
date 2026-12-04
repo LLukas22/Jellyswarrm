@@ -123,6 +123,13 @@ pub(crate) fn ui_routes() -> axum::Router<AppState> {
         .route("/settings/form", get(admin::settings::settings_form))
         .route("/settings/save", post(admin::settings::save_settings))
         .route("/settings/reload", post(admin::settings::reload_config))
+        // Plugins
+        .route("/plugins", get(admin::plugins::plugins_page))
+        .route("/plugins/list", get(admin::plugins::plugin_list))
+        .route("/plugins/{id}/enabled", post(admin::plugins::set_enabled))
+        .route("/plugins/{id}/remove", post(admin::plugins::remove))
+        .route("/plugins/check", post(admin::plugins::check))
+        .route("/plugins/install", post(admin::plugins::install))
         .route_layer(middleware::from_fn(require_admin));
 
     Router::new()

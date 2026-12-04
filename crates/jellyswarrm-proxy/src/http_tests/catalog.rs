@@ -25,9 +25,9 @@ pub(super) enum Shape {
 
 pub(super) const METHOD: &str = "GET";
 macro_rules! contracts {
-    ($($name:ident: $route:literal, $shape:ident;)+) => {
-        pub(super) const ROUTES: &[&str] = &[$($route),+];
-        $(contract_test!($name, read_contract, $route, Shape::$shape);)+
+    ($($(#[$attr:meta])* $name:ident: $route:literal, $shape:ident;)+) => {
+        pub(super) const ROUTES: &[&str] = &[$($(#[$attr])* $route),+];
+        $($(#[$attr])* contract_test!($name, read_contract, $route, Shape::$shape);)+
     };
 }
 
@@ -190,4 +190,30 @@ async fn read_contract(route: &str, shape: Shape) {
         .to_str()
         .unwrap()
         .contains(&format!("backend-token-{owner}")));
+}
+
+/// Without the intro-skipper plugin, `/MediaSegments/{id}` takes the catch-all: it is forwarded to
+/// one backend with the virtual ID untranslated, so no segments are found.
+#[tokio::test]
+async fn media_segments_without_plugin_are_forwarded_untranslated() {
+    let f = Fixture::without_plugins(Scenario::NormalServers).await;
+    f.healthy().await;
+    let expected_path = format!("/MediaSegments/{}", f.items[1]);
+    let response = f
+        .request(reqwest::Method::GET, &expected_path, &f.user, "web")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let mut forwarded = Vec::new();
+    for upstream in &f.upstreams {
+        forwarded.extend(upstream.received_requests().await.unwrap());
+    }
+    assert_eq!(
+        forwarded.len(),
+        1,
+        "exactly one backend receives the request"
+    );
+    assert_eq!(forwarded[0].method, reqwest::Method::GET);
+    assert_eq!(forwarded[0].url.path(), expected_path);
 }

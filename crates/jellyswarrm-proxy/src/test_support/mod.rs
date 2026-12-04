@@ -60,6 +60,9 @@ impl MediaFixture {
         );
         let config = Arc::new(tokio::sync::RwLock::new(config));
         let settings = SettingsView::new(config.clone());
+        // One rule set for the app's translation services; loaded plugins
+        // add to it.
+        let id_rules = crate::plugins::IdRules::default();
         let translation = Arc::new(ProxyProcessors::new(
             RequestProcessor::new(media_storage.clone(), user_authorization.clone()),
             RequestAnalyzer::new(
@@ -68,20 +71,23 @@ impl MediaFixture {
                 playback_registry.clone(),
                 user_authorization.clone(),
             ),
-            ResponseProcessor::new(media_storage.clone(), user_authorization.clone()),
+            ResponseProcessor::new(media_storage.clone(), user_authorization.clone())
+                .with_id_rules(id_rules.clone()),
             UrlProcessor::new(
                 media_storage.clone(),
                 virtual_library_service.clone(),
                 playback_registry.clone(),
                 user_authorization.clone(),
                 settings.clone(),
-            ),
+            )
+            .with_id_rules(id_rules.clone()),
         ));
         let url_selection = application::request::selection::UrlSelection::new(
             media_storage.clone(),
             server_storage.clone(),
             virtual_library_service.clone(),
-        );
+        )
+        .with_id_rules(id_rules);
         let services = MediaServices {
             mapping_authenticator,
             reqwest_client: reqwest::Client::new(),

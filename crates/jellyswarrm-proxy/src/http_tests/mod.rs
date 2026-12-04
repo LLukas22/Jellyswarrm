@@ -43,6 +43,7 @@ mod headers;
 mod hls;
 mod kodi;
 mod live_tv;
+mod moonfin;
 mod mutations;
 mod pipeline;
 mod preferences;
@@ -50,6 +51,7 @@ mod resources;
 mod sessions;
 pub(crate) mod support;
 mod unauthenticated;
+mod wasm_plugins;
 
 use crate::{config::MediaStreamingMode, protocol::authorization::Authorization};
 use axum::http::StatusCode;

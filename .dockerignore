@@ -1,5 +1,7 @@
 # Rust build artifacts
 /target
+/plugins/target
+/plugins/dist
 
 # Node modules (reinstalled inside image)
 /ui/node_modules

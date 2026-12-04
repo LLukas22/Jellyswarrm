@@ -1,0 +1,13 @@
+[package]
+name = "web-extensions"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+publish = false
+description = "Web client extensions from a backend's Jellyfin plugins (Media Bar, JavaScript Injector, …), in Jellyswarrm's web client"
+
+[dependencies]
+jellyswarrm-plugin-sdk = { workspace = true }
+serde = { workspace = true }
+url = { workspace = true }
+wstd = { workspace = true }

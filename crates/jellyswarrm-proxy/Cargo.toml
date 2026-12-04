@@ -35,6 +35,9 @@ http-body-util = { workspace = true }
 hyper = { workspace = true }
 jellyfin-api = { workspace = true }
 jellyswarrm-macros = { workspace = true }
+jellyswarrm-plugin-api = { workspace = true }
+jellyswarrm-wasm-host = { workspace = true }
+wasmtime = { workspace = true }
 mime_guess = { workspace = true }
 moka = { workspace = true }
 percent-encoding = { workspace = true }
@@ -48,6 +51,7 @@ serde_json = { workspace = true }
 serde_with = { workspace = true }
 sha2 = { workspace = true }
 sqlx = { workspace = true }
+tempfile = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
@@ -65,7 +69,6 @@ uuid = { workspace = true }
 [dev-dependencies]
 flate2 = "1.1.2"
 zstd = "0.13"
-tempfile = { workspace = true }
 testcontainers = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite = { workspace = true }

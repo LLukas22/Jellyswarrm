@@ -21,6 +21,23 @@ pub(crate) async fn forward(
     State(state): State<MediaServices>,
     req: Request,
 ) -> Result<Response, ApplicationError> {
+    forward_gated(state, req, false).await
+}
+
+/// [`forward`] for a plugin's public route: requests without a Jellyswarrm
+/// token are forwarded too, and the backend applies its own access rules.
+pub(crate) async fn forward_public(
+    State(state): State<MediaServices>,
+    req: Request,
+) -> Result<Response, ApplicationError> {
+    forward_gated(state, req, true).await
+}
+
+async fn forward_gated(
+    state: MediaServices,
+    req: Request,
+    public: bool,
+) -> Result<Response, ApplicationError> {
     // `Router::nest` already stripped the URL prefix from `req.uri()`.
     let path = req.uri().path();
     let action = playback_session_action(req.method(), path);
@@ -33,10 +50,14 @@ pub(crate) async fn forward(
     }
     // Without a token only well-known anonymous endpoints may reach a backend;
     // anything else (scanner probes, unknown paths) is answered locally (#224).
-    match super::public_routes::gate(req.uri(), req.headers(), &state.user_authorization)
-        .await
-        .map_err(ApplicationError::Storage)?
-    {
+    let gate = if public && super::public_routes::valid_plugin_path(path) {
+        super::public_routes::Gate::Forward
+    } else {
+        super::public_routes::gate(req.uri(), req.headers(), &state.user_authorization)
+            .await
+            .map_err(ApplicationError::Storage)?
+    };
+    match gate {
         super::public_routes::Gate::Forward => {}
         super::public_routes::Gate::NotFound => {
             debug!(

@@ -51,13 +51,17 @@ pub(super) fn adapter_state(
     let settings = SettingsView::new(config.clone());
     let configuration = crate::config::service::ConfigurationService::new(config, paths);
     let playback_registry = Arc::new(PlaybackRegistry::new());
+    // One rule set for the app's translation services; the WebAssembly
+    // plugins loaded at startup add to it.
+    let id_rules = crate::plugins::IdRules::default();
     let urls = UrlProcessor::new(
         media_storage.clone(),
         virtual_library_service.clone(),
         playback_registry.clone(),
         user_authorization.clone(),
         settings.clone(),
-    );
+    )
+    .with_id_rules(id_rules.clone());
     let translation = Arc::new(ProxyProcessors::new(
         RequestProcessor::new(media_storage.clone(), user_authorization.clone()),
         RequestAnalyzer::new(
@@ -66,14 +70,16 @@ pub(super) fn adapter_state(
             playback_registry.clone(),
             user_authorization.clone(),
         ),
-        ResponseProcessor::new(media_storage.clone(), user_authorization.clone()),
+        ResponseProcessor::new(media_storage.clone(), user_authorization.clone())
+            .with_id_rules(id_rules.clone()),
         urls,
     ));
     let selection = application::request::selection::UrlSelection::new(
         media_storage.clone(),
         server_storage.clone(),
         virtual_library_service.clone(),
-    );
+    )
+    .with_id_rules(id_rules);
     let connections = client_sessions::connections::ConnectionHub::default();
     let client_sessions = Arc::new(client_sessions::ClientSessionService::new(
         connections.clone(),

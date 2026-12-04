@@ -32,6 +32,16 @@ pub(crate) enum ConfigurationError {
     Worker(#[source] tokio::task::JoinError),
 }
 
+/// `[plugins.<id>] enabled`, `true` unless set to `false`.
+fn plugin_enabled(config: &AppConfig, id: &str) -> bool {
+    config
+        .plugins
+        .get(id)
+        .and_then(|table| table.get("enabled"))
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(true)
+}
+
 #[derive(Clone)]
 pub(crate) struct ConfigurationService {
     current: Arc<RwLock<AppConfig>>,
@@ -61,6 +71,37 @@ impl ConfigurationService {
         let paths = self.paths.clone();
         self.persist_update(
             move |next| next.merge_libraries = enabled,
+            move |config| super::save_config(&paths, config),
+        )
+        .await
+    }
+
+    /// Whether `[plugins.<id>]` lets the plugin load at the next start.
+    pub(crate) async fn plugin_enabled(&self, id: &str) -> bool {
+        plugin_enabled(&*self.current.read().await, id)
+    }
+
+    /// Set `[plugins.<id>] enabled`, keeping the plugin's other settings. It
+    /// applies at the next start. Enabling removes the key (the default) and an
+    /// emptied table.
+    pub(crate) async fn set_plugin_enabled(
+        &self,
+        id: String,
+        enabled: bool,
+    ) -> Result<(), ConfigurationError> {
+        let paths = self.paths.clone();
+        self.persist_update(
+            move |next| {
+                let table = next.plugins.entry(id.clone()).or_default();
+                if enabled {
+                    table.remove("enabled");
+                    if table.is_empty() {
+                        next.plugins.remove(&id);
+                    }
+                } else {
+                    table.insert("enabled".into(), false.into());
+                }
+            },
             move |config| super::save_config(&paths, config),
         )
         .await
@@ -155,6 +196,48 @@ mod tests {
             deduplicate_media: true,
             prefer_best_version: true,
         }
+    }
+
+    #[tokio::test]
+    async fn plugin_toggles_persist_and_keep_the_plugins_other_settings() {
+        let mut initial = AppConfig::default();
+        let mut moonfin = toml::Table::new();
+        moonfin.insert("seerr_url".into(), "http://seerr".into());
+        initial.plugins.insert("moonfin".into(), moonfin);
+        let current = Arc::new(RwLock::new(initial));
+        let paths = super::super::Paths::temporary();
+        let service = ConfigurationService::new(current.clone(), paths.clone());
+
+        assert!(service.plugin_enabled("moonfin").await);
+        service
+            .set_plugin_enabled("moonfin".into(), false)
+            .await
+            .unwrap();
+        assert!(!service.plugin_enabled("moonfin").await);
+        let saved = std::fs::read_to_string(&paths.config).unwrap();
+        assert!(saved.contains("enabled = false"), "{saved}");
+        assert_eq!(
+            current.read().await.plugins["moonfin"]["seerr_url"].as_str(),
+            Some("http://seerr")
+        );
+
+        service
+            .set_plugin_enabled("moonfin".into(), true)
+            .await
+            .unwrap();
+        assert!(current.read().await.plugins["moonfin"]
+            .get("enabled")
+            .is_none());
+
+        service
+            .set_plugin_enabled("trickplay".into(), false)
+            .await
+            .unwrap();
+        service
+            .set_plugin_enabled("trickplay".into(), true)
+            .await
+            .unwrap();
+        assert!(!current.read().await.plugins.contains_key("trickplay"));
     }
 
     #[tokio::test(flavor = "current_thread")]
