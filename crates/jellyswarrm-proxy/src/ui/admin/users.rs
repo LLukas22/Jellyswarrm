@@ -531,6 +531,8 @@ pub(crate) async fn delete_mapping(
 
 #[derive(Deserialize)]
 pub(crate) struct LoginScreenForm {
+    /// Unchecked checkboxes are omitted from the form body, so absent means hidden.
+    #[serde(default)]
     pub(crate) show_on_login_screen: bool,
 }
 
@@ -545,14 +547,8 @@ pub(crate) async fn set_login_screen_visibility(
         .set_shown_on_login_screen(&user_id, form.show_on_login_screen)
         .await
     {
-        Ok(true) => {
-            let message = if form.show_on_login_screen {
-                "User is now shown on the login screen"
-            } else {
-                "User is now hidden from the login screen"
-            };
-            user_item_with_popup(&state, &user_id, message.to_string()).await
-        }
+        // The switch itself shows the new state, so no popup is needed.
+        Ok(true) => get_user_item(&state, &user_id).await.into_response(),
         Ok(false) => (
             StatusCode::NOT_FOUND,
             Html("<div class=\"alert alert-error\">User not found</div>"),
