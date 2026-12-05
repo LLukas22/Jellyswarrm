@@ -1,6 +1,6 @@
 [toolchain]
 channel = "1.99.1"
 components = ["rustfmt", "clippy"]
-# Plugins are WebAssembly components (plugins/, docs/plans/wasm-plugins.md).
+# Plugins are WebAssembly components (plugins/, docs/plugins.md).
 targets = ["wasm32-wasip2"]
 profile = "minimal"

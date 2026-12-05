@@ -140,12 +140,8 @@ their virtual IDs. See
 
 ### Moonfin
 
-Run `just plugins` first: debug builds load the plugins from `plugins/dist`
-and serve Moonfin against this Seerr (`[plugins.moonfin]` in
-`data/jellyswarrm.dev.toml`). After the Seerr setup
-above, connect a Moonfin client to Jellyswarrm as `test` / `test` and sign in to
-Seerr from the client; requests then go through `/Moonfin/Seerr/Api/*`. See
-[`docs/plugins.md`](../docs/plugins.md).
+Run `just plugins`, then connect a Moonfin client as `test` / `test` and sign
+in to Seerr from it.
 
 ## Commands
 

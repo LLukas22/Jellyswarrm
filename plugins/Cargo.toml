@@ -1,4 +1,4 @@
-# Jellyswarrm plugins: WebAssembly components (docs/plans/wasm-plugins.md).
+# Jellyswarrm plugins: WebAssembly components (docs/plugins.md).
 # A separate workspace, because everything here builds for wasm32-wasip2
 # (.cargo/config.toml). Build with `just plugins`.
 [workspace]

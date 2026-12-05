@@ -1,4 +1,4 @@
-//! WebAssembly plugins (docs/plans/wasm-plugins.md): loaded once at startup
+//! WebAssembly plugins (docs/plugins.md): loaded once at startup
 //! from the plugin directories, then served by [`dispatch`] ahead of the
 //! proxy's own routes. Requests no loaded plugin handles take normal routing.
 use std::{

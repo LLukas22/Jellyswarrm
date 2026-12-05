@@ -1,5 +1,5 @@
 //! Loads and runs Jellyswarrm plugins compiled to WebAssembly components
-//! (`wit/jellyswarrm-plugin.wit`, docs/plans/wasm-plugins.md).
+//! (`wit/jellyswarrm-plugin.wit`, docs/plugins.md).
 //!
 //! Each call gets a fresh instance from pre-linked components, with no
 //! filesystem, environment or sockets, a memory cap, a deadline, and outgoing
