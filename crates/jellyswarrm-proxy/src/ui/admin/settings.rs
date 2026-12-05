@@ -164,13 +164,24 @@ mod tests {
         assert!(html.contains("name=\"deduplicate_media\" value=\"true\" checked"));
     }
 
+    /// The `<input>` tag carrying `name`, so assertions don't depend on attribute order.
+    fn input_tag<'a>(html: &'a str, name: &str) -> &'a str {
+        let name_attr = format!("name=\"{name}\"");
+        let at = html.find(&name_attr).expect("input not rendered");
+        let start = html[..at].rfind("<input").expect("not inside an input");
+        let end = at + html[at..].find('>').expect("unterminated input");
+        &html[start..=end]
+    }
+
     #[test]
     fn settings_form_renders_best_version_control() {
         let unchecked = form(false).render().unwrap();
-        assert!(unchecked.contains("name=\"prefer_best_version\" value=\"true\" >"));
+        let input = input_tag(&unchecked, "prefer_best_version");
+        assert!(input.contains("value=\"true\""));
+        assert!(!input.contains("checked"));
 
         let checked = form(true).render().unwrap();
-        assert!(checked.contains("name=\"prefer_best_version\" value=\"true\" checked"));
+        assert!(input_tag(&checked, "prefer_best_version").contains("checked"));
     }
 
     #[test]
