@@ -48,7 +48,7 @@ pub(crate) fn build_router(
         .nest(&format!("/{}", startup.ui_route), crate::ui::ui_routes())
         .layer(
             ServiceBuilder::new()
-                .layer(TraceLayer::new_for_http())
+                .layer(TraceLayer::new_for_http().make_span_with(request_span))
                 .layer(CorsLayer::permissive()),
         )
         .layer(MessagesManagerLayer)
@@ -66,6 +66,17 @@ pub(crate) fn build_router(
         addr,
         &startup.ui_route,
         pool,
+    )
+}
+
+/// Name each request's method and path in its log lines, so a failure such as
+/// a 502 or 503 can be traced to the endpoint. The query string is left out:
+/// clients may put access tokens there.
+fn request_span(request: &Request) -> tracing::Span {
+    tracing::info_span!(
+        "request",
+        method = %request.method(),
+        path = %request.uri().path(),
     )
 }
 
