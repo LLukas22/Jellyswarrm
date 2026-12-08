@@ -120,19 +120,36 @@ pub(crate) async fn post_playback_info(
         &requested_item_id,
     )
     .await?;
-    let mut initial_target = initial.target;
-    if default_aggregate_source
-        || selected_source
+    let explicit_source = !default_aggregate_source
+        && selected_source
             .as_ref()
-            .is_none_or(|source| source.as_str().trim().is_empty())
-    {
+            .is_some_and(|source| !source.as_str().trim().is_empty());
+    let viewer_key = initial
+        .target
+        .session()
+        .map(|session| session.user_id.as_str().to_owned())
+        .unwrap_or_default();
+    let mut initial_target = initial.target;
+    if !explicit_source {
+        // Successive episodes keep the server of the previous one. Otherwise
+        // the viewer's earlier choice or the preselected best version wins.
+        let mut preferred = None;
         if let Some(continuity) = &continuity {
-            if let Some(preferred) = continuity
+            preferred = continuity
                 .preferred_target(state, &input.context, &requested_item_id)
-                .await?
-            {
-                initial_target = preferred;
-            }
+                .await?;
+        }
+        if preferred.is_none() {
+            preferred = super::best_version::preferred_target(
+                state,
+                &input.context,
+                &requested_item_id,
+                &viewer_key,
+            )
+            .await?;
+        }
+        if let Some(preferred) = preferred {
+            initial_target = preferred;
         }
     }
     // Explicit false is a preview, not a change to the client's playing server.
@@ -268,6 +285,15 @@ pub(crate) async fn post_playback_info(
             if is_playback && !response.media_sources.is_empty() {
                 if let Some(continuity) = &continuity {
                     continuity.remember(&state.client_sessions, server.id).await;
+                }
+                if explicit_source {
+                    super::best_version::remember_choice(
+                        state,
+                        &requested_item_id,
+                        &viewer_key,
+                        server.id,
+                    )
+                    .await;
                 }
             }
             debug!(server_id = %server.id, source_count = response.media_sources.len(), "Playback negotiation completed");

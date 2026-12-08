@@ -42,7 +42,7 @@ The table below lists all available configuration options:
 | `catalog_cache_size_mb` | `256` | `JELLYSWARRM_CATALOG_CACHE_SIZE_MB` | Estimated cache memory budget in MiB. Active scans use additional memory. `0` disables caching. Requires a restart. |
 | `catalog_cache_fresh_secs` | `300` | `JELLYSWARRM_CATALOG_CACHE_FRESH_SECS` | Seconds before an accessed listing is refreshed in the background. Requires a restart. |
 | `catalog_cache_max_age_secs` | `21600` | `JELLYSWARRM_CATALOG_CACHE_MAX_AGE_SECS` | Maximum age in seconds for a cached listing. At least `catalog_cache_fresh_secs`. Requires a restart. |
-| `prefer_best_version` | `false` | `JELLYSWARRM_PREFER_BEST_VERSION` | With `deduplicate_media`, preselect the highest-quality version when opening a merged item. Versions are ranked by resolution, HDR format, then bitrate in 5 Mbit/s steps. Selecting a specific version keeps that version first. |
+| `prefer_best_version` | `false` | `JELLYSWARRM_PREFER_BEST_VERSION` | With `deduplicate_media`, preselect the highest-quality version when opening a merged item. Versions are ranked by resolution, HDR format, then bitrate in 5 Mbit/s steps. Selecting a specific version keeps that version first. Playback started without a version (for example from the home screen) uses the preselected version, unless the user started another version of the item before or is continuing a series on the same device. |
 
 ---
 
