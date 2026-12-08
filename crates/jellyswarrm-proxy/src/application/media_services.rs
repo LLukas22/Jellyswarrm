@@ -26,6 +26,7 @@ use super::request::selection::UrlSelection;
 
 #[derive(Clone)]
 pub(crate) struct MediaServices {
+    pub(crate) mapping_authenticator: crate::auth::mapping_authentication::MappingAuthenticator,
     pub(crate) reqwest_client: reqwest::Client,
     pub(crate) streaming_reqwest_client: reqwest::Client,
     pub(crate) user_authorization: Arc<UserAuthorizationService>,
@@ -57,6 +58,10 @@ impl MediaServices {
 
     pub(crate) async fn deduplicate_media_enabled(&self) -> bool {
         self.config.read().await.deduplicate_media
+    }
+
+    pub(crate) async fn prefer_best_version_enabled(&self) -> bool {
+        self.config.read().await.prefer_best_version
     }
 
     pub(crate) async fn merge_libraries_enabled(&self) -> bool {

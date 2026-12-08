@@ -18,7 +18,7 @@ use hyper::{
     Method, Response, StatusCode,
 };
 use serde_json::Value;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn, Level};
 
 use crate::{
     application::{
@@ -186,7 +186,11 @@ pub(crate) async fn forward(
     if status.is_success() {
         observe_success(state, &prepared, is_mutation).await;
     } else {
-        warn!("Upstream server returned error status: {}", status);
+        match upstream_status_level(status) {
+            Level::DEBUG => debug!("Upstream server returned {}", status),
+            Level::INFO => info!("Upstream server returned {}", status),
+            _ => warn!("Upstream server returned error status: {}", status),
+        }
     }
 
     let mut headers = response.headers().clone();
@@ -337,13 +341,30 @@ fn client_response(
         .map_err(|error| ApplicationError::Internal(error.into()))
 }
 
+/// Log level for a non-success upstream status. A 304 answers a conditional
+/// request from the client's cache and only matters when debugging. A 404 is
+/// usually routine (an item without that artwork, for example) but can also
+/// point to a real problem, so it stays visible at info. Everything else is a
+/// warning.
+fn upstream_status_level(status: StatusCode) -> Level {
+    match status {
+        StatusCode::NOT_MODIFIED => Level::DEBUG,
+        StatusCode::NOT_FOUND => Level::INFO,
+        _ => Level::WARN,
+    }
+}
+
 /// Proxy-side effects of a request the backend accepted. Runs before the
 /// response body is read; playback-binding commits wait for response validation.
 async fn observe_success(state: &MediaServices, prepared: &PreparedForward, is_mutation: bool) {
     let context = &prepared.input.context;
     if is_mutation {
         if let Some(user) = context.user() {
-            state.catalog_snapshots.invalidate_viewer(&user.id);
+            if is_user_data_write(&prepared.path) {
+                state.catalog_snapshots.user_data_changed(&user.id);
+            } else {
+                state.catalog_snapshots.invalidate_viewer(&user.id);
+            }
         }
     }
     let (Some(report), Some(user), Some(token)) = (
@@ -388,6 +409,38 @@ async fn observe_success(state: &MediaServices, prepared: &PreparedForward, is_m
         }
         Ok(None) => {}
         Err(_) => warn!("Could not retain episode server preference after playback report"),
+    }
+}
+
+/// Writes that change only the caller's watched, favorite, rating or progress
+/// state. Cached listings keep their inventory and refresh this state per page.
+/// Every other write discards the caller's cached listings.
+fn is_user_data_write(path: &str) -> bool {
+    let segments = decoded_path_segments(path);
+    let segments = segments.iter().map(String::as_str).collect::<Vec<_>>();
+    let is = |segment: &str, name: &str| segment.eq_ignore_ascii_case(name);
+    match segments.as_slice() {
+        [sessions, playing] | [sessions, playing, _]
+            if is(sessions, "Sessions") && is(playing, "Playing") =>
+        {
+            true
+        }
+        // Playback start, progress and stop reports by item.
+        [playing, _] | [playing, _, _] if is(playing, "PlayingItems") => true,
+        [users, _, playing, _] | [users, _, playing, _, _]
+            if is(users, "Users") && is(playing, "PlayingItems") =>
+        {
+            true
+        }
+        [tag, _] if is(tag, "UserPlayedItems") || is(tag, "UserFavoriteItems") => true,
+        [users, _, tag, _] if is(users, "Users") => {
+            is(tag, "PlayedItems") || is(tag, "FavoriteItems")
+        }
+        [users, _, items, _, tag] if is(users, "Users") && is(items, "Items") => {
+            is(tag, "Rating") || is(tag, "UserData")
+        }
+        [items, _, tag] if is(items, "UserItems") => is(tag, "Rating") || is(tag, "UserData"),
+        _ => false,
     }
 }
 
@@ -476,7 +529,7 @@ async fn update_aggregate(
         )
         .await?;
         // Also invalidate after a partial write if a later member rejects it.
-        state.catalog_snapshots.invalidate_viewer(scope.user_id());
+        state.catalog_snapshots.user_data_changed(scope.user_id());
         if result.is_none() {
             state
                 .process_response_json(
@@ -505,6 +558,37 @@ async fn update_aggregate(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_personal_state_writes_keep_cached_inventories() {
+        for path in [
+            "/Sessions/Playing",
+            "/Sessions/Playing/Progress",
+            "/sessions/playing/stopped",
+            "/Users/u/PlayedItems/item",
+            "/Users/u/FavoriteItems/item",
+            "/UserPlayedItems/item",
+            "/UserFavoriteItems/item",
+            "/Users/u/Items/item/Rating",
+            "/UserItems/item/Rating",
+            "/UserItems/item/UserData",
+            "/PlayingItems/item",
+            "/PlayingItems/item/Progress",
+            "/Users/u/PlayingItems/item",
+            "/Users/u/PlayingItems/item/Progress",
+        ] {
+            assert!(super::is_user_data_write(path), "{path}");
+        }
+        for path in [
+            "/Items/item",
+            "/Items/item/Refresh",
+            "/Collections",
+            "/Playlists/list/Items",
+            "/Library/Refresh",
+            "/Users/u/Policy",
+        ] {
+            assert!(!super::is_user_data_write(path), "{path}");
+        }
+    }
 
     use super::*;
     use crate::{
@@ -520,6 +604,24 @@ mod tests {
         translation::request_analyzer::RequestBodyAnalysisResult,
     };
     use hyper::StatusCode;
+
+    #[test]
+    fn upstream_status_log_levels() {
+        assert_eq!(
+            upstream_status_level(StatusCode::NOT_MODIFIED),
+            Level::DEBUG
+        );
+        assert_eq!(upstream_status_level(StatusCode::NOT_FOUND), Level::INFO);
+        for status in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_GATEWAY,
+        ] {
+            assert_eq!(upstream_status_level(status), Level::WARN, "{status}");
+        }
+    }
 
     async fn report_fixture() -> (MediaFixture, OperationRequest, wiremock::MockServer) {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
@@ -560,7 +662,8 @@ mod tests {
         );
         let user = LocalUser {
             id: "viewer".into(),
-            virtual_key: "proxy-token".into(),
+            login_id: None,
+            fixture_token: "proxy-token".into(),
             original_username: "Viewer".into(),
             local_credential: LocalCredential::Passwordless,
             created_at: chrono::Utc::now(),
@@ -569,7 +672,6 @@ mod tests {
         let session = AuthorizationSession {
             id: 1,
             user_id: user.id.clone(),
-            mapping_id: 1,
             server_url: server.url.to_string(),
             device: Device {
                 client: "Test".into(),
@@ -577,11 +679,9 @@ mod tests {
                 device_id: "player".into(),
                 version: "1".into(),
             },
+            upstream_device_id: None,
             jellyfin_token: "backend-token".into(),
             original_user_id: "backend-viewer".into(),
-            expires_at: None,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
         };
         let context = RequestContext::new(
             &original,

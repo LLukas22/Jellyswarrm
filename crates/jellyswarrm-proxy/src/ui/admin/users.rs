@@ -13,7 +13,7 @@ use tracing::{error, info};
 
 use crate::{
     auth::federation::ServerSyncResult,
-    auth::service::{LocalUser, ServerMapping},
+    auth::service::{LocalUser, LoginScreenError, ServerMapping},
     domain::ids::ServerId,
     domain::security::Password,
     http::state::ManagementState,
@@ -31,6 +31,7 @@ pub(crate) struct UserWithMappings {
     pub(crate) mappings: Vec<(ServerMapping, Server, i64)>, // per mapping session count
     pub(crate) available_servers: Vec<Server>,              // servers not yet mapped
     pub(crate) total_sessions: i64,
+    pub(crate) show_on_login_screen: Option<bool>,
 }
 
 #[derive(Template)]
@@ -110,11 +111,18 @@ pub(crate) async fn create_user_with_mappings(
         .cloned()
         .collect();
     let user_total_sessions: i64 = mappings_vec.iter().map(|(_, _, c)| *c).sum();
+    let show_on_login_screen = state
+        .user_authorization
+        .is_shown_on_login_screen(&user.id)
+        .await
+        .inspect_err(|e| error!("Failed to read login screen visibility: {}", e))
+        .ok();
     UserWithMappings {
         user,
         mappings: mappings_vec,
         available_servers,
         total_sessions: user_total_sessions,
+        show_on_login_screen,
     }
 }
 
@@ -515,6 +523,47 @@ pub(crate) async fn delete_mapping(
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Html("<div class=\"alert alert-error\">Failed to delete mapping</div>"),
+            )
+                .into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct LoginScreenForm {
+    /// Unchecked checkboxes are omitted from the form body, so absent means hidden.
+    #[serde(default)]
+    pub(crate) show_on_login_screen: bool,
+}
+
+/// Show or hide a user's profile tile on client login screens.
+pub(crate) async fn set_login_screen_visibility(
+    State(state): State<ManagementState>,
+    Path(user_id): Path<String>,
+    Form(form): Form<LoginScreenForm>,
+) -> Response {
+    match state
+        .user_authorization
+        .set_shown_on_login_screen(&user_id, form.show_on_login_screen)
+        .await
+    {
+        // The switch itself shows the new state, so no popup is needed.
+        Ok(true) => get_user_item(&state, &user_id).await.into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Html("<div class=\"alert alert-error\">User not found</div>"),
+        )
+            .into_response(),
+        Err(LoginScreenError::UnsafeName) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "This username cannot be displayed safely on client login screens",
+        )
+            .into_response(),
+        Err(LoginScreenError::Database(e)) => {
+            error!("Failed to update login screen visibility: {}", e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Html("<div class=\"alert alert-error\">Failed to update login screen visibility</div>"),
             )
                 .into_response()
         }

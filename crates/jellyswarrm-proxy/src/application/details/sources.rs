@@ -12,6 +12,7 @@ use crate::{
     application::request::context::{RequestContext, TargetError},
     application::request::response::response_json_to_payload,
     auth::service::AuthorizationSession,
+    domain::ids::normalize_media_id,
     libraries::service::VirtualLibraryAccessScope,
     media::storage::{
         MediaMapping, MediaVersionGroup, MediaVersionMember, MediaVersionSourceObservation,
@@ -142,7 +143,13 @@ pub(crate) async fn merge_media_detail(
         .iter()
         .map(|hosted| hosted.member_mapping.id)
         .collect::<Vec<_>>();
-    let (sources, mut observations) = merge_sources(&hosted_sources);
+    let (mut sources, mut observations) = merge_sources(&hosted_sources);
+    if state.prefer_best_version_enabled().await {
+        preselect_version(
+            &mut sources,
+            (!is_aggregate).then_some(context.requested_item_id),
+        );
+    }
     if !sources.is_empty() {
         item.media_source_count = Some(sources.len().min(i32::MAX as usize) as i32);
         item.media_sources = Some(sources);
@@ -431,6 +438,21 @@ fn merge_sources(
     (sources, observations)
 }
 
+/// A detail reload can name an exact edition, including one of several on one server.
+fn preselect_version(sources: &mut [MediaSource], selected_id: Option<&str>) {
+    if let Some(selected_id) = selected_id {
+        let selected = normalize_media_id(selected_id);
+        if let Some(index) = sources
+            .iter()
+            .position(|source| normalize_media_id(&source.id) == selected)
+        {
+            sources[..=index].rotate_right(1);
+        }
+    } else {
+        crate::media::version_preference::order_by_quality(sources);
+    }
+}
+
 pub(crate) fn version_name(source: &MediaSource, server: &Server) -> String {
     let name = source
         .name
@@ -577,6 +599,22 @@ mod tests {
                 "{name:?}, {path:?}"
             );
         }
+    }
+
+    #[test]
+    fn explicit_edition_wins_after_quality_preselection() {
+        let mut sources = [
+            source("theatrical", None, Some(1080)),
+            source("directors", None, Some(720)),
+            source("uhd", None, Some(2160)),
+        ];
+        preselect_version(&mut sources, None);
+        assert_eq!(sources[0].id, "uhd");
+        preselect_version(&mut sources, Some("directors"));
+        assert_eq!(
+            sources.each_ref().map(|s| s.id.as_str()),
+            ["directors", "uhd", "theatrical"]
+        );
     }
 
     #[test]

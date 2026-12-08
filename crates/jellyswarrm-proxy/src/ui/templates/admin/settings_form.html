@@ -19,6 +19,10 @@
     <label>Merge Duplicate Movies & Shows Across Servers
       <input type="checkbox" role="switch" name="deduplicate_media" value="true" {% if deduplicate_media %}checked{% endif %}>
     </label>
+    <label>Preselect the Best Version
+      <input type="checkbox" role="switch" name="prefer_best_version" value="true" aria-describedby="prefer-best-version-help" {% if prefer_best_version %}checked{% endif %}>
+    </label>
+    <small id="prefer-best-version-help" class="setting-help">Orders the versions of merged movies and episodes by resolution, then HDR format, then bitrate when the version selector first opens. You can choose any listed version.</small>
   </fieldset>
   <div style="display:flex; gap:.5rem;">
     <button type="submit">Save</button>

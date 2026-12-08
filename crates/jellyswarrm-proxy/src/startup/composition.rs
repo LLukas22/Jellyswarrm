@@ -43,7 +43,9 @@ pub(super) fn adapter_state(
     virtual_library_service: Arc<VirtualLibraryService>,
 ) -> AppState {
     let credentials = config.admin_credentials();
-    let adapter_paths = AdapterPaths::new(&config.startup_config());
+    let startup = config.startup_config();
+    let adapter_paths = AdapterPaths::new(&startup);
+    let catalog_cache = startup.catalog_cache;
     let url_prefix = adapter_paths.url_prefix();
     let config = Arc::new(tokio::sync::RwLock::new(config));
     let settings = SettingsView::new(config.clone());
@@ -78,11 +80,18 @@ pub(super) fn adapter_state(
     ));
     let syncplay = Arc::new(SyncPlayService::with_connections(connections));
     let quick_connect = QuickConnectStorage::new();
-    let catalog_snapshots = Arc::new(application::catalog::snapshots::CatalogSnapshots::default());
+    let catalog_snapshots = Arc::new(application::catalog::snapshots::CatalogSnapshots::new(
+        catalog_cache,
+    ));
     let media_access = MediaAccess::new(
         user_authorization.clone(),
         media_storage.clone(),
         selection.clone(),
+    );
+    let mapping_authenticator = MappingAuthenticator::new(
+        user_authorization.clone(),
+        clients.api.clone(),
+        credentials.password(),
     );
     let session_operations = SessionOperations::new(
         user_authorization.clone(),
@@ -90,13 +99,9 @@ pub(super) fn adapter_state(
         syncplay.clone(),
         settings.clone(),
         media_access.clone(),
+        mapping_authenticator.clone(),
     );
     let syncplay_operations = SyncPlayOperations::new(syncplay, media_access);
-    let mapping_authenticator = MappingAuthenticator::new(
-        user_authorization.clone(),
-        clients.api.clone(),
-        credentials.password(),
-    );
     let authentication = application::accounts::AuthenticationService {
         user_authorization: user_authorization.clone(),
         server_storage: server_storage.clone(),
@@ -137,7 +142,7 @@ pub(super) fn adapter_state(
             (&credentials.password()).into(),
             clients.api.clone(),
         ),
-        mapping_authenticator,
+        mapping_authenticator: mapping_authenticator.clone(),
         credentials,
     };
     let settings_state = SettingsState {
@@ -146,6 +151,7 @@ pub(super) fn adapter_state(
         paths: adapter_paths,
     };
     let media = application::media_services::MediaServices {
+        mapping_authenticator,
         reqwest_client: clients.api,
         streaming_reqwest_client: clients.streaming,
         user_authorization,

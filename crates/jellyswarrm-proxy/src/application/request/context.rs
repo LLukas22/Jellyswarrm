@@ -17,11 +17,13 @@ pub(crate) enum Principal {
     Anonymous,
 }
 
+#[derive(Clone)]
 pub(crate) struct BackendAccessSnapshot {
     /// Usable device sessions; authorization lives separately in access_scope.
     pub(crate) sessions: Option<Vec<(AuthorizationSession, Server)>>,
 }
 
+#[derive(Clone)]
 pub(crate) struct RequestContext {
     identity: CallerIdentity,
     /// Anonymous requests can retain legacy user metadata without authenticating.
@@ -31,6 +33,7 @@ pub(crate) struct RequestContext {
     backends: BackendAccessSnapshot,
 }
 
+#[derive(Clone)]
 enum CallerIdentity {
     Anonymous,
     BackendPassthrough {
@@ -235,7 +238,8 @@ mod tests {
     fn user() -> LocalUser {
         LocalUser {
             id: "viewer".into(),
-            virtual_key: "proxy-token".into(),
+            login_id: None,
+            fixture_token: "proxy-token".into(),
             original_username: "Viewer".into(),
             local_credential: LocalCredential::Passwordless,
             created_at: chrono::Utc::now(),
@@ -257,7 +261,6 @@ mod tests {
         let session = AuthorizationSession {
             id,
             user_id: "viewer".into(),
-            mapping_id: id,
             server_url: server.url.to_string(),
             device: Device {
                 client: "Test client".into(),
@@ -265,11 +268,9 @@ mod tests {
                 device_id: format!("device-{id}"),
                 version: "1".into(),
             },
+            upstream_device_id: None,
             jellyfin_token: format!("backend-token-{id}"),
             original_user_id: format!("backend-viewer-{id}"),
-            expires_at: None,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
         };
         (session, server)
     }

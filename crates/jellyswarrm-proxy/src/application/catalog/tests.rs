@@ -43,12 +43,10 @@ pub(crate) async fn setup() -> (
             .bind(upstream.uri())
             .fetch_one(&pool).await.unwrap();
         let server = Server::from_row(row).unwrap();
-        let now = chrono::Utc::now();
         sessions.push((
             AuthorizationSession {
                 id: index,
                 user_id: "viewer".into(),
-                mapping_id: index,
                 server_url: upstream.uri(),
                 device: Device {
                     client: "test".into(),
@@ -56,11 +54,9 @@ pub(crate) async fn setup() -> (
                     device_id: "test".into(),
                     version: "1".into(),
                 },
+                upstream_device_id: None,
                 jellyfin_token: "upstream-token".into(),
                 original_user_id: "backend-user".into(),
-                expires_at: None,
-                created_at: now,
-                updated_at: now,
             },
             server,
         ));
@@ -1081,7 +1077,7 @@ async fn catalog_pagination_follows_backend_caps_and_detects_stalled_pages() {
                 assert_eq!(result.outcome, super::scan::FetchOutcome::Complete);
             }
         }
-        let offsets = upstreams[0]
+        let mut offsets = upstreams[0]
             .received_requests()
             .await
             .unwrap()
@@ -1096,14 +1092,15 @@ async fn catalog_pagination_follows_backend_caps_and_detects_stalled_pages() {
                     .unwrap()
             })
             .collect::<Vec<_>>();
+        offsets.sort_unstable();
+        // After a short page the next page is probed alone. A stalled backend
+        // repeats its first page there, which ends the scan.
         assert_eq!(
             offsets,
-            if stalled {
-                vec![0, 2]
-            } else if counted {
-                vec![0, 2, 4]
-            } else {
-                vec![0, 2, 4, 5]
+            match (counted, stalled) {
+                (true, true) => vec![0, 2],
+                (true, false) => vec![0, 2, 4],
+                (false, _) => vec![0, 2, 4, 5],
             }
         );
     }

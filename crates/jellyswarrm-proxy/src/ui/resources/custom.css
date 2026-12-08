@@ -1116,3 +1116,26 @@ i.danger {
 @media (prefers-reduced-motion: reduce) {
   .htmx-added, .htmx-swapping { animation: none; }
 }
+
+.login-screen-toggle {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 1rem;
+  margin-bottom: 1rem;
+}
+
+.login-screen-toggle label {
+  margin: 0;
+}
+
+.login-screen-toggle [role="status"]:empty {
+  display: none;
+}
+
+.setting-help {
+  display: block;
+  margin: -0.25rem 0 var(--pico-spacing);
+  color: var(--pico-muted-color);
+  font-size: 0.85rem;
+}
