@@ -294,6 +294,9 @@ struct SourceRequest {
     index: usize,
     state: MediaServices,
     request: reqwest::Request,
+    /// The backend's own Continue Watching list, fetched alongside a merged
+    /// Continue Watching window (see `prepare_in_progress_upstream`).
+    in_progress: Option<reqwest::Request>,
     target: CatalogFetchTarget,
     pagination: Pagination,
     upstream_limited: bool,
@@ -307,11 +310,44 @@ async fn fetch_server_items(
         index,
         state,
         request,
+        in_progress,
         target,
         pagination,
         upstream_limited,
         library_inventory,
     } = source;
+    if let Some(in_progress) = in_progress {
+        let (window, in_progress) = tokio::join!(
+            fetch_items_from_server(
+                index,
+                state.clone(),
+                request,
+                target.session.clone(),
+                target.server.clone(),
+                pagination,
+            ),
+            fetch_items_from_server(
+                index,
+                state,
+                in_progress,
+                target.session,
+                target.server,
+                pagination,
+            ),
+        );
+        let mut window = window?;
+        match in_progress {
+            Ok(in_progress) => add_missing_items(&mut window.response, in_progress.response),
+            // The window alone is still a usable, if possibly shorter, row.
+            Err(error) => warn!(
+                "Failed to get in-progress items from server '{}': {error}",
+                window.server.name
+            ),
+        }
+        let result = FetchedServerItems::bounded(window);
+        let shape = ResponseShape::from_responses([&result.server_items.response]);
+        return Ok((result, shape));
+    }
     let result = if upstream_limited || library_inventory {
         let items = fetch_items_from_server(
             index,
@@ -332,6 +368,24 @@ async fn fetch_server_items(
     };
     let shape = ResponseShape::from_responses([&result.server_items.response]);
     Ok((result, shape))
+}
+
+/// Append the items of `extra` that `response` does not already hold.
+fn add_missing_items(response: &mut ItemsResponseVariants, extra: ItemsResponseVariants) {
+    let items = match response {
+        ItemsResponseVariants::WithCount(response) => &mut response.items,
+        ItemsResponseVariants::Bare(items) => items,
+    };
+    let known = items
+        .iter()
+        .map(|item| item.id.clone())
+        .collect::<std::collections::HashSet<_>>();
+    items.extend(
+        extra
+            .into_items()
+            .into_iter()
+            .filter(|item| !known.contains(&item.id)),
+    );
 }
 
 pub(super) struct CompactSource {
@@ -430,14 +484,26 @@ where
         if !super::filters::restrict_named_ids(state, request.url_mut(), target.server.id).await? {
             continue;
         }
-        policy.prepare_upstream(
-            request.url_mut(),
-            target.parent.is_some() || matches!(mode, FetchMode::VirtualLibrary),
-        );
+        let include_identity = target.parent.is_some() || matches!(mode, FetchMode::VirtualLibrary);
+        let mut in_progress = policy
+            .prepare_in_progress_upstream(request.url(), include_identity)
+            .and_then(|url| {
+                let mut in_progress = request.try_clone()?;
+                *in_progress.url_mut() = url;
+                Some(in_progress)
+            });
+        policy.prepare_upstream(request.url_mut(), include_identity);
         let source_parent_id = target.parent.as_ref().map(|parent| parent.backend.clone());
         if let Some(parent) = target.parent.as_ref() {
             *request.url_mut() =
                 replace_aggregate_parent_id(request.url(), &parent.requested, &parent.member);
+            if let Some(in_progress) = in_progress.as_mut() {
+                *in_progress.url_mut() = replace_aggregate_parent_id(
+                    in_progress.url(),
+                    &parent.requested,
+                    &parent.member,
+                );
+            }
         }
         // A bounded row needs only each backend's first `Limit` items, in one
         // request that keeps the client's `EnableTotalRecordCount=false`.
@@ -459,6 +525,7 @@ where
             index,
             state: state.clone(),
             request,
+            in_progress,
             target,
             pagination,
             upstream_limited,

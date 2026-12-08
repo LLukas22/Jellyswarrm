@@ -162,6 +162,27 @@ impl CatalogRequestPolicy {
                     .append_pair("SortOrder", "Descending");
             }
         }
+        self.finish_upstream(url, include_identity);
+    }
+
+    /// When merged Continue Watching lists each backend's recently played
+    /// items, also ask for the backend's own in-progress list, unchanged.
+    /// Its items are resumable by definition, however long ago they were
+    /// played, so none falls outside the recently played window.
+    pub(crate) fn prepare_in_progress_upstream(
+        &self,
+        url: &url::Url,
+        include_identity: bool,
+    ) -> Option<url::Url> {
+        if !self.reconcile_playback || self.endpoint != CatalogEndpoint::Resume {
+            return None;
+        }
+        let mut url = url.clone();
+        self.finish_upstream(&mut url, include_identity);
+        Some(url)
+    }
+
+    fn finish_upstream(&self, url: &mut url::Url, include_identity: bool) {
         // A bounded row is a single request, so each backend can return its
         // own random sample. Everything else may be scanned page by page.
         if !self.bounded_row {

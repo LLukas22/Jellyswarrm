@@ -267,3 +267,123 @@ async fn scale_listing_memory() {
         mib(alloc::live_bytes() - start)
     );
 }
+
+#[tokio::test]
+#[ignore = "benchmark: Continue Watching over two 22,000-episode servers"]
+async fn bench_continue_watching_with_deduplication() {
+    let (state, _, sessions, upstreams) = setup().await;
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    for (server, upstream) in upstreams.iter().enumerate() {
+        let calls = calls.clone();
+        let served = served.clone();
+        Mock::given(method("GET"))
+            .respond_with(move |request: &wiremock::Request| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let resume = request.url.path().to_ascii_lowercase().ends_with("/resume");
+                let start: usize = query_value(request, "StartIndex")
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(0);
+                let limit: usize = query_value(request, "Limit")
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(EPISODES_PER_SERVER);
+                let matching: Vec<usize> = if resume {
+                    (0..EPISODES_PER_SERVER)
+                        .filter(|i| i.is_multiple_of(33))
+                        .collect()
+                } else {
+                    (0..EPISODES_PER_SERVER).collect()
+                };
+                let items = matching
+                    .iter()
+                    .skip(start)
+                    .take(limit)
+                    .map(|&index| episode(server, index, false))
+                    .collect::<Vec<_>>();
+                served.fetch_add(items.len(), std::sync::atomic::Ordering::Relaxed);
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "Items": items,
+                    "TotalRecordCount": matching.len(),
+                    "StartIndex": start
+                }))
+            })
+            .mount(upstream)
+            .await;
+    }
+    for (label, dedup) in [("dedup on", true), ("dedup off", false)] {
+        state.config.write().await.deduplicate_media = dedup;
+        for round in 0..3 {
+            calls.store(0, std::sync::atomic::Ordering::Relaxed);
+            served.store(0, std::sync::atomic::Ordering::Relaxed);
+            let began = Instant::now();
+            let response = get_catalog(
+                &state,
+                request(
+                    "/UserItems/Resume?Limit=12&MediaTypes=Video&EnableTotalRecordCount=false&Fields=PrimaryImageAspectRatio",
+                    &sessions,
+                ),
+            )
+            .await
+            .unwrap();
+            let returned = response
+                .get("Items")
+                .and_then(|items| items.as_array())
+                .map(|items| items.len())
+                .unwrap_or(0);
+            eprintln!(
+                "BENCH {label} round={round} elapsed={:?} upstream_requests={} items_fetched={} returned={returned}",
+                began.elapsed(),
+                calls.load(std::sync::atomic::Ordering::Relaxed),
+                served.load(std::sync::atomic::Ordering::Relaxed),
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn merged_continue_watching_keeps_items_played_before_the_recent_window() {
+    let (state, _, sessions, upstreams) = setup().await;
+    state.config.write().await.deduplicate_media = true;
+    for (server, upstream) in upstreams.iter().enumerate() {
+        Mock::given(method("GET"))
+            .respond_with(move |request: &wiremock::Request| {
+                // Episode 0 is in progress but older than every item in the
+                // recently played window, which holds none in progress.
+                let items = if request.url.path().to_ascii_lowercase().ends_with("/resume") {
+                    vec![episode(server, 0, false)]
+                } else {
+                    (34..65)
+                        .map(|index| episode(server, index, false))
+                        .collect()
+                };
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "Items": items, "TotalRecordCount": items.len(), "StartIndex": 0
+                }))
+            })
+            .expect(2)
+            .mount(upstream)
+            .await;
+    }
+    let response = get_catalog(
+        &state,
+        request(
+            "/UserItems/Resume?Limit=12&MediaTypes=Video&EnableTotalRecordCount=false",
+            &sessions,
+        ),
+    )
+    .await
+    .unwrap();
+    let names = response["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["Name"].as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert!(
+        names
+            .iter()
+            .all(|name| name.starts_with("Episode title 00000")),
+        "{names:?}"
+    );
+}
