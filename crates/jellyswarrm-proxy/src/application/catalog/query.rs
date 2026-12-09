@@ -39,7 +39,16 @@ pub(crate) enum CatalogEndpoint {
 
 impl CatalogEndpoint {
     pub(super) fn from_url(url: &url::Url) -> Self {
-        Self::from_path(url.path())
+        let endpoint = Self::from_path(url.path());
+        // `/Users/{id}/Items` without filters lists the user's root, i.e. their
+        // libraries (this is how jellyfin-kodi reads the media folders). Treat
+        // it like MediaFolders so assigned originals do not show up next to
+        // the virtual library.
+        if endpoint == Self::Items && is_user_scoped(url.path()) && is_unfiltered(url) {
+            Self::MediaFolders
+        } else {
+            endpoint
+        }
     }
 
     fn from_path(path: &str) -> Self {
@@ -96,6 +105,34 @@ impl CatalogEndpoint {
     pub(super) fn media_folders_views_path(path: &str, user_id: &str) -> String {
         format!("{}/Users/{user_id}/Views", parent_path(parent_path(path)))
     }
+}
+
+fn is_user_scoped(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    let segments = path
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect::<Vec<_>>();
+    matches!(segments.as_slice(), [.., "users", _, "items"])
+}
+
+/// Only display and paging parameters, no ParentId/Recursive/filters.
+fn is_unfiltered(url: &url::Url) -> bool {
+    url.query_pairs().all(|(key, _)| {
+        matches!(
+            key.to_ascii_lowercase().as_str(),
+            "userid"
+                | "fields"
+                | "startindex"
+                | "limit"
+                | "enableimages"
+                | "enableuserdata"
+                | "enableimagetypes"
+                | "imagetypelimit"
+                | "api_key"
+                | "apikey"
+        )
+    })
 }
 
 fn parent_path(path: &str) -> &str {
@@ -374,6 +411,27 @@ mod tests {
             assert_eq!(route.is_library_root(), library_root, "{path}");
             assert_eq!(route.is_upstream_limited(), upstream_limited, "{path}");
             assert_eq!(route.is_feed(), feed, "{path}");
+        }
+    }
+
+    #[test]
+    fn unfiltered_user_items_are_the_library_root() {
+        for (path, expected) in [
+            ("/Users/u/Items", true),
+            ("/jellyfin/users/u/items?Fields=Path&Limit=50", true),
+            ("/Users/u/Items?ParentId=p", false),
+            ("/Users/u/Items?Recursive=true", false),
+            ("/Users/u/Items?IncludeItemTypes=Movie", false),
+            ("/Items", false),
+            ("/Items?UserId=u", false),
+            ("/Users/u/Items/Latest", false),
+        ] {
+            let url = url::Url::parse(&format!("http://proxy{path}")).unwrap();
+            assert_eq!(
+                CatalogEndpoint::from_url(&url).is_library_root(),
+                expected,
+                "{path}"
+            );
         }
     }
 
