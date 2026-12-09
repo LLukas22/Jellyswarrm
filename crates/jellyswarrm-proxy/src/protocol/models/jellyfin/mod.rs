@@ -202,12 +202,34 @@ pub(crate) struct PlayState {
     pub(crate) playback_order: Option<String>,
 }
 
+/// Jellyfin accepts lists as a JSON array or a comma-separated string
+/// (jellyfin-kodi sends "Audio,Video"); empty entries are dropped.
+fn list_or_comma_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum ListOrString {
+        List(Vec<String>),
+        Text(String),
+    }
+    Ok(match ListOrString::deserialize(d)? {
+        ListOrString::List(list) => list,
+        ListOrString::Text(text) => text
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect(),
+    })
+}
+
 #[skip_serializing_none]
 #[multi_case_struct(pascal, camel)]
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub(crate) struct Capabilities {
+    #[serde(deserialize_with = "list_or_comma_string")]
     pub(crate) playable_media_types: Vec<String>,
+    #[serde(deserialize_with = "list_or_comma_string")]
     pub(crate) supported_commands: Vec<String>,
     pub(crate) supports_media_control: bool,
     pub(crate) supports_persistent_identifier: bool,
