@@ -252,3 +252,106 @@ async fn batch_lookup_does_not_forward_unauthorized_ids() {
         before
     );
 }
+
+#[tokio::test]
+async fn title_year_merge_joins_mismatched_metadata_but_not_remakes() {
+    const SHOW: &str = "55555555555555555555555555555555";
+    const PILOT: &str = "66666666666666666666666666666666";
+    const PLAIN: &str = "77777777777777777777777777777777";
+    let f = Fixture::new().await;
+    f.state.config.write().await.deduplicate_media = true;
+    healthy(&f).await;
+    let group = f
+        .state
+        .virtual_library_service
+        .create_group("Mixed")
+        .await
+        .unwrap();
+    for server in f.state.server_storage.list_servers().await.unwrap() {
+        f.state
+            .virtual_library_service
+            .add_member(&group.virtual_id, server.id, "library", "Mixed", "mixed")
+            .await
+            .unwrap();
+    }
+    for (index, upstream) in f.upstreams.iter().enumerate() {
+        // Same titles, but each server was identified differently.
+        let (movie_ids, remake_ids, show_ids) = if index == 0 {
+            (
+                json!({"Tmdb": "634649"}),
+                json!({"Tmdb": "438631"}),
+                json!({"Tvdb": "73244"}),
+            )
+        } else {
+            (
+                json!({"Imdb": "tt10872600"}),
+                json!({"Tmdb": "841"}),
+                json!({"Tmdb": "2316"}),
+            )
+        };
+        let items = json!([
+            {"Id": MOVIE, "Type": "Movie", "Name": "Spider-Man: No Way Home", "ProductionYear": 2021, "ProviderIds": movie_ids},
+            {"Id": SOURCE_A, "Type": "Movie", "Name": "Dune", "ProductionYear": 2021, "ProviderIds": remake_ids},
+            {"Id": PLAIN, "Type": "Movie", "Name": if index == 0 { "Amélie" } else { "amélie" }, "ProductionYear": 2001},
+            {"Id": SHOW, "Type": "Series", "Name": "The Office", "ProductionYear": 2005, "ProviderIds": show_ids},
+            {"Id": PILOT, "Type": "Episode", "Name": "Pilot", "SeriesId": SHOW, "SeriesName": "The Office",
+             "ParentIndexNumber": 1, "IndexNumber": 1},
+        ]);
+        Mock::given(path("/Items"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"TotalRecordCount": 5, "StartIndex": 0, "Items": items})),
+            )
+            .mount(upstream)
+            .await;
+    }
+    let names = |listing: &Value| {
+        let mut names = listing["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["Name"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    };
+    let query = format!("/Items?ParentId={}&Recursive=true", group.virtual_id);
+
+    // Off: only provider IDs count, so every title is listed once per server.
+    let separate = catalog(&f, &query).await;
+    assert_eq!(
+        separate["Items"].as_array().unwrap().len(),
+        10,
+        "{:?}",
+        names(&separate)
+    );
+
+    f.state.config.write().await.merge_by_title_year = true;
+    f.state.catalog_snapshots.invalidate_viewer(&f.user.id);
+    let merged = catalog(&f, &query).await;
+    let merged_names = names(&merged);
+    for title in ["Spider-Man: No Way Home", "The Office", "Pilot"] {
+        assert_eq!(
+            merged_names.iter().filter(|name| *name == title).count(),
+            1,
+            "{title} should merge: {merged_names:?}"
+        );
+    }
+    assert_eq!(
+        merged_names
+            .iter()
+            .filter(|name| name.to_lowercase().starts_with("amélie"))
+            .count(),
+        1,
+        "{merged_names:?}"
+    );
+    // Same title and year but different TMDB IDs: different films.
+    assert_eq!(
+        merged_names
+            .iter()
+            .filter(|name| name.starts_with("Dune"))
+            .count(),
+        2,
+        "{merged_names:?}"
+    );
+}

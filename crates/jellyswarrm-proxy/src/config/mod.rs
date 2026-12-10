@@ -149,6 +149,10 @@ fn default_prefer_best_version() -> bool {
     false
 }
 
+fn default_merge_by_title_year() -> bool {
+    false
+}
+
 mod base64_serde {
     use super::*;
     use serde::de::Error as DeError;
@@ -272,6 +276,11 @@ define_fallback_deserializer!(
     deserialize_prefer_best_version,
     bool,
     default_prefer_best_version
+);
+define_fallback_deserializer!(
+    deserialize_merge_by_title_year,
+    bool,
+    default_merge_by_title_year
 );
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -420,6 +429,14 @@ pub(crate) struct AppConfig {
         deserialize_with = "deserialize_prefer_best_version"
     )]
     pub(crate) prefer_best_version: bool,
+
+    /// Emergency fallback for `deduplicate_media`: also merge movies and
+    /// shows whose title and year match, when they share no provider ID.
+    #[serde(
+        default = "default_merge_by_title_year",
+        deserialize_with = "deserialize_merge_by_title_year"
+    )]
+    pub(crate) merge_by_title_year: bool,
 }
 
 impl Default for AppConfig {
@@ -452,6 +469,7 @@ impl Default for AppConfig {
             catalog_cache_fresh_secs: default_catalog_cache_fresh_secs(),
             catalog_cache_max_age_secs: default_catalog_cache_max_age_secs(),
             prefer_best_version: default_prefer_best_version(),
+            merge_by_title_year: default_merge_by_title_year(),
         }
     }
 }
@@ -499,6 +517,7 @@ impl fmt::Debug for AppConfig {
                 &self.catalog_cache_max_age_secs,
             )
             .field("prefer_best_version", &self.prefer_best_version)
+            .field("merge_by_title_year", &self.merge_by_title_year)
             .finish()
     }
 }

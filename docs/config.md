@@ -45,6 +45,7 @@ The table below lists all available configuration options:
 | `catalog_cache_fresh_secs` | `300` | `JELLYSWARRM_CATALOG_CACHE_FRESH_SECS` | Seconds before an accessed listing is refreshed in the background. Requires a restart. |
 | `catalog_cache_max_age_secs` | `21600` | `JELLYSWARRM_CATALOG_CACHE_MAX_AGE_SECS` | Maximum age in seconds for a cached listing. At least `catalog_cache_fresh_secs`. Requires a restart. |
 | `prefer_best_version` | `false` | `JELLYSWARRM_PREFER_BEST_VERSION` | With `deduplicate_media`, preselect the highest-quality version when opening a merged item. Versions are ranked by resolution, HDR format, then bitrate in 5 Mbit/s steps. Selecting a specific version keeps that version first. |
+| `merge_by_title_year` | `false` | `JELLYSWARRM_MERGE_BY_TITLE_YEAR` | Emergency fallback for `deduplicate_media`, shown as *Emergency Merge by Title & Year* in the admin settings. Also merges movies and shows whose title (or original title) and production year match, for servers whose copies were identified with different or missing TMDB/IMDb/TVDB IDs. Punctuation and letter case are ignored; items without a year are not matched. A group that would hold two different IDs from the same provider (a remake, or a different show with the same name and year) stays separate. Seasons and episodes of a merged show follow by season and episode number. |
 
 ---
 
