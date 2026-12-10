@@ -91,6 +91,7 @@ pub(crate) struct RuntimeSettings {
     pub(crate) sync_watch_state: bool,
     pub(crate) watch_state_progress_sync_secs: u64,
     pub(crate) prefer_best_version: bool,
+    pub(crate) merge_by_title_year: bool,
 }
 
 /// Read-only capability for request workflows. No administrator password,
@@ -172,6 +173,7 @@ impl AppConfig {
             sync_watch_state: self.sync_watch_state,
             watch_state_progress_sync_secs: self.watch_state_progress_sync_secs,
             prefer_best_version: self.prefer_best_version,
+            merge_by_title_year: self.merge_by_title_year,
         }
     }
 
@@ -187,6 +189,7 @@ impl AppConfig {
         self.sync_watch_state = settings.sync_watch_state;
         self.watch_state_progress_sync_secs = settings.watch_state_progress_sync_secs;
         self.prefer_best_version = settings.prefer_best_version;
+        self.merge_by_title_year = settings.merge_by_title_year;
     }
 }
 

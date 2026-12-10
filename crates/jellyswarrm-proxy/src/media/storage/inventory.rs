@@ -725,7 +725,12 @@ impl MediaStorageService {
                 .map(|index| members[*index].server_id)
                 .collect::<HashSet<_>>()
                 .len();
-            let ambiguous = server_count != component.len() && !numbered_episode;
+            let ambiguous = (server_count != component.len() && !numbered_episode)
+                || crate::media::identity::title_year_conflict(
+                    component
+                        .iter()
+                        .flat_map(|index| members[*index].aliases.iter()),
+                );
             let publish = !ambiguous && component.len() > 1;
             sqlx::query(
                 "UPDATE movie_version_groups SET ambiguous = ?, published = CASE WHEN published = 1 OR ? THEN 1 ELSE 0 END WHERE id = ?",
