@@ -1781,3 +1781,70 @@ async fn feed_scopes_expire_entries_that_left_the_feed_but_inventories_do_not() 
         .is_empty());
     assert_no_foreign_key_violations(&pool).await;
 }
+
+#[tokio::test]
+async fn generations_increase_without_a_write_per_request_and_across_restarts() {
+    let (pool, service) = migrated_service().await;
+    let first = service.begin_media_reconciliation().await.unwrap();
+    let second = service.begin_media_reconciliation().await.unwrap();
+    assert_eq!(second.0, first.0 + 1);
+    let (clock,): (i64,) =
+        sqlx::query_as("SELECT generation FROM movie_version_clock WHERE singleton = 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(clock >= second.0);
+    // A new process reserves a fresh block above everything handed out.
+    let restarted = MediaStorageService::new(pool.clone());
+    assert!(restarted.begin_media_reconciliation().await.unwrap().0 > clock);
+}
+
+#[tokio::test]
+async fn identical_observations_skip_the_reconciliation_write() {
+    let (pool, service) = migrated_service().await;
+    let server = create_test_server(&pool).await;
+    let mapping = service
+        .get_or_create_media_mapping(&"movie-a".into(), &server)
+        .await
+        .unwrap();
+    let observe = |provider_id: &str| {
+        InventoryUpdate::Observations(vec![MediaCatalogSnapshot {
+            source_key: "source".into(),
+            server_id: server.id,
+            complete: false,
+            observations: vec![tmdb_movie_observation(
+                mapping.virtual_media_id.as_str(),
+                provider_id,
+            )],
+        }])
+    };
+    let sighting_generation = || async {
+        let (generation,): (i64,) =
+            sqlx::query_as("SELECT MAX(generation) FROM movie_catalog_sightings")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        generation
+    };
+    let first = service.begin_media_reconciliation().await.unwrap();
+    let groups = service
+        .apply_inventory_update("latest:viewer", first, observe("10"))
+        .await
+        .unwrap();
+    assert_eq!(sighting_generation().await, first.0);
+
+    let repeat = service.begin_media_reconciliation().await.unwrap();
+    let repeated = service
+        .apply_inventory_update("latest:viewer", repeat, observe("10"))
+        .await
+        .unwrap();
+    assert_eq!(repeated, groups);
+    assert_eq!(sighting_generation().await, first.0, "unchanged: no write");
+
+    let changed = service.begin_media_reconciliation().await.unwrap();
+    service
+        .apply_inventory_update("latest:viewer", changed, observe("11"))
+        .await
+        .unwrap();
+    assert_eq!(sighting_generation().await, changed.0, "changed: written");
+}

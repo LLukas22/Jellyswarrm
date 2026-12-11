@@ -136,6 +136,13 @@ impl FederatedItems {
         self.items
     }
 
+    /// Drop items whose merged playback state fails the request's played or
+    /// resumable filter. `into_response_with_policy` applies the same filter;
+    /// doing it early spares per-item work on items that will not be shown.
+    pub(super) fn retain_playback(&mut self, policy: &super::request_policy::CatalogRequestPolicy) {
+        self.items.retain(|item| policy.matches_playback(item));
+    }
+
     pub(super) fn from_servers(servers: Vec<ServerItems>, policy: ItemNamePolicy) -> Self {
         Self::from_merged_items(interleave_catalog(
             servers

@@ -441,6 +441,10 @@ pub(super) async fn reconcile_fetched_catalog(
     } else {
         FederatedItems::from_tagged_items(tagged_items)
     };
+    // Continue Watching fetches each server's recently played window, mostly
+    // finished items. Filter on the merged playback state before looking up
+    // parent groups, which costs a database read per remaining item.
+    items.retain_playback(policy);
     for item in items.items_mut() {
         if deduplicate_media || series_group.is_some() {
             crate::application::details::sources::preserve_media_parent_groups(
