@@ -202,8 +202,9 @@ pub(crate) struct PlayState {
     pub(crate) playback_order: Option<String>,
 }
 
-/// Jellyfin accepts lists as a JSON array or a comma-separated string
-/// (jellyfin-kodi sends "Audio,Video"); empty entries are dropped.
+/// Jellyfin accepts lists as a JSON array, a comma-separated string
+/// (jellyfin-kodi sends "Audio,Video") or null. Entries are trimmed and
+/// empty ones dropped, whichever form the list arrives in.
 fn list_or_comma_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
@@ -211,15 +212,18 @@ fn list_or_comma_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<St
         List(Vec<String>),
         Text(String),
     }
-    Ok(match ListOrString::deserialize(d)? {
-        ListOrString::List(list) => list,
-        ListOrString::Text(text) => text
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect(),
-    })
+    let entries = match Option::<ListOrString>::deserialize(d)? {
+        None => Vec::new(),
+        Some(ListOrString::List(list)) => list,
+        Some(ListOrString::Text(text)) => text.split(',').map(str::to_owned).collect(),
+    };
+    Ok(entries
+        .into_iter()
+        .filter_map(|s| {
+            let s = s.trim();
+            (!s.is_empty()).then(|| s.to_owned())
+        })
+        .collect())
 }
 
 #[skip_serializing_none]

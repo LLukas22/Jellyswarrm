@@ -799,6 +799,26 @@ async fn kodi_comma_separated_capabilities_are_accepted() {
     );
 }
 
+/// Generated SDK clients send null for unset lists; arrays may carry blank entries.
+#[tokio::test]
+async fn null_and_blank_capability_lists_are_accepted() {
+    let f = Fixture::new().await;
+    let _tv = f.socket("tv").await;
+    let response = caps_full(
+        &f,
+        json!({
+            "PlayableMediaTypes": ["Audio", " ", "Video"],
+            "SupportsMediaControl": true,
+            "SupportedCommands": null,
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let caps = &f.list().await[0]["Capabilities"];
+    assert_eq!(caps["PlayableMediaTypes"], json!(["Audio", "Video"]));
+    assert_eq!(caps["SupportedCommands"], json!([]));
+}
+
 async fn caps_full(f: &Fixture, body: Value) -> reqwest::Response {
     f.request(
         reqwest::Method::POST,
