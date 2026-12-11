@@ -149,6 +149,13 @@ pub(crate) async fn merge_media_detail(
             &mut sources,
             (!is_aggregate).then_some(context.requested_item_id),
         );
+        // Only the default preselection says which version is best. Playback
+        // without a named version uses it unless the viewer chose another.
+        if is_aggregate && hosted_sources.len() > 1 {
+            if let Some(server_id) = best_version_server(&sources, &hosted_sources) {
+                state.version_hints.remember_best(group.id, server_id).await;
+            }
+        }
     }
     if !sources.is_empty() {
         item.media_source_count = Some(sources.len().min(i32::MAX as usize) as i32);
@@ -438,6 +445,23 @@ fn merge_sources(
     (sources, observations)
 }
 
+/// The server that hosts the first (preselected) of the merged sources.
+fn best_version_server(
+    sources: &[MediaSource],
+    hosted_sources: &[HostedMediaSources],
+) -> Option<crate::domain::ids::ServerId> {
+    let best = sources.first()?;
+    hosted_sources
+        .iter()
+        .find(|hosted| {
+            hosted
+                .sources
+                .iter()
+                .any(|source| source.id.eq_ignore_ascii_case(&best.id))
+        })
+        .map(|hosted| hosted.server.id)
+}
+
 /// A detail reload can name an exact edition, including one of several on one server.
 fn preselect_version(sources: &mut [MediaSource], selected_id: Option<&str>) {
     if let Some(selected_id) = selected_id {
@@ -614,6 +638,30 @@ mod tests {
         assert_eq!(
             sources.each_ref().map(|s| s.id.as_str()),
             ["directors", "uhd", "theatrical"]
+        );
+    }
+
+    #[test]
+    fn best_version_server_follows_the_preselected_source() {
+        let hosted = [(1, 1080), (2, 2160)]
+            .into_iter()
+            .map(|(id, height)| HostedMediaSources {
+                member_mapping: mapping(id, id),
+                server: server(id, &format!("svr{id}")),
+                sources: vec![source(&format!("source-{id}"), None, Some(height))],
+                user_data: None,
+                is_primary: id == 1,
+            })
+            .collect::<Vec<_>>();
+        let (mut sources, _) = merge_sources(&hosted);
+        assert_eq!(
+            best_version_server(&sources, &hosted),
+            Some(ServerId::new(1))
+        );
+        preselect_version(&mut sources, None);
+        assert_eq!(
+            best_version_server(&sources, &hosted),
+            Some(ServerId::new(2))
         );
     }
 

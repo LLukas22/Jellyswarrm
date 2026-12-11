@@ -428,6 +428,71 @@ async fn aggregate_default_query_keeps_member_source_and_track_preferences() {
     assert_eq!(body["SubtitleStreamIndex"], 5);
 }
 
+async fn mock_playback(fixture: &Fixture, backend: usize, owner: u32, play_session: &str) {
+    Mock::given(method("POST"))
+        .and(path(format!("/Items/{owner:032x}/PlaybackInfo")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "PlaySessionId": play_session,
+            "MediaSources":[{"Id": format!("{:032x}", owner + 1000), "Type":"Default"}]
+        })))
+        .expect(1)
+        .mount(&fixture.upstreams[backend])
+        .await;
+}
+
+async fn remember_best_on_backend_1(fixture: &Fixture) {
+    let group = fixture
+        .state
+        .media_storage
+        .get_media_version_group(&fixture.aggregate.as_str().into())
+        .await
+        .unwrap()
+        .unwrap();
+    fixture
+        .state
+        .version_hints
+        .remember_best(group.id, fixture.sessions[1].1.id)
+        .await;
+}
+
+#[tokio::test]
+async fn start_without_source_plays_the_best_version_unless_the_viewer_chose_one() {
+    let fixture = fixture().await;
+    fixture.state.config.write().await.prefer_best_version = true;
+    // The default detail response preselected the copy on the lower-priority backend.
+    remember_best_on_backend_1(&fixture).await;
+    mock_playback(&fixture, 1, 102, "best-play").await;
+    let input = operation(&fixture, "?IsPlayback=true", json!({"UserId":"viewer"}));
+    let response = post_playback_info(&fixture.state, input).await.unwrap();
+    assert_eq!(response.media_sources[0].id, fixture.sources[2]);
+
+    // Naming a version always plays it, and that choice is remembered ...
+    mock_playback(&fixture, 0, 100, "chosen-play").await;
+    let input = operation(
+        &fixture,
+        "?IsPlayback=true",
+        json!({"MediaSourceId":fixture.sources[0], "UserId":"viewer"}),
+    );
+    let response = post_playback_info(&fixture.state, input).await.unwrap();
+    assert_eq!(response.media_sources[0].id, fixture.sources[0]);
+
+    // ... so a later start without a version stays on the chosen server.
+    mock_playback(&fixture, 0, 101, "resume-play").await;
+    let input = operation(&fixture, "?IsPlayback=true", json!({"UserId":"viewer"}));
+    let response = post_playback_info(&fixture.state, input).await.unwrap();
+    assert_eq!(response.media_sources[0].id, fixture.sources[1]);
+}
+
+#[tokio::test]
+async fn best_version_hint_is_ignored_when_the_option_is_off() {
+    let fixture = fixture().await;
+    remember_best_on_backend_1(&fixture).await;
+    mock_playback(&fixture, 0, 101, "priority-play").await;
+    let input = operation(&fixture, "?IsPlayback=true", json!({"UserId":"viewer"}));
+    let response = post_playback_info(&fixture.state, input).await.unwrap();
+    assert_eq!(response.media_sources[0].id, fixture.sources[1]);
+}
+
 #[tokio::test]
 async fn sessionless_passthrough_is_rejected_without_negotiation() {
     let fixture = fixture().await;
