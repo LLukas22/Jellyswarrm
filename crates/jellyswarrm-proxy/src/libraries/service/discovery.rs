@@ -276,8 +276,12 @@ impl VirtualLibraryService {
         &self,
     ) -> Result<Vec<DiscoveredLibrary>, sqlx::Error> {
         let rows: Vec<(i64, String, String, String)> = sqlx::query_as(
-            "SELECT server_id, original_library_id, name, collection_type \
-             FROM discovered_libraries ORDER BY server_id, name, original_library_id",
+            "SELECT d.server_id, d.original_library_id, d.name, \
+                    COALESCE(o.collection_type, d.collection_type) \
+             FROM discovered_libraries d \
+             LEFT JOIN library_type_overrides o ON o.server_id = d.server_id \
+               AND o.original_library_id = d.original_library_id \
+             ORDER BY d.server_id, d.name, d.original_library_id",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -301,9 +305,11 @@ impl VirtualLibraryService {
         original_library_id: &str,
     ) -> Result<Option<DiscoveredLibrary>, sqlx::Error> {
         let row: Option<(String, String, String)> = sqlx::query_as(
-            "SELECT original_library_id, name, collection_type \
-             FROM discovered_libraries \
-             WHERE server_id = ? AND original_library_id = ?",
+            "SELECT d.original_library_id, d.name, COALESCE(o.collection_type, d.collection_type) \
+             FROM discovered_libraries d \
+             LEFT JOIN library_type_overrides o ON o.server_id = d.server_id \
+               AND o.original_library_id = d.original_library_id \
+             WHERE d.server_id = ? AND d.original_library_id = ?",
         )
         .bind(server_id.as_i64())
         .bind(normalize_library_id(original_library_id))

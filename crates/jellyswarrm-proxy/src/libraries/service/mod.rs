@@ -40,7 +40,10 @@ pub(crate) struct VirtualLibraryService {
 
 mod discovery;
 mod membership;
+mod overrides;
 mod resolution;
+
+pub(crate) use overrides::{LibraryTypeOverrideError, LIBRARY_TYPE_OVERRIDES};
 
 impl VirtualLibraryService {
     pub(crate) fn new(

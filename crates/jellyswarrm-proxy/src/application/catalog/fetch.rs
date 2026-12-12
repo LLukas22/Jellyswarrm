@@ -10,9 +10,11 @@ use crate::{
     application::request::response::response_json_to_payload,
     auth::service::AuthorizationSession,
     domain::ids::{ServerId, VirtualItemId},
-    libraries::service::DiscoveredLibrary,
+    libraries::service::{normalize_library_id, DiscoveredLibrary},
     protocol::caller::JellyfinAuthorization,
-    protocol::models::{ItemsResponseVariants, ItemsResponseWithCount},
+    protocol::models::{
+        enums::BaseItemKind, ItemsResponseVariants, ItemsResponseWithCount, MediaItem,
+    },
     servers::storage::Server,
     translation::response_processor::ResponseProcessingProfile,
 };
@@ -942,6 +944,7 @@ async fn fetch_library_inventory(
         },
     )
     .await?;
+    apply_library_type_overrides(&state, server.id, &mut items).await?;
     let count = items.len();
     let response = shape.wrap(items, count, Pagination::unbounded());
     // Commit discoveries only after all pages succeeded. A failed continuation
@@ -960,6 +963,36 @@ async fn fetch_library_inventory(
             .map_err(ApplicationError::Storage)?;
     }
     Ok(RawServerItems { response, server })
+}
+
+/// Give libraries the type an administrator chose for them. Everything after
+/// this point (virtual library membership, merging libraries by name, viewer
+/// access and what clients are shown) then sees the chosen type.
+async fn apply_library_type_overrides(
+    state: &MediaServices,
+    server_id: ServerId,
+    items: &mut [MediaItem],
+) -> Result<(), ApplicationError> {
+    let overrides = state
+        .virtual_library_service
+        .library_type_overrides(server_id)
+        .await
+        .map_err(ApplicationError::Storage)?;
+    if overrides.is_empty() {
+        return Ok(());
+    }
+    for item in items.iter_mut().filter(|item| {
+        matches!(
+            item.item_type,
+            BaseItemKind::UserView | BaseItemKind::CollectionFolder
+        )
+    }) {
+        if let Some(kind) = overrides.get(&normalize_library_id(&item.id)) {
+            item.collection_type =
+                serde_json::from_value(serde_json::Value::String(kind.clone())).ok();
+        }
+    }
+    Ok(())
 }
 
 async fn prepare_backend_request(
@@ -1131,7 +1164,6 @@ async fn translate_page(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::models::MediaItem;
     use crate::test_support::MediaFixture;
     use hyper::StatusCode;
     use serde_json::json;
