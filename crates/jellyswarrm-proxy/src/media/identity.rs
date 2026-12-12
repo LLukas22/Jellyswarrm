@@ -10,6 +10,8 @@ pub(crate) enum MediaProvider {
     Tvdb,
     /// Internal identity derived from a provider-matched parent series.
     SeriesGroup,
+    /// Opt-in fallback (`merge_by_title_year`): normalized title and year.
+    TitleYear,
 }
 
 impl MediaProvider {
@@ -19,6 +21,7 @@ impl MediaProvider {
             Self::Imdb => "imdb",
             Self::Tvdb => "tvdb",
             Self::SeriesGroup => "series-group",
+            Self::TitleYear => "title-year",
         }
     }
 
@@ -28,6 +31,7 @@ impl MediaProvider {
             "imdb" => Some(Self::Imdb),
             "tvdb" => Some(Self::Tvdb),
             "series-group" => Some(Self::SeriesGroup),
+            "title-year" => Some(Self::TitleYear),
             _ => None,
         }
     }
@@ -147,6 +151,38 @@ impl MediaAlias {
         .collect()
     }
 
+    /// Emergency fallback identities for a movie or series: its normalized
+    /// title (and original title, when different) with its production year.
+    /// Only used when `merge_by_title_year` is on. Items without a year get
+    /// none, and conflicting provider IDs keep a group from being published
+    /// (see `title_year_conflict`).
+    pub(crate) fn title_year(item: &MediaItem) -> BTreeSet<Self> {
+        let kind = match item.item_type {
+            BaseItemKind::Movie => MediaKind::Movie,
+            BaseItemKind::Series => MediaKind::Series,
+            _ => return BTreeSet::new(),
+        };
+        let Some(year) = item.production_year.map(i64::from).or_else(|| {
+            item.extra
+                .get("ProductionYear")
+                .or_else(|| item.extra.get("productionYear"))
+                .and_then(serde_json::Value::as_i64)
+        }) else {
+            return BTreeSet::new();
+        };
+        [item.name.as_deref(), item.original_title.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(normalize_title)
+            .filter(|title| !title.is_empty())
+            .map(|title| Self {
+                provider: MediaProvider::TitleYear,
+                kind,
+                provider_id: format!("{title}:{year}"),
+            })
+            .collect()
+    }
+
     /// A numbered season belongs to its matched series regardless of its
     /// localized title or missing/inconsistent season-level provider metadata.
     /// Missing numbers must not be confused with season zero (specials).
@@ -221,6 +257,52 @@ impl MediaAlias {
             format!(":range:{start}-{end}")
         })
     }
+}
+
+/// Lowercase letters and digits of any script, single-spaced. Punctuation
+/// and spacing differences (`Spider-Man: No Way Home` vs `Spider Man No Way
+/// Home`) do not prevent a title match.
+fn normalize_title(value: &str) -> String {
+    value
+        .chars()
+        .map(|character| {
+            if character.is_alphanumeric() {
+                character
+            } else {
+                ' '
+            }
+        })
+        .collect::<String>()
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A group joined through title-and-year aliases must not contain two
+/// different IDs from the same provider for the same kind: that is two
+/// different titles sharing a name and year (a remake, a same-named show).
+pub(crate) fn title_year_conflict<'a>(aliases: impl IntoIterator<Item = &'a MediaAlias>) -> bool {
+    let aliases = aliases.into_iter().collect::<Vec<_>>();
+    if !aliases
+        .iter()
+        .any(|alias| alias.provider == MediaProvider::TitleYear)
+    {
+        return false;
+    }
+    let mut seen = std::collections::HashMap::new();
+    aliases
+        .into_iter()
+        .filter(|alias| {
+            matches!(
+                alias.provider,
+                MediaProvider::Tmdb | MediaProvider::Imdb | MediaProvider::Tvdb
+            )
+        })
+        .any(|alias| {
+            let previous = seen.insert((alias.provider, alias.kind), alias.provider_id.as_str());
+            previous.is_some_and(|previous| previous != alias.provider_id)
+        })
 }
 
 impl MediaAlias {

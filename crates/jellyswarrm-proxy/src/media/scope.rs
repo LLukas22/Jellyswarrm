@@ -15,6 +15,13 @@ pub(crate) enum MediaScopeKind {
 }
 
 impl MediaScopeKind {
+    /// Per-viewer feeds (Recently Added, search, Continue Watching, Next Up,
+    /// home rows). Their membership is a recent window that is only ever
+    /// added to, never an inventory that a complete scan could prune.
+    pub(crate) fn is_feed(self) -> bool {
+        self.is_viewer_feed()
+    }
+
     /// Additive, viewer-first scopes whose library is optional.
     fn is_viewer_feed(self) -> bool {
         matches!(
