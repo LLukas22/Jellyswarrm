@@ -30,6 +30,7 @@ pub(crate) struct SettingsFormTemplate {
     pub(crate) auto_create_users_on_login: bool,
     pub(crate) deduplicate_media: bool,
     pub(crate) prefer_best_version: bool,
+    pub(crate) merge_by_title_year: bool,
     pub(crate) ui_route: String,
 }
 
@@ -56,6 +57,7 @@ pub(crate) async fn settings_form(State(state): State<SettingsState>) -> impl In
         auto_create_users_on_login: cfg.auto_create_users_on_login,
         deduplicate_media: cfg.deduplicate_media,
         prefer_best_version: cfg.prefer_best_version,
+        merge_by_title_year: cfg.merge_by_title_year,
         ui_route: state.paths.ui_route(),
     };
     match form.render() {
@@ -80,6 +82,8 @@ pub(crate) struct SaveForm {
     pub(crate) deduplicate_media: bool,
     #[serde(default)]
     pub(crate) prefer_best_version: bool,
+    #[serde(default)]
+    pub(crate) merge_by_title_year: bool,
 }
 
 pub(crate) async fn save_settings(
@@ -95,6 +99,7 @@ pub(crate) async fn save_settings(
             auto_create_users_on_login: form.auto_create_users_on_login,
             deduplicate_media: form.deduplicate_media,
             prefer_best_version: form.prefer_best_version,
+            merge_by_title_year: form.merge_by_title_year,
         })
         .await;
     if let Err(error) = save_result {
@@ -145,6 +150,7 @@ mod tests {
             auto_create_users_on_login: true,
             deduplicate_media: true,
             prefer_best_version,
+            merge_by_title_year: prefer_best_version,
             ui_route: "admin".to_string(),
         }
     }
@@ -199,5 +205,25 @@ mod tests {
         }))
         .unwrap();
         assert!(form.prefer_best_version);
+    }
+
+    #[test]
+    fn settings_form_renders_title_year_merge_control() {
+        let unchecked = form(false).render().unwrap();
+        let input = input_tag(&unchecked, "merge_by_title_year");
+        assert!(input.contains("value=\"true\""));
+        assert!(!input.contains("checked"));
+        assert!(unchecked.contains("Emergency Merge by Title &amp; Year"));
+
+        let checked = form(true).render().unwrap();
+        assert!(input_tag(&checked, "merge_by_title_year").contains("checked"));
+
+        let saved: SaveForm = serde_json::from_value(serde_json::json!({
+            "public_address": "https://proxy",
+            "server_name": "Swarm",
+            "merge_by_title_year": true
+        }))
+        .unwrap();
+        assert!(saved.merge_by_title_year);
     }
 }

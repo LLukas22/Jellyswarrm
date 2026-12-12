@@ -10,9 +10,11 @@ use crate::{
     application::request::response::response_json_to_payload,
     auth::service::AuthorizationSession,
     domain::ids::{ServerId, VirtualItemId},
-    libraries::service::DiscoveredLibrary,
+    libraries::service::{normalize_library_id, DiscoveredLibrary},
     protocol::caller::JellyfinAuthorization,
-    protocol::models::{ItemsResponseVariants, ItemsResponseWithCount},
+    protocol::models::{
+        enums::BaseItemKind, ItemsResponseVariants, ItemsResponseWithCount, MediaItem,
+    },
     servers::storage::Server,
     translation::response_processor::ResponseProcessingProfile,
 };
@@ -294,6 +296,9 @@ struct SourceRequest {
     index: usize,
     state: MediaServices,
     request: reqwest::Request,
+    /// The backend's own Continue Watching list, fetched alongside a merged
+    /// Continue Watching window (see `prepare_in_progress_upstream`).
+    in_progress: Option<reqwest::Request>,
     target: CatalogFetchTarget,
     pagination: Pagination,
     upstream_limited: bool,
@@ -307,11 +312,44 @@ async fn fetch_server_items(
         index,
         state,
         request,
+        in_progress,
         target,
         pagination,
         upstream_limited,
         library_inventory,
     } = source;
+    if let Some(in_progress) = in_progress {
+        let (window, in_progress) = tokio::join!(
+            fetch_items_from_server(
+                index,
+                state.clone(),
+                request,
+                target.session.clone(),
+                target.server.clone(),
+                pagination,
+            ),
+            fetch_items_from_server(
+                index,
+                state,
+                in_progress,
+                target.session,
+                target.server,
+                pagination,
+            ),
+        );
+        let mut window = window?;
+        match in_progress {
+            Ok(in_progress) => add_missing_items(&mut window.response, in_progress.response),
+            // The window alone is still a usable, if possibly shorter, row.
+            Err(error) => warn!(
+                "Failed to get in-progress items from server '{}': {error}",
+                window.server.name
+            ),
+        }
+        let result = FetchedServerItems::bounded(window);
+        let shape = ResponseShape::from_responses([&result.server_items.response]);
+        return Ok((result, shape));
+    }
     let result = if upstream_limited || library_inventory {
         let items = fetch_items_from_server(
             index,
@@ -332,6 +370,24 @@ async fn fetch_server_items(
     };
     let shape = ResponseShape::from_responses([&result.server_items.response]);
     Ok((result, shape))
+}
+
+/// Append the items of `extra` that `response` does not already hold.
+fn add_missing_items(response: &mut ItemsResponseVariants, extra: ItemsResponseVariants) {
+    let items = match response {
+        ItemsResponseVariants::WithCount(response) => &mut response.items,
+        ItemsResponseVariants::Bare(items) => items,
+    };
+    let known = items
+        .iter()
+        .map(|item| item.id.clone())
+        .collect::<std::collections::HashSet<_>>();
+    items.extend(
+        extra
+            .into_items()
+            .into_iter()
+            .filter(|item| !known.contains(&item.id)),
+    );
 }
 
 pub(super) struct CompactSource {
@@ -430,24 +486,48 @@ where
         if !super::filters::restrict_named_ids(state, request.url_mut(), target.server.id).await? {
             continue;
         }
-        policy.prepare_upstream(
-            request.url_mut(),
-            target.parent.is_some() || matches!(mode, FetchMode::VirtualLibrary),
-        );
+        let include_identity = target.parent.is_some() || matches!(mode, FetchMode::VirtualLibrary);
+        let mut in_progress = policy
+            .prepare_in_progress_upstream(request.url(), include_identity)
+            .and_then(|url| {
+                let mut in_progress = request.try_clone()?;
+                *in_progress.url_mut() = url;
+                Some(in_progress)
+            });
+        policy.prepare_upstream(request.url_mut(), include_identity);
         let source_parent_id = target.parent.as_ref().map(|parent| parent.backend.clone());
         if let Some(parent) = target.parent.as_ref() {
             *request.url_mut() =
                 replace_aggregate_parent_id(request.url(), &parent.requested, &parent.member);
+            if let Some(in_progress) = in_progress.as_mut() {
+                *in_progress.url_mut() = replace_aggregate_parent_id(
+                    in_progress.url(),
+                    &parent.requested,
+                    &parent.member,
+                );
+            }
         }
         // A bounded row needs only each backend's first `Limit` items, in one
         // request that keeps the client's `EnableTotalRecordCount=false`.
         let upstream_limited = policy.endpoint().is_upstream_limited() || policy.is_bounded_row();
         let library_inventory = policy.endpoint().is_library_root();
-        let pagination = policy.pagination;
+        // Continue Watching and Next Up are small, ranked feeds. Never page
+        // through a whole backend for them: one request per server, windowed.
+        let ranked_feed = matches!(
+            policy.endpoint(),
+            CatalogEndpoint::Resume | CatalogEndpoint::NextUp
+        );
+        let upstream_limited = upstream_limited || ranked_feed;
+        let pagination = if policy.endpoint() == CatalogEndpoint::Resume {
+            resume_window(policy.pagination)
+        } else {
+            policy.pagination
+        };
         let fetch = fetch_source(SourceRequest {
             index,
             state: state.clone(),
             request,
+            in_progress,
             target,
             pagination,
             upstream_limited,
@@ -491,6 +571,24 @@ where
         report: CatalogReport::new(outcomes, unavailable_targets),
     })
 }
+
+/// Continue Watching is listed from each server's most recently played items
+/// (see `CatalogRequestPolicy::prepare_upstream`). Finished copies in that
+/// slice hide stale in-progress copies elsewhere but are then filtered out,
+/// so fetch a margin beyond the client's window.
+fn resume_window(pagination: Pagination) -> Pagination {
+    let window = pagination
+        .limit
+        .map(|limit| pagination.start_index.saturating_add(limit))
+        .unwrap_or(0)
+        .max(RESUME_SCAN_ITEMS);
+    Pagination {
+        start_index: 0,
+        limit: Some(window),
+    }
+}
+
+const RESUME_SCAN_ITEMS: usize = 100;
 
 async fn collect_federated_results<T: Send + 'static>(
     mut join_set: JoinSet<(usize, Result<T, ApplicationError>)>,
@@ -846,6 +944,7 @@ async fn fetch_library_inventory(
         },
     )
     .await?;
+    apply_library_type_overrides(&state, server.id, &mut items).await?;
     let count = items.len();
     let response = shape.wrap(items, count, Pagination::unbounded());
     // Commit discoveries only after all pages succeeded. A failed continuation
@@ -864,6 +963,36 @@ async fn fetch_library_inventory(
             .map_err(ApplicationError::Storage)?;
     }
     Ok(RawServerItems { response, server })
+}
+
+/// Give libraries the type an administrator chose for them. Everything after
+/// this point (virtual library membership, merging libraries by name, viewer
+/// access and what clients are shown) then sees the chosen type.
+async fn apply_library_type_overrides(
+    state: &MediaServices,
+    server_id: ServerId,
+    items: &mut [MediaItem],
+) -> Result<(), ApplicationError> {
+    let overrides = state
+        .virtual_library_service
+        .library_type_overrides(server_id)
+        .await
+        .map_err(ApplicationError::Storage)?;
+    if overrides.is_empty() {
+        return Ok(());
+    }
+    for item in items.iter_mut().filter(|item| {
+        matches!(
+            item.item_type,
+            BaseItemKind::UserView | BaseItemKind::CollectionFolder
+        )
+    }) {
+        if let Some(kind) = overrides.get(&normalize_library_id(&item.id)) {
+            item.collection_type =
+                serde_json::from_value(serde_json::Value::String(kind.clone())).ok();
+        }
+    }
+    Ok(())
 }
 
 async fn prepare_backend_request(
@@ -1035,7 +1164,6 @@ async fn translate_page(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::models::MediaItem;
     use crate::test_support::MediaFixture;
     use hyper::StatusCode;
     use serde_json::json;

@@ -1,15 +1,56 @@
 //! Reconcile complete or partial catalog evidence and rebuild stable media groups atomically.
 use super::*;
 
+/// Feed entries not shown for this long leave the feed's catalog scope.
+pub(super) const FEED_MEMBER_TTL_DAYS: i64 = 7;
+
+/// Generations reserved per database write. Every catalog request needs one,
+/// and bumping the single clock row each time made every home row queue for
+/// SQLite's write lock behind any running reconciliation before it could even
+/// contact a backend.
+const GENERATION_BLOCK: i64 = 1024;
+
+/// How long a catalog scope may skip reconciling observations identical to
+/// the ones it last reconciled. Well below `FEED_MEMBER_TTL_DAYS`, so feed
+/// members still get their last-seen time refreshed.
+pub(super) const UNCHANGED_OBSERVATIONS_TTL: std::time::Duration =
+    std::time::Duration::from_secs(120);
+
+/// Identifies the content of an observations-only update, without its
+/// generation: the same items, kinds and aliases from the same sources.
+fn observations_fingerprint(snapshots: &[MediaCatalogSnapshot]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for snapshot in snapshots {
+        snapshot.source_key.hash(&mut hasher);
+        snapshot.server_id.as_i64().hash(&mut hasher);
+        snapshot.observations.len().hash(&mut hasher);
+        for observation in &snapshot.observations {
+            format!("{observation:?}").hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
 impl MediaStorageService {
+    /// Generations increase in call order and never repeat, also across
+    /// restarts: they come from blocks reserved by advancing the database
+    /// clock, so a restarted process starts above anything handed out before.
     pub(crate) async fn begin_media_reconciliation(
         &self,
     ) -> Result<ReconciliationGeneration, sqlx::Error> {
-        let (generation,): (i64,) = sqlx::query_as(
-            "UPDATE movie_version_clock SET generation = generation + 1 WHERE singleton = 1 RETURNING generation",
-        )
-        .fetch_one(&self.pool)
-        .await?;
+        let mut block = self.generation_block.lock().await;
+        if block.0 >= block.1 {
+            let (end,): (i64,) = sqlx::query_as(
+                "UPDATE movie_version_clock SET generation = generation + ? WHERE singleton = 1 RETURNING generation",
+            )
+            .bind(GENERATION_BLOCK)
+            .fetch_one(&self.pool)
+            .await?;
+            *block = (end - GENERATION_BLOCK + 1, end + 1);
+        }
+        let generation = block.0;
+        block.0 += 1;
         Ok(ReconciliationGeneration(generation))
     }
 
@@ -63,10 +104,28 @@ impl MediaStorageService {
                 for snapshot in &mut snapshots {
                     snapshot.complete = false;
                 }
-                self.reconcile_inventory(scope_key, generation, &snapshots, false, &BTreeSet::new())
-                    .await
+                // Home rows and refreshes mostly re-observe exactly what was
+                // just reconciled. Writing it again changes nothing but holds
+                // SQLite's write lock, which every other row then waits for.
+                let fingerprint = observations_fingerprint(&snapshots);
+                if let Some(previous) = self.unchanged_observations.get(scope_key).await {
+                    if previous.0 == fingerprint {
+                        return Ok(previous.1.clone());
+                    }
+                }
+                let groups = self
+                    .reconcile_inventory(scope_key, generation, &snapshots, false, &BTreeSet::new())
+                    .await?;
+                self.unchanged_observations
+                    .insert(
+                        scope_key.to_string(),
+                        Arc::new((fingerprint, groups.clone())),
+                    )
+                    .await;
+                Ok(groups)
             }
             InventoryUpdate::CompleteInventory(inventory) => {
+                self.unchanged_observations.invalidate(scope_key).await;
                 self.reconcile_inventory(
                     scope_key,
                     generation,
@@ -313,9 +372,59 @@ impl MediaStorageService {
                 .await?;
         }
 
+        if crate::media::scope::MediaCatalogScope::parse(scope_key)
+            .is_some_and(|scope| scope.kind.is_feed())
+        {
+            Self::expire_feed_members(
+                &mut transaction,
+                scope_id,
+                chrono::Utc::now() - chrono::Duration::days(FEED_MEMBER_TTL_DAYS),
+            )
+            .await?;
+        }
+
         let stable_groups = Self::rebuild_media_groups(&mut transaction, scope_id).await?;
         transaction.commit().await?;
         Ok(stable_groups)
+    }
+
+    /// Feeds are never pruned by a complete scan, and every reconciliation
+    /// regroups the whole scope. Without expiry a feed scope accumulates every
+    /// item that ever appeared in it, and each home-page load gets slower.
+    /// Anything still shown is re-observed on every load, so only entries that
+    /// have left the feed expire; their aggregate IDs are retired with them.
+    pub(super) async fn expire_feed_members(
+        transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        scope_id: i64,
+        observed_before: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), sqlx::Error> {
+        // Aliases, sightings and source routes cascade from the member.
+        let expired =
+            sqlx::query("DELETE FROM movie_version_members WHERE scope_id = ? AND observed_at < ?")
+                .bind(scope_id)
+                .bind(observed_before)
+                .execute(&mut **transaction)
+                .await?
+                .rows_affected();
+        if expired == 0 {
+            return Ok(());
+        }
+        sqlx::query(
+            r#"
+            DELETE FROM movie_version_groups
+            WHERE scope_id = ?
+              AND NOT EXISTS (
+                  SELECT 1 FROM movie_version_members member
+                  WHERE member.scope_id = movie_version_groups.scope_id
+                    AND member.group_id = movie_version_groups.id
+              )
+            "#,
+        )
+        .bind(scope_id)
+        .execute(&mut **transaction)
+        .await?;
+        debug!("Expired {expired} feed entries from catalog scope {scope_id}");
+        Ok(())
     }
 
     pub(super) async fn media_scope_id(
@@ -672,7 +781,12 @@ impl MediaStorageService {
                 .map(|index| members[*index].server_id)
                 .collect::<HashSet<_>>()
                 .len();
-            let ambiguous = server_count != component.len() && !numbered_episode;
+            let ambiguous = (server_count != component.len() && !numbered_episode)
+                || crate::media::identity::title_year_conflict(
+                    component
+                        .iter()
+                        .flat_map(|index| members[*index].aliases.iter()),
+                );
             let publish = !ambiguous && component.len() > 1;
             sqlx::query(
                 "UPDATE movie_version_groups SET ambiguous = ?, published = CASE WHEN published = 1 OR ? THEN 1 ELSE 0 END WHERE id = ?",

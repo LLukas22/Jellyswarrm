@@ -23,6 +23,10 @@
       <input type="checkbox" role="switch" name="prefer_best_version" value="true" aria-describedby="prefer-best-version-help" {% if prefer_best_version %}checked{% endif %}>
     </label>
     <small id="prefer-best-version-help" class="setting-help">Orders the versions of merged movies and episodes by resolution, then HDR format, then bitrate when the version selector first opens. You can choose any listed version.</small>
+    <label>Emergency Merge by Title &amp; Year
+      <input type="checkbox" role="switch" name="merge_by_title_year" value="true" aria-describedby="merge-by-title-year-help" {% if merge_by_title_year %}checked{% endif %}>
+    </label>
+    <small id="merge-by-title-year-help" class="setting-help">Also merges movies and shows with the same title and year when their servers' metadata IDs (TMDB, IMDb, TVDB) don't match. Titles with conflicting IDs, such as a remake, stay separate. Requires merging duplicates to be on.</small>
   </fieldset>
   <div style="display:flex; gap:.5rem;">
     <button type="submit">Save</button>

@@ -38,7 +38,16 @@ pub(crate) struct MediaStorageService {
     pool: SqlitePool,
     original_mapping_cache: Cache<String, MediaMapping>,
     media_version_reconciliation: Arc<tokio::sync::Mutex<()>>,
+    /// Reconciliation generations reserved from the database clock but not
+    /// yet handed out: `(next, end)`, end exclusive.
+    generation_block: Arc<tokio::sync::Mutex<(i64, i64)>>,
+    /// Last reconciled observations per catalog scope (see
+    /// `apply_inventory_update`): fingerprint and the groups they produced.
+    unchanged_observations: Cache<String, Arc<ReconciledObservations>>,
 }
+
+/// Fingerprint of a scope's last reconciled observations and its groups.
+type ReconciledObservations = (u64, HashMap<VirtualItemId, StableMediaGroup>);
 
 mod inventory;
 mod mappings;
@@ -53,6 +62,11 @@ impl MediaStorageService {
                 .max_capacity(100_000)
                 .build(),
             media_version_reconciliation: Arc::new(tokio::sync::Mutex::new(())),
+            generation_block: Arc::new(tokio::sync::Mutex::new((0, 0))),
+            unchanged_observations: Cache::builder()
+                .time_to_live(inventory::UNCHANGED_OBSERVATIONS_TTL)
+                .max_capacity(4_096)
+                .build(),
         }
     }
 }

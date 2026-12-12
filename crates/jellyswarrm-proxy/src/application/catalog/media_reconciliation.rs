@@ -31,11 +31,15 @@ async fn show_catalog_aliases(
     viewer: &str,
     series_group: Option<&str>,
     catalog_scope: &str,
+    title_year: bool,
 ) -> Result<Vec<BTreeSet<MediaAlias>>, ApplicationError> {
     let mut parents = std::collections::HashMap::new();
     let mut result = Vec::with_capacity(items.len());
     for item in items {
         let mut aliases = MediaAlias::from_item(item);
+        if title_year {
+            aliases.extend(MediaAlias::title_year(item));
+        }
         if matches!(item.item_type, BaseItemKind::Season | BaseItemKind::Episode) {
             let group = if let Some(group) = series_group {
                 Some(group.to_string())
@@ -253,6 +257,7 @@ pub(super) async fn reconcile_fetched_catalog(
         reconciliation_generation,
         ReconciliationMode::Enabled { .. }
     );
+    let title_year = deduplicate_media && state.merge_by_title_year_enabled().await;
     let FetchedCatalog {
         server_items,
         report,
@@ -320,7 +325,13 @@ pub(super) async fn reconcile_fetched_catalog(
                     .map(|item| MediaObservation {
                         virtual_media_id: item.id.as_str().into(),
                         kind: MediaKind::Series,
-                        aliases: MediaAlias::from_item(item),
+                        aliases: {
+                            let mut aliases = MediaAlias::from_item(item);
+                            if title_year {
+                                aliases.extend(MediaAlias::title_year(item));
+                            }
+                            aliases
+                        },
                     })
                     .collect(),
             })
@@ -346,9 +357,15 @@ pub(super) async fn reconcile_fetched_catalog(
         let ServerItems { response, server } = fetch.server_items;
         let items = response.into_items();
         if deduplicate_media {
-            let aliases =
-                show_catalog_aliases(state, &items, viewer, series_group, catalog_scope_key)
-                    .await?;
+            let aliases = show_catalog_aliases(
+                state,
+                &items,
+                viewer,
+                series_group,
+                catalog_scope_key,
+                title_year,
+            )
+            .await?;
             snapshots.push(MediaCatalogSnapshot {
                 source_key: format!(
                     "{}:{}",
@@ -424,6 +441,10 @@ pub(super) async fn reconcile_fetched_catalog(
     } else {
         FederatedItems::from_tagged_items(tagged_items)
     };
+    // Continue Watching fetches each server's recently played window, mostly
+    // finished items. Filter on the merged playback state before looking up
+    // parent groups, which costs a database read per remaining item.
+    items.retain_playback(policy);
     for item in items.items_mut() {
         if deduplicate_media || series_group.is_some() {
             crate::application::details::sources::preserve_media_parent_groups(

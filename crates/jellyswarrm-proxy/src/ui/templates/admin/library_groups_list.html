@@ -74,6 +74,23 @@
                     {% if let Some(reason) = library.assignment_block_reason() %}
                     <small class="library-assignment-block-reason">{{ reason }}</small>
                     {% endif %}
+                    <form class="library-type-form"
+                          hx-post="/{{ ui_route }}/libraries/type"
+                          hx-target="#library-groups-list"
+                          hx-swap="innerHTML"
+                          hx-trigger="change">
+                        <input type="hidden" name="server_id" value="{{ library.server_id }}">
+                        <input type="hidden" name="library_id" value="{{ library.library_id }}">
+                        <label>
+                            <small>Library type</small>
+                            <select name="collection_type" aria-label="Library type for {{ library.library_name }}">
+                                <option value=""{% if library.type_override.is_empty() %} selected{% endif %}>Automatic detection</option>
+                                {% for (value, label) in library.type_options() %}
+                                <option value="{{ value }}"{% if library.type_override == **value %} selected{% endif %}>{{ label }}</option>
+                                {% endfor %}
+                            </select>
+                        </label>
+                    </form>
                 </div>
 
                 {% if !library.assignable_groups.is_empty() %}
