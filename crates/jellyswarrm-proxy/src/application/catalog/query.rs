@@ -33,6 +33,8 @@ pub(crate) enum CatalogEndpoint {
     ShowEpisodes,
     /// `/LiveTv/Programs`
     LiveTvPrograms,
+    /// Artist and album-artist directories.
+    Artists,
     /// Listings without endpoint-specific policy, such as `/Genres`.
     Other,
 }
@@ -58,6 +60,7 @@ impl CatalogEndpoint {
             [.., "shows", _, "seasons"] => Self::ShowSeasons,
             [.., "shows", _, "episodes"] => Self::ShowEpisodes,
             [.., "livetv", "programs"] => Self::LiveTvPrograms,
+            [.., "artists"] | [.., "artists", "albumartists"] => Self::Artists,
             [.., "items"] => Self::Items,
             _ => Self::Other,
         }
@@ -138,24 +141,6 @@ impl CatalogQuery {
         }
     }
 
-    /// Request-independent, exhaustive inventory intent. This is not a client
-    /// request template: credentials, origin, headers and transport are absent.
-    pub(super) fn inventory(parent_id: &str) -> Self {
-        Self {
-            endpoint: CatalogEndpoint::Items,
-            pagination: Pagination::unbounded(),
-            path: "/Items".into(),
-            parameters: vec![
-                (
-                    "IncludeItemTypes".into(),
-                    "Movie,Series,Season,Episode".into(),
-                ),
-                ("ParentId".into(), parent_id.into()),
-                ("Recursive".into(), "true".into()),
-            ],
-        }
-    }
-
     /// The query's identity for caching. Credentials passed in the query string
     /// are left out, so the same listing requested with different tokens has
     /// one identity.
@@ -168,16 +153,6 @@ impl CatalogQuery {
         format!("{}?{query}", self.path)
     }
 
-    /// Materialize only at the wire boundary. The query itself does not require
-    /// an HTTP request or a placeholder incoming origin.
-    pub(super) fn to_url(&self, mut base: url::Url) -> url::Url {
-        base.set_path(&self.path);
-        base.set_query(None);
-        base.set_fragment(None);
-        base.query_pairs_mut().extend_pairs(&self.parameters);
-        base
-    }
-
     pub(crate) fn endpoint(&self) -> CatalogEndpoint {
         self.endpoint
     }
@@ -186,6 +161,18 @@ impl CatalogQuery {
     /// keys keep their relative order.
     pub(super) fn parameters(&self) -> &[(String, String)] {
         &self.parameters
+    }
+
+    pub(super) fn included_media_types(
+        &self,
+    ) -> impl Iterator<Item = crate::media::identity::MediaKind> + '_ {
+        self.parameters
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case("IncludeItemTypes"))
+            .flat_map(|(_, value)| value.split(','))
+            .filter_map(|kind| {
+                crate::media::identity::MediaKind::parse(&kind.trim().to_ascii_lowercase())
+            })
     }
 
     /// `Ids` selects individual items only on the item listing. Elsewhere it is
@@ -331,6 +318,8 @@ mod tests {
             ("/LiveTv/Channels", Other),
             ("/Items/Filters", Other),
             ("/Genres", Other),
+            ("/Artists", Artists),
+            ("/Artists/AlbumArtists", Artists),
         ] {
             assert_eq!(endpoint(path), expected, "{path}");
             for spelling in [
@@ -404,19 +393,14 @@ mod tests {
     }
 
     #[test]
-    fn materialized_query_forwards_unknown_parameters_and_their_duplicates() {
+    fn query_identity_preserves_unknown_parameters_and_duplicate_order() {
         let url = url::Url::parse(
             "http://proxy/jellyfin/Items?X-Future=a&Limit=2&x-future=b&Other=%20c&StartIndex=1",
         )
         .unwrap();
-        let wire = CatalogQuery::from_url(&url).to_url(url::Url::parse("http://server").unwrap());
-        assert_eq!(wire.path(), "/jellyfin/Items");
         assert_eq!(
-            wire.query_pairs()
-                .map(|(key, value)| (key.into_owned(), value.into_owned()))
-                .collect::<Vec<_>>(),
-            [("Other", " c"), ("X-Future", "a"), ("x-future", "b")]
-                .map(|(key, value)| (key.to_string(), value.to_string()))
+            CatalogQuery::from_url(&url).identity(),
+            "/jellyfin/Items?Other=+c&X-Future=a&x-future=b"
         );
     }
 

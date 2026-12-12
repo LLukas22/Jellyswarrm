@@ -10,6 +10,7 @@ const MAX_BOUNDED_ROW_LIMIT: usize = 100;
 
 /// One interpretation of the client query, shared by fetching and finalization.
 pub(crate) struct CatalogRequestPolicy {
+    pub(super) changes: Option<std::sync::Arc<super::changes::Plan>>,
     endpoint: CatalogEndpoint,
     pub(super) pagination: Pagination,
     pub(super) sort: super::postprocessing::SortPolicy,
@@ -73,6 +74,7 @@ impl CatalogRequestPolicy {
                 .is_some_and(|limit| (1..=MAX_BOUNDED_ROW_LIMIT).contains(&limit))
             && playback_filters.is_empty();
         Self {
+            changes: None,
             endpoint,
             pagination,
             sort: super::postprocessing::SortPolicy::from_query(query),
@@ -241,22 +243,21 @@ fn authoritative_inventory_types(query: &CatalogQuery) -> BTreeSet<MediaKind> {
         "apikey",
     ];
     let mut recursive = false;
-    let mut included_types = None;
+    let mut typed = false;
     let safe = query.parameters().iter().all(|(key, value)| {
         if key.eq_ignore_ascii_case("recursive") {
             recursive = value.eq_ignore_ascii_case("true");
         } else if key.eq_ignore_ascii_case("includeitemtypes") {
-            let types = included_types.get_or_insert_with(BTreeSet::new);
-            types.extend(
-                value
-                    .split(',')
-                    .filter_map(|kind| MediaKind::parse(&kind.trim().to_ascii_lowercase())),
-            );
+            typed = true;
         }
         SAFE_KEYS.iter().any(|safe| key.eq_ignore_ascii_case(safe))
     });
     if safe && recursive {
-        included_types.unwrap_or_else(|| MediaKind::ALL.into_iter().collect())
+        if typed {
+            query.included_media_types().collect()
+        } else {
+            MediaKind::ALL.into_iter().collect()
+        }
     } else {
         BTreeSet::new()
     }
@@ -549,7 +550,7 @@ mod tests {
     fn only_recursive_media_catalogs_are_authoritative_inventories() {
         for query in [
             "ParentId=library&Recursive=true&Limit=100",
-            "ParentId=library&Recursive=true&IncludeItemTypes=Movie,Series,Season,Episode",
+            "ParentId=library&Recursive=true&IncludeItemTypes=Movie,Series,Season,Episode,Audio,MusicAlbum,MusicArtist",
         ] {
             let url = url::Url::parse(&format!("http://localhost/Items?{query}")).unwrap();
             assert!(is_authoritative_media_inventory_request(&url), "{query}");
@@ -600,7 +601,8 @@ mod tests {
             ("Recursive=true&IncludeItemTypes=Movie", vec![MediaKind::Movie]),
             ("Recursive=true&includeItemTypes=Series,Season&IncludeItemTypes=Episode", vec![MediaKind::Series, MediaKind::Season, MediaKind::Episode]),
             ("Recursive=true&IncludeItemTypes=Movie&EnableImages=false&EnableUserData=false&ApiKey=token", vec![MediaKind::Movie]),
-            ("Recursive=true&IncludeItemTypes=Audio", vec![]),
+            ("Recursive=true&IncludeItemTypes=Audio", vec![MediaKind::Audio]),
+            ("Recursive=true&IncludeItemTypes=MusicAlbum,MusicArtist", vec![MediaKind::MusicAlbum,MediaKind::MusicArtist]),
             ("Recursive=true&IncludeItemTypes=Movie&SearchTerm=Movie", vec![]),
             ("Recursive=true&IncludeItemTypes=Movie&IsPlayed=true", vec![]),
             ("Recursive=true&IncludeItemTypes=Movie&Ids=movie", vec![]),

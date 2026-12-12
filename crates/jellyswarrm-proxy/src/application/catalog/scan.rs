@@ -16,6 +16,9 @@ pub(crate) enum PartialReason {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FetchOutcome {
+    /// A verified snapshot input is suitable for display only. It must not
+    /// overwrite observations or prune membership at a newer generation.
+    Reused,
     Complete,
     BoundedFeed,
     Partial(PartialReason),
@@ -58,12 +61,12 @@ impl CatalogReport {
     pub(crate) fn is_successful(&self) -> bool {
         self.failure_count() == 0
     }
-    pub(crate) fn is_complete_inventory(&self) -> bool {
+    pub(super) fn can_cache_listing(&self) -> bool {
         self.is_successful()
             && self
                 .outcomes
                 .iter()
-                .all(|source| source.outcome == FetchOutcome::Complete)
+                .all(|s| matches!(s.outcome, FetchOutcome::Complete | FetchOutcome::Reused))
     }
 }
 
@@ -213,16 +216,16 @@ mod tests {
         };
         let complete = CatalogReport::new(vec![source(FetchOutcome::Complete)], 0);
         assert!(complete.is_successful());
-        assert!(complete.is_complete_inventory());
+        assert!(complete.can_cache_listing());
         let bounded = CatalogReport::new(vec![source(FetchOutcome::BoundedFeed)], 0);
         assert!(bounded.is_successful());
-        assert!(!bounded.is_complete_inventory());
+        assert!(!bounded.can_cache_listing());
         let unavailable = CatalogReport::new(vec![source(FetchOutcome::Complete)], 2);
         assert_eq!(unavailable.failure_count(), 2);
         assert!(!unavailable.is_successful());
-        assert!(!unavailable.is_complete_inventory());
+        assert!(!unavailable.can_cache_listing());
         let empty = CatalogReport::new(Vec::new(), 1);
-        assert!(!empty.is_complete_inventory());
+        assert!(!empty.can_cache_listing());
         let partial = CatalogReport::new(
             vec![source(FetchOutcome::Partial(PartialReason::Deadline))],
             1,

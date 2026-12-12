@@ -35,10 +35,13 @@ impl OperationRequest {
         url: &url::Url,
         selection: &UrlSelection,
     ) -> Result<(), ApplicationError> {
-        self.context
-            .validate_media_ids(url, self.body_analysis.as_ref(), selection)
-            .await?;
         if let Some(scope) = self.context.access_scope() {
+            selection.validated_path_ids(url, Some(scope)).await?;
+            if let Some(analysis) = &self.body_analysis {
+                selection
+                    .validate_body_ids(&analysis.found_ids, scope)
+                    .await?;
+            }
             if self
                 .context
                 .backends()

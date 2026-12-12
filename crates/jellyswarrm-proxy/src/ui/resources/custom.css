@@ -438,15 +438,6 @@
   white-space: nowrap;
 }
 
-.library-board-loading {
-  display: flex;
-  gap: 0.7rem;
-  align-items: center;
-  justify-content: center;
-  min-height: 16rem;
-  color: var(--pico-muted-color);
-}
-
 .library-board {
   display: grid;
   grid-template-columns: minmax(19rem, 0.85fr) minmax(25rem, 1.35fr);

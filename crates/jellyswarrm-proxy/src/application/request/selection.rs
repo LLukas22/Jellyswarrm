@@ -3,13 +3,10 @@
 use super::routing::RoutingError;
 use crate::{
     domain::ids::{ServerId, VirtualItemId},
-    libraries::service::{
-        VirtualLibraryAccessScope, VirtualLibraryResolution, VirtualLibraryService,
-    },
-    media::storage::{MediaMapping, MediaStorageService, MediaVersionMember},
+    libraries::service::{VirtualLibraryAccessScope, VirtualLibraryService},
+    media::storage::{MappedMember, MediaMapping, MediaStorageService},
     protocol::routes::{matches_case_insensitive, MEDIA_ID_PATH_TAGS, MEDIA_ID_QUERY_TAGS},
     protocol::url::contains_id,
-    servers::compare_routes,
     servers::{Server, ServerStorageService},
     translation::url_processor::selected_media_source,
 };
@@ -35,7 +32,7 @@ impl UrlSelection {
         }
     }
 
-    pub(crate) async fn validate_media_access(
+    async fn validate_media_access(
         &self,
         id: &VirtualItemId,
         scope: &VirtualLibraryAccessScope,
@@ -55,11 +52,24 @@ impl UrlSelection {
         Ok(())
     }
 
-    pub(crate) async fn server_from_client_url(
+    pub(super) async fn validate_body_ids(
+        &self,
+        ids: &[String],
+        scope: &VirtualLibraryAccessScope,
+    ) -> Result<()> {
+        for id in ids {
+            self.validate_media_access(&id.as_str().into(), scope)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Validate every URL selection before routing and reuse the parsed path IDs.
+    pub(super) async fn validated_path_ids(
         &self,
         url: &url::Url,
         scope: Option<&VirtualLibraryAccessScope>,
-    ) -> Result<Option<Server>> {
+    ) -> Result<Vec<String>> {
         // Scan the path once; the passes below reuse its IDs in tag order.
         let path_ids: Vec<String> = MEDIA_ID_PATH_TAGS
             .iter()
@@ -78,6 +88,15 @@ impl UrlSelection {
                 }
             }
         }
+        Ok(path_ids)
+    }
+
+    pub(crate) async fn server_from_client_url(
+        &self,
+        url: &url::Url,
+        scope: Option<&VirtualLibraryAccessScope>,
+    ) -> Result<Option<Server>> {
+        let path_ids = self.validated_path_ids(url, scope).await?;
         if let Some(source) = selected_media_source(url).map_err(RoutingError::InvalidSelection)? {
             let mut aggregate = None;
             for id in &path_ids {
@@ -143,32 +162,24 @@ impl UrlSelection {
             }
             return Ok(Some(server));
         }
-        if let Some(member) = self.media_version_member(id, scope, None).await? {
-            return Ok(Some(member.server));
-        }
-        if self.media.get_media_version_group(id).await?.is_some() {
-            let members = self
-                .media
-                .get_media_version_members_by_virtual_id(id)
-                .await?;
-            if scope
-                .is_some_and(|scope| members.iter().all(|member| !scope.allows(member.server.id)))
-            {
-                return Err(RoutingError::AccessDenied);
+        if let Some(group) = self.media.get_media_version_group(id).await? {
+            let mut members = self.media.get_media_version_members(group.id).await?;
+            if let Some(scope) = scope {
+                members.retain(|member| scope.allows(member.server.id));
+                if members.is_empty() {
+                    return Err(RoutingError::AccessDenied);
+                }
             }
-            return Err(RoutingError::UnavailableOwner);
+            return MappedMember::preferred_healthy(members, &self.servers)
+                .await
+                .map(|member| Some(member.server))
+                .ok_or(RoutingError::UnavailableOwner);
         }
-        if let Some(target) = self
+        Ok(self
             .libraries
             .routing_target(id.as_str(), scope, None)
             .await?
-        {
-            return Ok(Some(target.server));
-        }
-        match self.libraries.resolve(id.as_str(), scope).await? {
-            VirtualLibraryResolution::Unknown | VirtualLibraryResolution::Empty { .. } => Ok(None),
-            VirtualLibraryResolution::Resolved(_) => Err(RoutingError::UnavailableOwner),
-        }
+            .map(|member| member.server))
     }
 
     pub(crate) async fn client_media_mapping(
@@ -193,35 +204,19 @@ impl UrlSelection {
             .map(|target| target.mapping))
     }
 
-    async fn media_version_member(
+    pub(super) async fn media_version_member(
         &self,
         id: &VirtualItemId,
         scope: Option<&VirtualLibraryAccessScope>,
         server: Option<ServerId>,
-    ) -> std::result::Result<Option<MediaVersionMember>, sqlx::Error> {
+    ) -> std::result::Result<Option<MappedMember>, sqlx::Error> {
         let members = self
             .media
             .get_media_version_members_by_virtual_id(id)
             .await?;
-        let mut healthy = Vec::new();
-        for member in members {
-            if VirtualLibraryAccessScope::permits(member.server.id, scope, server)
-                && self
-                    .servers
-                    .server_status(member.server.id)
-                    .await
-                    .is_healthy()
-            {
-                healthy.push(member);
-            }
-        }
-        Ok(healthy.into_iter().max_by(|left, right| {
-            compare_routes(
-                &left.server,
-                left.mapping.original_media_id.as_str(),
-                &right.server,
-                right.mapping.original_media_id.as_str(),
-            )
-        }))
+        let allowed = members
+            .into_iter()
+            .filter(|member| VirtualLibraryAccessScope::permits(member.server.id, scope, server));
+        Ok(MappedMember::preferred_healthy(allowed, &self.servers).await)
     }
 }

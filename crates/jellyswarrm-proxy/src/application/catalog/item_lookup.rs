@@ -264,15 +264,13 @@ impl RequestedItems {
             }
         }
         if let Some(scope) = request.context.access_scope() {
-            for item in &mut items {
-                crate::application::details::sources::preserve_media_parent_groups(
-                    state,
-                    item,
-                    scope.user_id(),
-                    None,
-                )
-                .await?;
-            }
+            crate::application::details::sources::preserve_media_parent_groups(
+                state,
+                items.iter_mut().map(|item| &mut item.item),
+                scope.user_id(),
+                None,
+            )
+            .await?;
         }
         let response = finalize_items_response(
             state,

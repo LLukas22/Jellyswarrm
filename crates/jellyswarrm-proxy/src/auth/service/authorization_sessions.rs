@@ -499,9 +499,7 @@ impl UserAuthorizationService {
         let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
             r#"
     SELECT
-        auth.id as auth_id,
         auth.user_id as auth_user_id,
-        sm.server_url as auth_server_url,
         l.client,
         l.device,
         l.device_id,

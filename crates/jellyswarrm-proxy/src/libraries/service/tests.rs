@@ -5,42 +5,24 @@ use crate::{persistence::MIGRATOR, servers::storage::ServerStorageService};
 #[tokio::test]
 async fn viewer_inventories_are_isolated_and_fence_delayed_refreshes() {
     let f = Fixture::new(&[(1, 100), (2, 50)]).await;
-    let group = f.service.create_group("Movies").await.unwrap();
-    for id in [1, 2] {
-        f.service
-            .add_member(
-                &group.virtual_id,
-                ServerId::new(id),
-                "movies",
-                "Movies",
-                "movies",
-            )
-            .await
-            .unwrap();
-    }
-    let scope = |user| VirtualLibraryAccessScope::new(user, [ServerId::new(1), ServerId::new(2)]);
+    let group = f.configured_group(&[(1, "movies"), (2, "movies")]).await;
     let old = f.service.begin_viewer_inventory().await.unwrap();
     let new = f.service.begin_viewer_inventory().await.unwrap();
-    let libraries = [DiscoveredLibrary {
-        server_id: ServerId::new(1),
-        original_library_id: "movies".into(),
-        name: "Movies".into(),
-        collection_type: "movies".into(),
-    }];
+    let libraries = [discovered_library(1, "movies", "Movies")];
     f.service
-        .replace_viewer_libraries("alice", ServerId::new(1), new, &[])
+        .record_viewer_libraries("alice", ServerId::new(1), Some(new), &[])
         .await
         .unwrap();
     f.service
-        .replace_viewer_libraries("alice", ServerId::new(1), old, &libraries)
+        .record_viewer_libraries("alice", ServerId::new(1), Some(old), &libraries)
         .await
         .unwrap();
     // Another server completing an older request still commits independently.
     f.service
-        .replace_viewer_libraries(
+        .record_viewer_libraries(
             "alice",
             ServerId::new(2),
-            old,
+            Some(old),
             &[DiscoveredLibrary {
                 server_id: ServerId::new(2),
                 ..libraries[0].clone()
@@ -49,7 +31,7 @@ async fn viewer_inventories_are_isolated_and_fence_delayed_refreshes() {
         .await
         .unwrap();
     f.service
-        .replace_viewer_libraries("bob", ServerId::new(1), old, &libraries)
+        .record_viewer_libraries("bob", ServerId::new(1), Some(old), &libraries)
         .await
         .unwrap();
     // The global discovery cache is additive and not generation-fenced.
@@ -61,39 +43,12 @@ async fn viewer_inventories_are_isolated_and_fence_delayed_refreshes() {
         }])
         .await
         .unwrap();
-    let VirtualLibraryResolution::Resolved(alice) = f
-        .service
-        .resolve(&group.virtual_id, Some(&scope("alice")))
-        .await
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(alice.members.len(), 1);
-    assert_eq!(alice.members[0].server.id, ServerId::new(2));
-    let VirtualLibraryResolution::Resolved(bob) = f
-        .service
-        .resolve(&group.virtual_id, Some(&scope("bob")))
-        .await
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(bob.members.len(), 2);
-    // The inventory survives rebuilding the service (as on process restart).
-    let restarted = VirtualLibraryService::new(
-        f.pool.clone(),
-        f.service.server_storage.clone(),
-        f.service.media_storage.clone(),
-    );
-    let VirtualLibraryResolution::Resolved(alice) = restarted
-        .resolve(&group.virtual_id, Some(&scope("alice")))
-        .await
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(alice.members.len(), 1);
+    let alice = scope("alice", &[1, 2]);
+    let bob = scope("bob", &[1, 2]);
+    let id = &group.virtual_id;
+    assert_members(&f.service, id, &alice, &[(2, "movies")]).await;
+    assert_members(&f.service, id, &bob, &[(1, "movies"), (2, "movies")]).await;
+    assert_members(&f.reloaded_service(), id, &alice, &[(2, "movies")]).await;
 }
 
 #[tokio::test]
@@ -138,9 +93,14 @@ async fn consistency_migration_repairs_empty_groups_and_preserves_populated_grou
     );
     assert_eq!(
         f.service
-            .list_members(&populated.virtual_id)
+            .index()
             .await
             .unwrap()
+            .groups
+            .iter()
+            .find(|(g, _)| g.virtual_id == populated.virtual_id)
+            .unwrap()
+            .1
             .len(),
         1
     );
@@ -224,7 +184,7 @@ impl Fixture {
         virtual_id: &str,
         scope: &VirtualLibraryAccessScope,
         required_server: Option<ServerId>,
-    ) -> VirtualLibraryMember {
+    ) -> MappedMember {
         self.service
             .routing_target(virtual_id, Some(scope), required_server)
             .await
@@ -232,39 +192,34 @@ impl Fixture {
             .unwrap()
     }
 
-    async fn snapshot(
-        &self,
-        library: &AutomaticVirtualLibrary,
-        scope: &VirtualLibraryAccessScope,
-        members: &[(ServerId, String)],
-    ) {
-        let generation = self.service.begin_automatic_library_refresh(scope).await;
-        let mut server_ids = members
-            .iter()
-            .map(|(server_id, _)| *server_id)
-            .collect::<Vec<_>>();
-        server_ids.sort_by_key(|server_id| server_id.as_i64());
-        server_ids.dedup();
-        let discovered = members
-            .iter()
-            .map(|(server_id, member_id)| {
-                (library.virtual_id.clone(), *server_id, member_id.clone())
-            })
-            .collect::<Vec<_>>();
+    async fn publish(&self, user: &str, library: &AutomaticVirtualLibrary) {
         self.service
-            .reconcile_automatic_library_members(scope, generation, &server_ids, &discovered)
+            .publish_automatic_libraries(user, std::slice::from_ref(&library.virtual_id))
             .await
             .unwrap();
     }
 
+    async fn inventory(&self, user: &str, server: i64, ids: &[&str]) {
+        let generation = self.service.begin_viewer_inventory().await.unwrap();
+        let folders: Vec<_> = ids
+            .iter()
+            .map(|id| discovered_library(server, id, "Anime"))
+            .collect();
+        assert!(self
+            .service
+            .record_viewer_libraries(user, ServerId::new(server), Some(generation), &folders)
+            .await
+            .unwrap());
+    }
+
     async fn assigned_group_id(&self, server_id: i64, original_id: &str) -> String {
         self.service
-            .get_assignments()
+            .index()
             .await
             .unwrap()
-            .get(&(ServerId::new(server_id), original_id.to_string()))
+            .assignment(ServerId::new(server_id), original_id)
             .unwrap()
-            .group_virtual_id
+            .virtual_id
             .clone()
     }
 
@@ -275,6 +230,29 @@ impl Fixture {
             MediaStorageService::new(self.pool.clone()),
         )
     }
+}
+
+async fn assert_members(
+    service: &VirtualLibraryService,
+    id: &str,
+    viewer: &VirtualLibraryAccessScope,
+    expected: &[(i64, &str)],
+) {
+    let resolution = service.resolve(id, Some(viewer)).await.unwrap();
+    if expected.is_empty() {
+        assert!(matches!(resolution, VirtualLibraryResolution::Empty { .. }));
+        return;
+    }
+    let VirtualLibraryResolution::Resolved(resolved) = resolution else {
+        panic!("expected members {expected:?}");
+    };
+    let mut actual: Vec<_> = resolved
+        .members
+        .iter()
+        .map(|m| (m.server.id.as_i64(), m.mapping.original_media_id.as_str()))
+        .collect();
+    actual.sort_unstable();
+    assert_eq!(actual, expected);
 }
 
 fn scope(user_id: &str, server_ids: &[i64]) -> VirtualLibraryAccessScope {
@@ -291,28 +269,7 @@ fn discovered_library(server_id: i64, id: &str, name: &str) -> DiscoveredLibrary
 }
 
 #[tokio::test]
-async fn tracked_library_metadata_is_updated() {
-    let fixture = Fixture::new(&[(1, 100)]).await;
-    fixture
-        .service
-        .track_discovered_libraries(&[discovered_library(1, "library", "Old name")])
-        .await
-        .unwrap();
-
-    fixture
-        .service
-        .track_discovered_libraries(&[discovered_library(1, "library", "Movies")])
-        .await
-        .unwrap();
-
-    assert_eq!(
-        fixture.service.list_discovered_libraries().await.unwrap(),
-        vec![discovered_library(1, "library", "Movies")]
-    );
-}
-
-#[tokio::test]
-async fn incomplete_discovery_does_not_erase_known_library_types() {
+async fn discovery_updates_names_but_only_replaces_types_with_known_values() {
     let fixture = Fixture::new(&[(1, 100)]).await;
     let known = discovered_library(1, "library", "Movies");
     fixture
@@ -368,19 +325,21 @@ async fn incomplete_discovery_does_not_erase_known_library_types() {
             .await
             .unwrap();
     }
-    // Explicit type changes still replace the old value; missing metadata is
-    // not evidence of a change, but a nonempty type is.
+    let updated = DiscoveredLibrary {
+        collection_type: " TVShows ".into(),
+        ..known
+    };
     fixture
         .service
-        .track_discovered_libraries(&[DiscoveredLibrary {
-            collection_type: " TVShows ".into(),
-            ..known
-        }])
+        .track_discovered_libraries(std::slice::from_ref(&updated))
         .await
         .unwrap();
     assert_eq!(
-        fixture.service.list_discovered_libraries().await.unwrap()[0].collection_type,
-        "tvshows"
+        fixture.service.list_discovered_libraries().await.unwrap(),
+        vec![DiscoveredLibrary {
+            collection_type: "tvshows".into(),
+            ..updated
+        }]
     );
 }
 
@@ -415,77 +374,35 @@ async fn authoritative_discovery_replaces_only_its_server() {
 }
 
 #[tokio::test]
-async fn create_group_and_assign_member() {
-    let fixture = Fixture::new(&[(1, 100)]).await;
-    let service = &fixture.service;
-    let group = service.create_group("Anime").await.unwrap();
-    service
-        .add_member(
-            &group.virtual_id,
-            ServerId::new(1),
-            "abc-def-1234-5678-901234567890",
-            "Anime",
-            "movies",
-        )
+async fn first_and_last_assignment_set_and_clear_group_type() {
+    let f = Fixture::new(&[(1, 100)]).await;
+    let id = "abc-def-1234-5678-901234567890";
+    let group = f.configured_group(&[(1, id)]).await;
+    let index = f.service.index().await.unwrap();
+    let assigned = index.assignment(ServerId::new(1), id).unwrap();
+    assert_eq!(assigned.name, "Anime");
+    assert_eq!(assigned.collection_type.as_deref(), Some("movies"));
+
+    f.service
+        .remove_member(&group.virtual_id, ServerId::new(1), id)
         .await
         .unwrap();
-
-    assert_eq!(
-        service
-            .get_assignments()
-            .await
-            .unwrap()
-            .values()
-            .next()
-            .map(|assignment| assignment.group_name.as_str()),
-        Some("Anime")
-    );
-}
-
-#[tokio::test]
-async fn first_member_sets_virtual_library_collection_type() {
-    let fixture = Fixture::new(&[(1, 100)]).await;
-    let group = fixture.service.create_group("Movies").await.unwrap();
-
-    fixture
+    let empty = f
         .service
-        .add_member(
-            &group.virtual_id,
-            ServerId::new(1),
-            "library",
-            "Movies",
-            "movies",
-        )
+        .get_group(&group.virtual_id)
         .await
+        .unwrap()
         .unwrap();
-
-    assert_eq!(
-        fixture
-            .service
-            .get_group(&group.virtual_id)
-            .await
-            .unwrap()
-            .and_then(|group| group.collection_type),
-        Some("movies".to_string())
-    );
+    assert_eq!(empty.collection_type, None);
+    let resolution = f.service.resolve(&group.virtual_id, None).await.unwrap();
+    assert!(matches!(resolution, VirtualLibraryResolution::Empty { name } if name == "Anime"));
 }
 
 #[tokio::test]
 async fn incompatible_member_is_rejected_without_moving_existing_assignment() {
     let fixture = Fixture::new(&[(1, 100)]).await;
-    let movies = fixture.service.create_group("Movies").await.unwrap();
+    let movies = fixture.configured_group(&[(1, "movie-library")]).await;
     let shows = fixture.service.create_group("Shows").await.unwrap();
-    fixture
-        .service
-        .add_member(
-            &movies.virtual_id,
-            ServerId::new(1),
-            "movie-library",
-            "Movies",
-            "movies",
-        )
-        .await
-        .unwrap();
     fixture
         .service
         .add_member(
@@ -521,24 +438,11 @@ async fn incompatible_member_is_rejected_without_moving_existing_assignment() {
 }
 
 #[tokio::test]
-async fn moving_last_member_clears_previous_group_collection_type() {
-    let fixture = Fixture::new(&[(1, 100)]).await;
-    let first = fixture.service.create_group("First").await.unwrap();
-    let second = fixture.service.create_group("Second").await.unwrap();
-    fixture
-        .service
-        .add_member(
-            &first.virtual_id,
-            ServerId::new(1),
-            "library",
-            "Movies",
-            "movies",
-        )
-        .await
-        .unwrap();
-
-    fixture
-        .service
+async fn reassigning_last_member_moves_assignment_and_clears_previous_type() {
+    let f = Fixture::new(&[(1, 100)]).await;
+    let first = f.configured_group(&[(1, "library")]).await;
+    let second = f.service.create_group("Movies").await.unwrap();
+    f.service
         .add_member(
             &second.virtual_id,
             ServerId::new(1),
@@ -548,145 +452,21 @@ async fn moving_last_member_clears_previous_group_collection_type() {
         )
         .await
         .unwrap();
-
-    assert_eq!(
-        fixture
-            .service
-            .get_group(&first.virtual_id)
-            .await
-            .unwrap()
-            .and_then(|group| group.collection_type),
-        None
-    );
-}
-
-#[tokio::test]
-async fn removing_last_member_clears_group_collection_type() {
-    let fixture = Fixture::new(&[(1, 100)]).await;
-    let group = fixture.service.create_group("Movies").await.unwrap();
-    fixture
+    assert_eq!(f.assigned_group_id(1, "library").await, second.virtual_id);
+    let previous = f
         .service
-        .add_member(
-            &group.virtual_id,
-            ServerId::new(1),
-            "library",
-            "Movies",
-            "movies",
-        )
+        .get_group(&first.virtual_id)
         .await
+        .unwrap()
         .unwrap();
-
-    fixture
-        .service
-        .remove_member(&group.virtual_id, ServerId::new(1), "library")
-        .await
-        .unwrap();
-
-    assert_eq!(
-        fixture
-            .service
-            .get_group(&group.virtual_id)
-            .await
-            .unwrap()
-            .and_then(|group| group.collection_type),
-        None
-    );
-}
-
-#[tokio::test]
-async fn library_grouping_is_none_without_groups() {
-    let fixture = Fixture::new(&[]).await;
-    let grouping = fixture.service.library_grouping(false).await.unwrap();
-
-    assert_eq!(grouping, LibraryGrouping::None);
-}
-
-#[tokio::test]
-async fn library_grouping_is_configured_when_groups_exist() {
-    let fixture = Fixture::new(&[]).await;
-    let service = &fixture.service;
-    service.create_group("Anime").await.unwrap();
-
-    let grouping = service.library_grouping(false).await.unwrap();
-
-    assert_eq!(grouping, LibraryGrouping::Configured);
-}
-
-#[tokio::test]
-async fn library_grouping_is_automatic_when_enabled() {
-    let fixture = Fixture::new(&[]).await;
-    let service = &fixture.service;
-    service.create_group("Anime").await.unwrap();
-
-    let grouping = service.library_grouping(true).await.unwrap();
-
-    assert_eq!(grouping, LibraryGrouping::Automatic);
-}
-
-#[tokio::test]
-async fn resolve_returns_empty_for_known_empty_group() {
-    let fixture = Fixture::new(&[]).await;
-    let service = &fixture.service;
-    let group = service.create_group("Anime").await.unwrap();
-
-    let resolution = service.resolve(&group.virtual_id, None).await.unwrap();
-
-    assert!(matches!(
-        resolution,
-        VirtualLibraryResolution::Empty { name } if name == "Anime"
-    ));
-}
-
-#[tokio::test]
-async fn add_member_replaces_existing_source_assignment() {
-    let fixture = Fixture::new(&[(1, 100)]).await;
-    let service = &fixture.service;
-    let first = service.create_group("Anime").await.unwrap();
-    let second = service.create_group("Movies").await.unwrap();
-    service
-        .add_member(
-            &first.virtual_id,
-            ServerId::new(1),
-            "library",
-            "Anime",
-            "movies",
-        )
-        .await
-        .unwrap();
-
-    service
-        .add_member(
-            &second.virtual_id,
-            ServerId::new(1),
-            "library",
-            "Movies",
-            "movies",
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(
-        fixture.assigned_group_id(1, "library").await,
-        second.virtual_id
-    );
+    assert_eq!(previous.collection_type, None);
 }
 
 #[tokio::test]
 async fn failed_reassignment_preserves_existing_assignment() {
     let fixture = Fixture::new(&[(1, 100)]).await;
     let service = &fixture.service;
-    let group = service.create_group("Anime").await.unwrap();
-    service
-        .add_member(
-            &group.virtual_id,
-            ServerId::new(1),
-            "library",
-            "Anime",
-            "movies",
-        )
-        .await
-        .unwrap();
-
+    let group = fixture.configured_group(&[(1, "library")]).await;
     let result = service
         .add_member(
             "missing-group",
@@ -702,21 +482,6 @@ async fn failed_reassignment_preserves_existing_assignment() {
         fixture.assigned_group_id(1, "library").await,
         group.virtual_id
     );
-}
-
-#[tokio::test]
-async fn automatic_virtual_library_routes_to_member() {
-    let fixture = Fixture::new(&[(1, 100)]).await;
-    let member = fixture.member(1, "automatic-library").await;
-    let scope = scope("user", &[1]);
-    let library = fixture.automatic_library().await;
-    fixture
-        .snapshot(&library, &scope, std::slice::from_ref(&member))
-        .await;
-
-    let target = fixture.route(&library.virtual_id, &scope, None).await;
-
-    assert_eq!(target.mapping.virtual_media_id.as_str(), member.1);
 }
 
 #[tokio::test]
@@ -744,203 +509,82 @@ async fn automatic_virtual_library_keeps_id_and_refreshes_name() {
 }
 
 #[tokio::test]
-async fn automatic_library_resolves_when_configured_groups_exist() {
-    let fixture = Fixture::new(&[(1, 100)]).await;
-    let service = &fixture.service;
-    let automatic = fixture.automatic_library().await;
-    let scope = scope("user", &[1]);
-    let member = fixture.member(1, "member-id").await;
-    fixture.snapshot(&automatic, &scope, &[member]).await;
-    service.create_group("Configured group").await.unwrap();
-
-    let resolution = service
-        .resolve(&automatic.virtual_id, Some(&scope))
-        .await
-        .unwrap();
-
-    let VirtualLibraryResolution::Resolved(resolved) = resolution else {
-        panic!("expected resolved automatic library");
-    };
-    assert_eq!(resolved.name, automatic.name);
-}
-
-#[tokio::test]
-async fn configured_virtual_library_routes_to_member() {
-    let fixture = Fixture::new(&[(1, 100)]).await;
-    let original_library_id = "library-a";
-    let group = fixture.configured_group(&[(1, original_library_id)]).await;
-    let scope = scope("user", &[1]);
-
-    let target = fixture.route(&group.virtual_id, &scope, None).await;
-
-    assert_eq!(
-        target.mapping.original_media_id.as_str(),
-        original_library_id
-    );
-}
-
-#[tokio::test]
-async fn configured_routing_target_uses_server_priority() {
-    let fixture = Fixture::new(&[(1, 100), (2, 200)]).await;
-    let group = fixture
+async fn configured_routing_prefers_highest_authorized_priority() {
+    let f = Fixture::new(&[(1, 100), (2, 200)]).await;
+    let group = f
         .configured_group(&[(1, "library-a"), (2, "library-b")])
         .await;
-    let scope = scope("user", &[1, 2]);
-
-    let target = fixture.route(&group.virtual_id, &scope, None).await;
-
-    assert_eq!(target.server.id, ServerId::new(2));
+    for (allowed, server, original) in [(&[1, 2][..], 2, "library-b"), (&[1][..], 1, "library-a")] {
+        let target = f
+            .route(&group.virtual_id, &scope("user", allowed), None)
+            .await;
+        assert_eq!(target.server.id, ServerId::new(server));
+        assert_eq!(target.mapping.original_media_id.as_str(), original);
+    }
 }
 
 #[tokio::test]
-async fn automatic_memberships_follow_user_across_available_server_sets() {
-    let fixture = Fixture::new(&[(1, 100), (2, 200), (3, 300)]).await;
-    let library = fixture.automatic_library().await;
-    let first_scope = scope("user", &[1, 2]);
-    let second_scope = scope("user", &[2, 3]);
-    let member_a = fixture.member(1, "member-a").await;
-    let member_b = fixture.member(2, "member-b").await;
-    fixture
-        .snapshot(
-            &library,
-            &first_scope,
-            &[member_a.clone(), member_b.clone()],
-        )
-        .await;
-
-    let reloaded_service = fixture.reloaded_service();
-    let first = reloaded_service
-        .resolve(&library.virtual_id, Some(&first_scope))
-        .await
-        .unwrap();
-    let second = reloaded_service
-        .resolve(&library.virtual_id, Some(&second_scope))
-        .await
-        .unwrap();
-
-    assert_resolved_members(first, &[&member_a.1, &member_b.1]);
-    assert_resolved_members(second, &[&member_b.1]);
+async fn automatic_routes_follow_authorized_servers_after_restart() {
+    let f = Fixture::new(&[(1, 100), (2, 200), (3, 300)]).await;
+    let library = f.automatic_library().await;
+    f.publish("user", &library).await;
+    f.inventory("user", 1, &["member-a"]).await;
+    f.inventory("user", 2, &["member-b"]).await;
+    let reloaded = f.reloaded_service();
+    let id = &library.virtual_id;
+    assert_members(
+        &reloaded,
+        id,
+        &scope("user", &[1, 2]),
+        &[(1, "member-a"), (2, "member-b")],
+    )
+    .await;
+    assert_members(&reloaded, id, &scope("user", &[2, 3]), &[(2, "member-b")]).await;
 }
 
 #[tokio::test]
-async fn automatic_memberships_exclude_manually_assigned_libraries() {
-    let fixture = Fixture::new(&[(1, 100), (2, 200)]).await;
-    let library = fixture.automatic_library().await;
-    let scope = scope("user", &[1, 2]);
-    let assigned_member = fixture.member(1, "assigned-library").await;
-    let automatic_member = fixture.member(2, "automatic-library").await;
-    fixture
-        .snapshot(
-            &library,
-            &scope,
-            &[assigned_member, automatic_member.clone()],
-        )
-        .await;
-    fixture.configured_group(&[(1, "assigned-library")]).await;
+async fn manual_assignment_temporarily_excludes_only_its_automatic_member() {
+    let f = Fixture::new(&[(1, 100), (2, 200)]).await;
+    let library = f.automatic_library().await;
+    let viewer = scope("user", &[1, 2]);
+    f.publish("user", &library).await;
+    f.inventory("user", 1, &["a"]).await;
+    f.inventory("user", 2, &["b"]).await;
+    let group = f.configured_group(&[(1, "a")]).await;
+    let id = &library.virtual_id;
+    assert_members(&f.service, id, &viewer, &[(2, "b")]).await;
+    f.service
+        .remove_member(&group.virtual_id, ServerId::new(1), "a")
+        .await
+        .unwrap();
+    assert_members(&f.service, id, &viewer, &[(1, "a"), (2, "b")]).await;
+}
 
-    let resolution = fixture
+#[tokio::test]
+async fn automatic_routes_honor_required_server_and_preserve_mapped_ids() {
+    let f = Fixture::new(&[(1, 100), (2, 200)]).await;
+    let library = f.automatic_library().await;
+    let viewer = scope("user", &[1, 2]);
+    f.publish("user", &library).await;
+    let first = f.member(1, "library-a").await;
+    let second = f.member(2, "library-b").await;
+    f.inventory("user", 1, &["library-a"]).await;
+    f.inventory("user", 2, &["library-b"]).await;
+    f.service.create_group("Unrelated").await.unwrap();
+    let VirtualLibraryResolution::Resolved(resolved) = f
         .service
-        .resolve(&library.virtual_id, Some(&scope))
+        .resolve(&library.virtual_id, Some(&viewer))
         .await
-        .unwrap();
-
-    assert_resolved_members(resolution, &[&automatic_member.1]);
-}
-
-#[tokio::test]
-async fn automatic_membership_returns_when_manual_assignment_is_removed() {
-    let fixture = Fixture::new(&[(1, 100)]).await;
-    let library = fixture.automatic_library().await;
-    let scope = scope("user", &[1]);
-    let member = fixture.member(1, "library").await;
-    fixture
-        .snapshot(&library, &scope, std::slice::from_ref(&member))
-        .await;
-    let group = fixture.configured_group(&[(1, "library")]).await;
-
-    fixture
-        .service
-        .remove_member(&group.virtual_id, ServerId::new(1), "library")
-        .await
-        .unwrap();
-    let resolution = fixture
-        .service
-        .resolve(&library.virtual_id, Some(&scope))
-        .await
-        .unwrap();
-
-    assert_resolved_members(resolution, &[&member.1]);
-}
-
-#[tokio::test]
-async fn automatic_memberships_are_isolated_by_user_for_same_server_set() {
-    let fixture = Fixture::new(&[(1, 100), (2, 200)]).await;
-    let service = &fixture.service;
-    let library = fixture.automatic_library().await;
-    let first_scope = scope("user-a", &[1, 2]);
-    let second_scope = scope("user-b", &[1, 2]);
-    let member_a = fixture.member(1, "member-a").await;
-    let member_b = fixture.member(2, "member-b").await;
-    fixture
-        .snapshot(
-            &library,
-            &first_scope,
-            &[member_a.clone(), member_b.clone()],
-        )
-        .await;
-    fixture
-        .snapshot(&library, &second_scope, std::slice::from_ref(&member_b))
-        .await;
-
-    let first = service
-        .resolve(&library.virtual_id, Some(&first_scope))
-        .await
-        .unwrap();
-    let second = service
-        .resolve(&library.virtual_id, Some(&second_scope))
-        .await
-        .unwrap();
-
-    assert_resolved_members(first, &[&member_a.1, &member_b.1]);
-    assert_resolved_members(second, &[&member_b.1]);
-}
-
-#[tokio::test]
-async fn automatic_routing_uses_required_server_with_full_access_scope() {
-    let fixture = Fixture::new(&[(1, 100), (2, 200)]).await;
-    let member_a = fixture.member(1, "library-a").await;
-    let member_b = fixture.member(2, "library-b").await;
-    let library = fixture.automatic_library().await;
-    let scope = scope("user", &[1, 2]);
-    fixture
-        .snapshot(&library, &scope, &[member_a.clone(), member_b])
-        .await;
-
-    let target = fixture
-        .route(&library.virtual_id, &scope, Some(member_a.0))
-        .await;
-
-    assert_eq!(target.server.id, member_a.0);
-}
-
-#[tokio::test]
-async fn automatic_snapshot_keeps_multiple_members_from_same_server() {
-    let fixture = Fixture::new(&[(1, 100)]).await;
-    let service = &fixture.service;
-    let library = fixture.automatic_library().await;
-    let scope = scope("user", &[1]);
-    let members = [
-        fixture.member(1, "member-a").await,
-        fixture.member(1, "member-b").await,
-    ];
-    fixture.snapshot(&library, &scope, &members).await;
-
-    let resolution = service
-        .resolve(&library.virtual_id, Some(&scope))
-        .await
-        .unwrap();
-
-    assert_resolved_members(resolution, &[&members[0].1, &members[1].1]);
+        .unwrap()
+    else {
+        panic!("expected automatic library")
+    };
+    assert_eq!(resolved.name, library.name);
+    for (required, expected) in [(None, &second), (Some(first.0), &first)] {
+        let route = f.route(&library.virtual_id, &viewer, required).await;
+        assert_eq!(route.server.id, expected.0);
+        assert_eq!(route.mapping.virtual_media_id.as_str(), expected.1);
+    }
 }
 
 #[tokio::test]
@@ -958,191 +602,91 @@ async fn automatic_library_does_not_fall_back_to_legacy_members() {
     .execute(&fixture.pool)
     .await
     .unwrap();
-    let scope = scope("user", &[1]);
-
-    let resolution = service
-        .resolve(&library.virtual_id, Some(&scope))
-        .await
-        .unwrap();
-
-    assert_empty_automatic(resolution);
+    assert_members(service, &library.virtual_id, &scope("user", &[1]), &[]).await;
 }
 
 #[tokio::test]
-async fn reconciliation_clears_library_missing_from_successful_refresh() {
+async fn unchanged_home_refresh_keeps_members_and_fences_older_results() {
     let fixture = Fixture::new(&[(1, 100)]).await;
-    let service = &fixture.service;
     let library = fixture.automatic_library().await;
     let scope = scope("user", &[1]);
-    let member = fixture.member(1, "member-a").await;
-    fixture.snapshot(&library, &scope, &[member]).await;
-
-    let generation = service.begin_automatic_library_refresh(&scope).await;
-    service
-        .reconcile_automatic_library_members(&scope, generation, &[ServerId::new(1)], &[])
+    fixture.publish("user", &library).await;
+    fixture.inventory("user", 1, &["movies", "shows"]).await;
+    let old = fixture.service.begin_viewer_inventory().await.unwrap();
+    // An identical refresh must not remove and recreate the same routes.
+    sqlx::query(
+        "CREATE TRIGGER forbid_member_churn BEFORE DELETE ON library_viewer_members
+                 BEGIN SELECT RAISE(ABORT, 'unexpected member removal'); END",
+    )
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    fixture.inventory("user", 1, &["shows", "movies"]).await;
+    assert!(!fixture
+        .service
+        .record_viewer_libraries(scope.user_id(), ServerId::new(1), Some(old), &[])
         .await
-        .unwrap();
-    let resolution = service
-        .resolve(&library.virtual_id, Some(&scope))
-        .await
-        .unwrap();
-
-    assert_empty_automatic(resolution);
+        .unwrap());
+    assert_members(
+        &fixture.service,
+        &library.virtual_id,
+        &scope,
+        &[(1, "movies"), (1, "shows")],
+    )
+    .await;
 }
 
 #[tokio::test]
-async fn partial_reconciliation_replaces_only_refreshed_server_members() {
-    let fixture = Fixture::new(&[(1, 100), (2, 200)]).await;
-    let service = &fixture.service;
-    let library = fixture.automatic_library().await;
-    let scope = scope("user", &[1, 2]);
-    let stale_member = fixture.member(1, "stale-library").await;
-    let unavailable_member = fixture.member(2, "unavailable-library").await;
-    fixture
-        .snapshot(
-            &library,
-            &scope,
-            &[stale_member, unavailable_member.clone()],
-        )
-        .await;
-    let replacement = fixture.member(1, "replacement-library").await;
-    let refresh_generation = service.begin_automatic_library_refresh(&scope).await;
-
-    service
-        .reconcile_automatic_library_members(
-            &scope,
-            refresh_generation,
-            &[ServerId::new(1)],
-            &[(
-                library.virtual_id.clone(),
-                replacement.0,
-                replacement.1.clone(),
-            )],
-        )
-        .await
-        .unwrap();
-    let resolution = service
-        .resolve(&library.virtual_id, Some(&scope))
-        .await
-        .unwrap();
-
-    assert_resolved_members(resolution, &[&replacement.1, &unavailable_member.1]);
+async fn refresh_replaces_only_the_reporting_servers_members() {
+    let f = Fixture::new(&[(1, 100), (2, 200)]).await;
+    let library = f.automatic_library().await;
+    let viewer = scope("user", &[1, 2]);
+    f.publish("user", &library).await;
+    f.inventory("user", 1, &["stale"]).await;
+    f.inventory("user", 2, &["offline"]).await;
+    f.inventory("user", 1, &["replacement"]).await;
+    assert_members(
+        &f.service,
+        &library.virtual_id,
+        &viewer,
+        &[(1, "replacement"), (2, "offline")],
+    )
+    .await;
+    f.inventory("user", 1, &[]).await;
+    assert_members(&f.service, &library.virtual_id, &viewer, &[(2, "offline")]).await;
 }
 
 #[tokio::test]
-async fn partial_reconciliation_removes_missing_refreshed_server_members() {
-    let fixture = Fixture::new(&[(1, 100), (2, 200)]).await;
-    let service = &fixture.service;
-    let library = fixture.automatic_library().await;
-    let scope = scope("user", &[1, 2]);
-    let removed_member = fixture.member(1, "removed-library").await;
-    let unavailable_member = fixture.member(2, "unavailable-library").await;
-    fixture
-        .snapshot(
-            &library,
-            &scope,
-            &[removed_member, unavailable_member.clone()],
-        )
-        .await;
-    let refresh_generation = service.begin_automatic_library_refresh(&scope).await;
-
-    service
-        .reconcile_automatic_library_members(&scope, refresh_generation, &[ServerId::new(1)], &[])
-        .await
-        .unwrap();
-    let resolution = service
-        .resolve(&library.virtual_id, Some(&scope))
-        .await
-        .unwrap();
-
-    assert_resolved_members(resolution, &[&unavailable_member.1]);
+async fn only_successful_refreshes_supersede_older_generations() {
+    let f = Fixture::new(&[(1, 100)]).await;
+    let service = &f.service;
+    let library = f.automatic_library().await;
+    f.publish("user", &library).await;
+    let stale = service.begin_viewer_inventory().await.unwrap();
+    let current = service.begin_viewer_inventory().await.unwrap();
+    let _failed = service.begin_viewer_inventory().await.unwrap();
+    for (generation, id, applied) in [(current, "current", true), (stale, "stale", false)] {
+        let result = service
+            .record_viewer_libraries(
+                "user",
+                ServerId::new(1),
+                Some(generation),
+                &[discovered_library(1, id, "Anime")],
+            )
+            .await
+            .unwrap();
+        assert_eq!(result, applied, "{id}");
+    }
+    assert_members(
+        service,
+        &library.virtual_id,
+        &scope("user", &[1]),
+        &[(1, "current")],
+    )
+    .await;
 }
 
-#[tokio::test]
-async fn superseded_refresh_cannot_overwrite_newer_members() {
-    let fixture = Fixture::new(&[(1, 100)]).await;
-    let service = &fixture.service;
-    let library = fixture.automatic_library().await;
-    let scope = scope("user", &[1]);
-    let stale_member = fixture.member(1, "stale-library").await;
-    let current_member = fixture.member(1, "current-library").await;
-    let stale_generation = service.begin_automatic_library_refresh(&scope).await;
-    let current_generation = service.begin_automatic_library_refresh(&scope).await;
-
-    let current_applied = service
-        .reconcile_automatic_library_members(
-            &scope,
-            current_generation,
-            &[ServerId::new(1)],
-            &[(
-                library.virtual_id.clone(),
-                current_member.0,
-                current_member.1.clone(),
-            )],
-        )
-        .await
-        .unwrap();
-    let stale_applied = service
-        .reconcile_automatic_library_members(
-            &scope,
-            stale_generation,
-            &[ServerId::new(1)],
-            &[(library.virtual_id.clone(), stale_member.0, stale_member.1)],
-        )
-        .await
-        .unwrap();
-    let resolution = service
-        .resolve(&library.virtual_id, Some(&scope))
-        .await
-        .unwrap();
-
-    assert!(current_applied);
-    assert!(!stale_applied);
-    assert_resolved_members(resolution, &[&current_member.1]);
-}
-
-#[tokio::test]
-async fn failed_newer_refresh_does_not_discard_older_success() {
-    let fixture = Fixture::new(&[(1, 100)]).await;
-    let service = &fixture.service;
-    let library = fixture.automatic_library().await;
-    let scope = scope("user", &[1]);
-    let member = fixture.member(1, "discovered-library").await;
-    let successful_generation = service.begin_automatic_library_refresh(&scope).await;
-    let _failed_generation = service.begin_automatic_library_refresh(&scope).await;
-
-    let applied = service
-        .reconcile_automatic_library_members(
-            &scope,
-            successful_generation,
-            &[ServerId::new(1)],
-            &[(library.virtual_id.clone(), member.0, member.1.clone())],
-        )
-        .await
-        .unwrap();
-    let resolution = service
-        .resolve(&library.virtual_id, Some(&scope))
-        .await
-        .unwrap();
-
-    assert!(applied);
-    assert_resolved_members(resolution, &[&member.1]);
-}
-
-#[tokio::test]
-async fn routing_target_only_uses_authorized_servers() {
-    let fixture = Fixture::new(&[(1, 100), (2, 200)]).await;
-    let group = fixture
-        .configured_group(&[(1, "library-a"), (2, "library-b")])
-        .await;
-    let scope = scope("user", &[2]);
-
-    let target = fixture.route(&group.virtual_id, &scope, None).await;
-
-    assert_eq!(target.server.id, ServerId::new(2));
-}
-
-fn assert_resolved_members(resolution: VirtualLibraryResolution, expected: &[&str]) {
+fn assert_virtual_ids(resolution: VirtualLibraryResolution, expected: &[&str]) {
     let VirtualLibraryResolution::Resolved(resolved) = resolution else {
         panic!("expected resolved virtual library");
     };
@@ -1157,6 +701,117 @@ fn assert_resolved_members(resolution: VirtualLibraryResolution, expected: &[&st
     assert_eq!(actual, expected);
 }
 
-fn assert_empty_automatic(resolution: VirtualLibraryResolution) {
-    assert!(matches!(resolution, VirtualLibraryResolution::Empty { .. }));
+#[tokio::test]
+async fn empty_refresh_clears_only_the_viewers_automatic_members() {
+    let f = Fixture::new(&[(1, 100)]).await;
+    let library = f.automatic_library().await;
+    let id = &library.virtual_id;
+    for user in ["alice", "bob"] {
+        f.publish(user, &library).await;
+        f.inventory(user, 1, &[user]).await;
+    }
+    let alice = scope("alice", &[1]);
+    let bob = scope("bob", &[1]);
+    assert_members(&f.service, id, &alice, &[(1, "alice")]).await;
+    assert_members(&f.service, id, &bob, &[(1, "bob")]).await;
+    f.inventory("alice", 1, &[]).await;
+    assert_members(&f.service, id, &alice, &[]).await;
+    assert_members(&f.service, id, &bob, &[(1, "bob")]).await;
+}
+
+#[tokio::test]
+async fn renamed_folder_moves_between_published_ids_without_another_merge() {
+    let f = Fixture::new(&[(1, 100)]).await;
+    let anime = f.automatic_library().await;
+    let films = f
+        .service
+        .get_or_create_automatic_library("movies:films", "Films")
+        .await
+        .unwrap();
+    let viewer = scope("user", &[1]);
+    let member = f.member(1, "same-id").await;
+    f.publish("user", &anime).await;
+    f.inventory("user", 1, &["same-id"]).await;
+    f.publish("user", &films).await;
+    assert_members(&f.service, &films.virtual_id, &viewer, &[]).await;
+    let generation = f.service.begin_viewer_inventory().await.unwrap();
+    f.service
+        .record_viewer_libraries(
+            "user",
+            member.0,
+            Some(generation),
+            &[discovered_library(1, "same-id", "Films")],
+        )
+        .await
+        .unwrap();
+    // A cached or filtered response must not restore the old name.
+    assert!(!f
+        .service
+        .record_viewer_libraries(
+            "user",
+            member.0,
+            None,
+            &[discovered_library(1, "same-id", "Anime")]
+        )
+        .await
+        .unwrap());
+    assert_members(&f.service, &anime.virtual_id, &viewer, &[]).await;
+    assert_virtual_ids(
+        f.service
+            .resolve(&films.virtual_id, Some(&viewer))
+            .await
+            .unwrap(),
+        &[&member.1],
+    );
+}
+
+#[tokio::test]
+async fn upgrading_automatic_routes_respects_complete_and_missing_inventories() {
+    let f = Fixture::new(&[(1, 100)]).await;
+    let library = f.automatic_library().await;
+    let kept = f.member(1, "kept").await;
+    let removed = f.member(1, "removed").await;
+    MIGRATOR.undo(&f.pool, 20261212000000).await.unwrap();
+    sqlx::query("INSERT INTO library_viewer_inventories VALUES ('alice', 1, 1)")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO library_viewer_members VALUES ('alice', 1, 'kept', 'movies')")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    for user in ["alice", "bob"] {
+        sqlx::query(
+            "INSERT INTO automatic_library_snapshots(automatic_virtual_id, user_id) VALUES (?, ?)",
+        )
+        .bind(&library.virtual_id)
+        .bind(user)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+        for id in [&kept.1, &removed.1] {
+            sqlx::query("INSERT INTO automatic_library_members VALUES (?, ?, 1, ?)")
+                .bind(&library.virtual_id)
+                .bind(user)
+                .bind(id)
+                .execute(&f.pool)
+                .await
+                .unwrap();
+        }
+    }
+    MIGRATOR.run(&f.pool).await.unwrap();
+    let resolve = async |user: &str| {
+        f.service
+            .resolve(&library.virtual_id, Some(&scope(user, &[1])))
+            .await
+            .unwrap()
+    };
+    assert_virtual_ids(resolve("alice").await, &[&kept.1]);
+    assert_virtual_ids(resolve("bob").await, &[&kept.1, &removed.1]);
+    MIGRATOR.undo(&f.pool, 20261212000000).await.unwrap();
+    let restored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM automatic_library_members")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(restored, 3);
 }

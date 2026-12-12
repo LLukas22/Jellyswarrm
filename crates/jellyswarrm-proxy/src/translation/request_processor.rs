@@ -232,9 +232,7 @@ mod tests {
 
     fn test_session() -> AuthorizationSession {
         AuthorizationSession {
-            id: 1,
             user_id: "proxy-user".into(),
-            server_url: "http://server.example:8096".to_string(),
             device: Device {
                 client: "Test".to_string(),
                 device: "Test Device".to_string(),

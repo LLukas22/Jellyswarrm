@@ -17,27 +17,6 @@ use crate::{
     translation::response_processor::ResponseProcessingProfile,
 };
 
-/// Retry ordered virtual-library members only for an upstream response failure.
-/// Access and local application failures must never initiate fallback.
-struct VirtualLibraryFallbackPolicy;
-
-impl VirtualLibraryFallbackPolicy {
-    fn eligible(error: &ApplicationError) -> bool {
-        error.allows_detail_fallback()
-    }
-
-    fn order(members: &mut [crate::libraries::service::VirtualLibraryMember]) {
-        members.sort_by(|left, right| {
-            crate::servers::compare_routes(
-                &right.server,
-                right.mapping.original_media_id.as_str(),
-                &left.server,
-                left.mapping.original_media_id.as_str(),
-            )
-        });
-    }
-}
-
 /// Fetch item JSON, applying the established fallback and optional source merge.
 pub(crate) async fn get_item_detail(
     state: &MediaServices,
@@ -112,7 +91,7 @@ pub(crate) async fn get_item_detail(
     let mut response = match result {
         Ok(response) => response,
         Err(error) => {
-            if !VirtualLibraryFallbackPolicy::eligible(&error) {
+            if !error.allows_detail_fallback() {
                 return Err(error);
             }
             let Some(id) = virtual_library.as_deref() else {
@@ -128,7 +107,7 @@ pub(crate) async fn get_item_detail(
             };
             // Visibility can change after a root refresh (or a client may open
             // a saved ID first). Retry other authorized members on source failure.
-            VirtualLibraryFallbackPolicy::order(&mut library.members);
+            library.members.sort_by(|a, b| b.compare_route(a));
             let mut fallback = None;
             for member in library.members {
                 if member.server.id == server.id

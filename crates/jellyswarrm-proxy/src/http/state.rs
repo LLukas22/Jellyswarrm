@@ -132,7 +132,6 @@ pub(crate) struct SettingsState {
 /// Administration services are built once at startup from the same shared handles.
 #[derive(Clone)]
 pub(crate) struct ManagementState {
-    pub(crate) reqwest_client: reqwest::Client,
     pub(crate) user_authorization: Arc<UserAuthorizationService>,
     pub(crate) server_storage: Arc<ServerStorageService>,
     pub(crate) virtual_library_service: Arc<VirtualLibraryService>,
@@ -146,6 +145,7 @@ pub(crate) struct ManagementState {
     pub(crate) mapping_authenticator: MappingAuthenticator,
     pub(crate) server_credentials: ServerCredentials,
     pub(crate) server_administration: ServerAdministration,
+    pub(crate) library_views: crate::application::library_views::LibraryViews,
     pub(crate) library_administration: LibraryAdministration,
 }
 

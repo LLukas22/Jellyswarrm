@@ -111,41 +111,6 @@ impl RequestContext {
         &self.backends
     }
 
-    /// Validate client-owned media selections before any target is built or
-    /// traffic is emitted. Availability checks remain operation-specific.
-    pub(crate) async fn validate_media_ids(
-        &self,
-        url: &url::Url,
-        analysis: Option<&crate::translation::request_analyzer::RequestBodyAnalysisResult>,
-        urls: &super::selection::UrlSelection,
-    ) -> Result<(), super::routing::RoutingError> {
-        use crate::protocol::routes::{MEDIA_ID_PATH_TAGS, MEDIA_ID_QUERY_TAGS};
-        if let Some(scope) = &self.access_scope {
-            for tag in MEDIA_ID_PATH_TAGS {
-                if let Some(id) = crate::protocol::url::contains_id(url, tag) {
-                    urls.validate_media_access(&id.into(), scope).await?;
-                }
-            }
-            for (key, value) in url.query_pairs() {
-                if MEDIA_ID_QUERY_TAGS
-                    .iter()
-                    .any(|tag| key.eq_ignore_ascii_case(tag))
-                {
-                    for id in value.split(',') {
-                        urls.validate_media_access(&id.into(), scope).await?;
-                    }
-                }
-            }
-            if let Some(analysis) = analysis {
-                for id in &analysis.found_ids {
-                    urls.validate_media_access(&id.as_str().into(), scope)
-                        .await?;
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Resolve exactly the requested owner. Missing availability never changes
     /// authorization and never selects an authorized sibling.
     pub(crate) fn target(&self, server_id: ServerId) -> Result<AuthorizedTarget, TargetError> {
@@ -259,9 +224,7 @@ mod tests {
             updated_at: chrono::Utc::now(),
         };
         let session = AuthorizationSession {
-            id,
             user_id: "viewer".into(),
-            server_url: server.url.to_string(),
             device: Device {
                 client: "Test client".into(),
                 device: "Test device".into(),

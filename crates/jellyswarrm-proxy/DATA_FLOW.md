@@ -187,17 +187,112 @@ Snapshots belong to a viewer, not a session: every device and login of a
 viewer shares them, and the caller's token is written into delivery URLs only
 when a page is served. Complete listings that do not depend on watched state
 are also kept on disk, so a restart serves them at once and refreshes them
-behind the first view. Home-screen feeds and library roots are cached briefly
-as whole responses; Resume and Next Up refresh behind every view.
+behind the first view.
+
+The proxy shares a Jellyfin event socket per active backend account and URL.
+A library notification or lost connection makes affected snapshots due on
+their next read. Playback notifications advance the viewer's user-data
+revision separately. Connections close after ten idle minutes. At most
+256 accounts have listeners, and subsequent requests retry failed handshakes
+after a minute.
+
+For a complete recursive Items inventory, a continuous, unchanged stream
+can skip the scheduled scan. Without continuous coverage the proxy checks
+the backend clock, looks for one item saved since the scan began and compares
+the current item count with the original count for that account and parent.
+Each source keeps its own scan time. A change, uncertain response or lost
+connection triggers a read of that source. The first scheduled check after
+30 minutes always scans it again. A restart, filtered query or bounded row
+cannot establish inventory coverage through a probe.
+
+Automatic and configured library roots share the same discovery and grouping
+pipeline. During a partial refresh, verified inputs can join freshly fetched
+ones for sorting, deduplication and presentation. Only freshly read sources
+can remove library members or update media sightings. A failed refresh
+leaves the previous complete listing available.
+
+The admin board, merged roots and request routing share a local index of
+configured groups, assignments and automatic library IDs. Two reads in one
+SQLite transaction load the index. Group edits, automatic library definition
+changes and server changes invalidate it. Viewer refreshes invalidate the
+affected routing data without rebuilding the group definitions.
+
+The root builder translates each server's folders in batches and places them
+in the configured order using their original backend IDs. It omits groups
+with no visible members. The catalog then applies sorting and pagination.
+A compatible manual assignment takes precedence over automatic grouping
+both when building a root and when resolving a saved ID.
+
+The index describes grouping only. The latest complete folder inventory for
+each viewer and server determines availability. The catalog, My Media and
+mapped discovery record fresh reads in the same transaction as the discovery
+board sightings. A per-server, per-viewer generation rejects older results.
+A complete empty response removes that viewer's folders on that server.
+Filtered sightings can seed an inventory at generation zero. They cannot
+overwrite a complete inventory or remove unseen folders.
+
+Automatic IDs are stable names for groups. The publication record remembers
+which IDs the viewer has seen. Routing derives membership directly from
+the folder's collection type and normalized name in the viewer inventory.
+Renames and removals therefore affect saved IDs without a second merge.
+Configured groups use the same inventory. Before a complete read, known
+incompatible global types still exclude configured members.
+
+Jellyfin still enforces access. Browsing, grouped shows and snapshot refreshes
+share the same member-to-session selection and paged fetch loop. An authorized
+member without a session counts as missing so the result cannot establish full
+coverage.
+
+Management pages consume the same backend change signals. My Media checks
+the current mapping before reusing a folder list, counts or a page of cards.
+The cache key includes the viewer, backend, mapping, credential fingerprint
+and server revision. Playback events do not invalidate folder lists.
+Mapped-user discovery and My Media share one scoped inventory. Counts are
+filled on demand and a partial failure retries only the missing counts.
+Admin credentials always use a separate inventory. A per-server lock serializes
+discovery, and the admin page compares its rendered revision with the committed library
+revision after discovery to avoid replacing an unchanged board.
+
+The snapshot keeps optional compressed merge inputs in memory under its
+viewer, query, ordered accounts and parent IDs. Each listing may use up to
+one eighth of the cache budget or 16 MiB, whichever is smaller, divided
+between its sources. The cache charges the bytes alongside the listing.
+If an input does not fit, the proxy reads that source again when it needs
+to rebuild the merge. Reusing an input preserves its original scan time.
+
+Home rows that request up to 100 items without a total count reuse an
+existing inventory when possible. Otherwise the proxy requests one window
+per backend and caches the combined row separately by size and viewer state.
+Random samples bypass the cache. Playback filters that need every copy still
+use a full scan. Latest, library roots and bounded rows are checked after
+at most 30 seconds. They can reuse an input while its event stream has
+continuous coverage, with a forced read at the first check after two
+minutes. Suggestions still refresh after at most 30 seconds. Resume and
+Next Up share the full merged result across page sizes and refresh in the
+background on every hit.
+
+Music uses the same inventory and source routing as video. Artist, album and
+track identities use the corresponding MusicBrainz IDs. Recording IDs are a
+fallback for tracks and include the release ID when available. Release groups
+alone cannot merge albums. The proxy resolves track and album links to the
+viewer’s published groups after reconciliation and keeps artwork source IDs.
+
+Episode merging looks up distinct series IDs in batches of 500 before
+matching episodes. It resolves series and season links again after publishing
+new groups so navigation reflects the merge. To measure root and Next Up rebuilds and repeat
+Favorites visits against two local test servers, run
+`cargo test --release -p jellyswarrm-proxy --lib home_page_latency -- --ignored --nocapture`.
 
 Each viewer's listing still comes from their own backend account, which
 decides what they may see. Item data is shared between viewers, though: the
 proxy keeps one registry of translated items from all backends, and each
 listing holds only pointers into it plus what belongs to its viewer, such as
 watched state and per-viewer counts. Once one viewer scanned a library, other
-viewers scan it lean, asking only for IDs, `Etag`s and their own values. An
-item whose `Etag` changed has its page fetched again in full, and the new
-version replaces the registered one, so every cached listing of every viewer
+viewers scan it lean, asking only for IDs, `Etag`s and their own values. For
+up to 32 missing or changed records covering at most half a page, the proxy
+fetches those IDs and verifies the IDs and `Etag` values before translation.
+Larger changes and failed checks fetch the entire page. Each new version
+replaces the registered one, so every cached listing of every viewer
 serves it at once. Listings that ask for `MediaSources` or `MediaStreams`,
 which follow each viewer's language preferences, are not shared.
 

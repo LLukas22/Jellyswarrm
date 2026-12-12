@@ -263,7 +263,6 @@ async fn scale_listing_memory() {
         .iter()
         .map(|(session, server)| {
             let mut session = session.clone();
-            session.id += 100;
             session.user_id = "viewer-2".into();
             session.jellyfin_token = "upstream-token-2".into();
             session.original_user_id = "backend-user-2".into();

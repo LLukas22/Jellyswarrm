@@ -10,8 +10,8 @@ use tracing::debug;
 use crate::application::{media_services::MediaServices, request::input::OperationRequest};
 
 mod query;
-pub(crate) mod refresh;
 
+mod changes;
 mod disk_cache;
 mod episode_queue;
 mod fetch;
@@ -28,10 +28,8 @@ mod shared_items;
 pub(crate) mod snapshots;
 
 use fetch::{fetch_catalog, FetchMode, FetchedCatalog};
-use library_resolution::{
-    resolve_catalog_plan, CatalogFetchTarget, CatalogPlan, ResolvedCatalogParent,
-};
-use library_root::{get_automatic_library_root, get_configured_library_root};
+use library_resolution::{resolve_catalog_plan, CatalogFetchTarget, CatalogPlan};
+
 use postprocessing::{FederatedItems, ResponseShape};
 use request_policy::{has_query_key, CatalogRequestPolicy};
 
@@ -235,67 +233,25 @@ async fn get_show_children_catalog(
             .await
             .map(Into::into);
     };
-    if !state.deduplicate_media_enabled().await {
-        return episode_queue::single_show_children(state, preprocessed, scan_queue)
-            .await
-            .map(Into::into);
-    }
-    let Some(group) = state
-        .media_storage
-        .get_media_version_group(&aggregate_id.as_str().into())
-        .await
-        .map_err(ApplicationError::Storage)?
+    let aggregate = if state.deduplicate_media_enabled().await {
+        library_resolution::aggregate_targets(state, &preprocessed, &aggregate_id).await?
+    } else {
+        None
+    };
+    let Some(library_resolution::AggregateTargets {
+        id,
+        targets,
+        skipped_targets,
+    }) = aggregate
     else {
         return episode_queue::single_show_children(state, preprocessed, scan_queue)
             .await
             .map(Into::into);
     };
-    let members = state
-        .media_storage
-        .get_media_version_members(group.id)
-        .await
-        .map_err(ApplicationError::Storage)?;
-    let Some(sessions) = preprocessed.context.backends().sessions.clone() else {
-        return Err(ApplicationError::MissingIdentity("show catalog sessions")
-            .at(FailureStage::CallerAuthentication));
-    };
-    let mut skipped_targets = 0;
-    let mut targets = Vec::new();
-    for member in members {
-        if preprocessed
-            .context
-            .access_scope()
-            .is_some_and(|scope| !scope.allows(member.server.id))
-        {
-            continue;
-        }
-        let Some((session, server)) = sessions
-            .iter()
-            .find(|(_, server)| server.id == member.server.id)
-            .cloned()
-        else {
-            skipped_targets += 1;
-            continue;
-        };
-        targets.push(CatalogFetchTarget {
-            session,
-            server,
-            parent: Some(ResolvedCatalogParent {
-                backend: member.mapping.original_media_id,
-                member: member.mapping.virtual_media_id,
-                requested: aggregate_id.clone().into(),
-            }),
-        });
-    }
-    if targets.is_empty() {
-        return episode_queue::single_show_children(state, preprocessed, scan_queue)
-            .await
-            .map(Into::into);
-    }
     media_reconciliation::get_aggregate_show_items(
         state,
         preprocessed,
-        group.virtual_media_id.into_string(),
+        id,
         targets,
         skipped_targets,
     )
@@ -371,53 +327,35 @@ pub(crate) async fn get_catalog(
             .await
         }
         CatalogPlan::Interleaved(targets) => {
-            get_interleaved_root(state, preprocessed, targets).await
-        }
-        CatalogPlan::AutomaticRoot(targets) => {
-            get_library_root(state, preprocessed, targets, true).await
-        }
-        CatalogPlan::ConfiguredRoot(targets) => {
-            get_library_root(state, preprocessed, targets, false).await
+            get_interleaved_root(state, preprocessed, targets, query.endpoint()).await
         }
     }
-}
-
-/// Library roots are cached briefly like the other home-screen feeds. The
-/// build still refreshes automatic library membership when it runs.
-async fn get_library_root(
-    state: &MediaServices,
-    preprocessed: OperationRequest,
-    targets: Vec<CatalogFetchTarget>,
-    automatic: bool,
-) -> Result<CatalogResponse, ApplicationError> {
-    let snapshot =
-        snapshots::SnapshotRequest::prepare(state, &preprocessed, &targets, "library-root").await;
-    let preprocessed = snapshot.build_request(preprocessed);
-    let build_state = state.clone();
-    snapshot
-        .serve(state, async move {
-            if automatic {
-                get_automatic_library_root(&build_state, preprocessed, targets).await
-            } else {
-                get_configured_library_root(&build_state, preprocessed, targets).await
-            }
-        })
-        .await
 }
 
 async fn get_interleaved_root(
     state: &MediaServices,
     preprocessed: OperationRequest,
     targets: Vec<CatalogFetchTarget>,
+    endpoint: query::CatalogEndpoint,
 ) -> Result<CatalogResponse, ApplicationError> {
-    let snapshot =
-        snapshots::SnapshotRequest::prepare(state, &preprocessed, &targets, "listing").await;
+    let root = endpoint.is_library_root();
+    let automatic = root && state.merge_libraries_enabled().await;
+    let scope = match (root, automatic) {
+        (true, true) => "automatic-root",
+        (true, false) => "library-root",
+        _ => "listing",
+    };
+    let snapshot = snapshots::SnapshotRequest::prepare(state, &preprocessed, &targets, scope).await;
     let policy = snapshot.materialization_policy(&preprocessed);
     let preprocessed = snapshot.build_request(preprocessed);
     let compact = snapshot.is_materialized() && policy.episode_start_id.is_none();
     let build_state = state.clone();
     snapshot
         .serve(state, async move {
+            if root {
+                return library_root::build(&build_state, preprocessed, targets, policy, automatic)
+                    .await;
+            }
             if compact {
                 return build_compact_listing(&build_state, preprocessed, targets, policy).await;
             }

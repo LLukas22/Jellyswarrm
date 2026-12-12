@@ -34,7 +34,6 @@ use crate::{
     },
     protocol::routes::PlaybackSessionAction,
     protocol::url::{decoded_path_segments, replace_path_id},
-    servers::compare_routes,
     translation::{
         request_processor::RequestProcessingContext, response_processor::ResponseProcessingProfile,
     },
@@ -498,14 +497,7 @@ async fn update_aggregate(
                 .at(FailureStage::ResourceLookup),
         );
     }
-    members.sort_by(|left, right| {
-        compare_routes(
-            &right.server,
-            right.mapping.original_media_id.as_str(),
-            &left.server,
-            left.mapping.original_media_id.as_str(),
-        )
-    });
+    members.sort_by(|left, right| right.compare_route(left));
     let mut targets = Vec::new();
     for member in members {
         let target = request
@@ -700,9 +692,7 @@ mod tests {
             updated_at: chrono::Utc::now(),
         };
         let session = AuthorizationSession {
-            id: 1,
             user_id: user.id.clone(),
-            server_url: server.url.to_string(),
             device: Device {
                 client: "Test".into(),
                 device: "Player".into(),

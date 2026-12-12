@@ -1,4 +1,5 @@
 //! Render user-facing media/version information and access-scoped library details.
+use crate::application::library_views::{Folder, MediaCard, ViewError, PAGE_SIZE};
 use askama::Template;
 use axum::{
     body::Body,
@@ -6,7 +7,6 @@ use axum::{
     http::{header, StatusCode},
     response::{Html, IntoResponse, Response},
 };
-use jellyfin_api::models::{BaseItem, IncludeItemTypes};
 use tracing::error;
 
 use crate::{
@@ -18,12 +18,7 @@ use crate::{
 pub(crate) struct ServerSummary {
     pub(crate) id: ServerId,
     pub(crate) name: String,
-}
-
-pub(crate) struct LibraryWithCount {
-    pub(crate) id: String,
-    pub(crate) name: String,
-    pub(crate) count: i32,
+    pub(crate) libraries: Option<Vec<Folder>>,
 }
 
 #[derive(Template)]
@@ -37,7 +32,7 @@ pub(crate) struct UserMediaTemplate {
 #[template(path = "user/server_libraries.html")]
 pub(crate) struct ServerLibrariesTemplate {
     pub(crate) server_id: ServerId,
-    pub(crate) libraries: Vec<LibraryWithCount>,
+    pub(crate) libraries: Vec<Folder>,
     pub(crate) ui_route: String,
 }
 
@@ -46,7 +41,7 @@ pub(crate) struct ServerLibrariesTemplate {
 pub(crate) struct LibraryItemsTemplate {
     pub(crate) server_id: ServerId,
     pub(crate) library_id: String,
-    pub(crate) items: Vec<BaseItem>,
+    pub(crate) items: Vec<MediaCard>,
     pub(crate) next_page: Option<i32>,
     pub(crate) ui_route: String,
 }
@@ -68,11 +63,14 @@ pub(crate) async fn get_user_media(
         }
     };
 
+    state.library_views.watch(&user.id).await;
+    let mut cached = state.library_views.cached_folders(&user.id, &servers).await;
     let server_infos = servers
         .into_iter()
         .map(|s| ServerSummary {
             id: s.id,
             name: s.name,
+            libraries: cached.remove(&s.id),
         })
         .collect();
 
@@ -80,13 +78,7 @@ pub(crate) async fn get_user_media(
         servers: server_infos,
         ui_route: state.paths.ui_route(),
     };
-    match template.render() {
-        Ok(html) => Html(html).into_response(),
-        Err(e) => {
-            error!("Failed to render user media template: {}", e);
-            (StatusCode::INTERNAL_SERVER_ERROR, "Template error").into_response()
-        }
-    }
+    render(template)
 }
 
 pub(crate) async fn get_server_libraries(
@@ -99,66 +91,33 @@ pub(crate) async fn get_server_libraries(
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
 
-    if let Ok(authenticated) = authenticate_user_on_server(&state, &user, &server).await {
-        let client = &authenticated.client;
-        let jellyfin_user = &authenticated.user;
-        let response = match client.get_media_folders(Some(&jellyfin_user.id)).await {
-            Ok(folders) => {
-                let mut libraries = Vec::new();
-                for folder in folders {
-                    if folder.collection_type.as_deref() == Some("playlists")
-                        || folder.name.to_lowercase() == "playlists"
-                    {
-                        continue;
-                    }
+    let libraries = match state.library_views.folders(&user.id, &server).await {
+        Ok(folders) => folders,
+        Err(error) => return view_error(error),
+    };
+    render(ServerLibrariesTemplate {
+        server_id,
+        libraries,
+        ui_route: state.paths.ui_route(),
+    })
+}
 
-                    let count = match client
-                        .get_items(
-                            &jellyfin_user.id,
-                            Some(&folder.id),
-                            true,
-                            Some(vec![IncludeItemTypes::Movie, IncludeItemTypes::Series]),
-                            Some(0),
-                            None,
-                            None,
-                            None,
-                            None,
-                        )
-                        .await
-                    {
-                        Ok(resp) => resp.total_record_count,
-                        Err(_) => 0,
-                    };
+fn view_error(error: ViewError) -> Response {
+    match error {
+        ViewError::Access => (StatusCode::UNAUTHORIZED, "Failed to authenticate"),
+        ViewError::Storage => (StatusCode::INTERNAL_SERVER_ERROR, "Database error"),
+        ViewError::Upstream => (StatusCode::BAD_GATEWAY, "Failed to fetch media"),
+    }
+    .into_response()
+}
 
-                    libraries.push(LibraryWithCount {
-                        id: folder.id,
-                        name: folder.name,
-                        count,
-                    });
-                }
-
-                let template = ServerLibrariesTemplate {
-                    server_id,
-                    libraries,
-                    ui_route: state.paths.ui_route(),
-                };
-                match template.render() {
-                    Ok(html) => Html(html).into_response(),
-                    Err(e) => {
-                        error!("Failed to render server libraries template: {}", e);
-                        (StatusCode::INTERNAL_SERVER_ERROR, "Template error").into_response()
-                    }
-                }
-            }
-            Err(e) => {
-                error!("Failed to get media folders: {}", e);
-                (StatusCode::BAD_GATEWAY, "Failed to fetch libraries").into_response()
-            }
-        };
-        authenticated.close().await;
-        response
-    } else {
-        (StatusCode::UNAUTHORIZED, "Failed to authenticate").into_response()
+fn render(template: impl Template) -> Response {
+    match template.render() {
+        Ok(html) => Html(html).into_response(),
+        Err(e) => {
+            error!(%e,"Failed to render media template");
+            (StatusCode::INTERNAL_SERVER_ERROR, "Template error").into_response()
+        }
     }
 }
 
@@ -174,59 +133,26 @@ pub(crate) async fn get_library_items(
     };
 
     let page = pagination.page.unwrap_or(0);
-    let limit = 20;
-    let start_index = page * limit;
-
-    if let Ok(authenticated) = authenticate_user_on_server(&state, &user, &server).await {
-        let fetched = authenticated
-            .client
-            .get_items(
-                &authenticated.user.id,
-                Some(&library_id),
-                true,
-                Some(vec![IncludeItemTypes::Movie, IncludeItemTypes::Series]),
-                Some(limit),
-                Some(start_index),
-                Some("DateCreated".to_string()),
-                Some("Descending".to_string()),
-                None,
-            )
-            .await;
-        authenticated.close().await;
-        match fetched {
-            Ok(response) => {
-                let total_items = response.total_record_count;
-                let total_pages = (total_items as f64 / limit as f64).ceil() as i32;
-
-                let next_page = if (page + 1) < total_pages {
-                    Some(page + 1)
-                } else {
-                    None
-                };
-
-                let template = LibraryItemsTemplate {
-                    server_id,
-                    library_id,
-                    items: response.items,
-                    next_page,
-                    ui_route: state.paths.ui_route(),
-                };
-                match template.render() {
-                    Ok(html) => Html(html).into_response(),
-                    Err(e) => {
-                        error!("Failed to render library items template: {}", e);
-                        (StatusCode::INTERNAL_SERVER_ERROR, "Template error").into_response()
-                    }
-                }
-            }
-            Err(e) => {
-                error!("Failed to get items: {}", e);
-                (StatusCode::BAD_GATEWAY, "Failed to fetch items").into_response()
-            }
-        }
-    } else {
-        (StatusCode::UNAUTHORIZED, "Failed to authenticate").into_response()
-    }
+    let Some(offset) = page.checked_mul(PAGE_SIZE).filter(|n| *n >= 0) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let response = match state
+        .library_views
+        .page(&user.id, &server, &library_id, offset)
+        .await
+    {
+        Ok(response) => response,
+        Err(error) => return view_error(error),
+    };
+    let next_page =
+        (offset.saturating_add(PAGE_SIZE) < response.total_record_count).then_some(page + 1);
+    render(LibraryItemsTemplate {
+        server_id,
+        library_id,
+        items: response.items,
+        next_page,
+        ui_route: state.paths.ui_route(),
+    })
 }
 
 pub(crate) async fn proxy_media_image(
@@ -234,63 +160,31 @@ pub(crate) async fn proxy_media_image(
     AuthenticatedUser(user): AuthenticatedUser,
     Path((server_id, item_id)): Path<(ServerId, String)>,
 ) -> impl IntoResponse {
-    // Get server
     let server = match state.server_storage.get_server_by_id(server_id).await {
         Ok(Some(s)) => s,
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
 
-    // Authenticate
     let authenticated = match authenticate_user_on_server(&state, &user, &server).await {
         Ok(res) => res,
         Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
     };
 
-    // Construct image URL
-    // We need to access the base_url from client, but it's private.
-    // However, we have server.url.
-    let image_url = format!(
-        "{}/Items/{}/Images/Primary",
-        server.url.as_str().trim_end_matches('/'),
-        item_id
-    );
-
-    // Fetch image using the client's internal http client would be best, but we can't access it.
-    // We can use state.reqwest_client but we need the token.
-    let token = authenticated.client.get_token().await.unwrap_or_default();
-
-    // Build auth header manually since we are using a raw request
-    // Or we can add a method to JellyfinClient to fetch raw resource.
-    // For now, let's use state.reqwest_client
-
-    let auth_header = format!(
-        "MediaBrowser Client=\"Jellyswarrm Proxy\", Device=\"Server\", DeviceId=\"jellyswarrm-proxy\", Version=\"{}\", Token=\"{}\"",
-        env!("CARGO_PKG_VERSION"),
-        token
-    );
-
-    let response = match state
-        .reqwest_client
-        .get(&image_url)
-        .header(header::AUTHORIZATION, auth_header)
-        .send()
-        .await
-    {
+    let response = match authenticated.client.primary_image(&item_id).await {
         Ok(resp) => {
-            let status = resp.status();
-            let headers = resp.headers().clone();
-            let body = resp.bytes().await.unwrap_or_default();
-
-            let mut response = Response::builder().status(status);
-            if let Some(ct) = headers.get(header::CONTENT_TYPE) {
+            let mut response = Response::builder()
+                .status(resp.status())
+                .header(header::CACHE_CONTROL, "private, max-age=3600")
+                .header(header::VARY, "Cookie");
+            if let Some(ct) = resp.headers().get(header::CONTENT_TYPE) {
                 response = response.header(header::CONTENT_TYPE, ct);
             }
-            // Cache control
-            response = response.header(header::CACHE_CONTROL, "public, max-age=3600");
-
-            response
-                .body(Body::from(body))
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+            match resp.bytes().await {
+                Ok(bytes) => response
+                    .body(Body::from(bytes))
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+                Err(_) => StatusCode::BAD_GATEWAY.into_response(),
+            }
         }
         Err(_) => StatusCode::BAD_GATEWAY.into_response(),
     };

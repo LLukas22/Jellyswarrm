@@ -11,8 +11,8 @@
 //! any viewer is "lean": the backend returns only the base item, its `Etag`
 //! and the fields whose value depends on the viewer, without images. Items
 //! whose `Etag` still matches their record need nothing else and skip
-//! translation. A page with an unknown or changed item is fetched again in
-//! full, and its new versions replace the records in place, so every
+//! translation. Small changes fetch just the affected IDs. Otherwise the
+//! whole page is fetched again. New versions replace records in place, so every
 //! listing pointing at them serves the newest data at once. Checked against
 //! Jellyfin: items only differ between accounts in `UserData`, the counts
 //! and `CanDelete` the lean scan asks for, and in media streams, which
@@ -225,8 +225,16 @@ pub(super) enum Assembled {
     /// Every item was known: the translated page with the viewer's values,
     /// and the records it was completed from.
     Complete(Vec<MediaItem>, PageRecords),
-    /// Some items were unknown or changed. The page must be fetched in full.
+    /// Slots in this partially translated page that still hold backend items.
+    Repair(Vec<MediaItem>, PageRecords, Vec<usize>),
+    /// A reliable repair by ID is unavailable.
     Incomplete,
+}
+
+impl PageRecords {
+    pub(super) fn matches(&self, index: usize, identity: &Option<Identity>) -> bool {
+        matches!((&self.items[index],identity), (Some(record),Some(id)) if record.key == id.key && record.etag == id.etag)
+    }
 }
 
 impl SharedScan {
@@ -302,17 +310,28 @@ impl SharedScan {
                 .map(|identity| (&identity.key, identity.etag))
         }));
         let misses = records.iter().filter(|record| record.is_none()).count();
-        if misses > 0 {
-            if misses as f64 > items.len() as f64 * MAX_MISS_RATIO {
-                self.lean_pages.store(false, Ordering::Relaxed);
-            }
+        if misses as f64 > items.len() as f64 * MAX_MISS_RATIO {
+            self.lean_pages.store(false, Ordering::Relaxed);
             return Assembled::Incomplete;
         }
+        // Keep the ID list short enough for proxies with small URL limits.
+        if misses > 32 || identities.iter().any(Option::is_none) {
+            return Assembled::Incomplete;
+        }
+        let mut missing = Vec::with_capacity(misses);
         let mut assembled = Vec::with_capacity(items.len());
         let mut page = Vec::with_capacity(items.len());
         for ((lean, identity), record) in items.into_iter().zip(identities).zip(records) {
-            let (Some(Identity { key, etag }), Some(record)) = (identity, record) else {
-                unreachable!("every item has a current record");
+            let Identity { key, etag } = identity.expect("identities checked above");
+            let Some(record) = record else {
+                missing.push(page.len());
+                assembled.push(lean);
+                page.push(Some(ItemRecord {
+                    key,
+                    etag,
+                    known: None,
+                }));
+                continue;
             };
             let Ok(mut item) = serde_json::from_slice::<MediaItem>(&store.json(&record)) else {
                 return Assembled::Incomplete;
@@ -325,13 +344,15 @@ impl SharedScan {
                 known: Some(record),
             }));
         }
-        Assembled::Complete(
-            assembled,
-            PageRecords {
-                personal: Arc::clone(&self.personal),
-                items: page,
-            },
-        )
+        let records = PageRecords {
+            personal: Arc::clone(&self.personal),
+            items: page,
+        };
+        if missing.is_empty() {
+            Assembled::Complete(assembled, records)
+        } else {
+            Assembled::Repair(assembled, records, missing)
+        }
     }
 }
 

@@ -3,7 +3,7 @@ use std::collections::HashMap;
 
 use askama::Template;
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::{Html, IntoResponse, Response},
     Form,
@@ -12,14 +12,15 @@ use serde::Deserialize;
 use tracing::{error, info};
 
 use crate::{
-    domain::ids::ServerId,
-    http::state::ManagementState,
-    libraries::service::{normalize_library_id, AssignLibraryError, LibraryGroupMemberRecord},
+    domain::ids::ServerId, http::state::ManagementState, libraries::service::AssignLibraryError,
+    persistence::epochs::LIBRARIES,
 };
 
 #[derive(Template)]
 #[template(path = "admin/libraries.html")]
 pub(crate) struct LibrariesPageTemplate {
+    board: String,
+    revision: u64,
     pub(crate) merge_libraries: bool,
     pub(crate) has_merge_libraries_error: bool,
     pub(crate) merge_libraries_error: String,
@@ -116,7 +117,14 @@ pub(crate) struct UpdateMergeLibrariesForm {
 
 pub(crate) async fn libraries_page(State(state): State<ManagementState>) -> impl IntoResponse {
     let merge_libraries = state.settings.read().await.merge_libraries;
+    let revision = LIBRARIES.current();
+    let board = match render_library_groups_list(&state).await {
+        Ok(html) => html,
+        Err(message) => return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response(),
+    };
     let template = LibrariesPageTemplate {
+        board,
+        revision,
         merge_libraries,
         has_merge_libraries_error: false,
         merge_libraries_error: String::new(),
@@ -175,15 +183,35 @@ pub(crate) async fn update_merge_libraries(
     }
 }
 
+#[derive(Deserialize)]
+pub(crate) struct BoardCheck {
+    pub(crate) revision: u64,
+}
+
+/// The initial page already contains the stored board. Leave it and any
+/// in-progress edits alone if discovery has nothing new to display.
+pub(crate) async fn check_libraries(
+    State(state): State<ManagementState>,
+    Query(check): Query<BoardCheck>,
+) -> Response {
+    let issues = state.library_administration.refresh_if_due().await;
+    if issues.is_empty() && check.revision == LIBRARIES.current() {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    discovery_response(&state, issues).await
+}
+
 pub(crate) async fn library_groups_list(State(state): State<ManagementState>) -> impl IntoResponse {
-    let errors = state
-        .library_administration
-        .refresh()
-        .await
-        .into_iter()
-        .map(discovery_message)
-        .collect();
-    match render_library_groups_list_with_errors(&state, Some(errors)).await {
+    let issues = state.library_administration.refresh().await;
+    discovery_response(&state, issues).await
+}
+
+async fn discovery_response(
+    state: &ManagementState,
+    issues: Vec<crate::application::admin::libraries::DiscoveryIssue>,
+) -> Response {
+    let errors = issues.into_iter().map(discovery_message).collect();
+    match render_library_groups_list_with_errors(state, Some(errors)).await {
         Ok(html) => Html(html).into_response(),
         Err(message) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -201,37 +229,11 @@ async fn render_library_groups_list_with_errors(
     state: &ManagementState,
     discovery_errors: Option<Vec<String>>,
 ) -> Result<String, String> {
-    let groups = state
+    let configured = state
         .virtual_library_service
-        .list_groups()
+        .index()
         .await
         .map_err(|e| format!("Failed to load groups: {e}"))?;
-
-    let mut group_views = Vec::new();
-    for group in groups {
-        let members = state
-            .virtual_library_service
-            .list_members(&group.virtual_id)
-            .await
-            .map_err(|e| format!("Failed to load group members: {e}"))?;
-
-        let member_views = members
-            .into_iter()
-            .map(|member: LibraryGroupMemberRecord| LibraryGroupMemberView {
-                server_id: member.server_id.as_i64(),
-                server_name: String::new(),
-                original_library_id: member.original_library_id,
-                library_name: member.library_name,
-            })
-            .collect::<Vec<_>>();
-
-        group_views.push(LibraryGroupView {
-            virtual_id: group.virtual_id,
-            name: group.name,
-            collection_type: group.collection_type,
-            members: member_views,
-        });
-    }
 
     let server_names = state
         .server_storage
@@ -246,22 +248,26 @@ async fn render_library_groups_list_with_errors(
         .list_discovered_libraries()
         .await
         .map_err(|error| format!("Failed to load discovered libraries: {error}"))?;
-    let assignments = state
-        .virtual_library_service
-        .get_assignments()
-        .await
-        .unwrap_or_default();
-
-    for group in &mut group_views {
-        for member in &mut group.members {
-            if let Ok(Some(server)) = state
-                .server_storage
-                .get_server_by_id(ServerId::new(member.server_id))
-                .await
-            {
-                member.server_name = server.name;
-            }
-        }
+    let mut group_views = Vec::with_capacity(configured.groups.len());
+    for (group, records) in &configured.groups {
+        let members = records
+            .iter()
+            .map(|member| LibraryGroupMemberView {
+                server_id: member.server_id.as_i64(),
+                server_name: server_names
+                    .get(&member.server_id)
+                    .cloned()
+                    .unwrap_or_default(),
+                original_library_id: member.original_library_id.clone(),
+                library_name: member.library_name.clone(),
+            })
+            .collect();
+        group_views.push(LibraryGroupView {
+            virtual_id: group.virtual_id.clone(),
+            name: group.name.clone(),
+            collection_type: group.collection_type.clone(),
+            members,
+        });
     }
 
     let mut discovered_views = discovered
@@ -269,12 +275,9 @@ async fn render_library_groups_list_with_errors(
         .filter_map(|library| {
             let server_name = server_names.get(&library.server_id)?.clone();
             let collection_type = library.collection_type.trim().to_ascii_lowercase();
-            let assigned_group = assignments
-                .get(&(
-                    library.server_id,
-                    normalize_library_id(&library.original_library_id),
-                ))
-                .map(|assignment| assignment.group_name.clone());
+            let assigned_group = configured
+                .assignment(library.server_id, &library.original_library_id)
+                .map(|g| g.name.clone());
             let assignable_groups = group_views
                 .iter()
                 .filter(|group| {
@@ -617,6 +620,8 @@ mod tests {
     #[test]
     fn libraries_page_contains_one_automatic_merge_control() {
         let html = LibrariesPageTemplate {
+            board: String::new(),
+            revision: 42,
             merge_libraries: true,
             has_merge_libraries_error: false,
             merge_libraries_error: String::new(),

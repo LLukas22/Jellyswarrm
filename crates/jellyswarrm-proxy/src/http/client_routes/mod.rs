@@ -108,7 +108,7 @@ pub(crate) fn router() -> Router<AppState> {
                 .route("/{item_id}/live.m3u8", get(video_resource))
                 .route("/{item_id}/hls1/{*path}", get(video_resource)))
             .nest("/Persons", Router::new().route("/", get(all_servers)))
-            .nest("/Artists", Router::new().route("/", get(all_servers)))
+            .nest("/Artists", Router::new().route("/", get(all_servers)).route("/AlbumArtists", get(all_servers)))
     }
 }
 

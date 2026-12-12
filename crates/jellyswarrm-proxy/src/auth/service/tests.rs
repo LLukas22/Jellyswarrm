@@ -1199,7 +1199,6 @@ async fn test_get_user_sessions_by_virtual_token() {
     assert_eq!(retrieved_user.original_username, "testuser");
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].0.device.client, "Test Client");
-    assert_eq!(sessions[0].0.server_url, "http://localhost:8096");
     assert_eq!(sessions[0].1.name, "Test Server");
     assert_eq!(
         sessions[0].1.url.as_str().trim_end_matches('/'),

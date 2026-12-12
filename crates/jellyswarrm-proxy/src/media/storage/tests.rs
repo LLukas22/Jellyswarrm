@@ -407,7 +407,15 @@ async fn typed_inventory_removals_fence_old_scans_without_pruning_other_types() 
         .fetch_all(&pool).await.unwrap();
     assert_eq!(
         kinds,
-        vec![("episode".into(),), ("season".into(),), ("series".into(),)]
+        [
+            "audio",
+            "episode",
+            "musicalbum",
+            "musicartist",
+            "season",
+            "series"
+        ]
+        .map(|kind| (kind.to_owned(),))
     );
 
     // A later positive observation must survive an older empty typed refresh.
@@ -436,7 +444,7 @@ async fn typed_inventory_removals_fence_old_scans_without_pruning_other_types() 
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(count, 4);
+    assert_eq!(count, MediaKind::ALL.len() as i64);
     assert_no_foreign_key_violations(&pool).await;
 }
 

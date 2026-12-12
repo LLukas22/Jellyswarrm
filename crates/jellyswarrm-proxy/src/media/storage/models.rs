@@ -46,9 +46,40 @@ pub(crate) struct MediaVersionGroup {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct MediaVersionMember {
+pub(crate) struct MappedMember {
     pub(crate) mapping: MediaMapping,
     pub(crate) server: Server,
+}
+
+impl MappedMember {
+    /// Callers restrict the candidate set to authorized routes first.
+    pub(crate) async fn preferred_healthy(
+        members: impl IntoIterator<Item = Self>,
+        servers: &crate::servers::ServerStorageService,
+    ) -> Option<Self> {
+        let mut best: Option<Self> = None;
+        for member in members {
+            if best
+                .as_ref()
+                .is_some_and(|current| current.compare_route(&member).is_gt())
+            {
+                continue;
+            }
+            if servers.server_status(member.server.id).await.is_healthy() {
+                best = Some(member);
+            }
+        }
+        best
+    }
+
+    pub(crate) fn compare_route(&self, other: &Self) -> std::cmp::Ordering {
+        crate::servers::compare_routes(
+            &self.server,
+            self.mapping.original_media_id.as_str(),
+            &other.server,
+            other.mapping.original_media_id.as_str(),
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -84,14 +115,6 @@ impl ReconciliationGeneration {
     pub(crate) fn as_i64(self) -> i64 {
         self.0
     }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum ReconciliationMode {
-    Disabled,
-    Enabled {
-        generation: ReconciliationGeneration,
-    },
 }
 
 /// Fetch evidence is distinct from query coverage. Bounded/partial sources can

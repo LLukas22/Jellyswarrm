@@ -187,6 +187,14 @@ async fn server_deletion_resets_empty_group_type() {
             )
             .await
             .unwrap();
+        let before = f.state.virtual_library_service.index().await.unwrap();
+        assert_eq!(
+            before
+                .assignment(servers[0].id, LIBRARY)
+                .unwrap()
+                .virtual_id,
+            group.virtual_id
+        );
         if by_name {
             f.state
                 .server_storage
@@ -203,9 +211,14 @@ async fn server_deletion_resets_empty_group_type() {
         assert!(f
             .state
             .virtual_library_service
-            .list_members(&group.virtual_id)
+            .index()
             .await
             .unwrap()
+            .groups
+            .iter()
+            .find(|(g, _)| g.virtual_id == group.virtual_id)
+            .unwrap()
+            .1
             .is_empty());
         assert!(f
             .state
@@ -355,4 +368,151 @@ async fn cached_library_roots_follow_library_group_changes() {
     let renamed = catalog(&f, "/UserViews").await;
     assert_eq!(renamed["Items"][0]["Name"], "Films");
     assert!(views().await > fetched);
+}
+
+#[tokio::test]
+async fn batched_root_preserves_assignments_and_catalog_sort_across_servers() {
+    const SECOND: &str = "22222222222222222222222222222222";
+    let f = Fixture::new().await;
+    let first = configured(&f).await;
+    let libraries = &f.state.virtual_library_service;
+    libraries.create_group("Empty").await.unwrap();
+    let second = libraries.create_group("Animation").await.unwrap();
+    for server in f.state.server_storage.list_servers().await.unwrap() {
+        libraries
+            .add_member(&second.virtual_id, server.id, SECOND, "Cartoons", "movies")
+            .await
+            .unwrap();
+    }
+    for (i, upstream) in f.upstreams.iter().enumerate() {
+        let mut cartoon = library("movies");
+        cartoon["Id"] = json!(SECOND);
+        cartoon["Name"] = json!("Cartoons");
+        cartoon["ChildCount"] = json!(5);
+        let mut items = vec![cartoon, library("movies")];
+        if i % 2 == 1 {
+            items.reverse();
+        }
+        Mock::given(path("/UserViews"))
+            .respond_with(list(items))
+            .mount(upstream)
+            .await;
+    }
+    let root = catalog(&f, "/UserViews").await;
+    assert_eq!(root["TotalRecordCount"], 2);
+    // The catalog applies its default SortName ordering after grouping.
+    for (item, (id, count)) in root["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip([(second.virtual_id, 5), (first, 2)])
+    {
+        assert_eq!(item["Id"], id);
+        assert_eq!(item["ChildCount"], count * f.upstreams.len());
+    }
+}
+
+#[tokio::test]
+async fn music_library_links_artists_albums_tracks_and_routes_each_audio_source() {
+    use wiremock::matchers::query_param;
+    let f = Fixture::new().await;
+    healthy(&f).await;
+    {
+        let mut config = f.state.config.write().await;
+        config.merge_libraries = true;
+        config.deduplicate_media = true;
+    }
+    for (n, upstream) in f.upstreams.iter().enumerate() {
+        let artist = format!("{:032x}", 10 + n);
+        let album = format!("{:032x}", 20 + n);
+        let track = format!("{:032x}", 30 + n);
+        let source = format!("{:032x}", 40 + n);
+        let singer = json!({"Id":artist,"Type":"MusicArtist","Name":"Singer","ProviderIds":{"MusicBrainzArtist":"artist-id"}});
+        let release = json!({"Id":album,"Type":"MusicAlbum","Name":"Record","AlbumArtists":[{"Name":"Singer","Id":artist}],"ProviderIds":{"MusicBrainzAlbum":"album-id"}});
+        let song = json!({"Id":track,"Type":"Audio","Name":"Song","AlbumId":album,"ParentId":album,"ArtistItems":[{"Name":"Singer","Id":artist}],"ProviderIds":{"MusicBrainzTrack":"track-id"}});
+        Mock::given(path("/UserViews"))
+            .respond_with(list(vec![library("music")]))
+            .mount(upstream)
+            .await;
+        Mock::given(path("/Items"))
+            .and(query_param("ParentId", LIBRARY))
+            .respond_with(list(vec![singer.clone(), release, song.clone()]))
+            .mount(upstream)
+            .await;
+        Mock::given(path("/Artists/AlbumArtists"))
+            .respond_with(list(vec![singer]))
+            .mount(upstream)
+            .await;
+        Mock::given(path("/Items"))
+            .and(query_param("ParentId", album.clone()))
+            .and(query_param("ArtistIds", artist))
+            .respond_with(list(vec![song.clone()]))
+            .expect(1)
+            .mount(upstream)
+            .await;
+        let mut detail = song;
+        detail["MediaSources"] = json!([{"Id":source,"Type":"Default"}]);
+        Mock::given(path(format!("/Items/{track}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(detail))
+            .mount(upstream)
+            .await;
+        Mock::given(path(format!("/Audio/{track}/stream")))
+            .and(query_param("MediaSourceId", source))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!("server-{n}")))
+            .expect(1)
+            .mount(upstream)
+            .await;
+    }
+    let root = catalog(&f, "/UserViews").await;
+    let library = root["Items"][0]["Id"].as_str().unwrap();
+    let result = catalog(&f,&format!("/Items?ParentId={library}&Recursive=true&IncludeItemTypes=Audio,MusicAlbum,MusicArtist")).await;
+    assert_eq!(result["TotalRecordCount"], 3, "{result}");
+    let by_type = |kind: &str| {
+        result["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["Type"] == kind)
+            .unwrap()
+    };
+    let artist = &by_type("MusicArtist")["Id"];
+    let album = by_type("MusicAlbum");
+    let track = by_type("Audio");
+    assert_eq!(album["AlbumArtists"][0]["Id"], *artist);
+    assert_eq!(track["ArtistItems"][0]["Id"], *artist);
+    assert_eq!(track["ParentId"], album["Id"]);
+    assert_eq!(track["AlbumId"], album["Id"]);
+    assert_eq!(track["MediaSourceCount"], 2);
+    let tracks = catalog(
+        &f,
+        &format!(
+            "/Items?ParentId={}&ArtistIds={}&IncludeItemTypes=Audio",
+            album["Id"].as_str().unwrap(),
+            artist.as_str().unwrap()
+        ),
+    )
+    .await;
+    assert_eq!(tracks["TotalRecordCount"], 1);
+    assert_eq!(
+        catalog(&f, "/Artists/AlbumArtists").await["TotalRecordCount"],
+        1
+    );
+    let id = track["Id"].as_str().unwrap();
+    let detail = catalog(&f, &format!("/Items/{id}")).await;
+    let sources = detail["MediaSources"].as_array().unwrap();
+    assert_eq!(sources.len(), 2);
+    for source in sources {
+        let source = source["Id"].as_str().unwrap();
+        let response = f
+            .request(
+                reqwest::Method::GET,
+                &format!("/Audio/{id}/stream?MediaSourceId={source}"),
+                &f.user,
+                "tv",
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
 }

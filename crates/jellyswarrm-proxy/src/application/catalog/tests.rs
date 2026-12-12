@@ -60,9 +60,7 @@ pub(crate) async fn setup_with_pool(
         let server = Server::from_row(row).unwrap();
         sessions.push((
             AuthorizationSession {
-                id: index,
                 user_id: "viewer".into(),
-                server_url: upstream.uri(),
                 device: Device {
                     client: "test".into(),
                     device: "test".into(),
@@ -120,8 +118,7 @@ pub(crate) fn request(path: &str, sessions: &[(AuthorizationSession, Server)]) -
 }
 
 #[tokio::test]
-async fn request_independent_refresh_shares_paging_reconciliation_and_interactive_identity() {
-    use crate::application::catalog::refresh::{refresh, CatalogRefresh};
+async fn paged_library_preserves_colliding_parent_ids_and_members_across_partial_refresh() {
     let (state, _pool, sessions, upstreams) = setup().await;
     let library = state
         .virtual_library_service
@@ -129,7 +126,7 @@ async fn request_independent_refresh_shares_paging_reconciliation_and_interactiv
         .await
         .unwrap();
     for (index, (_, server)) in sessions.iter().enumerate() {
-        // Same-backend ID collision also applies to refresh input: only virtual
+        // The backend parent collides with a different virtual ID. Only virtual
         // member IDs may enter the shared request construction stage.
         let decoy = state
             .media_storage
@@ -157,53 +154,32 @@ async fn request_independent_refresh_shares_paging_reconciliation_and_interactiv
                 ResponseTemplate::new(200).set_body_json(json!({"Items":items,"StartIndex":start,"TotalRecordCount":2}))
             }).mount(&upstreams[index]).await;
     }
-    let make_input = || CatalogRefresh {
-        library_id: library.virtual_id.clone(),
-        access_scope: VirtualLibraryAccessScope::new(
-            "viewer",
-            sessions.iter().map(|(_, server)| server.id),
-        ),
-        sessions: sessions
-            .iter()
-            .map(|(session, _)| session.clone())
-            .collect(),
-    };
-    // No reqwest/http request is constructed for either refresh invocation.
-    let first = refresh(&state, make_input()).await.unwrap();
-    assert!(first.report.is_complete_inventory());
-    assert_eq!(first.report.outcomes().len(), sessions.len());
-    assert_eq!(first.response["Items"].as_array().unwrap().len(), 2);
-    for upstream in &upstreams {
-        assert_eq!(upstream.received_requests().await.unwrap().len(), 2);
-    }
-    let interactive = get_catalog(
-        &state,
-        request(
-            &format!(
-                "/Items?ParentId={}&Recursive=true&IncludeItemTypes=Movie,Series,Season,Episode",
-                library.virtual_id
-            ),
-            &sessions,
-        ),
-    )
-    .await
-    .unwrap();
-    assert_eq!(interactive, first.response);
-    let first_ids = first.response["Items"]
+    let path = format!(
+        "/Items?ParentId={}&Recursive=true&IncludeItemTypes=Movie,Series,Season,Episode",
+        library.virtual_id
+    );
+    let load = || get_catalog(&state, request(&path, &sessions));
+    let first = load().await.unwrap();
+    let first_ids = first["Items"]
         .as_array()
         .unwrap()
         .iter()
         .map(|item| item["Id"].clone())
         .collect::<Vec<_>>();
+    assert_eq!(first_ids.len(), 2);
+    for upstream in &upstreams {
+        assert_eq!(upstream.received_requests().await.unwrap().len(), 2);
+    }
     // Losing a source does not turn a partial refresh into a pruning inventory.
     upstreams[1].reset().await;
     Mock::given(method("GET"))
         .respond_with(ResponseTemplate::new(503))
         .mount(&upstreams[1])
         .await;
-    let partial = refresh(&state, make_input()).await.unwrap();
-    assert!(!partial.report.is_complete_inventory());
-    let ids = partial.response["Items"]
+    state.catalog_snapshots.invalidate_viewer("viewer");
+    let partial = load().await.unwrap();
+    assert_eq!(upstreams[0].received_requests().await.unwrap().len(), 4);
+    let ids = partial["Items"]
         .as_array()
         .unwrap()
         .iter()
@@ -226,53 +202,6 @@ async fn request_independent_refresh_shares_paging_reconciliation_and_interactiv
                 .len(),
             2
         );
-    }
-    // The earlier interactive response was materialized. A refresh must fence
-    // it so the next interactive request does not silently return stale cache.
-    let before = upstreams[0].received_requests().await.unwrap().len();
-    let _ = get_catalog(
-        &state,
-        request(
-            &format!(
-                "/Items?ParentId={}&Recursive=true&IncludeItemTypes=Movie,Series,Season,Episode",
-                library.virtual_id
-            ),
-            &sessions,
-        ),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        upstreams[0].received_requests().await.unwrap().len(),
-        before + 2
-    );
-}
-
-#[tokio::test]
-async fn request_independent_refresh_rejects_foreign_viewer_credentials_before_traffic() {
-    use crate::application::{
-        catalog::refresh::{refresh, CatalogRefresh},
-        error::ApplicationError,
-    };
-    let (state, _pool, sessions, upstreams) = setup().await;
-    let result = refresh(
-        &state,
-        CatalogRefresh {
-            library_id: "unresolved".into(),
-            access_scope: VirtualLibraryAccessScope::new(
-                "other-viewer",
-                sessions.iter().map(|(_, server)| server.id),
-            ),
-            sessions: sessions
-                .iter()
-                .map(|(session, _)| session.clone())
-                .collect(),
-        },
-    )
-    .await;
-    assert!(matches!(result, Err(ApplicationError::AccessDenied)));
-    for upstream in upstreams {
-        assert!(upstream.received_requests().await.unwrap().is_empty());
     }
 }
 
@@ -379,6 +308,57 @@ pub(crate) fn library_items(count: usize) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+#[tokio::test]
+async fn same_viewer_inventory_supports_plain_automatic_and_configured_roots() {
+    let (state, _pool, sessions, upstreams) = setup().await;
+    for upstream in &upstreams {
+        Mock::given(method("GET"))
+            .and(path("/UserViews"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "Items": library_items(1), "TotalRecordCount": 1, "StartIndex": 0
+            })))
+            .mount(upstream)
+            .await;
+    }
+    let views = || get_catalog(&state, request("/UserViews", &sessions));
+    let plain = views().await.unwrap();
+    assert_eq!(plain["TotalRecordCount"], 2);
+    assert_ne!(plain["Items"][0]["Id"], plain["Items"][1]["Id"]);
+    // A search parameter on Views must not send folders through media deduplication.
+    let filtered = get_catalog(&state, request("/UserViews?SearchTerm=Library", &sessions))
+        .await
+        .unwrap();
+    assert_eq!(filtered["Items"], plain["Items"]);
+    state.config.write().await.merge_libraries = true;
+    let automatic = views().await.unwrap();
+    assert_eq!(automatic["TotalRecordCount"], 1);
+    let group = state
+        .virtual_library_service
+        .create_group("Cinema")
+        .await
+        .unwrap();
+    for (_, server) in &sessions {
+        state
+            .virtual_library_service
+            .add_member(
+                &group.virtual_id,
+                server.id,
+                "library-0",
+                "Library 0",
+                "movies",
+            )
+            .await
+            .unwrap();
+    }
+    for automatic in [true, false] {
+        state.config.write().await.merge_libraries = automatic;
+        let configured = views().await.unwrap();
+        assert_eq!(configured["TotalRecordCount"], 1);
+        assert_eq!(configured["Items"][0]["Id"], group.virtual_id);
+        assert_eq!(configured["Items"][0]["Name"], "Cinema");
+    }
 }
 
 #[tokio::test]

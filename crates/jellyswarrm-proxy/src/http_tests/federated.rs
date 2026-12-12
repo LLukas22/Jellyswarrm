@@ -366,7 +366,8 @@ async fn admin_library_page_discovers_mapped_users_without_prior_catalog_request
         25
     );
     let mut responses = Vec::new();
-    let group_id = state.virtual_library_service.list_groups().await.unwrap()[0]
+    let group_id = state.virtual_library_service.index().await.unwrap().groups[0]
+        .0
         .virtual_id
         .clone();
     responses.push(
@@ -604,4 +605,135 @@ async fn web_album_artist_sorting_http_integration() {
         &["Beta", "The Zebra", "Alpha", "Omega"],
     )
     .await;
+}
+
+#[tokio::test]
+async fn management_library_views_share_reads_and_recheck_mapping_access() {
+    use crate::ui::{
+        admin::libraries::{check_libraries, libraries_page, BoardCheck},
+        auth::{AuthenticatedUser, UiUser, UserRole},
+        user::media::{get_library_items, get_server_libraries, get_user_media, Pagination},
+    };
+    use axum::{
+        extract::{Path, Query},
+        response::IntoResponse,
+    };
+    use wiremock::matchers::query_param;
+    async fn html(response: impl IntoResponse) -> String {
+        let response = response.into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        String::from_utf8(
+            axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap()
+    }
+    let (mut media, pool, sessions, upstreams) = setup().await;
+    media.services.user_authorization = Arc::new(UserAuthorizationService::with_mapping_key(
+        pool,
+        crate::domain::security::MappingEncryptionKey::from_session_key(&[7; 64]).unwrap(),
+        (&media.config.read().await.password).into(),
+    ));
+    let state = crate::test_support::adapters::AdapterFixture::from_media(media)
+        .await
+        .management;
+    let upstream = &upstreams[0];
+    let server = &sessions[0].1;
+    let local = state
+        .user_authorization
+        .fixture_user("viewer", &"password".into())
+        .await
+        .unwrap();
+    let mapping = state
+        .user_authorization
+        .add_server_mapping(&local.id, server, "remote", &"password".into(), None)
+        .await
+        .unwrap();
+    let viewer = || {
+        AuthenticatedUser(UiUser {
+            id: local.id.clone(),
+            username: "viewer".into(),
+            local_credential: local.local_credential.clone(),
+            role: UserRole::User,
+        })
+    };
+    Mock::given(path("/System/Info/Public"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ServerName":"Test"})))
+        .mount(upstream)
+        .await;
+    Mock::given(path("/Users/AuthenticateByName"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "User":{"Name":"remote","Id":"backend"},"AccessToken":"temporary","ServerId":"test"
+        })))
+        .expect(2)
+        .mount(upstream)
+        .await;
+    Mock::given(path("/Sessions/Logout"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(2)
+        .mount(upstream)
+        .await;
+    Mock::given(path("/Users/backend/Views")).respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        "Items":[{"Id":"movies","Name":"My Films","CollectionType":"movies"},{"Id":"lists","Name":"Playlists","CollectionType":"playlists"}],"TotalRecordCount":2
+    }))).expect(1).mount(upstream).await;
+    for (limit, offset) in [("1", None), ("20", Some("0"))] {
+        let mock = Mock::given(path("/Users/backend/Items"))
+            .and(query_param("Limit", limit))
+            .and(query_param("ParentId", "movies"));
+        let mock = if let Some(offset) = offset {
+            mock.and(query_param("StartIndex", offset))
+        } else {
+            mock
+        };
+        mock.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "Items":[{"Id":"film","Name":"Showing","Type":"Movie","ImageTags":{"Primary":"art"}}],"TotalRecordCount":24
+        }))).expect(1).mount(upstream).await;
+    }
+
+    let folders = || get_server_libraries(State(state.clone()), viewer(), Path(server.id));
+    let (a, b) = tokio::join!(folders(), folders());
+    let first = html(a).await;
+    assert_eq!(first, html(b).await);
+    assert!(first.contains("My Films (24)") && !first.contains("Playlists"));
+    let warm = html(get_user_media(State(state.clone()), viewer()).await).await;
+    assert!(warm.contains("My Films (24)") && !warm.contains("Loading libraries"));
+    let items = || {
+        get_library_items(
+            State(state.clone()),
+            viewer(),
+            Path((server.id, "movies".into())),
+            Query(Pagination { page: Some(0) }),
+        )
+    };
+    let page = html(items().await).await;
+    assert!(page.contains("Showing") && page.contains("items?page=1"));
+    assert_eq!(html(items().await).await, page);
+    let reads = upstream.received_requests().await.unwrap().len();
+    let checked = check_libraries(
+        State(state.clone()),
+        axum::extract::Query(BoardCheck { revision: 0 }),
+    )
+    .await;
+    assert_eq!(checked.status(), StatusCode::OK);
+    let board = html(libraries_page(State(state.clone())).await).await;
+    assert!(board.contains("My Films") && board.contains("libraries/check"));
+    assert_eq!(upstream.received_requests().await.unwrap().len(), reads);
+    state
+        .user_authorization
+        .delete_server_mapping(mapping)
+        .await
+        .unwrap();
+    assert_eq!(
+        folders().await.into_response().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        items().await.into_response().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(!html(get_user_media(State(state.clone()), viewer()).await)
+        .await
+        .contains("My Films"));
 }

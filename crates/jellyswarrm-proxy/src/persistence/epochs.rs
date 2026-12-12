@@ -19,7 +19,7 @@ impl Epoch {
         Self(AtomicU64::new(0))
     }
 
-    fn current(&self) -> u64 {
+    pub(crate) fn current(&self) -> u64 {
         self.0.load(Ordering::Acquire)
     }
 
@@ -36,6 +36,8 @@ pub(crate) static AUTH: Epoch = Epoch::new();
 pub(crate) static SERVERS: Epoch = Epoch::new();
 /// Movie-version groups, members, aliases, sightings and source routes.
 pub(crate) static MEDIA_VERSIONS: Epoch = Epoch::new();
+/// Configured assignments and automatic definitions, independent of viewer inventories.
+pub(crate) static LIBRARY_GROUPS: Epoch = Epoch::new();
 /// Library groups, their members, discovered libraries and viewer inventories.
 pub(crate) static LIBRARIES: Epoch = Epoch::new();
 

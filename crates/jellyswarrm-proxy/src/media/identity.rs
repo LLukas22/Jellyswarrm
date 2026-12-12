@@ -8,6 +8,8 @@ pub(crate) enum MediaProvider {
     Tmdb,
     Imdb,
     Tvdb,
+    MusicBrainz,
+    MusicBrainzRecording,
     /// Internal identity derived from a provider-matched parent series.
     SeriesGroup,
 }
@@ -18,6 +20,8 @@ impl MediaProvider {
             Self::Tmdb => "tmdb",
             Self::Imdb => "imdb",
             Self::Tvdb => "tvdb",
+            Self::MusicBrainz => "musicbrainz",
+            Self::MusicBrainzRecording => "musicbrainz-recording",
             Self::SeriesGroup => "series-group",
         }
     }
@@ -27,6 +31,8 @@ impl MediaProvider {
             "tmdb" => Some(Self::Tmdb),
             "imdb" => Some(Self::Imdb),
             "tvdb" => Some(Self::Tvdb),
+            "musicbrainz" => Some(Self::MusicBrainz),
+            "musicbrainz-recording" => Some(Self::MusicBrainzRecording),
             "series-group" => Some(Self::SeriesGroup),
             _ => None,
         }
@@ -39,10 +45,21 @@ pub(crate) enum MediaKind {
     Series,
     Season,
     Episode,
+    Audio,
+    MusicAlbum,
+    MusicArtist,
 }
 
 impl MediaKind {
-    pub(crate) const ALL: [Self; 4] = [Self::Movie, Self::Series, Self::Season, Self::Episode];
+    pub(crate) const ALL: [Self; 7] = [
+        Self::Movie,
+        Self::Series,
+        Self::Season,
+        Self::Episode,
+        Self::Audio,
+        Self::MusicAlbum,
+        Self::MusicArtist,
+    ];
 
     pub(crate) fn as_str(self) -> &'static str {
         match self {
@@ -50,6 +67,9 @@ impl MediaKind {
             Self::Series => "series",
             Self::Season => "season",
             Self::Episode => "episode",
+            Self::Audio => "audio",
+            Self::MusicAlbum => "musicalbum",
+            Self::MusicArtist => "musicartist",
         }
     }
 
@@ -59,6 +79,9 @@ impl MediaKind {
             "series" => Some(Self::Series),
             "season" => Some(Self::Season),
             "episode" => Some(Self::Episode),
+            "audio" => Some(Self::Audio),
+            "musicalbum" => Some(Self::MusicAlbum),
+            "musicartist" => Some(Self::MusicArtist),
             _ => None,
         }
     }
@@ -69,25 +92,21 @@ impl MediaKind {
             BaseItemKind::Series => Some(Self::Series),
             BaseItemKind::Season => Some(Self::Season),
             BaseItemKind::Episode => Some(Self::Episode),
+            BaseItemKind::Audio => Some(Self::Audio),
+            BaseItemKind::MusicAlbum => Some(Self::MusicAlbum),
+            BaseItemKind::MusicArtist => Some(Self::MusicArtist),
             _ => None,
         }
     }
 
-    /// Only these item kinds participate in cross-server version collapsing.
-    /// Movies keep their original behavior; Jellyfin v12 adds multi-versions
-    /// for episodes, and series/seasons collapse alongside them so a show
-    /// present on several backends appears once.
+    /// Playable items expose sources. Containers only group their children.
     pub(crate) fn has_media_sources(self) -> bool {
-        matches!(self, Self::Movie | Self::Episode)
+        matches!(self, Self::Movie | Self::Episode | Self::Audio)
     }
 }
 
-/// Conservative cross-server identity. Authoritative provider IDs
-/// (Tmdb/Imdb/Tvdb), or numbered children of a provider-matched series, are
-/// accepted; collection IDs and title/year guesses are
-/// intentionally not safe enough to hide items or authorize playback
-/// substitution. Applies to movies as well as shows (series, seasons and
-/// episodes — Jellyfin v12 supports multi-versions for episodes).
+/// Only provider identities or numbered children of a matched series can
+/// authorize cross-server substitution. Titles alone never establish identity.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct MediaAlias {
     pub(crate) provider: MediaProvider,
@@ -122,29 +141,60 @@ impl MediaAlias {
         let Some(provider_ids) = item.provider_ids.as_ref().and_then(|ids| ids.as_object()) else {
             return BTreeSet::new();
         };
-        [
-            (MediaProvider::Tmdb, "Tmdb"),
-            (MediaProvider::Imdb, "Imdb"),
-            (MediaProvider::Tvdb, "Tvdb"),
-        ]
-        .into_iter()
-        .filter_map(|(provider, expected_key)| {
-            provider_ids.iter().find_map(|(key, value)| {
-                let provider_id = value.as_str()?.trim();
-                (key.eq_ignore_ascii_case(expected_key) && !provider_id.is_empty()).then(|| {
-                    let provider_id = match provider {
-                        MediaProvider::Imdb => provider_id.to_ascii_lowercase(),
-                        _ => provider_id.to_string(),
+        let id = |key: &str| {
+            provider_ids.iter().find_map(|(name, value)| {
+                let value = value.as_str()?.trim();
+                (name.eq_ignore_ascii_case(key) && !value.is_empty()).then_some(value)
+            })
+        };
+        // Track IDs identify a specific release track. A recording may occur on
+        // multiple releases, so never use it to bridge two different track IDs.
+        let music_id = match kind {
+            MediaKind::MusicArtist => id("MusicBrainzArtist"),
+            MediaKind::MusicAlbum => id("MusicBrainzAlbum"),
+            MediaKind::Audio => id("MusicBrainzTrack"),
+            _ => {
+                return [
+                    (MediaProvider::Tmdb, "Tmdb"),
+                    (MediaProvider::Imdb, "Imdb"),
+                    (MediaProvider::Tvdb, "Tvdb"),
+                ]
+                .into_iter()
+                .filter_map(|(provider, key)| {
+                    let value = id(key)?;
+                    let value = if provider == MediaProvider::Imdb {
+                        value.to_ascii_lowercase()
+                    } else {
+                        value.to_string()
                     };
-                    Self {
+                    Some(Self {
                         provider,
                         kind,
-                        provider_id: format!("{provider_id}{range_suffix}"),
-                    }
+                        provider_id: format!("{value}{range_suffix}"),
+                    })
                 })
-            })
-        })
-        .collect()
+                .collect()
+            }
+        };
+        let (provider, provider_id) = if let Some(track_or_container) = music_id {
+            (
+                MediaProvider::MusicBrainz,
+                track_or_container.to_ascii_lowercase(),
+            )
+        } else if let (MediaKind::Audio, Some(recording)) = (kind, id("MusicBrainzRecording")) {
+            let album = id("MusicBrainzAlbum").unwrap_or_default();
+            (
+                MediaProvider::MusicBrainzRecording,
+                format!("{recording}:{album}").to_ascii_lowercase(),
+            )
+        } else {
+            return BTreeSet::new();
+        };
+        BTreeSet::from([Self {
+            provider,
+            kind,
+            provider_id,
+        }])
     }
 
     /// A numbered season belongs to its matched series regardless of its
@@ -269,6 +319,45 @@ pub(crate) struct StableMediaGroup {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn music_aliases_distinguish_releases_and_ignore_shared_artist_and_album_tags() {
+        let aliases = |kind: &str, ids: serde_json::Value| {
+            let item = serde_json::from_value(
+                json!({"Id":"item","Type":kind,"Name":"Same","ProviderIds":ids}),
+            )
+            .unwrap();
+            MediaAlias::from_item(&item)
+        };
+        let track = |id: &str| {
+            aliases(
+                "Audio",
+                json!({"MusicBrainzTrack":id,"MusicBrainzRecording":"shared","MusicBrainzAlbum":"album"}),
+            )
+        };
+        assert_eq!(track("A"), track(" a "));
+        assert!(track("a").is_disjoint(&track("b")));
+        let recording = |album: &str| {
+            aliases(
+                "Audio",
+                json!({"MusicBrainzRecording":"shared","MusicBrainzAlbum":album}),
+            )
+        };
+        assert_eq!(recording("first").len(), 1);
+        assert!(recording("first").is_disjoint(&recording("second")));
+        assert!(aliases(
+            "Audio",
+            json!({"MusicBrainzAlbum":"album","MusicBrainzArtist":"artist","Tmdb":"1"})
+        )
+        .is_empty());
+        assert!(aliases("MusicAlbum", json!({"MusicBrainzReleaseGroup":"group"})).is_empty());
+        for alias in track("a").into_iter().chain(recording("first")) {
+            assert_eq!(
+                MediaAlias::parse_storage(&alias.storage_provider(), &alias.provider_id),
+                Some(alias)
+            );
+        }
+    }
 
     #[test]
     fn combined_episode_ranges_never_alias_single_episodes() {

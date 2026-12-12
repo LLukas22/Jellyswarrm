@@ -115,9 +115,7 @@ async fn check_selected_source_detail(catalog_scopes: &[&str]) {
         });
         sessions.push((
             AuthorizationSession {
-                id: index,
                 user_id: "viewer".into(),
-                server_url: upstream.uri(),
                 device: Device {
                     client: "test".into(),
                     device: "test".into(),

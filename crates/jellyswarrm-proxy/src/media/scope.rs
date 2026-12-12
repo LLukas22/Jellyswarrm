@@ -6,6 +6,7 @@ pub(crate) enum MediaScopeKind {
     Configured,
     Automatic,
     Aggregate,
+    Catalog,
     Latest,
     Search,
     Resume,
@@ -39,6 +40,7 @@ impl<'a> MediaCatalogScope<'a> {
         let kind = match parts.next()? {
             "configured" => MediaScopeKind::Configured,
             "automatic" => MediaScopeKind::Automatic,
+            "catalog" => MediaScopeKind::Catalog,
             "aggregate" => MediaScopeKind::Aggregate,
             "latest" => MediaScopeKind::Latest,
             "search" => MediaScopeKind::Search,
@@ -77,6 +79,7 @@ impl fmt::Display for MediaCatalogScope<'_> {
         let kind = match self.kind {
             MediaScopeKind::Configured => "configured",
             MediaScopeKind::Automatic => "automatic",
+            MediaScopeKind::Catalog => "catalog",
             MediaScopeKind::Aggregate => "aggregate",
             MediaScopeKind::Latest => "latest",
             MediaScopeKind::Search => "search",
@@ -102,6 +105,7 @@ mod tests {
             "configured:library:viewer",
             "automatic:library:viewer",
             "aggregate:show:viewer",
+            "catalog:all:viewer",
             "latest:viewer:",
             "latest:viewer:library",
             "search:viewer:",

@@ -1,77 +1,99 @@
 //! Resolve authorized virtual libraries and select deterministic backend routes.
 use super::*;
-use crate::servers::compare_routes;
+use crate::media::scope::{MediaCatalogScope, MediaScopeKind};
 
 impl VirtualLibraryService {
-    pub(crate) async fn library_grouping(
-        &self,
-        automatic_merging_enabled: bool,
-    ) -> Result<LibraryGrouping, sqlx::Error> {
-        if automatic_merging_enabled {
-            return Ok(LibraryGrouping::Automatic);
-        }
-
-        if self.has_groups().await? {
-            Ok(LibraryGrouping::Configured)
-        } else {
-            Ok(LibraryGrouping::None)
-        }
-    }
-
     pub(crate) async fn resolve(
         &self,
         virtual_id: &str,
         access_scope: Option<&VirtualLibraryAccessScope>,
     ) -> Result<VirtualLibraryResolution, sqlx::Error> {
-        self.resolutions
-            .get_or_load(
-                (virtual_id.to_owned(), access_scope.cloned()),
-                self.load_resolution(virtual_id, access_scope),
+        let id = normalize_library_id(virtual_id);
+        let cache_key = (id.clone(), access_scope.cloned());
+        if let Some(resolved) = self.resolutions.get(&cache_key) {
+            return Ok(resolved);
+        }
+        // Fence the index read as well as the membership query. An assignment
+        // edited between them must not be cached under the newer revision.
+        let stamp = self.resolutions.stamp();
+        let index = self.index().await?;
+        let (kind, name, collection) = if let Some(group) = index.group(&id) {
+            (
+                MediaScopeKind::Configured,
+                &group.name,
+                group.collection_type.as_deref(),
             )
-            .await
-    }
-
-    async fn load_resolution(
-        &self,
-        virtual_id: &str,
-        access_scope: Option<&VirtualLibraryAccessScope>,
-    ) -> Result<VirtualLibraryResolution, sqlx::Error> {
-        if let Some((group, members)) = self.resolve_group(virtual_id, access_scope).await? {
-            let viewer = access_scope
-                .map(VirtualLibraryAccessScope::user_id)
-                .unwrap_or("anonymous");
-            return Ok(resolution(
-                group.name,
-                members,
-                crate::media::scope::MediaCatalogScope {
-                    kind: crate::media::scope::MediaScopeKind::Configured,
-                    viewer,
-                    resource_id: &normalize_library_id(&group.virtual_id),
-                }
-                .to_string(),
-            ));
+        } else if let Some(library) = index.automatic.get(&id) {
+            let collection = library.collection_type.split(':').next();
+            (MediaScopeKind::Automatic, &library.name, collection)
+        } else {
+            // Ordinary media IDs don't need a membership query or cache entry.
+            return Ok(VirtualLibraryResolution::Unknown);
+        };
+        let viewer = access_scope.map(VirtualLibraryAccessScope::user_id);
+        let Some(collection) = collection else {
+            return Ok(VirtualLibraryResolution::Empty { name: name.clone() });
+        };
+        let automatic = kind == MediaScopeKind::Automatic;
+        if automatic && viewer.is_none() {
+            return Ok(VirtualLibraryResolution::Empty { name: name.clone() });
         }
 
-        if let Some((library, members)) = self
-            .resolve_automatic_library(virtual_id, access_scope)
-            .await?
-        {
-            let Some(access_scope) = access_scope else {
-                return Ok(VirtualLibraryResolution::Empty { name: library.name });
+        // Both kinds use the latest complete viewer inventory, including an
+        // empty one. Until that exists only configured groups use global
+        // type sightings. Automatic membership is already viewer-specific.
+        let records: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT m.server_id, m.original_library_id, m.library_name AS ordering
+             FROM library_group_members m
+             LEFT JOIN library_viewer_inventories i ON i.user_id = ?3 AND i.server_id = m.server_id
+             LEFT JOIN library_viewer_members v ON v.user_id = i.user_id AND v.server_id = i.server_id
+                AND v.original_library_id = m.original_library_id
+             LEFT JOIN discovered_libraries d ON d.server_id = m.server_id AND d.original_library_id = m.original_library_id
+             WHERE NOT ?1 AND m.group_virtual_id = ?2
+               AND CASE WHEN i.generation > 0 THEN v.collection_type = ?4 COLLATE NOCASE
+                        ELSE d.server_id IS NULL OR trim(d.collection_type) = ?4 COLLATE NOCASE END
+             UNION ALL
+             SELECT v.server_id, v.original_library_id, ''
+             FROM library_viewer_members v
+             JOIN automatic_library_snapshots s ON s.user_id = v.user_id AND s.automatic_virtual_id = ?2
+             JOIN merged_libraries g ON g.virtual_id = s.automatic_virtual_id AND g.collection_type = v.merge_key
+             WHERE ?1 AND v.user_id = ?3 AND v.collection_type = ?4 COLLATE NOCASE
+             ORDER BY ordering, 1, 2",
+        )
+        .bind(automatic)
+        .bind(&id)
+        .bind(viewer)
+        .bind(collection)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut members = Vec::with_capacity(records.len());
+        for (server_id, original) in records {
+            let server_id = ServerId::new(server_id);
+            if !VirtualLibraryAccessScope::permits(server_id, access_scope, None)
+                || (automatic
+                    && index
+                        .compatible_position(server_id, &original, collection)
+                        .is_some())
+            {
+                continue;
+            }
+            let Some(server) = self.server_storage.get_server_by_id(server_id).await? else {
+                continue;
             };
-            return Ok(resolution(
-                library.name,
-                members,
-                crate::media::scope::MediaCatalogScope {
-                    kind: crate::media::scope::MediaScopeKind::Automatic,
-                    viewer: access_scope.user_id(),
-                    resource_id: &normalize_library_id(&library.virtual_id),
-                }
-                .to_string(),
-            ));
+            let mapping = self
+                .media_storage
+                .get_or_create_media_mapping(&original.as_str().into(), &server)
+                .await?;
+            members.push(MappedMember { mapping, server });
         }
-
-        Ok(VirtualLibraryResolution::Unknown)
+        let key = MediaCatalogScope {
+            kind,
+            viewer: viewer.unwrap_or("anonymous"),
+            resource_id: &id,
+        };
+        let result = resolution(name.clone(), members, key.to_string());
+        self.resolutions.insert(cache_key, stamp, result.clone());
+        Ok(result)
     }
 
     pub(crate) async fn routing_target(
@@ -79,7 +101,7 @@ impl VirtualLibraryService {
         virtual_id: &str,
         access_scope: Option<&VirtualLibraryAccessScope>,
         required_server_id: Option<ServerId>,
-    ) -> Result<Option<VirtualLibraryMember>, sqlx::Error> {
+    ) -> Result<Option<MappedMember>, sqlx::Error> {
         let VirtualLibraryResolution::Resolved(resolved) =
             self.resolve(virtual_id, access_scope).await?
         else {
@@ -95,109 +117,6 @@ impl VirtualLibraryService {
                     required_server_id,
                 )
             })
-            .max_by(|left, right| {
-                compare_routes(
-                    &left.server,
-                    left.mapping.original_media_id.as_str(),
-                    &right.server,
-                    right.mapping.original_media_id.as_str(),
-                )
-            }))
-    }
-
-    pub(super) async fn resolve_automatic_library(
-        &self,
-        virtual_id: &str,
-        access_scope: Option<&VirtualLibraryAccessScope>,
-    ) -> Result<Option<(AutomaticVirtualLibrary, Vec<VirtualLibraryMember>)>, sqlx::Error> {
-        let Some(library) = self.get_automatic_library(virtual_id).await? else {
-            return Ok(None);
-        };
-        let members = self
-            .get_automatic_library_members(&library.virtual_id, access_scope)
-            .await?;
-        Ok(Some((library, members)))
-    }
-
-    pub(super) async fn has_groups(&self) -> Result<bool, sqlx::Error> {
-        self.has_groups
-            .get_or_load((), async {
-                let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM library_groups")
-                    .fetch_one(&self.pool)
-                    .await?;
-                Ok(count > 0)
-            })
-            .await
-    }
-
-    pub(super) async fn resolve_group(
-        &self,
-        virtual_id: &str,
-        access_scope: Option<&VirtualLibraryAccessScope>,
-    ) -> Result<Option<(LibraryGroup, Vec<VirtualLibraryMember>)>, sqlx::Error> {
-        let Some(group) = self.get_group(virtual_id).await? else {
-            return Ok(None);
-        };
-
-        let records = self.list_members(&group.virtual_id).await?;
-        if records.is_empty() {
-            return Ok(Some((group, Vec::new())));
-        }
-
-        let mut members = Vec::new();
-        for record in records {
-            if !VirtualLibraryAccessScope::permits(record.server_id, access_scope, None) {
-                continue;
-            }
-            // A server mapping alone does not establish access to every library
-            // on it. Once a viewer inventory exists, require a compatible member.
-            // Before the first inventory, retain routing with upstream enforcement.
-            let viewer_kind: Option<(Option<String>,)> = if let Some(scope) = access_scope {
-                sqlx::query_as(
-                    "SELECT member.collection_type FROM library_viewer_inventories inventory \
-                     LEFT JOIN library_viewer_members member ON member.user_id = inventory.user_id \
-                       AND member.server_id = inventory.server_id AND member.original_library_id = ? \
-                     WHERE inventory.user_id = ? AND inventory.server_id = ?",
-                ).bind(&record.original_library_id).bind(scope.user_id()).bind(record.server_id.as_i64())
-                    .fetch_optional(&self.pool).await?
-            } else {
-                None
-            };
-            if let Some((kind,)) = viewer_kind {
-                if !kind.is_some_and(|kind| {
-                    group
-                        .collection_type
-                        .as_deref()
-                        .is_some_and(|expected| expected.eq_ignore_ascii_case(&kind))
-                }) {
-                    continue;
-                }
-            } else if let Some(discovered) = self
-                .get_discovered_library(record.server_id, &record.original_library_id)
-                .await?
-            {
-                if !group.collection_type.as_deref().is_some_and(|kind| {
-                    kind.eq_ignore_ascii_case(discovered.collection_type.trim())
-                }) {
-                    continue;
-                }
-            }
-            let Some(server) = self
-                .server_storage
-                .get_server_by_id(record.server_id)
-                .await?
-            else {
-                continue;
-            };
-
-            let mapping = self
-                .media_storage
-                .get_or_create_media_mapping(&record.original_library_id.as_str().into(), &server)
-                .await?;
-
-            members.push(VirtualLibraryMember { mapping, server });
-        }
-
-        Ok(Some((group, members)))
+            .max_by(MappedMember::compare_route))
     }
 }

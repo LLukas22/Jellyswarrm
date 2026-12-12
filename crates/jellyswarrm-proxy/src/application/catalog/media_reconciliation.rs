@@ -13,12 +13,12 @@ use crate::{
     media::scope::{MediaCatalogScope, MediaScopeKind},
     media::storage::{
         InventorySourceEvidence, InventorySourceStatus, InventoryUpdate, MediaCatalogSnapshot,
-        ReconciliationMode,
+        ReconciliationGeneration,
     },
 };
 
 use super::{
-    fetch::{fetch_catalog, fetch_show_catalog, FetchMode, FetchedCatalog},
+    fetch::{fetch_catalog, FetchMode, FetchedCatalog},
     library_resolution::CatalogFetchTarget,
     postprocessing::{FederatedItems, ServerItems},
     query::CatalogEndpoint,
@@ -26,67 +26,33 @@ use super::{
     CatalogResponse,
 };
 
-async fn show_catalog_aliases(
-    state: &MediaServices,
-    items: &[crate::protocol::models::MediaItem],
-    viewer: &str,
+fn series_parent(item: &crate::protocol::models::MediaItem) -> Option<&str> {
+    match item.item_type {
+        BaseItemKind::Season => item.series_id.as_deref().or(item.parent_id.as_deref()),
+        BaseItemKind::Episode => item.series_id.as_deref(),
+        _ => None,
+    }
+}
+
+fn show_catalog_aliases(
+    item: &crate::protocol::models::MediaItem,
     series_group: Option<&str>,
-    catalog_scope: &str,
-) -> Result<Vec<BTreeSet<MediaAlias>>, ApplicationError> {
-    let mut parents = std::collections::HashMap::new();
-    let mut result = Vec::with_capacity(items.len());
-    for item in items {
-        let mut aliases = MediaAlias::from_item(item);
-        if matches!(item.item_type, BaseItemKind::Season | BaseItemKind::Episode) {
-            let group = if let Some(group) = series_group {
-                Some(group.to_string())
-            } else if let Some(parent) = item.series_id.as_ref().or_else(|| {
-                (item.item_type == BaseItemKind::Season)
-                    .then_some(item.parent_id.as_ref())
-                    .flatten()
-            }) {
-                if !parents.contains_key(parent) {
-                    let group = state
-                        .media_storage
-                        .get_media_parent_group_id_for_scope(
-                            &parent.as_str().into(),
-                            viewer,
-                            Some(catalog_scope),
-                        )
-                        .await
-                        .map_err(ApplicationError::Storage)?;
-                    parents.insert(parent.clone(), group.map(VirtualItemId::into_string));
-                }
-                parents[parent].clone()
-            } else {
-                None
-            };
-            if let Some(alias) = group.as_deref().and_then(|group| {
-                MediaAlias::for_season(item, group).or_else(|| MediaAlias::for_episode(item, group))
-            }) {
-                // Some backends reuse the show's IDs on its children. Once
-                // the parent and coordinates are known, do not bridge different
-                // seasons or episodes via those unreliable IDs.
-                aliases = BTreeSet::from([alias]);
-            }
-        }
-        result.push(aliases);
-    }
-    Ok(result)
-}
-
-enum CatalogContext {
-    Library,
-    Show { series_group: String },
-}
-
-impl CatalogContext {
-    fn series_group(&self) -> Option<&str> {
-        match self {
-            Self::Library => None,
-            Self::Show { series_group } => Some(series_group),
+    parents: &HashMap<VirtualItemId, VirtualItemId>,
+) -> BTreeSet<MediaAlias> {
+    if matches!(item.item_type, BaseItemKind::Season | BaseItemKind::Episode) {
+        let group = series_group.or_else(|| {
+            let id = VirtualItemId::from(series_parent(item)?).normalized();
+            parents.get(&id).map(VirtualItemId::as_str)
+        });
+        if let Some(alias) = group.and_then(|group| {
+            MediaAlias::for_season(item, group).or_else(|| MediaAlias::for_episode(item, group))
+        }) {
+            // Some backends reuse the show's IDs on its children. Prefer
+            // the matched series and coordinates over those unreliable IDs.
+            return BTreeSet::from([alias]);
         }
     }
+    MediaAlias::from_item(item)
 }
 
 pub(crate) async fn get_virtual_library_items(
@@ -102,7 +68,7 @@ pub(crate) async fn get_virtual_library_items(
         catalog_scope_key,
         targets,
         skipped_targets,
-        CatalogContext::Library,
+        None,
     )
     .await
 }
@@ -113,7 +79,7 @@ async fn get_reconciled_catalog(
     catalog_scope_key: String,
     targets: Vec<CatalogFetchTarget>,
     skipped_targets: usize,
-    context: CatalogContext,
+    series_group: Option<String>,
 ) -> Result<CatalogResponse, ApplicationError> {
     let snapshot = super::snapshots::SnapshotRequest::prepare(
         state,
@@ -133,7 +99,7 @@ async fn get_reconciled_catalog(
                 catalog_scope_key,
                 targets,
                 skipped_targets,
-                context,
+                series_group,
                 policy,
             )
             .await
@@ -147,58 +113,57 @@ async fn get_reconciled_catalog_uncached(
     catalog_scope_key: String,
     targets: Vec<CatalogFetchTarget>,
     skipped_targets: usize,
-    context: CatalogContext,
+    series_group: Option<String>,
     mut policy: CatalogRequestPolicy,
 ) -> Result<super::snapshots::SnapshotResponse, ApplicationError> {
-    let deduplicate_media = state.deduplicate_media_enabled().await;
-    let reconciliation_generation = if deduplicate_media {
-        ReconciliationMode::Enabled {
-            generation: state
+    policy.reconcile_playback = state.deduplicate_media_enabled().await;
+    let generation = if policy.reconcile_playback {
+        Some(
+            state
                 .media_storage
                 .begin_media_reconciliation()
                 .await
                 .map_err(ApplicationError::Storage)?,
-        }
+        )
     } else {
-        ReconciliationMode::Disabled
+        None
     };
     let original_request = preprocessed.original_request;
-    policy.reconcile_playback = deduplicate_media;
-    let series_group = context.series_group();
-    let fetched = match &context {
-        CatalogContext::Show { .. } => {
-            fetch_show_catalog(state, &original_request, &policy, targets, skipped_targets).await?
-        }
-        CatalogContext::Library => {
-            fetch_catalog(
-                state,
-                &original_request,
-                &policy,
-                targets,
-                FetchMode::VirtualLibrary,
-                skipped_targets,
-            )
-            .await?
-        }
+    let mode = if series_group.is_some() {
+        FetchMode::Show
+    } else {
+        FetchMode::VirtualLibrary
     };
+    let FetchedCatalog {
+        server_items,
+        response_shape,
+        report,
+    } = fetch_catalog(
+        state,
+        &original_request,
+        &policy,
+        targets,
+        mode,
+        skipped_targets,
+    )
+    .await?;
 
     let viewer = preprocessed
         .context
         .access_scope()
         .map(|scope| scope.user_id().to_string())
         .unwrap_or_else(|| "anonymous".to_string());
-    let report = fetched.report.clone();
-    let response_shape = fetched.response_shape;
     let items = reconcile_fetched_catalog(
         state,
         ReconciliationContext {
             viewer: &viewer,
             catalog_scope_key: &catalog_scope_key,
-            series_group,
-            generation: reconciliation_generation,
+            series_group: series_group.as_deref(),
+            generation,
         },
         &policy,
-        fetched,
+        server_items,
+        &report,
     )
     .await?;
     if let Some(start_id) = policy.episode_start_id.as_deref() {
@@ -230,57 +195,26 @@ async fn get_reconciled_catalog_uncached(
     })
 }
 
-pub(super) struct ReconciliationContext<'a> {
-    pub(crate) viewer: &'a str,
-    pub(crate) catalog_scope_key: &'a str,
-    pub(crate) series_group: Option<&'a str>,
-    pub(crate) generation: ReconciliationMode,
+struct ReconciliationContext<'a> {
+    viewer: &'a str,
+    catalog_scope_key: &'a str,
+    series_group: Option<&'a str>,
+    generation: Option<ReconciliationGeneration>,
 }
 
-/// Shared refresh/interactive reconciliation. No incoming request, observation,
-/// cache materialization or client pagination belongs in this stage.
-pub(super) async fn reconcile_fetched_catalog(
+async fn reconcile_fetched_catalog(
     state: &MediaServices,
-    context: ReconciliationContext<'_>,
-    policy: &CatalogRequestPolicy,
-    fetched: FetchedCatalog,
-) -> Result<FederatedItems, ApplicationError> {
-    let ReconciliationContext {
+    ReconciliationContext {
         viewer,
         catalog_scope_key,
         series_group,
-        generation: reconciliation_generation,
-    } = context;
-    let deduplicate_media = matches!(
-        reconciliation_generation,
-        ReconciliationMode::Enabled { .. }
-    );
-    let FetchedCatalog {
-        server_items,
-        report,
-        ..
-    } = fetched;
-    let evidence = report
-        .outcomes()
-        .iter()
-        .map(|source| InventorySourceEvidence {
-            source_key: format!(
-                "{}:{}",
-                source.server_id,
-                source
-                    .parent_id
-                    .as_ref()
-                    .map(|id| id.as_str())
-                    .unwrap_or_default()
-            ),
-            server_id: source.server_id,
-            status: match source.outcome {
-                super::scan::FetchOutcome::Complete => InventorySourceStatus::Complete,
-                super::scan::FetchOutcome::BoundedFeed => InventorySourceStatus::Bounded,
-                super::scan::FetchOutcome::Partial(_) => InventorySourceStatus::Incomplete,
-            },
-        })
-        .collect::<Vec<_>>();
+        generation,
+    }: ReconciliationContext<'_>,
+    policy: &CatalogRequestPolicy,
+    server_items: Vec<super::fetch::FetchedServerItems>,
+    report: &super::scan::CatalogReport,
+) -> Result<FederatedItems, ApplicationError> {
+    let deduplicate_media = generation.is_some();
     let authoritative_inventory = series_group.is_none() && !policy.inventory_types.is_empty();
     let mut snapshots = Vec::new();
     let mut sources = Vec::new();
@@ -301,6 +235,7 @@ pub(super) async fn reconcile_fetched_catalog(
     {
         let parents = server_items
             .iter()
+            .filter(|f| f.outcome != super::scan::FetchOutcome::Reused)
             .map(|fetch| MediaCatalogSnapshot {
                 source_key: format!(
                     "{}:{}",
@@ -327,7 +262,7 @@ pub(super) async fn reconcile_fetched_catalog(
                     .collect(),
             })
             .collect::<Vec<_>>();
-        if let ReconciliationMode::Enabled { generation } = reconciliation_generation {
+        if let Some(generation) = generation {
             if parents
                 .iter()
                 .any(|snapshot| !snapshot.observations.is_empty())
@@ -344,38 +279,60 @@ pub(super) async fn reconcile_fetched_catalog(
             }
         }
     }
+    // The series pass above can establish new parents. Resolve them once
+    // across all sources before deriving episode identities.
+    let parents = if deduplicate_media && series_group.is_none() {
+        let ids = server_items
+            .iter()
+            .flat_map(|source| source.server_items.response.items())
+            .filter_map(series_parent)
+            .map(|id| VirtualItemId::from(id).normalized())
+            .collect();
+        state
+            .media_storage
+            .media_parent_groups(ids, viewer, Some(catalog_scope_key))
+            .await
+            .map_err(ApplicationError::Storage)?
+    } else {
+        HashMap::new()
+    };
     for fetch in server_items {
         let ServerItems { response, server } = fetch.server_items;
         let items = response.into_items();
         if deduplicate_media {
-            let aliases =
-                show_catalog_aliases(state, &items, viewer, series_group, catalog_scope_key)
-                    .await?;
-            snapshots.push(MediaCatalogSnapshot {
-                source_key: format!(
-                    "{}:{}",
-                    server.id,
-                    fetch
-                        .source_parent_id
-                        .as_ref()
-                        .map(|id| id.as_str())
-                        .unwrap_or_default()
-                ),
-                server_id: server.id,
-                complete: fetch.outcome == super::scan::FetchOutcome::Complete
-                    && authoritative_inventory,
-                observations: items
-                    .iter()
-                    .zip(&aliases)
-                    .filter(|(item, _)| MediaKind::from_item_kind(&item.item_type).is_some())
-                    .map(|(item, aliases)| MediaObservation {
-                        virtual_media_id: item.id.as_str().into(),
-                        kind: MediaKind::from_item_kind(&item.item_type)
-                            .expect("deduplicated type"),
-                        aliases: aliases.clone(),
-                    })
-                    .collect(),
-            });
+            let aliases = items
+                .iter()
+                .map(|item| show_catalog_aliases(item, series_group, &parents))
+                .collect::<Vec<_>>();
+            // Only observations from this generation may change storage.
+            // Reused items still participate in ordering and deduplication.
+            if fetch.outcome != super::scan::FetchOutcome::Reused {
+                snapshots.push(MediaCatalogSnapshot {
+                    source_key: format!(
+                        "{}:{}",
+                        server.id,
+                        fetch
+                            .source_parent_id
+                            .as_ref()
+                            .map(|id| id.as_str())
+                            .unwrap_or_default()
+                    ),
+                    server_id: server.id,
+                    complete: fetch.outcome == super::scan::FetchOutcome::Complete
+                        && authoritative_inventory,
+                    observations: items
+                        .iter()
+                        .zip(&aliases)
+                        .filter_map(|(item, aliases)| {
+                            Some(MediaObservation {
+                                virtual_media_id: item.id.as_str().into(),
+                                kind: MediaKind::from_item_kind(&item.item_type)?,
+                                aliases: aliases.clone(),
+                            })
+                        })
+                        .collect(),
+                });
+            }
             sources.push(
                 items
                     .into_iter()
@@ -384,7 +341,7 @@ pub(super) async fn reconcile_fetched_catalog(
                         let server = server.clone();
                         (TaggedMediaItem { item, server }, aliases)
                     })
-                    .collect::<std::collections::VecDeque<_>>(),
+                    .collect::<Vec<_>>(),
             );
         } else {
             sources.push(
@@ -401,12 +358,40 @@ pub(super) async fn reconcile_fetched_catalog(
     // Alternate between backends, as unreconciled listings do. A sort the
     // proxy cannot apply keeps this order, and a row cut to `Limit` must not
     // be filled from the first backend alone. Aliases stay paired by index.
-    let (tagged_items, item_aliases): (Vec<_>, Vec<_>) = round_robin(sources).into_iter().unzip();
+    let (tagged_items, item_aliases): (Vec<_>, Vec<_>) =
+        super::postprocessing::interleave_sources(sources, |_| false)
+            .into_iter()
+            .unzip();
     let catalog_aliases = item_aliases.into_iter().flatten().collect::<Vec<_>>();
 
-    let mut items = if let ReconciliationMode::Enabled { generation } = reconciliation_generation {
+    let mut items = if let Some(generation) = generation {
         let plan = MediaDedupPlan::with_aliases(tagged_items, catalog_aliases);
-        let update = if authoritative_inventory && !evidence.is_empty() {
+        let update = if authoritative_inventory && !report.outcomes().is_empty() {
+            let evidence = report
+                .outcomes()
+                .iter()
+                .map(|source| InventorySourceEvidence {
+                    source_key: format!(
+                        "{}:{}",
+                        source.server_id,
+                        source
+                            .parent_id
+                            .as_ref()
+                            .map(|id| id.as_str())
+                            .unwrap_or_default()
+                    ),
+                    server_id: source.server_id,
+                    status: match source.outcome {
+                        super::scan::FetchOutcome::Complete => InventorySourceStatus::Complete,
+                        super::scan::FetchOutcome::BoundedFeed => InventorySourceStatus::Bounded,
+                        super::scan::FetchOutcome::Reused
+                        | super::scan::FetchOutcome::Partial(_) => {
+                            InventorySourceStatus::Incomplete
+                        }
+                    },
+                })
+                .collect::<Vec<_>>();
+
             InventoryUpdate::validated_inventory(
                 snapshots,
                 policy.inventory_types.clone(),
@@ -426,17 +411,19 @@ pub(super) async fn reconcile_fetched_catalog(
     } else {
         FederatedItems::from_tagged_items(tagged_items)
     };
-    for item in items.items_mut() {
-        if deduplicate_media || series_group.is_some() {
-            crate::application::details::sources::preserve_media_parent_groups(
-                state,
-                item,
-                viewer,
-                Some(catalog_scope_key),
-            )
-            .await?;
-        }
-        if let Some(group) = series_group {
+    if deduplicate_media || series_group.is_some() {
+        // Reconciliation can publish new season identities, so resolve
+        // navigation after the write, separately from the alias pass.
+        crate::application::details::sources::preserve_media_parent_groups(
+            state,
+            items.items_mut().iter_mut().map(|item| &mut item.item),
+            viewer,
+            Some(catalog_scope_key),
+        )
+        .await?;
+    }
+    if let Some(group) = series_group {
+        for item in items.items_mut() {
             if matches!(item.item_type, BaseItemKind::Season | BaseItemKind::Episode) {
                 if item.series_id.is_some() && item.parent_id == item.series_id {
                     item.parent_id = Some(group.to_string());
@@ -450,16 +437,6 @@ pub(super) async fn reconcile_fetched_catalog(
             FederatedItems::from_merged_items(keep_furthest_episode_per_series(items.into_items()));
     }
     Ok(items)
-}
-
-fn round_robin<T>(mut sources: Vec<std::collections::VecDeque<T>>) -> Vec<T> {
-    let mut items = Vec::with_capacity(sources.iter().map(|source| source.len()).sum());
-    while sources.iter().any(|source| !source.is_empty()) {
-        for source in &mut sources {
-            items.extend(source.pop_front());
-        }
-    }
-    items
 }
 
 /// Each backend computes Next Up from its own watch history, so a show
@@ -545,9 +522,7 @@ pub(crate) async fn get_aggregate_show_items(
         catalog_scope_key,
         targets,
         skipped_targets,
-        CatalogContext::Show {
-            series_group: aggregate_id,
-        },
+        Some(aggregate_id),
     )
     .await
 }

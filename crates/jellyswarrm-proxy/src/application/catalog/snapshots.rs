@@ -1,7 +1,8 @@
 //! Cache and materialize catalog snapshots with query-aware pagination and refresh policy.
 //!
 //! A snapshot is the processed listing of one query. Building it scans every
-//! backend, so builds run as background tasks: a client that gives up does not
+//! backend. For complete recursive listings, background refreshes first check
+//! backend change signals ([`super::changes`]). A client that gives up does not
 //! cancel the scan, and concurrent requests share one build. A snapshot stays
 //! fresh for [`CatalogCacheSettings::fresh_for`]. After that it is still served,
 //! up to [`CatalogCacheSettings::max_age`], while a rebuild runs in the
@@ -22,8 +23,8 @@
 //! viewers get their own snapshots, but their scans reuse the item data
 //! earlier scans left behind ([`super::shared_items`]).
 //!
-//! Home-screen feeds and library roots are cached as whole responses for a
-//! short time, per window. Resume and Next Up are refreshed behind every view.
+//! Bounded home rows and library roots are cached briefly per window. Resume
+//! and Next Up share the merged scan across windows and refresh behind each view.
 //! Complete listings that do not depend on watched state are also kept on
 //! disk ([`super::disk_cache`]), so after a restart they are served at once and
 //! refreshed behind the first view.
@@ -36,6 +37,7 @@
 //! data with batch lookups and remember the result, and larger pages wait for
 //! a rebuild that replaces the snapshot for everyone.
 use super::{
+    changes,
     disk_cache::{DiskCache, PersistTarget},
     item_store::{ItemStore, RawPage, StoredListing},
     library_resolution::CatalogFetchTarget,
@@ -65,6 +67,7 @@ type SharedRestore = Shared<BoxFuture<'static, Option<Arc<Snapshot>>>>;
 /// Bounded, token/viewer/target-scoped materialized query results. Failed or
 /// incomplete builds are returned to their waiters but never cached.
 pub(crate) struct CatalogSnapshots {
+    monitors: Option<changes::Monitors>,
     settings: CatalogCacheSettings,
     store: Arc<ItemStore>,
     cache: Mutex<ListingCache>,
@@ -108,6 +111,7 @@ struct Freshness {
 
 #[derive(Default, Clone, Copy)]
 struct ViewerRevisions {
+    playback_event: u64,
     inventory: u64,
     user_data: u64,
 }
@@ -124,6 +128,7 @@ pub(crate) struct Snapshot {
     /// When a hit should start a rebuild. Pushed back by each attempt, so a
     /// failing rebuild is retried once per freshness period, not per request.
     refresh_at: Mutex<Instant>,
+    baseline: Option<changes::Baseline>,
     /// How long the listing is served without a rebuild.
     fresh_for: Duration,
     /// Loaded from disk rather than built in this run. Its user data may
@@ -133,6 +138,13 @@ pub(crate) struct Snapshot {
     /// revision it reflects. Repeated pages reuse it instead of looking the
     /// same items up again.
     user_data: Mutex<HashMap<String, (u64, serde_json::Value)>>,
+}
+
+#[derive(Default)]
+struct BuildOptions {
+    persist: Option<PersistTarget>,
+    changes: Option<Arc<changes::Plan>>,
+    stale: Option<Arc<Snapshot>>,
 }
 
 impl Snapshot {
@@ -150,6 +162,7 @@ impl Snapshot {
             report,
             user_data_revision,
             refresh_at: Mutex::new(refresh_at),
+            baseline: None,
             fresh_for,
             restored: false,
             user_data: Mutex::default(),
@@ -246,6 +259,7 @@ impl CatalogSnapshots {
         let store = Arc::<ItemStore>::default();
         Self {
             settings,
+            monitors: None,
             store: Arc::clone(&store),
             cache: Mutex::default(),
             builds: Arc::default(),
@@ -255,6 +269,43 @@ impl CatalogSnapshots {
             restores: Arc::default(),
             // Shared item data is registered among the listings' records.
             shared_items: super::shared_items::SharedItems::new(store, settings.max_bytes == 0),
+        }
+    }
+
+    pub(crate) fn with_change_tracking(mut self) -> Self {
+        if self.settings.max_bytes > 0 {
+            self.monitors = Some(Default::default());
+        }
+        self
+    }
+
+    pub(crate) fn caching_enabled(&self) -> bool {
+        self.settings.max_bytes > 0
+    }
+
+    pub(crate) fn library_revision(&self, server: crate::domain::ids::ServerId) -> u64 {
+        self.monitors
+            .as_ref()
+            .map_or(0, |monitors| monitors.revision(server))
+    }
+
+    /// The management UI may join an existing Jellyfin session's listener.
+    /// Temporary password logins must still be closed after each operation.
+    pub(crate) fn watch_libraries(
+        &self,
+        sessions: Vec<(
+            crate::auth::service::AuthorizationSession,
+            crate::servers::Server,
+        )>,
+    ) {
+        if let Some(monitors) = &self.monitors {
+            for (session, server) in sessions {
+                monitors.watch(&CatalogFetchTarget {
+                    session,
+                    server,
+                    parent: None,
+                });
+            }
         }
     }
 
@@ -350,7 +401,8 @@ impl CatalogSnapshots {
     /// the budget fits. Victims are released outside the cache lock.
     fn admit(&self, key: String, snapshot: Arc<Snapshot>, max_age: Duration) {
         let budget = usize::try_from(self.settings.max_bytes).unwrap_or(usize::MAX);
-        let bytes = snapshot.listing.own_bytes();
+        let bytes =
+            snapshot.listing.own_bytes() + snapshot.baseline.as_ref().map_or(0, |b| b.bytes());
         // A listing that cannot fit even in an empty cache must not flush
         // every other viewer's listings first. The listing it replaces is out
         // of date, so it goes too.
@@ -459,7 +511,7 @@ impl CatalogSnapshots {
             user_data_revision,
             false,
             self.listing_freshness(),
-            None,
+            BuildOptions::default(),
             build,
         )
         .await
@@ -477,7 +529,7 @@ impl CatalogSnapshots {
         user_data_revision: u64,
         current_user_data: bool,
         freshness: Freshness,
-        persist: Option<PersistTarget>,
+        options: BuildOptions,
         build: impl std::future::Future<Output = Result<SnapshotResponse, ApplicationError>>
             + Send
             + 'static,
@@ -486,7 +538,7 @@ impl CatalogSnapshots {
             !current_user_data || snapshot.user_data_revision >= user_data_revision
         });
         if hit.is_none() {
-            if let Some(target) = &persist {
+            if let Some(target) = &options.persist {
                 hit = self
                     .restore(&key, target.clone(), user_data_revision, freshness)
                     .await;
@@ -503,7 +555,10 @@ impl CatalogSnapshots {
                         key,
                         user_data_revision,
                         freshness,
-                        persist,
+                        BuildOptions {
+                            stale: Some(stale.clone()),
+                            ..options
+                        },
                         async move {
                             let result = build.await;
                             *stale.refresh_at.lock().expect("snapshot refresh poisoned") =
@@ -515,7 +570,7 @@ impl CatalogSnapshots {
             });
             return Ok((snapshot, refresh));
         }
-        self.start_build(key, user_data_revision, freshness, persist, build)
+        self.start_build(key, user_data_revision, freshness, options, build)
             .await
             .map(|snapshot| (snapshot, None))
             .map_err(ApplicationError::Shared)
@@ -584,7 +639,8 @@ impl CatalogSnapshots {
             .refresh_at
             .lock()
             .expect("snapshot refresh poisoned");
-        if now < *refresh_at {
+        let changed = snapshot.baseline.as_ref().is_some_and(|b| b.claim_change());
+        if !changed && now < *refresh_at {
             return false;
         }
         *refresh_at = now + snapshot.fresh_for;
@@ -618,7 +674,7 @@ impl CatalogSnapshots {
         key: String,
         user_data_revision: u64,
         freshness: Freshness,
-        persist: Option<PersistTarget>,
+        options: BuildOptions,
         build: impl std::future::Future<Output = Result<SnapshotResponse, ApplicationError>>
             + Send
             + 'static,
@@ -640,6 +696,20 @@ impl CatalogSnapshots {
             key: build_key.clone(),
         };
         let task = tokio::spawn(async move {
+            let BuildOptions {
+                persist,
+                changes,
+                stale,
+            } = options;
+            if let (Some(plan), Some(previous)) = (&changes, stale) {
+                if previous.user_data_revision == user_data_revision {
+                    if let Some(baseline) = &previous.baseline {
+                        if plan.unchanged(baseline).await {
+                            return Ok(previous);
+                        }
+                    }
+                }
+            }
             let outcome = match build
                 .await
                 .and_then(|SnapshotResponse { response, report }| {
@@ -649,15 +719,21 @@ impl CatalogSnapshots {
                     let cacheable = if freshness.bounded {
                         report.is_successful()
                     } else {
-                        report.is_complete_inventory()
+                        report.can_cache_listing()
                     };
-                    let snapshot = Arc::new(Snapshot::new(
+                    let mut snapshot = Snapshot::new(
                         listing,
                         report,
                         user_data_revision,
                         Instant::now() + freshness.fresh_for,
                         freshness.fresh_for,
-                    ));
+                    );
+                    snapshot.baseline = changes.map(|p| {
+                        let budget =
+                            usize::try_from(snapshots.settings.max_bytes).unwrap_or(usize::MAX);
+                        p.baseline(budget.saturating_sub(snapshot.listing.standalone_bytes()))
+                    });
+                    let snapshot = Arc::new(snapshot);
                     if cacheable && snapshots.settings.max_bytes > 0 {
                         snapshots.admit(key, Arc::clone(&snapshot), freshness.max_age);
                         if let Some(target) = persist.filter(|_| !freshness.bounded) {
@@ -703,12 +779,17 @@ impl CatalogSnapshots {
     }
 
     fn revisions(&self, viewer: &str) -> ViewerRevisions {
-        *self
-            .revisions
-            .lock()
-            .expect("snapshot revisions poisoned")
-            .entry(viewer.to_owned())
-            .or_default()
+        self.observe_playback(viewer, 0)
+    }
+
+    fn observe_playback(&self, viewer: &str, event: u64) -> ViewerRevisions {
+        let mut revisions = self.revisions.lock().expect("snapshot revisions poisoned");
+        let current = revisions.entry(viewer.to_owned()).or_default();
+        if event > current.playback_event {
+            current.playback_event = event;
+            current.user_data += 1;
+        }
+        *current
     }
 
     /// The viewer's inventory or access changed. A revision also fences off
@@ -737,6 +818,9 @@ impl CatalogSnapshots {
     /// also fences builders that started before this mutation, not just entries
     /// already present in the cache.
     pub(crate) fn invalidate_all(&self) {
+        if let Some(monitors) = &self.monitors {
+            monitors.clear();
+        }
         let fence = self.disk.as_ref().map(|disk| disk.fence());
         let mut revisions = self.revisions.lock().expect("snapshot revisions poisoned");
         for revision in revisions.values_mut() {
@@ -886,14 +970,12 @@ pub(crate) struct SnapshotRequest {
     /// refreshed item by item: a snapshot older than the viewer's latest
     /// user-data change is rebuilt before serving.
     current_user_data: bool,
-    /// A bounded row: serve it from the listing's cached snapshot if there is
-    /// one, so it matches the listing's later pages, and otherwise fetch it
-    /// directly. It never starts a full scan.
-    reuse_only: bool,
-    /// A feed or library root: the build fetches exactly the response, which
-    /// is cached briefly as a whole rather than as a listing to page through.
-    feed: bool,
+    /// A bounded row may use the inventory already built for later pages.
+    reuse: Option<Arc<Snapshot>>,
+    /// The build itself applies the page window.
+    windowed: bool,
     freshness: Freshness,
+    changes: Option<Arc<changes::Plan>>,
     /// Where the listing is kept on disk, for listings that are.
     persist: Option<PersistTarget>,
 }
@@ -1002,7 +1084,28 @@ impl SnapshotRequest {
             .or_else(|| request.context.user().map(|user| user.id.as_str()))
             .unwrap_or("anonymous")
             .to_string();
-        let revisions = state.catalog_snapshots.revisions(&viewer);
+        let patchable =
+            endpoint == super::query::CatalogEndpoint::Items && !depends_on_user_data(&query);
+        let policy = query.policy(false);
+        let changes = state.catalog_snapshots.monitors.as_ref().map(|monitors| {
+            changes::Plan::new(
+                monitors,
+                &state.reqwest_client,
+                targets,
+                &query,
+                patchable
+                    && !policy.inventory_types.is_empty()
+                    && request.original_request.method() == reqwest::Method::GET,
+                request.original_request.method() == reqwest::Method::GET
+                    && (endpoint.is_library_root()
+                        || endpoint == super::query::CatalogEndpoint::Latest
+                        || policy.is_bounded_row()),
+                state.catalog_snapshots.settings.max_bytes,
+            )
+        });
+        let revisions = state
+            .catalog_snapshots
+            .observe_playback(&viewer, changes.as_ref().map_or(0, |p| p.playback()));
         let uncached = Self {
             key: None,
             pagination,
@@ -1011,34 +1114,28 @@ impl SnapshotRequest {
             user_data_revision: revisions.user_data,
             hydration: None,
             current_user_data: false,
-            reuse_only: false,
-            feed: false,
+            reuse: None,
+            windowed: false,
             freshness: state.catalog_snapshots.listing_freshness(),
             persist: None,
+            changes,
         };
-        // Feeds and library roots define their own result window. Their
-        // response is cached as a whole, per window, and never treated as an
-        // exhaustive catalog snapshot.
+        // Resume and Next Up already scan all sources before merging. Share
+        // that work across devices requesting different page sizes.
         let feed = endpoint.is_feed() || endpoint.is_library_root();
-        let (reuse_only, patchable) = if feed {
-            (false, false)
-        } else {
-            // A bounded row is fetched with one request per backend. It may
-            // reuse the listing's snapshot, except for a random row, which
-            // should be a new sample each time.
-            let policy = query.policy(false);
-            let reuse_only = policy.is_bounded_row();
-            if reuse_only && matches!(policy.sort, super::postprocessing::SortPolicy::Random) {
-                return uncached;
-            }
-            // Item listings whose membership and order do not depend on user
-            // data share one snapshot per query whatever the page size, so the
-            // key leaves out the user-data revision.
-            (
-                reuse_only,
-                endpoint == super::query::CatalogEndpoint::Items && !depends_on_user_data(&query),
-            )
-        };
+        let windowed = endpoint.is_upstream_limited() || endpoint.is_library_root();
+        let row = !feed && policy.is_bounded_row();
+        // A random tie-breaker also asks the backend for a fresh sample.
+        if row
+            && query.parameters().iter().any(|(key, value)| {
+                key.eq_ignore_ascii_case("SortBy")
+                    && value
+                        .split(',')
+                        .any(|sort| sort.trim().eq_ignore_ascii_case("Random"))
+            })
+        {
+            return uncached;
+        }
         let hydration = (patchable
             && pagination
                 .limit
@@ -1055,7 +1152,7 @@ impl SnapshotRequest {
         // What the listing is, independent of this run's revisions: the key
         // on disk. Revisions fence it in memory.
         let mut hash = Sha256::new();
-        if feed {
+        if windowed {
             hash.update(format!(
                 "feed|{}|{:?}",
                 pagination.start_index, pagination.limit
@@ -1106,31 +1203,49 @@ impl SnapshotRequest {
         if !patchable {
             hash.update(revisions.user_data.to_le_bytes());
         }
-        // Only listings whose content does not depend on watched state are
-        // worth keeping: anything else is outdated after the next playback.
-        let persist = (patchable && !reuse_only).then(|| PersistTarget {
+        let key = hex::encode(hash.finalize());
+        let reuse = if row {
+            state.catalog_snapshots.cached(&key).filter(|snapshot| {
+                (!current_user_data || snapshot.user_data_revision >= revisions.user_data)
+                    && !snapshot.baseline.as_ref().is_some_and(|b| b.dirty())
+                    && *snapshot.refresh_at.lock().unwrap() > Instant::now()
+            })
+        } else {
+            None
+        };
+        if row && reuse.is_none() {
+            // A row is never evidence for a full inventory. Keep it separate
+            // by range and watch state, even for an otherwise patchable query.
+            return Self {
+                key: Some(format!(
+                    "row:{key}:{:?}:{}",
+                    pagination.limit, revisions.user_data
+                )),
+                pagination: Pagination::unbounded(),
+                windowed: true,
+                freshness: state.catalog_snapshots.feed_freshness(false),
+                ..uncached
+            };
+        }
+        let persist = (patchable && !row).then(|| PersistTarget {
             viewer: viewer.clone(),
             key: identity,
             inventory: revisions.inventory,
         });
         Self {
-            key: Some(hex::encode(hash.finalize())),
+            key: Some(key),
             persist,
-            // The build already applied the window.
-            pagination: if feed {
+            pagination: if windowed {
                 Pagination::unbounded()
             } else {
                 pagination
             },
             hydration,
             current_user_data,
-            reuse_only,
-            feed,
+            reuse,
+            windowed,
             freshness: if feed {
-                state.catalog_snapshots.feed_freshness(matches!(
-                    endpoint,
-                    super::query::CatalogEndpoint::Resume | super::query::CatalogEndpoint::NextUp
-                ))
+                state.catalog_snapshots.feed_freshness(!windowed)
             } else {
                 state.catalog_snapshots.listing_freshness()
             },
@@ -1156,14 +1271,18 @@ impl SnapshotRequest {
 
     /// Whether the build produces a full snapshot rather than a bounded row.
     pub(super) fn is_materialized(&self) -> bool {
-        self.key.is_some() && !self.reuse_only && !self.feed
+        self.key.is_some() && self.reuse.is_none() && !self.freshness.bounded
     }
 
     pub(crate) fn materialization_policy(
         &self,
         request: &OperationRequest,
     ) -> super::request_policy::CatalogRequestPolicy {
-        request.catalog_query().policy(self.is_materialized())
+        let mut policy = request
+            .catalog_query()
+            .policy(self.key.is_some() && !self.windowed && self.reuse.is_none());
+        policy.changes = self.changes.clone();
+        policy
     }
 
     /// `build` runs as its own task, so it owns everything it uses.
@@ -1182,10 +1301,11 @@ impl SnapshotRequest {
             user_data_revision,
             hydration,
             current_user_data,
-            reuse_only,
-            feed: _,
+            reuse,
+            windowed: _,
             freshness,
             persist,
+            changes,
         } = self;
         let token = token.as_deref();
         let serve_page = |key: String, snapshot: Arc<Snapshot>| async move {
@@ -1226,34 +1346,34 @@ impl SnapshotRequest {
             }
             page
         };
-        let page = match key {
-            Some(key) if !reuse_only => {
-                let (snapshot, refresh) = state
+        // The build can contain an entire discovery and merge workflow.
+        // Keep it off the stack as it moves through refresh scheduling.
+        let build = build.boxed();
+        let Some(key) = key else {
+            return serve_built(state, build, token).await;
+        };
+        let (snapshot, refresh) = match reuse {
+            Some(snapshot) => (snapshot, None),
+            None => {
+                state
                     .catalog_snapshots
                     .materialize_with(
                         key.clone(),
                         user_data_revision,
                         current_user_data,
                         freshness,
-                        persist,
+                        BuildOptions {
+                            persist,
+                            changes,
+                            stale: None,
+                        },
                         build,
                     )
-                    .await?;
-                let page = serve_page(key, snapshot).await;
-                drop(refresh);
-                page
+                    .await?
             }
-            Some(key) => {
-                let cached = state.catalog_snapshots.cached(&key).filter(|snapshot| {
-                    !current_user_data || snapshot.user_data_revision >= user_data_revision
-                });
-                match cached {
-                    Some(snapshot) => serve_page(key, snapshot).await,
-                    None => return serve_built(state, build, token, true).await,
-                }
-            }
-            None => return serve_built(state, build, token, false).await,
         };
+        let page = serve_page(key, snapshot).await;
+        drop(refresh);
         page.deliver(state, token).await
     }
 }
@@ -1310,19 +1430,14 @@ impl ServedPage {
     }
 }
 
-/// A response built for this request and not served from a snapshot. A
-/// `shared` build ran with [`SHARED_TOKEN`] in place of the caller's token.
+/// An uncached response built with the caller’s own credentials.
 async fn serve_built(
     state: &MediaServices,
     build: impl std::future::Future<Output = Result<SnapshotResponse, ApplicationError>>,
     token: Option<&str>,
-    shared: bool,
 ) -> Result<CatalogResponse, ApplicationError> {
-    let mut response = build.await?.response.into_json()?;
+    let response = build.await?.response.into_json()?;
     if let Some(token) = token {
-        if shared {
-            restore_token(&mut response, token);
-        }
         state
             .client_sessions
             .cache_media_response(token, &response)
@@ -1367,7 +1482,7 @@ fn is_query_credential(key: &str) -> bool {
     key.eq_ignore_ascii_case("api_key") || key.eq_ignore_ascii_case("ApiKey")
 }
 
-/// [`restore_token`] on JSON text. The token is URL-encoded, so it needs no
+/// Restore the caller’s token in serialized JSON. The token is URL-encoded, so it needs no
 /// JSON escaping, and [`SHARED_TOKEN`] only occurs inside strings.
 fn restore_token_text(json: &[u8], token: &str) -> Bytes {
     std::str::from_utf8(json)
@@ -1379,23 +1494,6 @@ fn restore_token_text(json: &[u8], token: &str) -> Bytes {
 /// The caller's token as written into URLs.
 fn encoded_token(token: &str) -> String {
     url::form_urlencoded::byte_serialize(token.as_bytes()).collect()
-}
-
-/// Put the caller's token where the shared build wrote [`SHARED_TOKEN`].
-fn restore_token(value: &mut serde_json::Value, token: &str) {
-    let mut encoded = None;
-    let mut pending = vec![value];
-    while let Some(value) = pending.pop() {
-        match value {
-            serde_json::Value::String(text) if text.contains(SHARED_TOKEN) => {
-                let encoded = encoded.get_or_insert_with(|| encoded_token(token));
-                *text = text.replace(SHARED_TOKEN, encoded);
-            }
-            serde_json::Value::Array(items) => pending.extend(items.iter_mut()),
-            serde_json::Value::Object(fields) => pending.extend(fields.values_mut()),
-            _ => {}
-        }
-    }
 }
 
 /// Pages up to this size have their user data refreshed after a watched or
@@ -1533,15 +1631,18 @@ mod materialization_tests {
     use super::*;
 
     #[test]
-    fn restoring_the_token_in_text_matches_restoring_it_in_values() {
-        let mut value = serde_json::json!({
+    fn restoring_the_token_encodes_each_url_occurrence() {
+        let value = serde_json::json!({
             "Items": [{"Url": format!("/Items/a/Images?api_key={SHARED_TOKEN}&x={SHARED_TOKEN}")}],
             "Plain": "untouched",
         });
         let json = serde_json::to_vec(&value).unwrap();
-        restore_token(&mut value, "to/ken+=1");
         let restored = restore_token_text(&json, "to/ken+=1");
-        assert_eq!(restored, serde_json::to_vec(&value).unwrap());
+        let parsed: serde_json::Value = serde_json::from_slice(&restored).unwrap();
+        assert_eq!(
+            parsed["Items"][0]["Url"],
+            "/Items/a/Images?api_key=to%2Fken%2B%3D1&x=to%2Fken%2B%3D1"
+        );
         assert!(!std::str::from_utf8(&restored)
             .unwrap()
             .contains(SHARED_TOKEN));
@@ -1957,7 +2058,7 @@ mod materialization_tests {
                 1,
                 true,
                 cache.listing_freshness(),
-                None,
+                BuildOptions::default(),
                 async { Ok(listing(0..2)) },
             )
             .await

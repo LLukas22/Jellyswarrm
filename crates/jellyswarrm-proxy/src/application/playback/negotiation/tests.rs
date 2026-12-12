@@ -96,7 +96,7 @@ async fn fixture() -> Fixture {
             .add_server(
                 &format!("Backend {index}"),
                 &upstream.uri(),
-                100 - index as i32,
+                100 - index,
                 MediaStreamingMode::Redirect,
             )
             .await
@@ -109,9 +109,7 @@ async fn fixture() -> Fixture {
             .unwrap();
         sessions.push((
             AuthorizationSession {
-                id: index,
                 user_id: "viewer".into(),
-                server_url: upstream.uri(),
                 device: Device {
                     client: "test".into(),
                     device: "test".into(),

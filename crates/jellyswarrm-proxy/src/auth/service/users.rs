@@ -323,6 +323,17 @@ impl UserAuthorizationService {
         Ok(users)
     }
 
+    /// Only accounts with a mapping to this server can contribute sightings.
+    pub(crate) async fn mapped_users(
+        &self,
+        server: crate::domain::ids::ServerId,
+    ) -> Result<Vec<LocalUser>, sqlx::Error> {
+        sqlx::query_as("SELECT u.id, u.original_username, u.original_password_hash, u.local_credential_kind, u.created_at, u.updated_at
+            FROM users u JOIN server_mappings m ON m.user_id = u.id
+            WHERE m.server_id = ? ORDER BY u.original_username COLLATE NOCASE")
+            .bind(server.as_i64()).fetch_all(&self.pool).await
+    }
+
     /// Users an administrator chose to show as profile tiles on client login screens.
     pub(crate) async fn list_login_screen_users(&self) -> Result<Vec<LocalUser>, sqlx::Error> {
         let mut users = sqlx::query_as::<_, LocalUser>(

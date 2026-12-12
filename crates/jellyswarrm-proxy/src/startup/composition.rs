@@ -83,6 +83,7 @@ pub(super) fn adapter_state(
     let quick_connect = QuickConnectStorage::new();
     let catalog_snapshots = Arc::new(
         application::catalog::snapshots::CatalogSnapshots::new(catalog_cache)
+            .with_change_tracking()
             .with_disk(catalog_disk),
     );
     let media_access = MediaAccess::new(
@@ -111,8 +112,13 @@ pub(super) fn adapter_state(
         client_sessions: client_sessions.clone(),
         mapping_authenticator: mapping_authenticator.clone(),
     };
+    let library_views = crate::application::library_views::LibraryViews::new(
+        catalog_snapshots.clone(),
+        virtual_library_service.clone(),
+        user_authorization.clone(),
+        mapping_authenticator.clone(),
+    );
     let management = ManagementState {
-        reqwest_client: clients.api.clone(),
         user_authorization: user_authorization.clone(),
         server_storage: server_storage.clone(),
         virtual_library_service: virtual_library_service.clone(),
@@ -136,11 +142,12 @@ pub(super) fn adapter_state(
             playback_registry.clone(),
             catalog_snapshots.clone(),
         ),
+        library_views: library_views.clone(),
         library_administration: LibraryAdministration::new(
             server_storage.clone(),
             user_authorization.clone(),
             virtual_library_service.clone(),
-            mapping_authenticator.clone(),
+            library_views,
             (&credentials.password()).into(),
             clients.api.clone(),
         ),

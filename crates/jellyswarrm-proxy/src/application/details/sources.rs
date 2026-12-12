@@ -15,7 +15,7 @@ use crate::{
     domain::ids::normalize_media_id,
     libraries::service::VirtualLibraryAccessScope,
     media::storage::{
-        MediaMapping, MediaVersionGroup, MediaVersionMember, MediaVersionSourceObservation,
+        MappedMember, MediaMapping, MediaVersionGroup, MediaVersionSourceObservation,
     },
     protocol::caller::JellyfinAuthorization,
     protocol::models::{MediaItem, MediaSource},
@@ -68,9 +68,8 @@ pub(crate) struct DetailMergeContext<'a> {
 
 #[derive(Debug)]
 struct VersionHost {
-    member: MediaVersionMember,
+    member: MappedMember,
     session: AuthorizationSession,
-    server: Server,
 }
 
 #[derive(Debug)]
@@ -92,7 +91,7 @@ pub(crate) async fn merge_media_detail(
 ) -> Result<(), ApplicationError> {
     if let Some(scope) = context.access_scope {
         let mut item: MediaItem = response_json_to_payload(payload.clone())?;
-        preserve_media_parent_groups(state, &mut item, scope.user_id(), None).await?;
+        preserve_media_parent_groups(state, [&mut item], scope.user_id(), None).await?;
         *payload = serde_json::to_value(item).map_err(ApplicationError::Serialization)?;
     }
     let aggregate_group = state
@@ -124,7 +123,7 @@ pub(crate) async fn merge_media_detail(
         .sessions
         .map(|sessions| authorized_hosts(members, sessions, context.access_scope, base_mapping.id))
         .unwrap_or_default();
-    hosts.sort_by(compare_hosts);
+    hosts.sort_by(|a, b| b.member.compare_route(&a.member));
 
     let mut hosted_sources = fetch_member_sources(state, &context, proxy_api_key, hosts).await;
     hosted_sources.sort_by(compare_hosted_sources);
@@ -230,46 +229,75 @@ pub(crate) async fn merge_media_detail(
     Ok(())
 }
 
-pub(crate) async fn preserve_media_parent_groups(
+pub(crate) async fn preserve_media_parent_groups<'a>(
     state: &MediaServices,
-    item: &mut MediaItem,
+    items: impl IntoIterator<Item = &'a mut MediaItem>,
     viewer: &str,
     catalog_scope: Option<&str>,
 ) -> Result<(), ApplicationError> {
-    if !matches!(item.item_type, BaseItemKind::Season | BaseItemKind::Episode) {
-        return Ok(());
+    use crate::domain::ids::VirtualItemId;
+
+    // Collect only navigation IDs. Image and playback IDs must stay source-owned.
+    let mut links = Vec::new();
+    for item in items {
+        match item.item_type {
+            BaseItemKind::Season | BaseItemKind::Episode => {
+                if item.parent_id.is_some()
+                    && (item.parent_id == item.series_id || item.parent_id == item.season_id)
+                {
+                    links.extend(item.parent_id.iter_mut());
+                }
+                links.extend(item.series_id.iter_mut());
+                links.extend(item.season_id.iter_mut());
+            }
+            BaseItemKind::Audio | BaseItemKind::MusicAlbum => {
+                links.extend(item.parent_id.iter_mut());
+                for (key, value) in &mut item.extra {
+                    if key.eq_ignore_ascii_case("AlbumId") {
+                        if let Value::String(id) = value {
+                            links.push(id);
+                        }
+                    } else if key.eq_ignore_ascii_case("ArtistItems")
+                        || key.eq_ignore_ascii_case("AlbumArtists")
+                    {
+                        let Some(artists) = value.as_array_mut() else {
+                            continue;
+                        };
+                        links.extend(artists.iter_mut().filter_map(|artist| {
+                            let (_, Value::String(id)) = artist
+                                .as_object_mut()?
+                                .iter_mut()
+                                .find(|(name, _)| name.eq_ignore_ascii_case("Id"))?
+                            else {
+                                return None;
+                            };
+                            Some(id)
+                        }));
+                    }
+                }
+            }
+            _ => {}
+        }
     }
-    for parent in [&mut item.series_id, &mut item.season_id] {
-        if let Some(id) = parent.as_deref() {
-            let aggregate = match catalog_scope {
-                Some(scope) => {
-                    state
-                        .media_storage
-                        .get_media_parent_group_id_for_scope(&id.into(), viewer, Some(scope))
-                        .await
-                }
-                None => {
-                    state
-                        .media_storage
-                        .get_media_parent_group_id(&id.into(), viewer)
-                        .await
-                }
-            }
-            .map_err(storage_error)?;
-            if let Some(aggregate) = aggregate {
-                let aggregate = aggregate.into_string();
-                if item.parent_id.as_deref() == Some(id) {
-                    item.parent_id = Some(aggregate.clone());
-                }
-                *parent = Some(aggregate);
-            }
+    let ids = links
+        .iter()
+        .map(|id| VirtualItemId::from(id.as_str()).normalized())
+        .collect();
+    let parents = state
+        .media_storage
+        .media_parent_groups(ids, viewer, catalog_scope)
+        .await
+        .map_err(storage_error)?;
+    for id in links {
+        if let Some(aggregate) = parents.get(&VirtualItemId::from(id.as_str()).normalized()) {
+            *id = aggregate.as_str().to_owned();
         }
     }
     Ok(())
 }
 
 fn authorized_hosts(
-    members: Vec<MediaVersionMember>,
+    members: Vec<MappedMember>,
     sessions: &[(AuthorizationSession, Server)],
     access_scope: Option<&VirtualLibraryAccessScope>,
     base_mapping_id: i64,
@@ -283,22 +311,14 @@ fn authorized_hosts(
                 .iter()
                 .find(|(_session, server)| server.id == member.mapping.server_id)
                 .map(|(session, server)| VersionHost {
-                    member,
+                    member: MappedMember {
+                        mapping: member.mapping,
+                        server: server.clone(),
+                    },
                     session: session.clone(),
-                    server: server.clone(),
                 })
         })
         .collect()
-}
-
-fn compare_hosts(left: &VersionHost, right: &VersionHost) -> std::cmp::Ordering {
-    compare_routes(
-        &left.server,
-        left.member.mapping.original_media_id.as_str(),
-        &right.server,
-        right.member.mapping.original_media_id.as_str(),
-    )
-    .reverse()
 }
 
 fn compare_hosted_sources(
@@ -361,7 +381,7 @@ async fn fetch_member_source(
 ) -> Result<HostedMediaSources, ApplicationError> {
     if !state
         .server_storage
-        .server_status(host.server.id)
+        .server_status(host.member.server.id)
         .await
         .is_healthy()
     {
@@ -375,11 +395,11 @@ async fn fetch_member_source(
         &original_request,
         auth,
         None,
-        Some(vec![(host.session, host.server.clone())]),
+        Some(vec![(host.session, host.member.server.clone())]),
         access_scope,
     );
     let target = context
-        .target(host.server.id)
+        .target(host.member.server.id)
         .map_err(|error| match error {
             TargetError::AccessDenied | TargetError::ViewerMismatch => {
                 ApplicationError::AccessDenied
@@ -394,7 +414,7 @@ async fn fetch_member_source(
     let response = state
         .execute_processed_json(
             request,
-            &host.server,
+            &host.member.server,
             ResponseProcessingProfile::Media,
             proxy_api_key.as_deref(),
         )
@@ -403,7 +423,7 @@ async fn fetch_member_source(
 
     Ok(HostedMediaSources {
         member_mapping: host.member.mapping,
-        server: host.server,
+        server: host.member.server,
         sources: item.media_sources.unwrap_or_default(),
         user_data: item.user_data,
         is_primary: false,

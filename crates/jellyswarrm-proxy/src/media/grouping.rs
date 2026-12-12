@@ -211,10 +211,7 @@ pub(crate) fn merge_media_group(mut members: Vec<TaggedMediaItem>, group_id: &st
     if let Some(data) = &mut best.item.user_data {
         data.item_id = group_id.to_string();
     }
-    // Movies and (Jellyfin v12+) episodes carry one MediaSource per version,
-    // so the collapsed item advertises the summed count. Series/seasons have
-    // no versions on the item itself — keep their original count instead of
-    // inventing one.
+    // Only playable items advertise the combined version count.
     if advertises_versions {
         best.item.media_source_count = Some(media_source_count);
     }

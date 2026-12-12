@@ -1,7 +1,7 @@
 //! Proxy-side compatibility for Jellyfin Web's single-episode play queue.
 //! Ordinary StartItemId requests retain their inclusive, forward-only semantics.
 use super::{
-    fetch::fetch_show_catalog,
+    fetch::{fetch_catalog, FetchMode},
     finalize_items_response,
     library_resolution::CatalogFetchTarget,
     postprocessing::{FederatedItems, ResponseShape},
@@ -207,7 +207,7 @@ pub(super) async fn single_show_children(
         .map(|(session, _)| session.clone())
         .ok_or(ApplicationError::UnavailableOwner)?;
     let policy = input.catalog_query().policy(false);
-    let fetched = fetch_show_catalog(
+    let fetched = fetch_catalog(
         state,
         &input.original_request,
         &policy,
@@ -216,6 +216,7 @@ pub(super) async fn single_show_children(
             server,
             parent: None,
         }],
+        FetchMode::Show,
         0,
     )
     .await?;

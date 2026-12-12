@@ -20,9 +20,9 @@ use moka::future::Cache;
 
 mod models;
 pub(crate) use models::{
-    InventorySourceEvidence, InventorySourceStatus, InventoryUpdate, MediaCatalogSnapshot,
-    MediaMapping, MediaVersionGroup, MediaVersionMember, MediaVersionSourceObservation,
-    MediaVersionSourceRoute, ReconciliationGeneration, ReconciliationMode,
+    InventorySourceEvidence, InventorySourceStatus, InventoryUpdate, MappedMember,
+    MediaCatalogSnapshot, MediaMapping, MediaVersionGroup, MediaVersionSourceObservation,
+    MediaVersionSourceRoute, ReconciliationGeneration,
 };
 
 #[derive(Debug)]
@@ -51,7 +51,7 @@ pub(crate) struct MediaStorageService {
     by_virtual: EpochCache<String, Option<MediaMapping>>,
     with_server: EpochCache<String, Option<(MediaMapping, Server)>>,
     version_groups: EpochCache<String, Option<MediaVersionGroup>>,
-    version_members: EpochCache<i64, Arc<[MediaVersionMember]>>,
+    version_members: EpochCache<i64, Arc<[MappedMember]>>,
     source_routes: EpochCache<(i64, String), Option<MediaVersionSourceRoute>>,
     episode_series: EpochCache<(String, String), Option<String>>,
     detail_routes: EpochCache<(String, String), Option<(MediaVersionGroup, MediaMapping)>>,

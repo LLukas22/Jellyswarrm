@@ -32,7 +32,6 @@ use crate::application::media_services::MediaServices;
 use crate::application::playback::reports;
 use crate::auth::service::AuthorizationSession;
 use crate::libraries::service::VirtualLibraryAccessScope;
-use crate::servers::compare_routes;
 use crate::servers::storage::Server;
 use crate::translation::request_analyzer::RequestBodyAnalysisResult;
 
@@ -90,18 +89,18 @@ pub(crate) async fn resolve_server(
             sessions.iter().flatten().map(|(_, server)| server.id),
         )
     });
-    let mut request_server =
-        server_from_request_media_ids(state, request, routing_scope.as_ref()).await?;
+    let mut request_server = state
+        .url_selection
+        .server_from_client_url(request.url(), routing_scope.as_ref())
+        .await?;
 
     // Body-only routes (for example recording creation) must not silently
     // fall back to an allowed server when their IDs belong to a forbidden one.
     if let (Some(scope), Some(analysis)) = (access_scope, request_body_result) {
-        for id in &analysis.found_ids {
-            state
-                .url_selection
-                .validate_media_access(&id.as_str().into(), scope)
-                .await?;
-        }
+        state
+            .url_selection
+            .validate_body_ids(&analysis.found_ids, scope)
+            .await?;
     }
 
     if request_server.is_none() {
@@ -157,7 +156,7 @@ pub(crate) async fn resolve_server(
     Ok((server, None, false))
 }
 
-pub(crate) async fn server_from_body_media_aggregate_ids(
+async fn server_from_body_media_aggregate_ids(
     state: &MediaServices,
     analysis: Option<&RequestBodyAnalysisResult>,
     access_scope: Option<&VirtualLibraryAccessScope>,
@@ -166,45 +165,15 @@ pub(crate) async fn server_from_body_media_aggregate_ids(
         return Ok(None);
     };
     for media_id in &analysis.found_ids {
-        let members = state
-            .media_storage
-            .get_media_version_members_by_virtual_id(&media_id.as_str().into())
-            .await?;
-        let mut healthy_members = Vec::new();
-        for member in members {
-            if access_scope.is_none_or(|scope| scope.allows(member.server.id))
-                && state
-                    .server_storage
-                    .server_status(member.server.id)
-                    .await
-                    .is_healthy()
-            {
-                healthy_members.push(member);
-            }
-        }
-        if let Some(member) = healthy_members.into_iter().max_by(|left, right| {
-            compare_routes(
-                &left.server,
-                left.mapping.original_media_id.as_str(),
-                &right.server,
-                right.mapping.original_media_id.as_str(),
-            )
-        }) {
+        if let Some(member) = state
+            .url_selection
+            .media_version_member(&media_id.as_str().into(), access_scope, None)
+            .await?
+        {
             return Ok(Some(member.server));
         }
     }
     Ok(None)
-}
-
-pub(crate) async fn server_from_request_media_ids(
-    state: &MediaServices,
-    request: &reqwest::Request,
-    access_scope: Option<&VirtualLibraryAccessScope>,
-) -> Result<Option<Server>> {
-    state
-        .url_selection
-        .server_from_client_url(request.url(), access_scope)
-        .await
 }
 
 #[cfg(test)]

@@ -66,8 +66,13 @@ impl AdapterFixture {
             media.config.clone(),
             crate::config::Paths::temporary(),
         );
+        let library_views = crate::application::library_views::LibraryViews::new(
+            media.catalog_snapshots.clone(),
+            media.virtual_library_service.clone(),
+            media.user_authorization.clone(),
+            mapping_authenticator.clone(),
+        );
         let management = ManagementState {
-            reqwest_client: client.clone(),
             user_authorization: media.user_authorization.clone(),
             server_storage: media.server_storage.clone(),
             virtual_library_service: media.virtual_library_service.clone(),
@@ -91,11 +96,12 @@ impl AdapterFixture {
                 media.playback_registry.clone(),
                 media.catalog_snapshots.clone(),
             ),
+            library_views: library_views.clone(),
             library_administration: LibraryAdministration::new(
                 media.server_storage.clone(),
                 media.user_authorization.clone(),
                 media.virtual_library_service.clone(),
-                mapping_authenticator.clone(),
+                library_views,
                 (&credentials.password()).into(),
                 client.clone(),
             ),

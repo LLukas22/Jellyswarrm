@@ -516,12 +516,9 @@ async fn playback_server(state: &MediaServices) -> Server {
         .unwrap()
 }
 
-fn authorization_session(caller: &LocalUser, server: &Server) -> AuthorizationSession {
+fn authorization_session(caller: &LocalUser) -> AuthorizationSession {
     AuthorizationSession {
-        id: 1,
         user_id: caller.id.clone(),
-
-        server_url: server.url.to_string(),
         device: Device::from_useragent("Test"),
         upstream_device_id: None,
         jellyfin_token: "upstream-token".into(),
@@ -544,10 +541,7 @@ async fn playback_reports_route_without_cached_session_authority() {
         .get_or_create_media_mapping(&"source".into(), &server)
         .await
         .unwrap();
-    let sessions = Some(vec![(
-        authorization_session(&caller, &server),
-        server.clone(),
-    )]);
+    let sessions = Some(vec![(authorization_session(&caller), server.clone())]);
 
     for (path, action) in [
         ("/Sessions/Playing", PlaybackSessionAction::Start),
@@ -643,10 +637,7 @@ async fn playback_report_rejects_unavailable_or_conflicting_routes() {
         .get_or_create_media_mapping(&"item".into(), &server)
         .await
         .unwrap();
-    let sessions = Some(vec![(
-        authorization_session(&caller, &server),
-        server.clone(),
-    )]);
+    let sessions = Some(vec![(authorization_session(&caller), server.clone())]);
     let analysis = RequestBodyAnalysisResult {
         requested_play_item_id: Some(item.virtual_media_id.clone()),
         ..Default::default()
@@ -759,9 +750,7 @@ async fn playback_report_rejects_ambiguous_aggregate_without_session_or_source()
         mappings.push(mapping);
         sessions.push((
             AuthorizationSession {
-                id: id.as_i64(),
                 user_id: "caller".into(),
-                server_url: server.url.to_string(),
                 device: Device::from_useragent("Test"),
                 upstream_device_id: None,
                 jellyfin_token: "upstream-token".into(),

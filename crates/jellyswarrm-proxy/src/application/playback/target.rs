@@ -152,14 +152,7 @@ impl MediaTargetResolver<'_> {
                     .await?
                     .into_iter()
                     .filter(|member| member.server.id == backend.server().id)
-                    .max_by(|left, right| {
-                        crate::servers::compare_routes(
-                            &left.server,
-                            left.mapping.original_media_id.as_str(),
-                            &right.server,
-                            right.mapping.original_media_id.as_str(),
-                        )
-                    })
+                    .max_by(crate::media::storage::MappedMember::compare_route)
                     .map(|member| member.mapping)
             } else {
                 None

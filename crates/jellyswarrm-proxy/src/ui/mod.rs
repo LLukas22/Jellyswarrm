@@ -96,6 +96,7 @@ pub(crate) fn ui_routes() -> axum::Router<AppState> {
             axum::routing::delete(admin::servers::delete_server_admin),
         )
         .route("/libraries", get(admin::libraries::libraries_page))
+        .route("/libraries/check", get(admin::libraries::check_libraries))
         .route(
             "/libraries/list",
             get(admin::libraries::library_groups_list),

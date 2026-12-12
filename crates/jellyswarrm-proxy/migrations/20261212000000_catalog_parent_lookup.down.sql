@@ -1,0 +1,1 @@
+DROP INDEX idx_movie_version_members_mapping_group;
