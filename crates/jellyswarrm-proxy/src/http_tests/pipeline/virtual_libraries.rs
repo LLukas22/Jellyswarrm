@@ -312,3 +312,95 @@ async fn incompatible_assignments_do_not_block_new_automatic_memberships() {
         0
     );
 }
+
+#[tokio::test]
+async fn library_type_override_lets_a_mixed_library_merge_and_be_assigned() {
+    let f = Fixture::new().await;
+    f.state.config.write().await.merge_libraries = true;
+    healthy(&f).await;
+    for (index, upstream) in f.upstreams.iter().enumerate() {
+        // The first server's "Anime" is a mixed-content library: no type.
+        let anime = if index == 0 {
+            json!({"Id": LIBRARY, "Type": "CollectionFolder", "Name": "Anime"})
+        } else {
+            json!({"Id": LIBRARY, "Type": "CollectionFolder", "CollectionType": "tvshows", "Name": "Anime"})
+        };
+        Mock::given(path("/UserViews"))
+            .respond_with(list(vec![anime]))
+            .mount(upstream)
+            .await;
+    }
+    let servers = f.state.server_storage.list_servers().await.unwrap();
+    let mixed = servers
+        .iter()
+        .find(|server| server.url.as_str().trim_end_matches('/') == f.upstreams[0].uri())
+        .unwrap()
+        .id;
+    // Automatic detection: the untyped library cannot merge.
+    let before = fresh_views(&f).await;
+    assert_eq!(before["TotalRecordCount"], 2, "{before}");
+
+    f.state
+        .virtual_library_service
+        .set_library_type_override(mixed, LIBRARY, Some("tvshows"))
+        .await
+        .unwrap();
+    let merged = fresh_views(&f).await;
+    assert_eq!(merged["TotalRecordCount"], 1, "{merged}");
+    assert_eq!(merged["Items"][0]["CollectionType"], "tvshows");
+    assert_eq!(
+        f.state
+            .virtual_library_service
+            .get_discovered_library(mixed, LIBRARY)
+            .await
+            .unwrap()
+            .unwrap()
+            .collection_type,
+        "tvshows"
+    );
+
+    // An assigned library keeps its type until removed from the group.
+    let group = f
+        .state
+        .virtual_library_service
+        .create_group("Anime")
+        .await
+        .unwrap();
+    f.state
+        .virtual_library_service
+        .add_member(&group.virtual_id, mixed, LIBRARY, "Anime", "tvshows")
+        .await
+        .unwrap();
+    assert!(matches!(
+        f.state
+            .virtual_library_service
+            .set_library_type_override(mixed, LIBRARY, Some("movies"))
+            .await,
+        Err(crate::libraries::service::LibraryTypeOverrideError::Assigned(_))
+    ));
+    f.state
+        .virtual_library_service
+        .remove_member(&group.virtual_id, mixed, LIBRARY)
+        .await
+        .unwrap();
+
+    // Back to automatic detection: separate again.
+    f.state
+        .virtual_library_service
+        .set_library_type_override(mixed, LIBRARY, None)
+        .await
+        .unwrap();
+    assert_eq!(fresh_views(&f).await["TotalRecordCount"], 2);
+    assert!(matches!(
+        f.state
+            .virtual_library_service
+            .set_library_type_override(mixed, LIBRARY, Some("anime"))
+            .await,
+        Err(crate::libraries::service::LibraryTypeOverrideError::UnsupportedType)
+    ));
+}
+
+async fn fresh_views(f: &Fixture) -> Value {
+    f.state.catalog_snapshots.invalidate_viewer(&f.user.id);
+    catalog(f, "/UserViews").await
+}
