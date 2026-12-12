@@ -1,11 +1,18 @@
 //! Own virtual-library dependencies and coordinate discovery, membership, and resolution operations.
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+};
 
 use sqlx::{Sqlite, SqlitePool, Transaction};
 use tokio::sync::Mutex;
 use tracing::debug;
 use uuid::Uuid;
 
+use crate::persistence::epochs::EpochCache;
 use crate::{
     domain::ids::ServerId, media::storage::MediaStorageService,
     servers::storage::ServerStorageService,
@@ -30,12 +37,36 @@ struct AutomaticRefreshGeneration {
     latest_committed: u64,
 }
 
+/// Declared first in every function that writes library groups, members,
+/// discovered libraries or viewer inventories: dropped last, after the
+/// commit, it discards cached resolutions.
+pub(super) struct LibraryChange;
+
+impl Drop for LibraryChange {
+    fn drop(&mut self) {
+        crate::persistence::epochs::LIBRARIES.bump();
+    }
+}
+
+const LIBRARY_DOMAINS: &[&crate::persistence::epochs::Epoch] = &[
+    &crate::persistence::epochs::LIBRARIES,
+    &crate::persistence::epochs::SERVERS,
+];
+
+type ResolutionKey = (String, Option<VirtualLibraryAccessScope>);
+
 #[derive(Debug, Clone)]
 pub(crate) struct VirtualLibraryService {
     pool: SqlitePool,
     server_storage: ServerStorageService,
     media_storage: MediaStorageService,
     automatic_refresh_generations: Arc<Mutex<HashMap<String, AutomaticRefreshGeneration>>>,
+    /// Bumped by every administrator change to library groups, so cached
+    /// library roots that present the groups are not served after one.
+    assignments_revision: Arc<AtomicU64>,
+    /// Every routed request with a library or unknown ID resolves it.
+    resolutions: EpochCache<ResolutionKey, VirtualLibraryResolution>,
+    has_groups: EpochCache<(), bool>,
 }
 
 mod discovery;
@@ -53,7 +84,22 @@ impl VirtualLibraryService {
             server_storage,
             media_storage,
             automatic_refresh_generations: Arc::new(Mutex::new(HashMap::new())),
+            assignments_revision: Arc::default(),
+            resolutions: EpochCache::new(
+                LIBRARY_DOMAINS,
+                20_000,
+                std::time::Duration::from_secs(30 * 60),
+            ),
+            has_groups: EpochCache::new(LIBRARY_DOMAINS, 1, std::time::Duration::from_secs(3600)),
         }
+    }
+
+    pub(crate) fn assignments_revision(&self) -> u64 {
+        self.assignments_revision.load(Ordering::Acquire)
+    }
+
+    fn assignments_changed(&self) {
+        self.assignments_revision.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -75,12 +121,16 @@ async fn reset_empty_group_type(
     Ok(())
 }
 
+/// Record libraries a backend listed. Rows that would not change are left
+/// alone, so listing the same libraries again writes nothing. Returns whether
+/// any row was added or changed.
 async fn upsert_discovered_libraries(
     tx: &mut Transaction<'_, Sqlite>,
     libraries: &[DiscoveredLibrary],
-) -> Result<(), sqlx::Error> {
+) -> Result<bool, sqlx::Error> {
+    let mut changed = false;
     for library in libraries {
-        sqlx::query(
+        changed |= sqlx::query(
             "INSERT INTO discovered_libraries \
              (server_id, original_library_id, name, collection_type, last_seen_at) \
              VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP) \
@@ -88,16 +138,21 @@ async fn upsert_discovered_libraries(
                  name = excluded.name, \
                   collection_type = CASE WHEN TRIM(excluded.collection_type) = '' \
                       THEN discovered_libraries.collection_type ELSE excluded.collection_type END, \
-                 last_seen_at = CURRENT_TIMESTAMP",
+                 last_seen_at = CURRENT_TIMESTAMP \
+             WHERE discovered_libraries.name IS NOT excluded.name \
+                OR (TRIM(excluded.collection_type) != '' \
+                    AND discovered_libraries.collection_type IS NOT excluded.collection_type)",
         )
         .bind(library.server_id.as_i64())
         .bind(normalize_library_id(&library.original_library_id))
         .bind(&library.name)
         .bind(library.collection_type.trim().to_ascii_lowercase())
         .execute(&mut **tx)
-        .await?;
+        .await?
+        .rows_affected()
+            > 0;
     }
-    Ok(())
+    Ok(changed)
 }
 
 fn resolution(

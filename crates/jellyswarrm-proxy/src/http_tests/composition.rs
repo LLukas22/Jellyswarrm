@@ -745,3 +745,57 @@ async fn android_tv_upgrade_replaces_only_the_earlier_android_tv_login() {
         );
     }
 }
+
+/// Cookie sessions belong to the management UI only: its login still works
+/// through the production router, and client API responses carry no session.
+#[tokio::test]
+async fn ui_login_keeps_its_session_and_client_api_gets_none() {
+    use reqwest::header::{COOKIE, SET_COOKIE};
+    let f = Fixture::new().await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let ui = format!("{}/ui", f.url);
+
+    let anonymous = client.get(format!("{ui}/settings")).send().await.unwrap();
+    assert!(
+        anonymous.status().is_redirection(),
+        "{}",
+        anonymous.status()
+    );
+
+    let login = client
+        .post(format!("{ui}/login"))
+        .form(&[("username", "admin"), ("password", "jellyswarrm")])
+        .send()
+        .await
+        .unwrap();
+    assert!(login.status().is_redirection(), "{}", login.status());
+    let cookie = login
+        .headers()
+        .get_all(SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok()?.split(';').next().map(str::to_owned))
+        .collect::<Vec<_>>()
+        .join("; ");
+    assert!(!cookie.is_empty());
+
+    let settings = client
+        .get(format!("{ui}/settings"))
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(settings.status(), StatusCode::OK);
+
+    // A browser that also runs the web client sends the UI cookie along.
+    let api = client
+        .get(format!("{}/Users/Me", f.url))
+        .header("Authorization", auth(&f.user, "web"))
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert!(api.headers().get(SET_COOKIE).is_none());
+}

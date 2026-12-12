@@ -272,7 +272,11 @@ async fn failed_viewer_refresh_preserves_members_and_recovery_updates_them() {
     ] {
         fail.store(failing, Ordering::SeqCst);
         removed.store(missing, Ordering::SeqCst);
+        // The cached root is served while it refreshes, and the refresh
+        // updates the members.
+        f.state.catalog_snapshots.age();
         assert_eq!(catalog(&f, "/UserViews").await["Items"][0]["Id"], id);
+        f.state.catalog_snapshots.settle().await;
         let crate::libraries::service::VirtualLibraryResolution::Resolved(library) = f
             .state
             .virtual_library_service
@@ -311,4 +315,44 @@ async fn incompatible_assignments_do_not_block_new_automatic_memberships() {
         catalog(&f, &format!("/Items?ParentId={configured_id}")).await["TotalRecordCount"],
         0
     );
+}
+
+#[tokio::test]
+async fn cached_library_roots_follow_library_group_changes() {
+    let f = Fixture::new().await;
+    let id = configured(&f).await;
+    for upstream in &f.upstreams {
+        Mock::given(path("/UserViews"))
+            .respond_with(list(vec![library("movies")]))
+            .mount(upstream)
+            .await;
+    }
+    let views = || async {
+        let mut total = 0;
+        for upstream in &f.upstreams {
+            total += upstream
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|request| request.url.path() == "/UserViews")
+                .count();
+        }
+        total
+    };
+    let first = catalog(&f, "/UserViews").await;
+    assert_eq!(first["Items"][0]["Name"], "My Movies");
+    let fetched = views().await;
+    // Served from the cache.
+    assert_eq!(catalog(&f, "/UserViews").await, first);
+    assert_eq!(views().await, fetched);
+    // An administrator renames the group: the next root shows it at once.
+    f.state
+        .virtual_library_service
+        .rename_group(&id, "Films")
+        .await
+        .unwrap();
+    let renamed = catalog(&f, "/UserViews").await;
+    assert_eq!(renamed["Items"][0]["Name"], "Films");
+    assert!(views().await > fetched);
 }

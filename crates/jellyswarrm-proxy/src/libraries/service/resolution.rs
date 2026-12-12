@@ -23,6 +23,19 @@ impl VirtualLibraryService {
         virtual_id: &str,
         access_scope: Option<&VirtualLibraryAccessScope>,
     ) -> Result<VirtualLibraryResolution, sqlx::Error> {
+        self.resolutions
+            .get_or_load(
+                (virtual_id.to_owned(), access_scope.cloned()),
+                self.load_resolution(virtual_id, access_scope),
+            )
+            .await
+    }
+
+    async fn load_resolution(
+        &self,
+        virtual_id: &str,
+        access_scope: Option<&VirtualLibraryAccessScope>,
+    ) -> Result<VirtualLibraryResolution, sqlx::Error> {
         if let Some((group, members)) = self.resolve_group(virtual_id, access_scope).await? {
             let viewer = access_scope
                 .map(VirtualLibraryAccessScope::user_id)
@@ -107,10 +120,14 @@ impl VirtualLibraryService {
     }
 
     pub(super) async fn has_groups(&self) -> Result<bool, sqlx::Error> {
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM library_groups")
-            .fetch_one(&self.pool)
-            .await?;
-        Ok(count > 0)
+        self.has_groups
+            .get_or_load((), async {
+                let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM library_groups")
+                    .fetch_one(&self.pool)
+                    .await?;
+                Ok(count > 0)
+            })
+            .await
     }
 
     pub(super) async fn resolve_group(

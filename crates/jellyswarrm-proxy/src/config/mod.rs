@@ -133,8 +133,15 @@ fn default_catalog_cache_fresh_secs() -> u64 {
     5 * 60
 }
 
+/// A listing older than its freshness period is still served once while it
+/// is rebuilt, so a long maximum age keeps libraries instant, including after
+/// a restart, without serving outdated listings more than once.
 fn default_catalog_cache_max_age_secs() -> u64 {
-    6 * 60 * 60
+    7 * 24 * 60 * 60
+}
+
+fn default_catalog_cache_disk_mb() -> u64 {
+    1024
 }
 
 fn default_prefer_best_version() -> bool {
@@ -253,6 +260,11 @@ define_fallback_deserializer!(
     deserialize_catalog_cache_max_age_secs,
     u64,
     default_catalog_cache_max_age_secs
+);
+define_fallback_deserializer!(
+    deserialize_catalog_cache_disk_mb,
+    u64,
+    default_catalog_cache_disk_mb
 );
 define_fallback_deserializer!(
     deserialize_prefer_best_version,
@@ -383,6 +395,14 @@ pub(crate) struct AppConfig {
     )]
     pub(crate) catalog_cache_max_age_secs: u64,
 
+    /// Disk budget, in MiB, for catalog listings kept across restarts. 0
+    /// keeps listings in memory only.
+    #[serde(
+        default = "default_catalog_cache_disk_mb",
+        deserialize_with = "deserialize_catalog_cache_disk_mb"
+    )]
+    pub(crate) catalog_cache_disk_mb: u64,
+
     /// Order the versions of a merged item by quality (resolution, then HDR
     /// format, then bitrate) for the initial version selector.
     #[serde(
@@ -419,6 +439,7 @@ impl Default for AppConfig {
             catalog_cache_size_mb: default_catalog_cache_size_mb(),
             catalog_cache_fresh_secs: default_catalog_cache_fresh_secs(),
             catalog_cache_max_age_secs: default_catalog_cache_max_age_secs(),
+            catalog_cache_disk_mb: default_catalog_cache_disk_mb(),
             prefer_best_version: default_prefer_best_version(),
         }
     }
@@ -461,6 +482,7 @@ impl fmt::Debug for AppConfig {
                 "catalog_cache_max_age_secs",
                 &self.catalog_cache_max_age_secs,
             )
+            .field("catalog_cache_disk_mb", &self.catalog_cache_disk_mb)
             .field("prefer_best_version", &self.prefer_best_version)
             .finish()
     }
@@ -679,6 +701,7 @@ mod tests {
             ("JELLYSWARRM_CATALOG_CACHE_SIZE_MB", "512"),
             ("JELLYSWARRM_CATALOG_CACHE_FRESH_SECS", "60"),
             ("JELLYSWARRM_CATALOG_CACHE_MAX_AGE_SECS", "0"),
+            ("JELLYSWARRM_CATALOG_CACHE_DISK_MB", "64"),
             ("JELLYSWARRM_DEBUG_USER__USERNAME", "debug"),
             ("JELLYSWARRM_DEBUG_USER__PASSWORD", "secret"),
         ]);
@@ -687,6 +710,7 @@ mod tests {
         assert_eq!(config.catalog_cache_size_mb, 512);
         assert_eq!(config.catalog_cache_fresh_secs, 60);
         assert_eq!(config.catalog_cache_max_age_secs, 0);
+        assert_eq!(config.catalog_cache_disk_mb, 64);
         assert_eq!(config.debug_user.unwrap().username, "debug");
     }
 

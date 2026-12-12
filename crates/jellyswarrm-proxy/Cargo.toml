@@ -44,7 +44,7 @@ regex = { workspace = true }
 reqwest = { workspace = true }
 rust-embed = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 serde_with = { workspace = true }
 sha2 = { workspace = true }
 sqlx = { workspace = true }
@@ -61,10 +61,11 @@ tracing-appender = { workspace = true }
 tracing-subscriber = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
+zstd = "0.13"
+mimalloc = { version = "0.1", default-features = false }
 
 [dev-dependencies]
 flate2 = "1.1.2"
-zstd = "0.13"
 tempfile = { workspace = true }
 testcontainers = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

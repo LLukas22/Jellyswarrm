@@ -50,13 +50,15 @@ async fn a_mutation_fences_inflight_builds_without_invalidating_another_viewer()
         release.notify_one();
     };
     let (old, ()) = tokio::join!(old_build, mutation);
-    assert_eq!(old.unwrap()["Items"][0]["Id"], "old");
+    assert_eq!(old.unwrap().into_json().unwrap()["Items"][0]["Id"], "old");
     let fresh = prepare("viewer");
     let fresh = SnapshotRequest::prepare(&state, &fresh, &[], "listing").await;
     assert_eq!(
         fresh
             .serve(&state, async move { Ok(value("new")) })
             .await
+            .unwrap()
+            .into_json()
             .unwrap()["Items"][0]["Id"],
         "new"
     );
@@ -68,6 +70,8 @@ async fn a_mutation_fences_inflight_builds_without_invalidating_another_viewer()
                 panic!("another viewer's snapshot must survive")
             })
             .await
+            .unwrap()
+            .into_json()
             .unwrap()["Items"][0]["Id"],
         "other"
     );

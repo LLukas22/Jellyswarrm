@@ -28,6 +28,7 @@ use super::{
         CatalogRequestPolicy, UPSTREAM_PAGE_SIZE, UPSTREAM_SCAN_CONCURRENCY,
     },
     scan::{CatalogReport, FetchOutcome, PartialReason, ScanProgress, SourceOutcome},
+    shared_items::{Assembled, PageRecords, SharedScan},
 };
 use crate::protocol::url::replace_path_id;
 
@@ -372,8 +373,22 @@ async fn fetch_compact_source(
         target,
         ..
     } = source;
-    let mut listing = StoredListing::new(state.catalog_snapshots.item_store());
+    let store = state.catalog_snapshots.item_store();
+    let mut listing = StoredListing::new(Arc::clone(&store));
     let mut keys = Vec::new();
+    let server_name = target.server.name.clone();
+    // Sort keys and records are made on each page's task; the scan only
+    // adds them in order. Names this listing presents differently go to its
+    // overlay, so shared records keep the backend's names.
+    let prepare = move |page: ItemsResponseVariants, records: Option<PageRecords>| {
+        let items = page.into_items();
+        let keys = items.iter().map(|item| sort.key(item)).collect::<Vec<_>>();
+        store
+            .prepare(items, records, |item| {
+                name_policy.renamed(item, &server_name)
+            })
+            .map(|items| (keys, items))
+    };
     let shape = scan_pages(
         index,
         &state,
@@ -381,13 +396,11 @@ async fn fetch_compact_source(
         &target.session,
         &target.server,
         ScanPolicy::Items,
-        |page| {
-            let mut items = page.into_items();
-            for item in &mut items {
-                keys.push(sort.key(item));
-                name_policy.apply(item, &target.server.name);
-            }
-            listing.extend_items(items)
+        Arc::new(prepare),
+        |(page_keys, items)| {
+            keys.extend(page_keys);
+            listing.extend_prepared(items);
+            Ok(())
         },
     )
     .await?;
@@ -632,7 +645,8 @@ async fn fetch_paged_items_from_server(
         &session,
         &server,
         ScanPolicy::Items,
-        |page| {
+        Arc::new(|page, _| Ok(page)),
+        |page: ItemsResponseVariants| {
             items.extend(page.into_items());
             Ok(())
         },
@@ -645,21 +659,50 @@ async fn fetch_paged_items_from_server(
     }))
 }
 
-/// Pass each validated page to the consumer before requesting another batch.
-/// Item scans translate and stage discoveries. A successful scan publishes
-/// those discoveries, while inventory scans return raw IDs to their caller.
-async fn scan_pages(
+/// Pass each validated page to the consumer, strictly in offset order.
+/// Item scans translate pages and stage discoveries. A successful scan
+/// publishes those discoveries, while inventory scans return raw IDs to their
+/// caller.
+///
+/// Once a counted page has told us the size of the listing, up to
+/// [`UPSTREAM_SCAN_CONCURRENCY`] further pages are in flight while earlier
+/// ones are consumed. Each page is fetched, parsed and translated on its own
+/// task, so pages are processed in parallel and the backend never waits for
+/// the proxy. Library inventories and uncounted listings stay sequential.
+#[allow(clippy::too_many_arguments)]
+async fn scan_pages<P: Send + 'static>(
     index: usize,
     state: &MediaServices,
     request: reqwest::Request,
     session: &AuthorizationSession,
     server: &Server,
     policy: ScanPolicy,
-    mut accept_page: impl FnMut(ItemsResponseVariants) -> Result<(), ApplicationError>,
+    prepare: Arc<PreparePage<P>>,
+    mut accept_page: impl FnMut(P) -> Result<(), ApplicationError>,
 ) -> Result<ResponseShape, ApplicationError> {
     let proxy_api_key = JellyfinAuthorization::from_headers_url(request.headers(), request.url())
         .and_then(|auth| auth.token_ref().map(str::to_string));
     let request = prepare_backend_request(request, state, session, server).await?;
+    // Item scans built for a shared listing reuse the item data other
+    // viewers' scans left behind.
+    let shared = if matches!(policy, ScanPolicy::Items) {
+        // Delivery URLs carry the scan's token: only the shared listing
+        // token, or none, can be handed to other viewers.
+        let token = proxy_api_key.as_deref();
+        let context = translation_context(state, server, token.is_some()).await;
+        state
+            .catalog_snapshots
+            .shared_items()
+            .plan(
+                server.id,
+                &request,
+                context,
+                token.is_none_or(|token| token == super::snapshots::SHARED_TOKEN),
+            )
+            .map(Arc::new)
+    } else {
+        None
+    };
     let mut libraries = Vec::new();
     // The configured timeout bounds each page, not the size of a valid catalog.
     let page_timeout = Duration::from_secs(state.config.read().await.timeout.clamp(1, 300));
@@ -671,98 +714,114 @@ async fn scan_pages(
     // the same short length again; one that returned a short page only once
     // keeps the full page size.
     let mut short_page: Option<usize> = None;
-    let permits = state.catalog_snapshots.scan_permits(server.id);
-    'scan: loop {
-        // Once a counted page has told us the size of the listing, fetch the
-        // next few pages together. They are still accepted strictly in offset
-        // order with the same validation as a sequential scan. Library
-        // inventories and uncounted listings stay sequential.
+    let job = PageJob {
+        index,
+        state: state.clone(),
+        server: server.clone(),
+        proxy_api_key,
+        shared,
+        permits: state.catalog_snapshots.scan_permits(server.id),
+        page_timeout,
+        translate: matches!(policy, ScanPolicy::Items),
+        prepare,
+    };
+    let mut in_flight = InFlight::default();
+    loop {
         let offset = progress.offset();
-        let batch = match (policy, known_total) {
+        let ahead = match (policy, known_total) {
             // Probe the next page alone after a short one.
             _ if short_page.is_some() => 1,
-            (ScanPolicy::Items, Some(total)) => total
-                .saturating_sub(offset)
-                .div_ceil(page_size)
-                .clamp(1, UPSTREAM_SCAN_CONCURRENCY),
+            (ScanPolicy::Items, Some(_)) => UPSTREAM_SCAN_CONCURRENCY,
             _ => 1,
         };
-        let mut pages = Vec::with_capacity(batch);
-        for page in 0..batch {
-            let mut page_request = request
+        let mut next = in_flight.next_offset().unwrap_or(offset);
+        while in_flight.len() < ahead
+            && (in_flight.is_empty() || known_total.is_some_and(|total| next < total))
+        {
+            let (lean, template) = job
+                .shared
+                .as_deref()
+                .map_or((false, &request), SharedScan::request);
+            let mut page_request = template
                 .try_clone()
                 .ok_or(ApplicationError::MissingIdentity("cloneable catalog page"))?;
-            if matches!(policy, ScanPolicy::Items) || offset > 0 {
-                set_upstream_page(page_request.url_mut(), offset + page * page_size, page_size);
+            if matches!(policy, ScanPolicy::Items) || next > 0 {
+                set_upstream_page(page_request.url_mut(), next, page_size);
             }
-            let permits = Arc::clone(&permits);
-            let page =
-                execute_raw_items_request(index, state.clone(), page_request, server.clone());
-            pages.push(async move {
-                // Wait for a slot before the page timeout starts, so queued
-                // pages do not time out behind other builds' scans.
-                let _permit = permits.acquire_owned().await;
-                tokio::time::timeout(page_timeout, page).await
-            });
-        }
-        for page in futures_util::future::join_all(pages).await {
-            let page = match page {
-                Ok(Ok(page)) => page.response,
-                Ok(Err(status)) if progress.offset() == 0 => return Err(status),
-                Err(error) if progress.offset() == 0 => {
-                    return Err(
-                        ApplicationError::Internal(error.into()).at(FailureStage::CatalogDeadline)
-                    )
-                }
-                Ok(Err(error)) => {
-                    return Err(ApplicationError::IncompleteCatalog {
-                        reason: PartialReason::Failed,
-                        cause: Some(Box::new(error)),
-                    })
-                }
-                Err(error) => {
-                    return Err(ApplicationError::IncompleteCatalog {
-                        reason: PartialReason::Deadline,
-                        cause: Some(Box::new(ApplicationError::Internal(error.into()))),
-                    })
-                }
+            let page = PageRequest {
+                request: page_request,
+                lean,
+                start: next,
+                limit: page_size,
             };
-            if let ItemsResponseVariants::WithCount(page) = &page {
-                known_total = Some(page.total_record_count.max(0) as usize);
-            }
-            let bare_inventory = matches!(policy, ScanPolicy::LibraryInventory)
-                && matches!(page, ItemsResponseVariants::Bare(_));
-            let received = page.len();
-            let step = progress.accept(&page)?;
-            let page = if matches!(policy, ScanPolicy::Items) {
-                libraries.extend(discovered_libraries_from_response(server.id, &page));
-                translate_page(page, state, server, proxy_api_key.as_deref()).await?
-            } else {
-                page
-            };
-            accept_page(page)?;
-            if step == super::scan::ScanStep::Complete || bare_inventory {
-                break 'scan;
-            }
-            if received < page_size {
-                // A backend may return a short page before the end. Later
-                // pages of this batch then start at the wrong offset, so drop
-                // them and continue from what was actually received. Two short
-                // pages of the same length mean the backend caps its pages, so
-                // request that size from then on.
-                if known_total.is_some() && matches!(policy, ScanPolicy::Items) {
-                    if short_page == Some(received) {
-                        page_size = received;
-                        short_page = None;
-                    } else {
-                        short_page = Some(received);
-                    }
-                }
-                continue 'scan;
-            }
-            short_page = None;
+            in_flight.spawn(next, page_size, job.clone().run(page));
+            next += page_size;
         }
+        let (limit, task) = in_flight.pop().expect("a page is in flight");
+        let page = match task.await {
+            Ok(page) => page,
+            Err(error) => {
+                return Err(ApplicationError::Internal(error.into()));
+            }
+        };
+        let page = match page {
+            Ok(page) => page,
+            Err(PageError::Status(status)) if progress.offset() == 0 => return Err(status),
+            Err(PageError::Elapsed(error)) if progress.offset() == 0 => {
+                return Err(
+                    ApplicationError::Internal(error.into()).at(FailureStage::CatalogDeadline)
+                )
+            }
+            Err(PageError::Status(error)) => {
+                return Err(ApplicationError::IncompleteCatalog {
+                    reason: PartialReason::Failed,
+                    cause: Some(Box::new(error)),
+                })
+            }
+            Err(PageError::Elapsed(error)) => {
+                return Err(ApplicationError::IncompleteCatalog {
+                    reason: PartialReason::Deadline,
+                    cause: Some(Box::new(ApplicationError::Internal(error.into()))),
+                })
+            }
+        };
+        let FetchedPage {
+            meta,
+            libraries: discovered,
+            processed,
+        } = page;
+        if let Some(total) = meta.total() {
+            known_total = Some(total);
+        }
+        let bare_inventory =
+            matches!(policy, ScanPolicy::LibraryInventory) && meta.total().is_none();
+        let received = meta.len();
+        let step = progress.accept_meta(&meta)?;
+        libraries.extend(discovered);
+        accept_page(processed?)?;
+        if step == super::scan::ScanStep::Complete || bare_inventory {
+            break;
+        }
+        if received < limit {
+            // A backend may return a short page before the end. Pages
+            // requested after it then start at the wrong offset, so drop
+            // them and continue from what was actually received. Two short
+            // pages of the same length mean the backend caps its pages, so
+            // request that size from then on.
+            in_flight.abort();
+            if known_total.is_some() && matches!(policy, ScanPolicy::Items) {
+                if short_page == Some(received) {
+                    page_size = received;
+                    short_page = None;
+                } else {
+                    short_page = Some(received);
+                }
+            }
+            continue;
+        }
+        short_page = None;
     }
+    in_flight.abort();
 
     if matches!(policy, ScanPolicy::Items) {
         track_libraries(state, server, &libraries).await;
@@ -772,6 +831,314 @@ async fn scan_pages(
     } else {
         ResponseShape::Bare
     })
+}
+
+/// Turns a translated page into what the scan's consumer takes, on the
+/// page's own task. Pages of scans that share item data come with their
+/// items' registry identities.
+type PreparePage<P> =
+    dyn Fn(ItemsResponseVariants, Option<PageRecords>) -> Result<P, ApplicationError> + Send + Sync;
+
+type PageTask<P> = tokio::task::JoinHandle<Result<FetchedPage<P>, PageError>>;
+
+/// Pages requested ahead of the one being consumed, in offset order.
+struct InFlight<P> {
+    /// Start, limit and task of each page.
+    pages: std::collections::VecDeque<(usize, usize, PageTask<P>)>,
+}
+
+impl<P> Default for InFlight<P> {
+    fn default() -> Self {
+        Self {
+            pages: std::collections::VecDeque::new(),
+        }
+    }
+}
+
+impl<P: Send + 'static> InFlight<P> {
+    fn spawn(
+        &mut self,
+        start: usize,
+        limit: usize,
+        page: impl Future<Output = Result<FetchedPage<P>, PageError>> + Send + 'static,
+    ) {
+        self.pages.push_back((start, limit, tokio::spawn(page)));
+    }
+
+    fn pop(&mut self) -> Option<(usize, PageTask<P>)> {
+        self.pages.pop_front().map(|(_, limit, task)| (limit, task))
+    }
+
+    fn next_offset(&self) -> Option<usize> {
+        self.pages.back().map(|(start, limit, _)| start + limit)
+    }
+
+    fn len(&self) -> usize {
+        self.pages.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pages.is_empty()
+    }
+
+    fn abort(&mut self) {
+        for (_, _, task) in self.pages.drain(..) {
+            task.abort();
+        }
+    }
+}
+
+impl<P> Drop for InFlight<P> {
+    fn drop(&mut self) {
+        for (_, _, task) in self.pages.drain(..) {
+            task.abort();
+        }
+    }
+}
+
+enum PageError {
+    Status(ApplicationError),
+    Elapsed(tokio::time::error::Elapsed),
+}
+
+/// A fetched page: what paging validation needs of the upstream page, and
+/// the page as the consumer receives it.
+struct FetchedPage<P> {
+    meta: super::scan::PageMeta,
+    libraries: Vec<DiscoveredLibrary>,
+    processed: Result<P, ApplicationError>,
+}
+
+struct PageRequest {
+    request: reqwest::Request,
+    /// Requested lean.
+    lean: bool,
+    start: usize,
+    limit: usize,
+}
+
+/// Everything a page task needs, owned, so pages run on their own tasks.
+struct PageJob<P> {
+    index: usize,
+    state: MediaServices,
+    server: Server,
+    proxy_api_key: Option<String>,
+    shared: Option<Arc<SharedScan>>,
+    permits: Arc<tokio::sync::Semaphore>,
+    page_timeout: Duration,
+    /// Item scans translate their pages; inventory scans keep them raw.
+    translate: bool,
+    prepare: Arc<PreparePage<P>>,
+}
+
+impl<P> Clone for PageJob<P> {
+    fn clone(&self) -> Self {
+        Self {
+            index: self.index,
+            state: self.state.clone(),
+            server: self.server.clone(),
+            proxy_api_key: self.proxy_api_key.clone(),
+            shared: self.shared.clone(),
+            permits: Arc::clone(&self.permits),
+            page_timeout: self.page_timeout,
+            translate: self.translate,
+            prepare: Arc::clone(&self.prepare),
+        }
+    }
+}
+
+impl<P: Send + 'static> PageJob<P> {
+    async fn run(self, page: PageRequest) -> Result<FetchedPage<P>, PageError> {
+        let PageRequest {
+            request,
+            lean,
+            start,
+            limit,
+        } = page;
+        let page = self.fetch(request).await?;
+        let meta = super::scan::PageMeta::of(&page);
+        if !self.translate {
+            return Ok(FetchedPage {
+                meta,
+                libraries: Vec::new(),
+                processed: (self.prepare)(page, None),
+            });
+        }
+        let libraries = discovered_libraries_from_response(self.server.id, &page);
+        let processed = match self.shared.clone() {
+            Some(scan) => {
+                self.translate_shared(
+                    &scan,
+                    SharedPage {
+                        page,
+                        lean,
+                        start,
+                        limit,
+                    },
+                )
+                .await
+            }
+            None => translate_page(
+                page,
+                &self.state,
+                &self.server,
+                self.proxy_api_key.as_deref(),
+            )
+            .await
+            .map(|page| (page, None)),
+        };
+        Ok(FetchedPage {
+            meta,
+            libraries,
+            processed: processed.and_then(|(page, records)| (self.prepare)(page, records)),
+        })
+    }
+
+    async fn fetch(&self, request: reqwest::Request) -> Result<ItemsResponseVariants, PageError> {
+        match fetch_scan_page(
+            self.index,
+            &self.state,
+            request,
+            &self.server,
+            Arc::clone(&self.permits),
+            self.page_timeout,
+        )
+        .await
+        {
+            Ok(Ok(page)) => Ok(page.response),
+            Ok(Err(status)) => Err(PageError::Status(status)),
+            Err(elapsed) => Err(PageError::Elapsed(elapsed)),
+        }
+    }
+
+    /// Translate a page of a scan that shares item data, with its items'
+    /// registry identities. A lean page is completed from registered
+    /// records, or fetched again in full when it holds items without a
+    /// current record.
+    async fn translate_shared(
+        &self,
+        scan: &SharedScan,
+        page: SharedPage,
+    ) -> Result<(ItemsResponseVariants, Option<PageRecords>), ApplicationError> {
+        let shared = self.state.catalog_snapshots.shared_items();
+        let SharedPage {
+            mut page,
+            lean,
+            start,
+            limit,
+        } = page;
+        let identities = scan.identify(page_items(&mut page));
+        if !lean {
+            return self.translate_full(scan, page, identities).await;
+        }
+        // Known items skip translation: their records already are translated.
+        let received = identities.len();
+        let items = std::mem::take(page_items(&mut page));
+        if let Assembled::Complete(items, records) = scan.assemble(shared, items, identities) {
+            *page_items(&mut page) = items;
+            return Ok((page, Some(records)));
+        }
+        let mut request = scan
+            .full_request()
+            .try_clone()
+            .ok_or(ApplicationError::MissingIdentity("cloneable catalog page"))?;
+        set_upstream_page(request.url_mut(), start, limit);
+        let mut full = match self.fetch(request).await {
+            Ok(page) => page,
+            Err(PageError::Status(error)) => {
+                return Err(ApplicationError::IncompleteCatalog {
+                    reason: PartialReason::Failed,
+                    cause: Some(Box::new(error)),
+                })
+            }
+            Err(PageError::Elapsed(error)) => {
+                return Err(ApplicationError::IncompleteCatalog {
+                    reason: PartialReason::Deadline,
+                    cause: Some(Box::new(ApplicationError::Internal(error.into()))),
+                })
+            }
+        };
+        // The scan already accepted the lean page's length. A listing that
+        // changed in between is caught by the next build.
+        if full.len() != received {
+            return Err(ApplicationError::IncompleteCatalog {
+                reason: PartialReason::Failed,
+                cause: None,
+            });
+        }
+        let identities = scan.identify(page_items(&mut full));
+        self.translate_full(scan, full, identities).await
+    }
+
+    async fn translate_full(
+        &self,
+        scan: &SharedScan,
+        page: ItemsResponseVariants,
+        identities: Vec<Option<super::shared_items::Identity>>,
+    ) -> Result<(ItemsResponseVariants, Option<PageRecords>), ApplicationError> {
+        let translated = translate_page(
+            page,
+            &self.state,
+            &self.server,
+            self.proxy_api_key.as_deref(),
+        )
+        .await?;
+        // Translation keeps every item in place; anything else must not
+        // attach identities to the wrong items.
+        let records = (translated.len() == identities.len()).then(|| scan.records(identities));
+        Ok((translated, records))
+    }
+}
+
+/// One scan page, once a slot against the backend is free. The page timeout
+/// starts with the request, so queued pages do not time out behind other
+/// builds' scans.
+async fn fetch_scan_page(
+    index: usize,
+    state: &MediaServices,
+    request: reqwest::Request,
+    server: &Server,
+    permits: Arc<tokio::sync::Semaphore>,
+    page_timeout: Duration,
+) -> Result<Result<RawServerItems, ApplicationError>, tokio::time::error::Elapsed> {
+    let page = execute_raw_items_request(index, state.clone(), request, server.clone());
+    let _permit = permits.acquire_owned().await;
+    tokio::time::timeout(page_timeout, page).await
+}
+
+/// What shapes translated items besides the request: the backend, the
+/// proxy's public identity and whether delivery URLs carry a token.
+async fn translation_context(state: &MediaServices, server: &Server, token: bool) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let config = state.config.read().await;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    format!(
+        "{token}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+        server.url.as_str(),
+        server.media_streaming_mode,
+        config.url_prefix,
+        config.public_address,
+        config.server_id,
+        config.server_name,
+        config.media_streaming_mode,
+    )
+    .hash(&mut hasher);
+    hasher.finish()
+}
+
+struct SharedPage {
+    page: ItemsResponseVariants,
+    /// Requested lean.
+    lean: bool,
+    start: usize,
+    limit: usize,
+}
+
+fn page_items(page: &mut ItemsResponseVariants) -> &mut Vec<crate::protocol::models::MediaItem> {
+    match page {
+        ItemsResponseVariants::WithCount(counted) => &mut counted.items,
+        ItemsResponseVariants::Bare(items) => items,
+    }
 }
 
 async fn fetch_raw_items_from_server(
@@ -840,7 +1207,8 @@ async fn fetch_library_inventory(
         &session,
         &server,
         ScanPolicy::LibraryInventory,
-        |page| {
+        Arc::new(|page, _| Ok(page)),
+        |page: ItemsResponseVariants| {
             items.extend(page.into_items());
             Ok(())
         },
@@ -895,17 +1263,14 @@ async fn execute_raw_items_request(
     request: reqwest::Request,
     server: Server,
 ) -> Result<RawServerItems, ApplicationError> {
-    let response =
-        crate::application::request::response::execute_json_request::<serde_json::Value>(
-            &state.reqwest_client,
-            request,
-        )
-        .await
-        .inspect_err(|e| {
-            error!("Failed to get items from server '{}': {:?}", server.name, e);
-        })?;
-
-    let items_response: ItemsResponseVariants = response_json_to_payload(response)?;
+    // Straight into items: a JSON value first would double the parsing.
+    let items_response = crate::application::request::response::execute_json_request::<
+        ItemsResponseVariants,
+    >(&state.reqwest_client, request)
+    .await
+    .inspect_err(|e| {
+        error!("Failed to get items from server '{}': {:?}", server.name, e);
+    })?;
     debug!(
         "Fetched {} raw items from server '{}' at index {}",
         items_response.len(),
@@ -1015,12 +1380,22 @@ async fn translate_page(
 ) -> Result<ItemsResponseVariants, ApplicationError> {
     let mut page_json = serde_json::to_value(&page).map_err(ApplicationError::Serialization)?;
     drop(page);
+    // Resolve the page's media IDs in batches. If that fails, translation
+    // still maps each ID on its own.
+    let known = match state.prepare_media_mappings(&page_json, server).await {
+        Ok(known) => Some(Arc::new(known)),
+        Err(error) => {
+            warn!("Batched media ID mapping failed, mapping one by one: {error:?}");
+            None
+        }
+    };
     state
-        .process_response_json(
+        .process_response_json_with(
             &mut page_json,
             server,
             ResponseProcessingProfile::Media,
             proxy_api_key,
+            known,
         )
         .await
         .inspect_err(|error| {

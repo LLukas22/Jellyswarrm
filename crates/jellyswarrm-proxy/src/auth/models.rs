@@ -176,6 +176,13 @@ impl<'r> sqlx::FromRow<'r, SqliteRow> for ServerMapping {
 
 #[derive(Debug, Clone)]
 pub(crate) struct AuthorizationSession {
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "row identity; listings are shared across a viewer's sessions"
+        )
+    )]
     pub(crate) id: i64,
     pub(crate) user_id: UserId,
 

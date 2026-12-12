@@ -28,6 +28,7 @@ use super::{
         automatic_library_key, is_live_tv_user_view, presentable_library_collection_type,
     },
     postprocessing::FederatedItems,
+    snapshots::{SnapshotBody, SnapshotResponse},
 };
 
 struct AutomaticGroupPresentation {
@@ -245,7 +246,7 @@ pub(super) async fn get_automatic_library_root(
     state: &MediaServices,
     preprocessed: OperationRequest,
     targets: Vec<CatalogFetchTarget>,
-) -> Result<serde_json::Value, ApplicationError> {
+) -> Result<SnapshotResponse, ApplicationError> {
     let policy = preprocessed.catalog_query().policy(false);
     let OperationRequest {
         original_request,
@@ -264,7 +265,7 @@ pub(super) async fn get_automatic_library_root(
     let FetchedCatalog {
         server_items,
         response_shape,
-        ..
+        report,
     } = fetch_inventory(state, &original_request, targets).await?;
     let refreshed_server_ids = server_items
         .iter()
@@ -306,7 +307,12 @@ pub(super) async fn get_automatic_library_root(
 
     let items =
         FederatedItems::from_merged_items(library_items).merge_interleaved(non_library_per_server);
-    finalize_items_response(state, &original_request, items, &policy, response_shape).await
+    let response =
+        finalize_items_response(state, &original_request, items, &policy, response_shape).await?;
+    Ok(SnapshotResponse {
+        response: SnapshotBody::Json(response),
+        report,
+    })
 }
 
 async fn present_configured_library_groups(
@@ -356,13 +362,13 @@ pub(super) async fn get_configured_library_root(
     state: &MediaServices,
     preprocessed: OperationRequest,
     targets: Vec<CatalogFetchTarget>,
-) -> Result<serde_json::Value, ApplicationError> {
+) -> Result<SnapshotResponse, ApplicationError> {
     let policy = preprocessed.catalog_query().policy(false);
     let original_request = preprocessed.original_request;
     let FetchedCatalog {
         server_items,
         response_shape,
-        ..
+        report,
     } = fetch_inventory(state, &original_request, targets).await?;
     let LibraryRootInventory {
         configured_groups,
@@ -389,8 +395,12 @@ pub(super) async fn get_configured_library_root(
 
     let items =
         FederatedItems::from_merged_items(library_items).merge_interleaved(non_library_per_server);
-
-    finalize_items_response(state, &original_request, items, &policy, response_shape).await
+    let response =
+        finalize_items_response(state, &original_request, items, &policy, response_shape).await?;
+    Ok(SnapshotResponse {
+        response: SnapshotBody::Json(response),
+        report,
+    })
 }
 
 async fn process_media_items_for_server(

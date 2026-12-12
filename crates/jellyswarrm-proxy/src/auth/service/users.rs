@@ -21,6 +21,7 @@ impl UserAuthorizationService {
         username: &str,
         password: &Password,
     ) -> Result<LocalUser, sqlx::Error> {
+        let _changed = super::AuthChange;
         let username_key = Self::normalized_username_key(username);
 
         if let Some(user) = self.get_user_by_username(username).await? {
@@ -96,6 +97,7 @@ impl UserAuthorizationService {
         username: &str,
         password: &Password,
     ) -> Result<LocalUser, sqlx::Error> {
+        let _changed = super::AuthChange;
         let local_credential = LocalCredential::from_password(password).await?;
         let username_key = Self::normalized_username_key(username);
         let virtual_key = generate_token();
@@ -156,6 +158,36 @@ impl UserAuthorizationService {
         token: &str,
     ) -> Result<Option<(LocalUser, CallerCredential)>, sqlx::Error> {
         use sha2::{Digest, Sha256};
+        use std::sync::atomic::Ordering;
+        let hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        let cached = self
+            .caches
+            .credentials
+            .get_or_load(hash, self.load_credential(token, &hash))
+            .await?;
+        let Some(cached) = cached else {
+            return Ok(None);
+        };
+        if !cached.api_key {
+            let now = chrono::Utc::now().timestamp();
+            let last_used_at = cached.last_used_at.load(Ordering::Acquire);
+            if last_used_at <= now - 600
+                && cached
+                    .last_used_at
+                    .compare_exchange(last_used_at, now, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                sqlx::query("UPDATE client_logins SET last_used_at=unixepoch() WHERE id=? AND last_used_at<=unixepoch()-600").bind(cached.login_id).execute(&self.pool).await?;
+            }
+        }
+        Ok(Some((cached.user, cached.credential)))
+    }
+
+    async fn load_credential(
+        &self,
+        token: &str,
+        hash: &[u8; 32],
+    ) -> Result<Option<super::CachedCredential>, sqlx::Error> {
         use sqlx::FromRow;
         let row = sqlx::query(
             "SELECT u.*, c.login_id, c.api_key,c.last_used_at FROM users u JOIN (
@@ -164,26 +196,29 @@ impl UserAuthorizationService {
                 JOIN client_logins l ON l.api_key_id = k.id WHERE k.access_token = ?
             ) c ON c.user_id = u.id",
         )
-        .bind(Sha256::digest(token.as_bytes()).to_vec())
+        .bind(hash.to_vec())
         .bind(token)
         .fetch_optional(&self.pool)
         .await?;
-        if let Some(row) = &row {
-            if !row.try_get::<bool, _>("api_key")?
-                && row.try_get::<i64, _>("last_used_at")? <= chrono::Utc::now().timestamp() - 600
-            {
-                sqlx::query("UPDATE client_logins SET last_used_at=unixepoch() WHERE id=? AND last_used_at<=unixepoch()-600").bind(row.try_get::<i64,_>("login_id")?).execute(&self.pool).await?;
-            }
-        }
         row.map(|row| {
-            let credential = if row.try_get::<bool, _>("api_key")? {
-                CallerCredential::ApplicationKey(row.try_get("login_id")?)
+            let api_key = row.try_get::<bool, _>("api_key")?;
+            let login_id: i64 = row.try_get("login_id")?;
+            let credential = if api_key {
+                CallerCredential::ApplicationKey(login_id)
             } else {
-                CallerCredential::Login(row.try_get("login_id")?)
+                CallerCredential::Login(login_id)
             };
             let mut user = LocalUser::from_row(&row)?;
-            user.login_id = Some(row.try_get("login_id")?);
-            Ok((user, credential))
+            user.login_id = Some(login_id);
+            Ok(super::CachedCredential {
+                user,
+                credential,
+                login_id,
+                api_key,
+                last_used_at: std::sync::Arc::new(std::sync::atomic::AtomicI64::new(
+                    row.try_get("last_used_at")?,
+                )),
+            })
         })
         .transpose()
     }
@@ -236,6 +271,7 @@ impl UserAuthorizationService {
         mut user: LocalUser,
         password: &Password,
     ) -> Result<LocalUser, sqlx::Error> {
+        let _changed = super::AuthChange;
         let LocalCredential::Password(old_hash) = &user.local_credential else {
             return Ok(user);
         };
@@ -320,6 +356,7 @@ impl UserAuthorizationService {
         user_id: &str,
         shown: bool,
     ) -> Result<bool, LoginScreenError> {
+        let _changed = super::AuthChange;
         if shown {
             let Some(user) = self.get_user_by_id(user_id).await? else {
                 return Ok(false);
@@ -340,6 +377,7 @@ impl UserAuthorizationService {
 
     /// Delete a user
     pub(crate) async fn delete_user(&self, user_id: &str) -> Result<bool, sqlx::Error> {
+        let _changed = super::AuthChange;
         let res = sqlx::query("DELETE FROM users WHERE id = ?")
             .bind(user_id)
             .execute(&self.pool)
@@ -377,6 +415,7 @@ impl UserAuthorizationService {
         local_credential: &LocalCredential,
         admin_password: &Password,
     ) -> Result<bool, sqlx::Error> {
+        let _changed = super::AuthChange;
         let user_id = &expected_user.id;
         let prior_key = expected_user.local_credential.mapping_key();
         let mut transaction = self.pool.begin().await?;

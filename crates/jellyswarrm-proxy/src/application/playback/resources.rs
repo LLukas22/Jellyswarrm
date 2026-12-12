@@ -3,7 +3,7 @@
 use super::target::{MediaTargetResolver, PlaybackIntent, ResolutionError, SelectionPolicy};
 use crate::application::error::{ApplicationError, FailureStage};
 use crate::application::media_services::MediaServices;
-use tracing::info;
+use tracing::debug;
 
 use crate::{
     application::request::{
@@ -133,7 +133,8 @@ async fn forward_media_request(
 
     match server.media_streaming_mode {
         MediaStreamingMode::Redirect => {
-            info!(
+            // Debug, not info: this runs for every segment and range request.
+            debug!(
                 "Redirecting {} via {}: {}",
                 log_label,
                 server.name,
@@ -144,7 +145,7 @@ async fn forward_media_request(
             delivery::redirect(&request, token.as_deref()).map_err(ApplicationError::from)
         }
         MediaStreamingMode::Proxy => {
-            info!(
+            debug!(
                 "Proxying {} from {}: {}",
                 log_label,
                 server.name,

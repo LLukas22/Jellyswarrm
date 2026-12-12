@@ -19,7 +19,7 @@ chrono = { version = "0.4.42", features = ["serde"] }
 config = "0.15.19"
 futures-util = "0.3.31"
 mime_guess = "2.0.5"
-moka = { version = "0.12.12", features = ["future"] }
+moka = { version = "0.12.12", features = ["future", "sync"] }
 percent-encoding = "2.3.2"
 rand = "0.9.5"
 regex = "1.12.2"
@@ -86,8 +86,9 @@ unsafe_code = "forbid"
 dbg_macro = "warn"
 redundant_clone = "warn"
 
-# Preserve the existing size-oriented settings until benchmarks justify a change.
 [profile.release]
 strip = true
-opt-level = "z"
+# Speed over size: catalog builds are CPU-bound JSON work, about a third
+# faster than with "z", for a binary about a tenth larger.
+opt-level = 3
 lto = true

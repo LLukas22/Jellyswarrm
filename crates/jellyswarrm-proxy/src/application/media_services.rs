@@ -24,8 +24,34 @@ use std::sync::Arc;
 
 use super::request::selection::UrlSelection;
 
+/// Cheap to clone: handlers extract it for every request. Fields are reached
+/// through [`MediaServiceHandles`].
 #[derive(Clone)]
-pub(crate) struct MediaServices {
+pub(crate) struct MediaServices(Arc<MediaServiceHandles>);
+
+impl From<MediaServiceHandles> for MediaServices {
+    fn from(handles: MediaServiceHandles) -> Self {
+        Self(Arc::new(handles))
+    }
+}
+
+impl std::ops::Deref for MediaServices {
+    type Target = MediaServiceHandles;
+    fn deref(&self) -> &MediaServiceHandles {
+        &self.0
+    }
+}
+
+/// Tests replace single services on their own copy.
+#[cfg(test)]
+impl std::ops::DerefMut for MediaServices {
+    fn deref_mut(&mut self) -> &mut MediaServiceHandles {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct MediaServiceHandles {
     pub(crate) mapping_authenticator: crate::auth::mapping_authentication::MappingAuthenticator,
     pub(crate) reqwest_client: reqwest::Client,
     pub(crate) streaming_reqwest_client: reqwest::Client,
@@ -75,16 +101,90 @@ impl MediaServices {
         profile: ResponseProcessingProfile,
         token: Option<&str>,
     ) -> Result<bool, ApplicationError> {
+        self.process_response_json_with(payload, server, profile, token, None)
+            .await
+    }
+
+    /// [`Self::process_response_json`] with the mappings
+    /// [`Self::prepare_media_mappings`] looked up for `payload`.
+    pub(crate) async fn process_response_json_with(
+        &self,
+        payload: &mut serde_json::Value,
+        server: &Server,
+        profile: ResponseProcessingProfile,
+        token: Option<&str>,
+        known: Option<std::sync::Arc<crate::media::storage::PageMappings>>,
+    ) -> Result<bool, ApplicationError> {
         let context = ResponseProcessingContext {
             server: server.clone(),
             proxy_server_id: self.config.read().await.server_id.clone(),
             proxy_api_key: token.map(str::to_owned),
             profile,
+            collected_media_ids: None,
+            known_media_ids: known,
         };
         self.translation
             .process_response_json(payload, &context)
             .await
             .map_err(Into::into)
+    }
+
+    /// Look up or create the mapping of every media ID that translating
+    /// `payload` maps, using one query per few hundred IDs rather than one
+    /// per ID. Pass the result to [`Self::process_response_json_with`].
+    pub(crate) async fn prepare_media_mappings(
+        &self,
+        payload: &serde_json::Value,
+        server: &Server,
+    ) -> Result<crate::media::storage::PageMappings, ApplicationError> {
+        let mut candidates = Vec::new();
+        collect_id_like(payload, &mut candidates);
+        let mut known = crate::media::storage::PageMappings::new();
+        let missing = self
+            .media_storage
+            .lookup_media_mappings(candidates, server, &mut known)
+            .await
+            .map_err(ApplicationError::Storage)?;
+        if missing.is_empty() {
+            return Ok(known);
+        }
+        // New items. Only translation knows which strings are media IDs, so
+        // let it name them on a copy before creating their mappings.
+        let collected = std::sync::Arc::default();
+        let context = ResponseProcessingContext {
+            server: server.clone(),
+            proxy_server_id: self.config.read().await.server_id.clone(),
+            proxy_api_key: None,
+            profile: ResponseProcessingProfile::Media,
+            collected_media_ids: Some(std::sync::Arc::clone(&collected)),
+            known_media_ids: None,
+        };
+        let mut copy = payload.clone();
+        self.translation
+            .process_response_json(&mut copy, &context)
+            .await
+            .map_err(ApplicationError::from)?;
+        drop(context);
+        let collected = std::sync::Arc::into_inner(collected)
+            .map(|ids| {
+                ids.into_inner()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            })
+            .unwrap_or_default();
+        let mapped = collected
+            .iter()
+            .map(|id| crate::domain::ids::normalize_media_id(id))
+            .collect::<std::collections::BTreeSet<_>>();
+        let (created, unmapped): (std::collections::BTreeSet<_>, std::collections::BTreeSet<_>) =
+            missing.into_iter().partition(|id| mapped.contains(id));
+        self.media_storage
+            .remember_unmapped_ids(unmapped, server)
+            .await;
+        self.media_storage
+            .create_media_mappings_into(&created, server, &mut known)
+            .await
+            .map_err(ApplicationError::Storage)?;
+        Ok(known)
     }
 
     pub(crate) async fn execute_processed_json(
@@ -98,5 +198,30 @@ impl MediaServices {
         self.process_response_json(&mut payload, server, profile, token)
             .await?;
         Ok(payload)
+    }
+}
+
+/// Every string in `value`, key or value, shaped like a backend media ID.
+fn collect_id_like<'a>(value: &'a serde_json::Value, ids: &mut Vec<&'a str>) {
+    match value {
+        serde_json::Value::String(text) => {
+            if crate::protocol::url::is_id_like(text) {
+                ids.push(text);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_id_like(item, ids);
+            }
+        }
+        serde_json::Value::Object(fields) => {
+            for (key, field) in fields {
+                if crate::protocol::url::is_id_like(key) {
+                    ids.push(key);
+                }
+                collect_id_like(field, ids);
+            }
+        }
+        _ => {}
     }
 }

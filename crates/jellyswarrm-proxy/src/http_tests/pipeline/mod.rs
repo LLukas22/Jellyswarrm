@@ -264,7 +264,7 @@ async fn same_server_episode_selection_survives_streams_and_all_playback_reports
 }
 
 #[tokio::test]
-async fn successful_mutations_refresh_cached_user_data_and_live_feeds_always_refresh() {
+async fn successful_mutations_refresh_cached_user_data_and_live_feeds_refresh_behind_each_view() {
     let f = Fixture::new().await;
     // The mock feeds return the same non-resumable movie from every backend;
     // reconciled playback filtering would (correctly) drop it from Resume.
@@ -318,6 +318,8 @@ async fn successful_mutations_refresh_cached_user_data_and_live_feeds_always_ref
         catalog(&f, "/Items?Recursive=true").await["Items"][0]["UserData"]["Played"],
         true
     );
+    // A change made directly on a backend: the next view is served at once
+    // and refreshes the feed behind it, so the one after shows the change.
     for endpoint in ["/Shows/NextUp", "/UserItems/Resume"] {
         played.store(false, Ordering::SeqCst);
         assert_eq!(
@@ -325,6 +327,11 @@ async fn successful_mutations_refresh_cached_user_data_and_live_feeds_always_ref
             false
         );
         played.store(true, Ordering::SeqCst);
+        assert_eq!(
+            catalog(&f, endpoint).await["Items"][0]["UserData"]["Played"],
+            false
+        );
+        f.state.catalog_snapshots.settle().await;
         assert_eq!(
             catalog(&f, endpoint).await["Items"][0]["UserData"]["Played"],
             true
@@ -545,4 +552,58 @@ async fn automatic_library_keeps_its_id_and_surviving_member_during_an_outage() 
         .await;
     healthy(&f).await;
     assert_eq!(catalog(&f, "/UserViews").await["Items"][0]["Id"], id);
+}
+
+#[tokio::test]
+async fn latest_rows_are_cached_briefly_and_housekeeping_writes_keep_them() {
+    let f = Fixture::new().await;
+    healthy(&f).await;
+    for upstream in &f.upstreams {
+        Mock::given(method("GET"))
+            .and(path("/Items/Latest"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"Id": "00000000000000000000000000000001", "Type": "Movie", "Name": "Movie"}
+            ])))
+            .mount(upstream)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(upstream)
+            .await;
+    }
+    let latest = || async {
+        let mut total = 0;
+        for upstream in &f.upstreams {
+            total += upstream
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|request| request.url.path() == "/Items/Latest")
+                .count();
+        }
+        total
+    };
+    let first = catalog(&f, "/Items/Latest?Limit=16").await;
+    let fetched = latest().await;
+    assert!(fetched > 0);
+    // Clients save display preferences while browsing; that is not a reason
+    // to fetch the row again.
+    let response = f
+        .request(
+            reqwest::Method::POST,
+            "/DisplayPreferences/usersettings?client=emby",
+            &f.user,
+            "tv",
+        )
+        .json(&json!({"Id": "usersettings"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    assert_eq!(catalog(&f, "/Items/Latest?Limit=16").await, first);
+    assert_eq!(latest().await, fetched);
+    // Another window is a different row.
+    catalog(&f, "/Items/Latest?Limit=8").await;
+    assert!(latest().await > fetched);
 }

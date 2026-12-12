@@ -12,6 +12,7 @@ use crate::application::{media_services::MediaServices, request::input::Operatio
 mod query;
 pub(crate) mod refresh;
 
+mod disk_cache;
 mod episode_queue;
 mod fetch;
 mod filters;
@@ -23,6 +24,7 @@ mod media_reconciliation;
 mod postprocessing;
 mod request_policy;
 pub(crate) mod scan;
+mod shared_items;
 pub(crate) mod snapshots;
 
 use fetch::{fetch_catalog, FetchMode, FetchedCatalog};
@@ -33,19 +35,121 @@ use library_root::{get_automatic_library_root, get_configured_library_root};
 use postprocessing::{FederatedItems, ResponseShape};
 use request_policy::{has_query_key, CatalogRequestPolicy};
 
+/// A catalog answer. Pages of cached listings arrive as finished JSON text, so
+/// serving them builds no JSON tree.
+pub(crate) enum CatalogResponse {
+    Json(serde_json::Value),
+    Encoded(hyper::body::Bytes),
+}
+
+impl CatalogResponse {
+    pub(crate) fn into_json(self) -> Result<serde_json::Value, ApplicationError> {
+        match self {
+            Self::Json(value) => Ok(value),
+            Self::Encoded(json) => {
+                serde_json::from_slice(&json).map_err(ApplicationError::Serialization)
+            }
+        }
+    }
+}
+
+impl From<serde_json::Value> for CatalogResponse {
+    fn from(value: serde_json::Value) -> Self {
+        Self::Json(value)
+    }
+}
+
+/// The entry points as JSON trees, for tests that inspect responses.
+#[cfg(test)]
+pub(crate) mod as_json {
+    use super::*;
+
+    pub(crate) async fn get_catalog(
+        state: &MediaServices,
+        preprocessed: OperationRequest,
+    ) -> Result<serde_json::Value, ApplicationError> {
+        super::get_catalog(state, preprocessed).await?.into_json()
+    }
+
+    pub(crate) async fn get_items_from_all_servers_if_not_restricted(
+        state: &MediaServices,
+        preprocessed: OperationRequest,
+    ) -> Result<serde_json::Value, ApplicationError> {
+        super::get_items_from_all_servers_if_not_restricted(state, preprocessed)
+            .await?
+            .into_json()
+    }
+
+    pub(crate) async fn get_show_children(
+        state: &MediaServices,
+        preprocessed: OperationRequest,
+    ) -> Result<serde_json::Value, ApplicationError> {
+        super::get_show_children(state, preprocessed)
+            .await?
+            .into_json()
+    }
+
+    pub(crate) async fn get_live_tv_programs(
+        state: &MediaServices,
+        preprocessed: OperationRequest,
+    ) -> Result<serde_json::Value, ApplicationError> {
+        super::get_live_tv_programs(state, preprocessed)
+            .await?
+            .into_json()
+    }
+
+    pub(crate) async fn get_virtual_library_items(
+        state: &MediaServices,
+        preprocessed: OperationRequest,
+        catalog_scope_key: String,
+        targets: Vec<CatalogFetchTarget>,
+        skipped_targets: usize,
+    ) -> Result<serde_json::Value, ApplicationError> {
+        media_reconciliation::get_virtual_library_items(
+            state,
+            preprocessed,
+            catalog_scope_key,
+            targets,
+            skipped_targets,
+        )
+        .await?
+        .into_json()
+    }
+
+    pub(crate) async fn get_aggregate_show_items(
+        state: &MediaServices,
+        preprocessed: OperationRequest,
+        aggregate_id: String,
+        targets: Vec<CatalogFetchTarget>,
+        skipped_targets: usize,
+    ) -> Result<serde_json::Value, ApplicationError> {
+        media_reconciliation::get_aggregate_show_items(
+            state,
+            preprocessed,
+            aggregate_id,
+            targets,
+            skipped_targets,
+        )
+        .await?
+        .into_json()
+    }
+}
+
 /// Series detail and single-channel/genre guides identify one upstream item.
 /// Query only its owning server so unrelated programs cannot enter the result.
 pub(crate) async fn get_live_tv_programs(
     state: &MediaServices,
     preprocessed: OperationRequest,
-) -> Result<serde_json::Value, ApplicationError> {
+) -> Result<CatalogResponse, ApplicationError> {
     let url = preprocessed.original_request.url();
     let single_scoped_id = url.query_pairs().any(|(key, value)| {
         (key.eq_ignore_ascii_case("ChannelIds") || key.eq_ignore_ascii_case("GenreIds"))
             && value.split(',').filter(|id| !id.trim().is_empty()).count() == 1
     });
     if has_query_key(url, &["LibrarySeriesId"]) || single_scoped_id {
-        get_item_detail(state, preprocessed, false).await
+        get_item_detail(state, preprocessed, false)
+            .await
+            .map(Into::into)
     } else {
         get_catalog(state, preprocessed).await
     }
@@ -70,13 +174,15 @@ async fn is_aggregate_id(state: &MediaServices, url: &url::Url) -> Result<bool, 
 pub(crate) async fn get_items_from_all_servers_if_not_restricted(
     state: &MediaServices,
     preprocessed: OperationRequest,
-) -> Result<serde_json::Value, ApplicationError> {
+) -> Result<CatalogResponse, ApplicationError> {
     let original_request = &preprocessed.original_request;
 
     if has_query_key(original_request.url(), &["SeriesId"])
         && !is_aggregate_id(state, original_request.url()).await?
     {
-        return get_item_detail(state, preprocessed, false).await;
+        return get_item_detail(state, preprocessed, false)
+            .await
+            .map(Into::into);
     }
 
     get_catalog(state, preprocessed).await
@@ -87,7 +193,7 @@ pub(crate) async fn get_items_from_all_servers_if_not_restricted(
 pub(crate) async fn get_show_children(
     state: &MediaServices,
     mut preprocessed: OperationRequest,
-) -> Result<serde_json::Value, ApplicationError> {
+) -> Result<CatalogResponse, ApplicationError> {
     let queue = episode_queue::WebEpisodeQueue::from_request(&preprocessed);
     if let Some(queue) = &queue {
         // Validate the client's anchor before removing it from the upstream URL.
@@ -103,14 +209,14 @@ pub(crate) async fn get_show_children(
         .map(str::to_string);
     let response = get_show_children_catalog(state, preprocessed, queue.is_some()).await?;
     if let Some(queue) = queue {
-        let response = queue.apply(state, response).await?;
+        let response = queue.apply(state, response.into_json()?).await?;
         if let Some(token) = token {
             state
                 .client_sessions
                 .cache_media_response(&token, &response)
                 .await;
         }
-        Ok(response)
+        Ok(response.into())
     } else {
         Ok(response)
     }
@@ -120,15 +226,19 @@ async fn get_show_children_catalog(
     state: &MediaServices,
     preprocessed: OperationRequest,
     scan_queue: bool,
-) -> Result<serde_json::Value, ApplicationError> {
+) -> Result<CatalogResponse, ApplicationError> {
     use crate::protocol::url::contains_id;
 
     let aggregate_id = contains_id(preprocessed.original_request.url(), "Shows");
     let Some(aggregate_id) = aggregate_id else {
-        return get_item_detail(state, preprocessed, false).await;
+        return get_item_detail(state, preprocessed, false)
+            .await
+            .map(Into::into);
     };
     if !state.deduplicate_media_enabled().await {
-        return episode_queue::single_show_children(state, preprocessed, scan_queue).await;
+        return episode_queue::single_show_children(state, preprocessed, scan_queue)
+            .await
+            .map(Into::into);
     }
     let Some(group) = state
         .media_storage
@@ -136,7 +246,9 @@ async fn get_show_children_catalog(
         .await
         .map_err(ApplicationError::Storage)?
     else {
-        return episode_queue::single_show_children(state, preprocessed, scan_queue).await;
+        return episode_queue::single_show_children(state, preprocessed, scan_queue)
+            .await
+            .map(Into::into);
     };
     let members = state
         .media_storage
@@ -176,7 +288,9 @@ async fn get_show_children_catalog(
         });
     }
     if targets.is_empty() {
-        return episode_queue::single_show_children(state, preprocessed, scan_queue).await;
+        return episode_queue::single_show_children(state, preprocessed, scan_queue)
+            .await
+            .map(Into::into);
     }
     media_reconciliation::get_aggregate_show_items(
         state,
@@ -191,7 +305,7 @@ async fn get_show_children_catalog(
 pub(crate) async fn get_media_folders(
     state: &MediaServices,
     mut preprocessed: OperationRequest,
-) -> Result<serde_json::Value, ApplicationError> {
+) -> Result<CatalogResponse, ApplicationError> {
     let user_id = preprocessed
         .context
         .user()
@@ -214,11 +328,11 @@ pub(crate) async fn get_media_folders(
 pub(crate) async fn get_catalog(
     state: &MediaServices,
     preprocessed: OperationRequest,
-) -> Result<serde_json::Value, ApplicationError> {
+) -> Result<CatalogResponse, ApplicationError> {
     let query = preprocessed.catalog_query();
     if query.is_batch_lookup() {
         if let Some(lookup) = item_lookup::RequestedItems::resolve(state, &preprocessed).await? {
-            return lookup.fetch(state, preprocessed).await;
+            return lookup.fetch(state, preprocessed).await.map(Into::into);
         }
     }
     let plan = resolve_catalog_plan(state, &preprocessed).await?;
@@ -237,8 +351,11 @@ pub(crate) async fn get_catalog(
                 response_shape,
             )
             .await
+            .map(Into::into)
         }
-        CatalogPlan::SingleServer => get_item_detail(state, preprocessed, false).await,
+        CatalogPlan::SingleServer => get_item_detail(state, preprocessed, false)
+            .await
+            .map(Into::into),
         CatalogPlan::Virtual {
             catalog_scope_key,
             targets,
@@ -257,22 +374,46 @@ pub(crate) async fn get_catalog(
             get_interleaved_root(state, preprocessed, targets).await
         }
         CatalogPlan::AutomaticRoot(targets) => {
-            get_automatic_library_root(state, preprocessed, targets).await
+            get_library_root(state, preprocessed, targets, true).await
         }
         CatalogPlan::ConfiguredRoot(targets) => {
-            get_configured_library_root(state, preprocessed, targets).await
+            get_library_root(state, preprocessed, targets, false).await
         }
     }
+}
+
+/// Library roots are cached briefly like the other home-screen feeds. The
+/// build still refreshes automatic library membership when it runs.
+async fn get_library_root(
+    state: &MediaServices,
+    preprocessed: OperationRequest,
+    targets: Vec<CatalogFetchTarget>,
+    automatic: bool,
+) -> Result<CatalogResponse, ApplicationError> {
+    let snapshot =
+        snapshots::SnapshotRequest::prepare(state, &preprocessed, &targets, "library-root").await;
+    let preprocessed = snapshot.build_request(preprocessed);
+    let build_state = state.clone();
+    snapshot
+        .serve(state, async move {
+            if automatic {
+                get_automatic_library_root(&build_state, preprocessed, targets).await
+            } else {
+                get_configured_library_root(&build_state, preprocessed, targets).await
+            }
+        })
+        .await
 }
 
 async fn get_interleaved_root(
     state: &MediaServices,
     preprocessed: OperationRequest,
     targets: Vec<CatalogFetchTarget>,
-) -> Result<serde_json::Value, ApplicationError> {
+) -> Result<CatalogResponse, ApplicationError> {
     let snapshot =
         snapshots::SnapshotRequest::prepare(state, &preprocessed, &targets, "listing").await;
     let policy = snapshot.materialization_policy(&preprocessed);
+    let preprocessed = snapshot.build_request(preprocessed);
     let compact = snapshot.is_materialized() && policy.episode_start_id.is_none();
     let build_state = state.clone();
     snapshot
@@ -420,7 +561,12 @@ pub(super) async fn finalize_items_response(
             request.headers(),
             request.url(),
         ) {
-            if let Some(token) = auth.token_ref() {
+            // A shared build has no caller; serving records the response
+            // for each caller instead.
+            if let Some(token) = auth
+                .token_ref()
+                .filter(|token| *token != snapshots::SHARED_TOKEN)
+            {
                 state
                     .client_sessions
                     .cache_media_response(token, &response)

@@ -1105,6 +1105,7 @@ async fn detail_routes_require_equivalent_viewer_scopes() {
                 .execute(&pool)
                 .await
                 .unwrap();
+                crate::persistence::epochs::MEDIA_VERSIONS.bump();
                 assert!(service
                     .get_media_version_detail_route(&source.virtual_media_id, "viewer")
                     .await
@@ -1118,6 +1119,7 @@ async fn detail_routes_require_equivalent_viewer_scopes() {
                 .execute(&pool)
                 .await
                 .unwrap();
+                crate::persistence::epochs::MEDIA_VERSIONS.bump();
             }
         }
         if phase == Phase::EquivalentViewerScope {
@@ -1131,6 +1133,7 @@ async fn detail_routes_require_equivalent_viewer_scopes() {
             .execute(&pool)
             .await
             .unwrap();
+            crate::persistence::epochs::MEDIA_VERSIONS.bump();
             for id in [&owner.virtual_media_id, &source.virtual_media_id] {
                 assert!(service
                     .get_media_version_detail_route(id, "viewer")
@@ -1686,4 +1689,68 @@ async fn rebuilding_one_scope_does_not_move_another_scopes_source_routes() {
         .unwrap()
         .is_some());
     assert_no_foreign_key_violations(&pool).await;
+}
+
+#[tokio::test]
+async fn batched_mappings_match_single_mappings_and_skip_existing_ones() {
+    let (pool, service) = migrated_service().await;
+    let server = create_test_server(&pool).await;
+    let existing = service
+        .get_or_create_media_mapping(&"00000000000000000000000000000001".into(), &server)
+        .await
+        .unwrap();
+    // Hyphenated and simple spellings are one ID.
+    let ids = [
+        "00000000-0000-0000-0000-000000000001",
+        "00000000000000000000000000000002",
+        "00000000000000000000000000000003",
+    ];
+    let missing = service.prefetch_media_mappings(ids, &server).await.unwrap();
+    assert_eq!(
+        missing.into_iter().collect::<Vec<_>>(),
+        [
+            "00000000000000000000000000000002",
+            "00000000000000000000000000000003"
+        ]
+    );
+    let missing = service.prefetch_media_mappings(ids, &server).await.unwrap();
+    service
+        .create_media_mappings(&missing, &server)
+        .await
+        .unwrap();
+    assert!(service
+        .prefetch_media_mappings(ids, &server)
+        .await
+        .unwrap()
+        .is_empty());
+    // Created again concurrently: the first mapping stays.
+    service
+        .create_media_mappings(&missing, &server)
+        .await
+        .unwrap();
+    for id in ids {
+        let cached = service
+            .get_or_create_media_mapping(&id.into(), &server)
+            .await
+            .unwrap();
+        let stored = service
+            .get_media_mapping_by_original(&id.into(), server.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cached.virtual_media_id, stored.virtual_media_id);
+    }
+    assert_eq!(
+        service
+            .get_or_create_media_mapping(&ids[0].into(), &server)
+            .await
+            .unwrap()
+            .virtual_media_id,
+        existing.virtual_media_id
+    );
+    let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM media_mappings")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 3);
 }

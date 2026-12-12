@@ -244,11 +244,43 @@ pub(crate) struct ItemsResponseWithCount {
 }
 
 /// Accept either the wrapped response with count or a bare array of `MediaItem`.
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Clone)]
 #[serde(untagged)]
 pub(crate) enum ItemsResponseVariants {
     WithCount(ItemsResponseWithCount),
     Bare(Vec<MediaItem>),
+}
+
+/// Chooses the variant from the document's shape. A derived untagged enum
+/// would first copy the whole page into an intermediate tree to try each
+/// variant in turn, which dominated decoding large listings.
+impl<'de> Deserialize<'de> for ItemsResponseVariants {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Variants;
+        impl<'de> serde::de::Visitor<'de> for Variants {
+            type Value = ItemsResponseVariants;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("an items response or an array of items")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                ItemsResponseWithCount::deserialize(serde::de::value::MapAccessDeserializer::new(
+                    map,
+                ))
+                .map(ItemsResponseVariants::WithCount)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                Vec::<MediaItem>::deserialize(serde::de::value::SeqAccessDeserializer::new(seq))
+                    .map(ItemsResponseVariants::Bare)
+            }
+        }
+        deserializer.deserialize_any(Variants)
+    }
 }
 
 impl ItemsResponseVariants {

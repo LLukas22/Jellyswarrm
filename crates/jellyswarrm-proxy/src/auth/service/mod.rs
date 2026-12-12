@@ -7,6 +7,7 @@ use crate::domain::security::{
     decrypt_password, decrypt_password_with_key_material, encrypt_password, is_legacy_plaintext,
     EncryptedPassword, HashedPassword, MappingEncryptionKey, Password,
 };
+use crate::persistence::epochs::EpochCache;
 use crate::servers::storage::Server;
 use crate::{domain::security::generate_token, protocol::authorization::Authorization};
 
@@ -16,16 +17,80 @@ pub(crate) use super::models::{
     VirtualUserApiKey,
 };
 use crate::protocol::device::{normalize_device, Device};
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum CallerCredential {
     Login(i64),
     ApplicationKey(i64),
+}
+
+/// Declared first in every function that writes users, logins, API keys,
+/// sessions or server mappings: dropped last, after the commit, it discards
+/// the cached lookups below. Early returns and rollbacks discard them too.
+pub(crate) struct AuthChange;
+
+impl Drop for AuthChange {
+    fn drop(&mut self) {
+        crate::persistence::epochs::AUTH.bump();
+    }
+}
+
+const AUTH_DOMAINS: &[&crate::persistence::epochs::Epoch] = &[&crate::persistence::epochs::AUTH];
+const SESSION_DOMAINS: &[&crate::persistence::epochs::Epoch] = &[
+    &crate::persistence::epochs::AUTH,
+    &crate::persistence::epochs::SERVERS,
+];
+
+/// A token's user, kept by the token's SHA-256 so the cache holds no token.
+#[derive(Clone)]
+struct CachedCredential {
+    user: LocalUser,
+    credential: CallerCredential,
+    login_id: i64,
+    api_key: bool,
+    /// When the login was last marked used, so a request marks it at most
+    /// every ten minutes, as before.
+    last_used_at: std::sync::Arc<std::sync::atomic::AtomicI64>,
+}
+
+#[derive(Clone)]
+struct CachedSessions {
+    sessions: std::sync::Arc<[(AuthorizationSession, Server)]>,
+    /// The earliest expiry among them; the entry is reloaded from then on.
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// An API key's server mapping: mapping, server, whether the key's password
+/// was rejected and whether the key has a session there.
+pub(crate) type KeyBinding = (i64, i64, bool, bool);
+
+/// Lookups every authenticated request makes, until an auth write.
+#[derive(Clone, Debug)]
+struct AuthCaches {
+    credentials: EpochCache<[u8; 32], Option<CachedCredential>>,
+    sessions: EpochCache<(String, Option<CallerCredential>), CachedSessions>,
+    mapped_servers: EpochCache<String, std::sync::Arc<[Server]>>,
+    read_only_keys: EpochCache<[u8; 32], bool>,
+    key_bindings: EpochCache<(String, i64), std::sync::Arc<[KeyBinding]>>,
+}
+
+impl Default for AuthCaches {
+    fn default() -> Self {
+        const IDLE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+        Self {
+            credentials: EpochCache::new(AUTH_DOMAINS, 20_000, IDLE),
+            sessions: EpochCache::new(SESSION_DOMAINS, 20_000, IDLE),
+            mapped_servers: EpochCache::new(SESSION_DOMAINS, 10_000, IDLE),
+            read_only_keys: EpochCache::new(AUTH_DOMAINS, 20_000, IDLE),
+            key_bindings: EpochCache::new(SESSION_DOMAINS, 10_000, IDLE),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct UserAuthorizationService {
     pub(crate) session_changes: tokio::sync::watch::Sender<()>,
     pub(crate) pool: SqlitePool,
+    caches: AuthCaches,
     preserved_devices: moka::future::Cache<String, std::sync::Arc<tokio::sync::Mutex<()>>>,
     preserve_upstream_device_ids: bool,
     mapping_key: Option<MappingEncryptionKey>,
@@ -126,6 +191,7 @@ impl UserAuthorizationService {
         Self {
             pool,
             session_changes: tokio::sync::watch::channel(()).0,
+            caches: AuthCaches::default(),
             preserved_devices: moka::future::Cache::builder()
                 .time_to_idle(std::time::Duration::from_secs(3600))
                 .build(),
@@ -141,6 +207,7 @@ impl UserAuthorizationService {
         Self {
             pool,
             session_changes: tokio::sync::watch::channel(()).0,
+            caches: AuthCaches::default(),
             preserved_devices: moka::future::Cache::builder()
                 .time_to_idle(std::time::Duration::from_secs(3600))
                 .build(),

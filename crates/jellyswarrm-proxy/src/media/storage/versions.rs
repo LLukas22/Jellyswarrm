@@ -10,6 +10,22 @@ impl MediaStorageService {
         virtual_media_id: &VirtualItemId,
         viewer: &str,
     ) -> Result<Option<String>, sqlx::Error> {
+        self.episode_series
+            .get_or_load(
+                (
+                    virtual_media_id.normalized().into_string(),
+                    viewer.to_owned(),
+                ),
+                self.load_episode_series_id(virtual_media_id, viewer),
+            )
+            .await
+    }
+
+    async fn load_episode_series_id(
+        &self,
+        virtual_media_id: &VirtualItemId,
+        viewer: &str,
+    ) -> Result<Option<String>, sqlx::Error> {
         let rows = sqlx::query(
             r#"
             SELECT DISTINCT alias.provider_id, scope.scope_key
@@ -47,6 +63,18 @@ impl MediaStorageService {
         &self,
         virtual_media_id: &VirtualItemId,
     ) -> Result<Option<MediaVersionGroup>, sqlx::Error> {
+        self.version_groups
+            .get_or_load(
+                virtual_media_id.normalized().into_string(),
+                self.load_media_version_group(virtual_media_id),
+            )
+            .await
+    }
+
+    async fn load_media_version_group(
+        &self,
+        virtual_media_id: &VirtualItemId,
+    ) -> Result<Option<MediaVersionGroup>, sqlx::Error> {
         let row = sqlx::query(
             r#"
             SELECT
@@ -72,6 +100,22 @@ impl MediaStorageService {
     /// have not been exposed as source routes. Multiple viewer scopes must agree
     /// on the owner and exact active membership; use only the oldest group.
     pub(crate) async fn get_media_version_detail_route(
+        &self,
+        virtual_media_id: &VirtualItemId,
+        viewer: &str,
+    ) -> Result<Option<(MediaVersionGroup, MediaMapping)>, sqlx::Error> {
+        self.detail_routes
+            .get_or_load(
+                (
+                    virtual_media_id.normalized().into_string(),
+                    viewer.to_owned(),
+                ),
+                self.load_media_version_detail_route(virtual_media_id, viewer),
+            )
+            .await
+    }
+
+    async fn load_media_version_detail_route(
         &self,
         virtual_media_id: &VirtualItemId,
         viewer: &str,
@@ -205,6 +249,21 @@ impl MediaStorageService {
     }
 
     pub(crate) async fn get_media_version_members(
+        &self,
+        group_id: i64,
+    ) -> Result<Vec<MediaVersionMember>, sqlx::Error> {
+        Ok(self
+            .version_members
+            .get_or_load(group_id, async {
+                self.load_media_version_members(group_id)
+                    .await
+                    .map(Arc::from)
+            })
+            .await?
+            .to_vec())
+    }
+
+    async fn load_media_version_members(
         &self,
         group_id: i64,
     ) -> Result<Vec<MediaVersionMember>, sqlx::Error> {
@@ -386,6 +445,7 @@ impl MediaStorageService {
 
         let Some(scope_id) = scope_id else {
             transaction.commit().await?;
+            Self::versions_changed();
             return Ok(observations.is_empty());
         };
         for observation in observations {
@@ -400,6 +460,7 @@ impl MediaStorageService {
         }
 
         transaction.commit().await?;
+        Self::versions_changed();
         Ok(true)
     }
 
@@ -457,6 +518,19 @@ impl MediaStorageService {
     }
 
     pub(crate) async fn get_media_version_source_route(
+        &self,
+        group_id: i64,
+        source_virtual_id: &VirtualItemId,
+    ) -> Result<Option<MediaVersionSourceRoute>, sqlx::Error> {
+        self.source_routes
+            .get_or_load(
+                (group_id, source_virtual_id.normalized().into_string()),
+                self.load_media_version_source_route(group_id, source_virtual_id),
+            )
+            .await
+    }
+
+    async fn load_media_version_source_route(
         &self,
         group_id: i64,
         source_virtual_id: &VirtualItemId,

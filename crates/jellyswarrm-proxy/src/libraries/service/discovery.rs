@@ -7,6 +7,7 @@ impl VirtualLibraryService {
         collection_type: &str,
         name: &str,
     ) -> Result<AutomaticVirtualLibrary, sqlx::Error> {
+        let _changed = super::LibraryChange;
         let virtual_id = Uuid::new_v4().simple().to_string();
         sqlx::query(
             "INSERT INTO merged_libraries (virtual_id, collection_type, name) \
@@ -71,6 +72,7 @@ impl VirtualLibraryService {
         refreshed_server_ids: &[ServerId],
         discovered_members: &[(String, ServerId, String)],
     ) -> Result<bool, sqlx::Error> {
+        let _changed = super::LibraryChange;
         let user_id = access_scope.user_id().to_string();
         let mut generation_guard = self.automatic_refresh_generations.lock().await;
         let generation_state = generation_guard.entry(user_id.clone()).or_default();
@@ -195,8 +197,12 @@ impl VirtualLibraryService {
         }
 
         let mut tx = self.pool.begin().await?;
-        upsert_discovered_libraries(&mut tx, libraries).await?;
-        tx.commit().await
+        let changed = upsert_discovered_libraries(&mut tx, libraries).await?;
+        tx.commit().await?;
+        if changed {
+            crate::persistence::epochs::LIBRARIES.bump();
+        }
+        Ok(())
     }
 
     /// Use the shared persistent clock so in-flight inventories remain ordered
@@ -207,6 +213,8 @@ impl VirtualLibraryService {
         self.media_storage.begin_media_reconciliation().await
     }
 
+    /// Replace what `user_id` sees on `server_id`, unless a newer inventory
+    /// already did. An unchanged inventory only advances the generation.
     pub(crate) async fn replace_viewer_libraries(
         &self,
         user_id: &str,
@@ -225,22 +233,45 @@ impl VirtualLibraryService {
         if updated.rows_affected() == 0 {
             return Ok(());
         }
+        let mut wanted = std::collections::BTreeMap::new();
+        for library in libraries
+            .iter()
+            .filter(|library| library.server_id == server_id)
+        {
+            wanted
+                .entry(normalize_library_id(&library.original_library_id))
+                .or_insert_with(|| library.collection_type.trim().to_ascii_lowercase());
+        }
+        let current = sqlx::query_as::<_, (String, String)>(
+            "SELECT original_library_id, collection_type FROM library_viewer_members \
+             WHERE user_id = ? AND server_id = ?",
+        )
+        .bind(user_id)
+        .bind(server_id.as_i64())
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .collect::<std::collections::BTreeMap<_, _>>();
+        // Members exist only under an existing inventory, so an equal,
+        // non-empty set means nothing a resolution reads has changed.
+        if !wanted.is_empty() && current == wanted {
+            return tx.commit().await;
+        }
         sqlx::query("DELETE FROM library_viewer_members WHERE user_id = ? AND server_id = ?")
             .bind(user_id)
             .bind(server_id.as_i64())
             .execute(&mut *tx)
             .await?;
-        for library in libraries
-            .iter()
-            .filter(|library| library.server_id == server_id)
-        {
-            sqlx::query("INSERT INTO library_viewer_members (user_id, server_id, original_library_id, collection_type) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING")
+        for (original_library_id, collection_type) in &wanted {
+            sqlx::query("INSERT INTO library_viewer_members (user_id, server_id, original_library_id, collection_type) VALUES (?, ?, ?, ?)")
                 .bind(user_id).bind(server_id.as_i64())
-                .bind(normalize_library_id(&library.original_library_id))
-                .bind(library.collection_type.trim().to_ascii_lowercase())
+                .bind(original_library_id)
+                .bind(collection_type)
                 .execute(&mut *tx).await?;
         }
-        tx.commit().await
+        tx.commit().await?;
+        crate::persistence::epochs::LIBRARIES.bump();
+        Ok(())
     }
 
     pub(crate) async fn replace_discovered_libraries(
@@ -248,6 +279,7 @@ impl VirtualLibraryService {
         server_id: ServerId,
         libraries: &[DiscoveredLibrary],
     ) -> Result<(), sqlx::Error> {
+        let _changed = super::LibraryChange;
         let mut tx = self.pool.begin().await?;
         let libraries = libraries
             .iter()

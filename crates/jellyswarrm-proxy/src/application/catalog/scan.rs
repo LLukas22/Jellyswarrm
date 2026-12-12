@@ -81,6 +81,37 @@ pub(super) enum ScanStep {
     Complete,
 }
 
+/// What paging validation needs of an upstream page, taken before the page
+/// is translated.
+pub(crate) struct PageMeta {
+    /// `StartIndex` and `TotalRecordCount` of a counted page.
+    count: Option<(i64, i64)>,
+    /// Backend item IDs, in order.
+    ids: Vec<String>,
+}
+
+impl PageMeta {
+    pub(crate) fn of(page: &ItemsResponseVariants) -> Self {
+        Self {
+            count: match page {
+                ItemsResponseVariants::WithCount(page) => {
+                    Some((page.start_index.into(), page.total_record_count.into()))
+                }
+                ItemsResponseVariants::Bare(_) => None,
+            },
+            ids: page.items().iter().map(|item| item.id.clone()).collect(),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub(crate) fn total(&self) -> Option<usize> {
+        self.count.map(|(_, total)| total.max(0) as usize)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ScanProgress {
     paging: jellyfin_api::library_pagination::LibraryPagination,
@@ -93,18 +124,23 @@ impl ScanProgress {
         self.paging.fetched_count()
     }
 
+    #[cfg(test)]
     pub(crate) fn accept(
         &mut self,
         page: &ItemsResponseVariants,
     ) -> Result<ScanStep, ApplicationError> {
-        let counted = matches!(page, ItemsResponseVariants::WithCount(_));
+        self.accept_meta(&PageMeta::of(page))
+    }
+
+    pub(crate) fn accept_meta(&mut self, page: &PageMeta) -> Result<ScanStep, ApplicationError> {
+        let counted = page.count.is_some();
         let shape = if counted {
             CountShape::Counted
         } else {
             CountShape::Uncounted
         };
         if self.count_shape.is_some_and(|previous| previous != shape)
-            || page.items().iter().any(|item| item.id.is_empty())
+            || page.ids.iter().any(String::is_empty)
         {
             return Err(incomplete(PartialReason::Changed));
         }
@@ -114,28 +150,28 @@ impl ScanProgress {
         // sources need a fixed work budget to detect an endless inventory.
         if !counted
             && (self.pages > MAX_SCAN_PAGES
-                || self.offset().saturating_add(page.len()) > MAX_SCAN_ITEMS)
+                || self.offset().saturating_add(page.ids.len()) > MAX_SCAN_ITEMS)
         {
             return Err(incomplete(PartialReason::Budget));
         }
-        let total = match page {
-            ItemsResponseVariants::WithCount(page) => {
-                if page.start_index < 0
-                    || page.start_index as usize != self.offset()
-                    || page.total_record_count < 0
+        let total = match page.count {
+            Some((start_index, total_record_count)) => {
+                if start_index < 0
+                    || start_index as usize != self.offset()
+                    || total_record_count < 0
                 {
                     return Err(incomplete(PartialReason::Changed));
                 }
-                Some(page.total_record_count as usize)
+                Some(total_record_count as usize)
             }
-            ItemsResponseVariants::Bare(_) => None,
+            None => None,
         };
         let old_offset = self.offset();
         let complete = self
             .paging
-            .accept_page(total, page.items().iter().map(|item| item.id.as_str()))
+            .accept_page(total, page.ids.iter().map(String::as_str))
             .map_err(|error| ApplicationError::IncompleteCatalog {
-                reason: if page.len() == 0 {
+                reason: if page.ids.is_empty() {
                     PartialReason::Stalled
                 } else {
                     PartialReason::Changed

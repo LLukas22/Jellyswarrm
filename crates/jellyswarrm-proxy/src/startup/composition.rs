@@ -46,6 +46,7 @@ pub(super) fn adapter_state(
     let startup = config.startup_config();
     let adapter_paths = AdapterPaths::new(&startup);
     let catalog_cache = startup.catalog_cache;
+    let catalog_disk = paths.data.join("cache").join("catalog");
     let url_prefix = adapter_paths.url_prefix();
     let config = Arc::new(tokio::sync::RwLock::new(config));
     let settings = SettingsView::new(config.clone());
@@ -80,9 +81,10 @@ pub(super) fn adapter_state(
     ));
     let syncplay = Arc::new(SyncPlayService::with_connections(connections));
     let quick_connect = QuickConnectStorage::new();
-    let catalog_snapshots = Arc::new(application::catalog::snapshots::CatalogSnapshots::new(
-        catalog_cache,
-    ));
+    let catalog_snapshots = Arc::new(
+        application::catalog::snapshots::CatalogSnapshots::new(catalog_cache)
+            .with_disk(catalog_disk),
+    );
     let media_access = MediaAccess::new(
         user_authorization.clone(),
         media_storage.clone(),
@@ -150,22 +152,24 @@ pub(super) fn adapter_state(
         configuration,
         paths: adapter_paths,
     };
-    let media = application::media_services::MediaServices {
-        mapping_authenticator,
-        reqwest_client: clients.api,
-        streaming_reqwest_client: clients.streaming,
-        user_authorization,
-        server_storage,
-        media_storage,
-        virtual_library_service,
-        playback_registry,
-        config: settings,
-        url_selection: selection,
-        translation,
-        client_sessions,
-        catalog_snapshots,
-        url_prefix,
-    };
+    let media: application::media_services::MediaServices =
+        application::media_services::MediaServiceHandles {
+            mapping_authenticator,
+            reqwest_client: clients.api,
+            streaming_reqwest_client: clients.streaming,
+            user_authorization,
+            server_storage,
+            media_storage,
+            virtual_library_service,
+            playback_registry,
+            config: settings,
+            url_selection: selection,
+            translation,
+            client_sessions,
+            catalog_snapshots,
+            url_prefix,
+        }
+        .into();
     AppState::new(
         media,
         session_operations,

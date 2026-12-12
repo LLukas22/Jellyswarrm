@@ -123,6 +123,7 @@ impl UserAuthorizationService {
         mapped_password: &Password,
         master_password: Option<&HashedPassword>,
     ) -> Result<i64, sqlx::Error> {
+        let _changed = super::AuthChange;
         let now = chrono::Utc::now();
 
         let existing_mapping = self
@@ -226,6 +227,7 @@ impl UserAuthorizationService {
         token: &str,
         encryption_key: &HashedPassword,
     ) -> Result<i64, sqlx::Error> {
+        let _changed = super::AuthChange;
         let (encrypted, credential_format) = if let Some(key) = &self.mapping_key {
             (
                 key.encrypt(&Password::from(token)),
@@ -358,6 +360,7 @@ impl UserAuthorizationService {
         user_password_plain: Option<&Password>,
         admin_password_plain: Option<&Password>,
     ) -> Result<ServerMapping, sqlx::Error> {
+        let _changed = super::AuthChange;
         let Some(key) = &self.mapping_key else {
             return Ok(mapping);
         };
@@ -520,6 +523,7 @@ impl UserAuthorizationService {
         mapping: &ServerMapping,
         plaintext: &Password,
     ) -> Result<(), sqlx::Error> {
+        let _changed = super::AuthChange;
         let MappingAuth::Password { username, password } = &mapping.auth else {
             return Err(sqlx::Error::Protocol("not a password mapping".into()));
         };
@@ -565,6 +569,7 @@ impl UserAuthorizationService {
 
     /// Delete a server mapping
     pub(crate) async fn delete_server_mapping(&self, mapping_id: i64) -> Result<bool, sqlx::Error> {
+        let _changed = super::AuthChange;
         let mut tx = self.pool.begin().await?;
 
         sqlx::query("DELETE FROM login_sessions WHERE mapping_id = ?")
@@ -588,6 +593,18 @@ impl UserAuthorizationService {
         &self,
         user_id: &str,
     ) -> Result<Vec<Server>, sqlx::Error> {
+        Ok(self
+            .caches
+            .mapped_servers
+            .get_or_load(user_id.to_owned(), self.load_mapped_servers(user_id))
+            .await?
+            .to_vec())
+    }
+
+    async fn load_mapped_servers(
+        &self,
+        user_id: &str,
+    ) -> Result<std::sync::Arc<[Server]>, sqlx::Error> {
         let rows = sqlx::query(
             r#"
             SELECT s.id, s.name, s.url, s.priority, s.media_streaming_mode, s.created_at, s.updated_at
@@ -601,11 +618,6 @@ impl UserAuthorizationService {
         .fetch_all(&self.pool)
         .await?;
 
-        let servers = rows
-            .into_iter()
-            .map(Server::from_row)
-            .collect::<Result<Vec<_>, sqlx::Error>>()?;
-
-        Ok(servers)
+        rows.into_iter().map(Server::from_row).collect()
     }
 }

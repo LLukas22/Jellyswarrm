@@ -324,6 +324,7 @@ async fn placeholder_and_user_agent_devices_use_only_unexpired_token_owner_sessi
         .execute(&f.pool)
         .await
         .unwrap();
+    crate::persistence::epochs::AUTH.bump();
     let response = client
         .get(format!(
             "{}/Users/{}/Items/{}",

@@ -1,5 +1,5 @@
 //! Federated handler regressions for incomplete results and backend failure handling.
-use super::media_reconciliation::{get_aggregate_show_items, get_virtual_library_items};
+use super::as_json::{get_aggregate_show_items, get_catalog, get_virtual_library_items};
 use super::{
     tests::{fixture_member_parent_ids, request, setup},
     *,
@@ -187,7 +187,7 @@ async fn snapshots_coalesce_builds_and_keep_random_and_tied_pages_stable() {
 }
 
 #[tokio::test]
-async fn snapshots_are_scoped_to_viewer_token_targets_and_display_configuration() {
+async fn snapshots_are_scoped_to_viewer_targets_and_display_configuration() {
     use crate::{
         libraries::service::VirtualLibraryAccessScope, protocol::caller::JellyfinAuthorization,
     };
@@ -217,7 +217,13 @@ async fn snapshots_are_scoped_to_viewer_token_targets_and_display_configuration(
         |viewer: &str, token: &str| get_catalog(service, build_request(viewer, token, &sessions));
     let first = fetch("viewer", "token-a").await.unwrap();
     assert_eq!(fetch("viewer", "token-a").await.unwrap(), first);
-    let _ = fetch("viewer", "token-b").await.unwrap();
+    // Another session of the same viewer shares the listing.
+    let requests = upstreams[0].received_requests().await.unwrap().len();
+    assert_eq!(fetch("viewer", "token-b").await.unwrap(), first);
+    assert_eq!(
+        upstreams[0].received_requests().await.unwrap().len(),
+        requests
+    );
     let other = fetch("other", "token-a").await.unwrap();
     assert_ne!(first["Items"][0]["Id"], other["Items"][0]["Id"]);
     state.config.write().await.include_server_name_in_media = false;
@@ -225,15 +231,167 @@ async fn snapshots_are_scoped_to_viewer_token_targets_and_display_configuration(
     let _ = get_catalog(service, build_request("viewer", "token-a", &sessions[..1]))
         .await
         .unwrap();
-    assert_eq!(upstreams[0].received_requests().await.unwrap().len(), 15);
-    assert_eq!(upstreams[1].received_requests().await.unwrap().len(), 12);
+    assert_eq!(upstreams[0].received_requests().await.unwrap().len(), 12);
+    assert_eq!(upstreams[1].received_requests().await.unwrap().len(), 9);
+}
+
+#[tokio::test]
+async fn shared_listings_give_each_session_its_own_delivery_token() {
+    use crate::{
+        libraries::service::VirtualLibraryAccessScope, protocol::caller::JellyfinAuthorization,
+    };
+    let (state, _, sessions, upstreams) = setup().await;
+    for upstream in &upstreams {
+        Mock::given(method("GET"))
+            .and(path("/Items"))
+            .respond_with(|_: &wiremock::Request| {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "Items": [{
+                        "Id": "movie-0", "Type": "Movie", "Name": "Equal",
+                        "StreamUrl": "/Videos/movie-0/stream?Static=true&api_key=backend-key"
+                    }],
+                    "TotalRecordCount": 1, "StartIndex": 0
+                }))
+            })
+            .mount(upstream)
+            .await;
+    }
+    let fetch = |token: &str| {
+        let mut req = request("/Items?SearchTerm=equal&Limit=5", &sessions);
+        req.original_request
+            .headers_mut()
+            .insert("X-Emby-Token", token.parse().unwrap());
+        req.context = crate::application::request::context::RequestContext::new(
+            &req.original_request,
+            Some(JellyfinAuthorization::XEmbyToken(token.to_string())),
+            None,
+            Some(sessions.clone()),
+            Some(VirtualLibraryAccessScope::new(
+                "viewer",
+                sessions.iter().map(|(_, server)| server.id),
+            )),
+        );
+        get_catalog(&state.services, req)
+    };
+    let stream_urls = |response: &serde_json::Value| {
+        response["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["StreamUrl"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let first = fetch("token-a").await.unwrap();
+    let requests = upstreams[0].received_requests().await.unwrap().len();
+    let second = fetch("token-b").await.unwrap();
+    assert_eq!(
+        upstreams[0].received_requests().await.unwrap().len(),
+        requests,
+        "the second session reuses the listing"
+    );
+    for (urls, token) in [
+        (stream_urls(&first), "token-a"),
+        (stream_urls(&second), "token-b"),
+    ] {
+        assert!(!urls.is_empty());
+        for url in urls {
+            assert!(url.contains(&format!("api_key={token}")), "{url}");
+            assert!(!url.contains(super::snapshots::SHARED_TOKEN), "{url}");
+            assert!(!url.contains("backend-key"), "{url}");
+        }
+    }
+}
+
+fn saved_listings(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|viewer| !viewer.file_name().to_string_lossy().starts_with('.'))
+        .flat_map(|viewer| {
+            std::fs::read_dir(viewer.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+        })
+        .filter(|file| file.path().extension().is_some_and(|ext| ext == "snap"))
+        .count()
+}
+
+#[tokio::test]
+async fn listings_survive_a_restart_and_leave_with_the_viewers_inventory() {
+    use crate::{
+        libraries::service::VirtualLibraryAccessScope, protocol::caller::JellyfinAuthorization,
+    };
+    let (mut state, _, sessions, upstreams) = setup().await;
+    mount_catalog(&upstreams, "SortName").await;
+    let dir = tempfile::tempdir().unwrap();
+    let start = || {
+        std::sync::Arc::new(
+            super::snapshots::CatalogSnapshots::new(crate::config::CatalogCacheSettings::default())
+                .with_disk(dir.path().to_owned()),
+        )
+    };
+    let request_as = |token: &str| {
+        let mut req = request("/Items?Recursive=true&SortBy=SortName", &sessions);
+        req.original_request
+            .headers_mut()
+            .insert("X-Emby-Token", token.parse().unwrap());
+        req.context = crate::application::request::context::RequestContext::new(
+            &req.original_request,
+            Some(JellyfinAuthorization::XEmbyToken(token.to_string())),
+            None,
+            Some(sessions.clone()),
+            Some(VirtualLibraryAccessScope::new(
+                "viewer",
+                sessions.iter().map(|(_, server)| server.id),
+            )),
+        );
+        req
+    };
+    state.services.catalog_snapshots = start();
+    let first = get_catalog(&state.services, request_as("token-a"))
+        .await
+        .unwrap();
+    assert_eq!(first["TotalRecordCount"], 12);
+    for _ in 0..250 {
+        if saved_listings(dir.path()) == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(saved_listings(dir.path()), 1);
+
+    // After a restart, with every backend unreachable, another session is
+    // still served the listing. Its refresh fails and keeps it.
+    state.services.catalog_snapshots = start();
+    for upstream in &upstreams {
+        upstream.reset().await;
+    }
+    let restored = get_catalog(&state.services, request_as("token-b"))
+        .await
+        .unwrap();
+    assert_eq!(restored, first);
+    state.catalog_snapshots.settle().await;
+    assert_eq!(
+        get_catalog(&state.services, request_as("token-b"))
+            .await
+            .unwrap(),
+        first
+    );
+
+    // A change to what the viewer may see removes their saved listings.
+    state.catalog_snapshots.invalidate_viewer("viewer");
+    assert_eq!(saved_listings(dir.path()), 0);
+    state.services.catalog_snapshots = start();
+    assert!(get_catalog(&state.services, request_as("token-b"))
+        .await
+        .is_err());
 }
 
 #[tokio::test]
 async fn incomplete_sources_are_discarded_without_caching_degraded_results_or_pruning_sightings() {
-    use super::{
-        library_resolution::CatalogFetchTarget, media_reconciliation::get_virtual_library_items,
-    };
+    use super::{as_json::get_virtual_library_items, library_resolution::CatalogFetchTarget};
     let (state, pool, sessions, upstreams) = setup().await;
     let service = &state.services;
     mount_catalog(&upstreams, "SortName").await;
@@ -1467,6 +1625,37 @@ async fn small_and_large_pages_share_one_snapshot() {
 }
 
 #[tokio::test]
+async fn incomplete_progress_refresh_is_retried_on_the_next_page_view() {
+    let (state, _, sessions, upstreams) = setup().await;
+    let played = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    for (server, upstream) in upstreams.iter().enumerate() {
+        mount_watchable(upstream, server, played.clone()).await;
+    }
+    let listing = || {
+        get_catalog(
+            &state.services,
+            request("/Items?Recursive=true&Limit=10", &sessions),
+        )
+    };
+    assert_eq!(watched(&listing().await.unwrap()), vec![false; 4]);
+    played.store(true, std::sync::atomic::Ordering::SeqCst);
+    state.catalog_snapshots.user_data_changed("viewer");
+    Mock::given(method("GET"))
+        .and(path("/Items"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"Items": [], "TotalRecordCount": 0})),
+        )
+        .with_priority(1)
+        .up_to_n_times(1)
+        .mount(&upstreams[0])
+        .await;
+    let partial = watched(&listing().await.unwrap());
+    assert!(partial.contains(&false));
+    assert!(partial.contains(&true));
+    assert_eq!(watched(&listing().await.unwrap()), vec![true; 4]);
+}
+
+#[tokio::test]
 async fn refreshed_user_data_is_remembered_until_the_next_change() {
     let (state, _, sessions, upstreams) = setup().await;
     let played = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1558,4 +1747,198 @@ async fn all_requests(upstreams: &[wiremock::MockServer]) -> usize {
         count += upstream.received_requests().await.unwrap().len();
     }
     count
+}
+
+/// Another viewer's scan asks each backend only for what is theirs and
+/// completes the items from records the first viewer's scan left behind.
+/// Their own account still decides what they see, and a changed item is
+/// fetched again in full.
+#[tokio::test]
+async fn other_viewers_scan_lean_and_complete_items_from_shared_records() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (state, _, sessions, upstreams) = setup().await;
+    let changed = std::sync::Arc::new(AtomicBool::new(false));
+    for upstream in &upstreams {
+        let changed = std::sync::Arc::clone(&changed);
+        Mock::given(method("GET"))
+            .and(path("/Items"))
+            .respond_with(move |request: &wiremock::Request| {
+                let query = |name: &str| {
+                    request
+                        .url
+                        .query_pairs()
+                        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                        .map(|(_, value)| value.into_owned())
+                };
+                let second = request.headers.values().any(|value| {
+                    value
+                        .to_str()
+                        .is_ok_and(|value| value.contains("upstream-token-2"))
+                });
+                let fields = query("Fields").unwrap_or_default();
+                let lean = query("EnableImages").as_deref() == Some("false");
+                // The second account may not see the last movie.
+                let visible = if second { 4 } else { 5 };
+                let items = (0..visible)
+                    .map(|index| {
+                        let edited = index == 3 && changed.load(Ordering::SeqCst);
+                        let mut item = json!({
+                            "Id": format!("movie-{index}"), "Type": "Movie",
+                            "Name": format!("Movie {index}"),
+                            "UserData": {"PlaybackPositionTicks": 0, "PlayCount": 0,
+                                "IsFavorite": false, "Played": second && index % 2 == 0,
+                                "Key": format!("key-{index}"), "ItemId": format!("movie-{index}")}
+                        });
+                        if fields.contains("Etag") {
+                            item["Etag"] = json!(format!("tag-{index}-{edited}"));
+                        }
+                        if fields.contains("Overview") && !lean {
+                            item["Overview"] = json!(if edited { "Edited plot" } else { "Plot" });
+                        }
+                        if !lean {
+                            item["ImageTags"] = json!({"Primary": format!("image-{index}")});
+                        }
+                        item
+                    })
+                    .collect::<Vec<_>>();
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "Items": items, "TotalRecordCount": visible, "StartIndex": 0
+                }))
+            })
+            .mount(upstream)
+            .await;
+    }
+    let second_sessions = sessions
+        .iter()
+        .map(|(session, server)| {
+            let mut session = session.clone();
+            session.id += 100;
+            session.user_id = "viewer-2".into();
+            session.jellyfin_token = "upstream-token-2".into();
+            session.original_user_id = "backend-user-2".into();
+            (session, server.clone())
+        })
+        .collect::<Vec<_>>();
+    let as_second_viewer = |path: &str| {
+        let mut operation = request(path, &sessions);
+        operation.context = crate::application::request::context::RequestContext::new(
+            &operation.original_request,
+            None,
+            None,
+            Some(second_sessions.clone()),
+            Some(crate::libraries::service::VirtualLibraryAccessScope::new(
+                "viewer-2",
+                second_sessions.iter().map(|(_, server)| server.id),
+            )),
+        );
+        operation
+    };
+    let received = || async {
+        let mut requests = Vec::new();
+        for upstream in &upstreams {
+            requests.extend(upstream.received_requests().await.unwrap());
+        }
+        requests
+    };
+    let is_lean = |request: &wiremock::Request| {
+        request
+            .url
+            .query_pairs()
+            .any(|(key, value)| key == "EnableImages" && value == "false")
+    };
+    let listing = "/Items?Recursive=true&IncludeItemTypes=Movie&Fields=Overview&SortBy=SortName";
+    let first = get_catalog(&state.services, request(listing, &sessions))
+        .await
+        .unwrap();
+    assert_eq!(first["TotalRecordCount"], 10);
+    assert!(!received().await.iter().any(is_lean));
+    assert!(first["Items"][0].get("Etag").is_none());
+    assert!(state.catalog_snapshots.shared_items().len() > 0);
+
+    let second = get_catalog(&state.services, as_second_viewer(listing))
+        .await
+        .unwrap();
+    // One lean page per backend.
+    let requests = received().await;
+    assert_eq!(requests.len(), 4);
+    assert_eq!(
+        requests.iter().filter(|request| is_lean(request)).count(),
+        2
+    );
+    assert_eq!(second["TotalRecordCount"], 8);
+    let items = second["Items"].as_array().unwrap();
+    assert!(!items
+        .iter()
+        .any(|item| item["Name"].as_str().unwrap().starts_with("Movie 4")));
+    for item in items {
+        let index = item["Name"].as_str().unwrap()[6..]
+            .chars()
+            .next()
+            .and_then(|digit| digit.to_digit(10))
+            .unwrap();
+        // Everything but the viewer's own state matches what the first
+        // viewer was given, under the same virtual ID.
+        let original = first["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|other| other["Id"] == item["Id"])
+            .unwrap();
+        assert_eq!(item["Overview"], "Plot");
+        assert_eq!(item["ImageTags"], original["ImageTags"]);
+        assert!(item["ImageTags"]["Primary"].is_string());
+        assert_eq!(item["UserData"]["Played"], index % 2 == 0, "{item}");
+        assert!(item.get("Etag").is_none());
+        let mut without_user_data = item.clone();
+        let mut original = original.clone();
+        without_user_data["UserData"] = json!(null);
+        original["UserData"] = json!(null);
+        assert_eq!(without_user_data, original);
+    }
+
+    // An edited item: its page is fetched again in full.
+    changed.store(true, Ordering::SeqCst);
+    let edited = get_catalog(
+        &state.services,
+        as_second_viewer(&listing.replace("SortName", "Name")),
+    )
+    .await
+    .unwrap();
+    // Each lean page is fetched again in full.
+    let requests = received().await;
+    assert_eq!(requests.len(), 8);
+    assert_eq!(
+        requests.iter().filter(|request| is_lean(request)).count(),
+        4
+    );
+    let items = edited["Items"].as_array().unwrap();
+    assert_eq!(items.len(), 8);
+    for item in items {
+        let expected = if item["Name"].as_str().unwrap().starts_with("Movie 3") {
+            "Edited plot"
+        } else {
+            "Plot"
+        };
+        assert_eq!(item["Overview"], expected);
+    }
+
+    // The first viewer's cached listing points at the same records, so it
+    // serves the edit without scanning again, with its own watched state.
+    let cached = get_catalog(&state.services, request(listing, &sessions))
+        .await
+        .unwrap();
+    assert_eq!(received().await.len(), 8);
+    let items = cached["Items"].as_array().unwrap();
+    assert_eq!(items.len(), 10);
+    for item in items {
+        let name = item["Name"].as_str().unwrap();
+        let expected = if name.starts_with("Movie 3") {
+            "Edited plot"
+        } else {
+            "Plot"
+        };
+        assert_eq!(item["Overview"], expected, "{item}");
+        assert_eq!(item["UserData"]["Played"], false);
+    }
+    assert_eq!(cached["Items"][0]["Id"], first["Items"][0]["Id"]);
 }

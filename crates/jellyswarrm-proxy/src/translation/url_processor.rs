@@ -534,6 +534,8 @@ mod tests {
             .unwrap()
             .is_none());
         pool.close().await;
+        // Known misses are cached; an ID not looked up before needs the database.
+        let id = "fedcba9876543210fedcba9876543210";
         let error = processor
             .mapping_on_server(&id.into(), None, Some(server))
             .await

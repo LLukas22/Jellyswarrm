@@ -23,6 +23,7 @@ use super::{
     postprocessing::{FederatedItems, ServerItems},
     query::CatalogEndpoint,
     request_policy::CatalogRequestPolicy,
+    CatalogResponse,
 };
 
 async fn show_catalog_aliases(
@@ -94,7 +95,7 @@ pub(crate) async fn get_virtual_library_items(
     catalog_scope_key: String,
     targets: Vec<CatalogFetchTarget>,
     skipped_targets: usize,
-) -> Result<serde_json::Value, ApplicationError> {
+) -> Result<CatalogResponse, ApplicationError> {
     get_reconciled_catalog(
         state,
         preprocessed,
@@ -113,7 +114,7 @@ async fn get_reconciled_catalog(
     targets: Vec<CatalogFetchTarget>,
     skipped_targets: usize,
     context: CatalogContext,
-) -> Result<serde_json::Value, ApplicationError> {
+) -> Result<CatalogResponse, ApplicationError> {
     let snapshot = super::snapshots::SnapshotRequest::prepare(
         state,
         &preprocessed,
@@ -122,6 +123,7 @@ async fn get_reconciled_catalog(
     )
     .await;
     let policy = snapshot.materialization_policy(&preprocessed);
+    let preprocessed = snapshot.build_request(preprocessed);
     let build_state = state.clone();
     snapshot
         .serve(state, async move {
@@ -525,7 +527,7 @@ pub(crate) async fn get_aggregate_show_items(
     aggregate_id: String,
     targets: Vec<CatalogFetchTarget>,
     skipped_targets: usize,
-) -> Result<serde_json::Value, ApplicationError> {
+) -> Result<CatalogResponse, ApplicationError> {
     let viewer = preprocessed
         .context
         .access_scope()

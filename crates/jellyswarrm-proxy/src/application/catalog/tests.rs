@@ -1,6 +1,9 @@
 //! Federated catalog regressions for merging, pagination, scoping, and backend failures.
 
-use super::media_reconciliation::{get_aggregate_show_items, get_virtual_library_items};
+use super::as_json::{
+    get_aggregate_show_items, get_catalog, get_items_from_all_servers_if_not_restricted,
+    get_live_tv_programs, get_show_children, get_virtual_library_items,
+};
 use super::*;
 use crate::application::catalog::library_resolution::ResolvedCatalogParent;
 use crate::{
@@ -25,6 +28,18 @@ pub(crate) async fn setup() -> (
         .connect("sqlite::memory:")
         .await
         .unwrap();
+    setup_with_pool(pool).await
+}
+
+/// [`setup`] on a given, empty database.
+pub(crate) async fn setup_with_pool(
+    pool: sqlx::SqlitePool,
+) -> (
+    MediaFixture,
+    sqlx::SqlitePool,
+    Vec<(AuthorizationSession, Server)>,
+    Vec<MockServer>,
+) {
     MIGRATOR.run(&pool).await.unwrap();
     let state = MediaFixture::new(
         pool.clone(),
@@ -264,7 +279,7 @@ async fn request_independent_refresh_rejects_foreign_viewer_credentials_before_t
 #[tokio::test]
 async fn catalog_service_boundaries_preserve_source_and_storage_causes() {
     use crate::application::{
-        catalog::{filters::get_filters, get_catalog},
+        catalog::{as_json::get_catalog, filters::get_filters},
         request::input::OperationRequest,
     };
     let (state, pool, sessions, upstreams) = setup().await;
@@ -1277,9 +1292,7 @@ async fn search_merges_movies_and_series_without_server_tags() {
 
 #[tokio::test]
 async fn item_catalog_seasons_use_their_provider_matched_series_parent() {
-    use super::{
-        library_resolution::CatalogFetchTarget, media_reconciliation::get_virtual_library_items,
-    };
+    use super::{as_json::get_virtual_library_items, library_resolution::CatalogFetchTarget};
 
     let (state, _pool, sessions, upstreams) = setup().await;
     let targets = || {
@@ -1353,9 +1366,7 @@ async fn item_catalog_seasons_use_their_provider_matched_series_parent() {
 
 #[tokio::test]
 async fn first_recursive_catalog_merges_series_and_numbered_seasons_together() {
-    use super::{
-        library_resolution::CatalogFetchTarget, media_reconciliation::get_virtual_library_items,
-    };
+    use super::{as_json::get_virtual_library_items, library_resolution::CatalogFetchTarget};
     let (state, _pool, sessions, upstreams) = setup().await;
     for (index, upstream) in upstreams.iter().enumerate() {
         Mock::given(method("GET")).and(path("/Items"))
@@ -1446,9 +1457,7 @@ async fn first_recursive_catalog_merges_series_and_numbered_seasons_together() {
 
 #[tokio::test]
 async fn numbered_seasons_with_same_server_duplicates_are_not_hidden() {
-    use super::{
-        library_resolution::CatalogFetchTarget, media_reconciliation::get_aggregate_show_items,
-    };
+    use super::{as_json::get_aggregate_show_items, library_resolution::CatalogFetchTarget};
     let (state, _pool, sessions, upstreams) = setup().await;
     let member_parent_ids = fixture_member_parent_ids(&state, &sessions, "series").await;
     let aggregate = "00000000000000000000000000000100";
@@ -1505,9 +1514,7 @@ async fn show_seasons_with_reused_or_conflicting_provider_ids_merge_by_number() 
 }
 
 async fn check_show_season_navigation(with_provider_ids: bool) {
-    use super::{
-        library_resolution::CatalogFetchTarget, media_reconciliation::get_aggregate_show_items,
-    };
+    use super::{as_json::get_aggregate_show_items, library_resolution::CatalogFetchTarget};
     use wiremock::matchers::{path, query_param};
 
     let (state, _pool, sessions, upstreams) = setup().await;
@@ -1785,7 +1792,10 @@ async fn latest_virtual_parent_reuses_browse_scope_and_member_routes() {
                     "ProviderIds",
                 ];
                 if request.url.path().eq_ignore_ascii_case("/Items") {
-                    expected.push("SortName");
+                    // A listing scan also asks for what shared item data
+                    // needs.
+                    expected.extend(["Etag", "SortName"]);
+                    expected.sort_unstable();
                 }
                 if values != expected {
                     return ResponseTemplate::new(400);

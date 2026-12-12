@@ -7,7 +7,11 @@
 //! ```text
 //! cargo test -p jellyswarrm-proxy --lib scale_tests -- --ignored --nocapture --test-threads=1
 //! ```
-use super::tests::{request, setup};
+//!
+//! `SCALE_EPISODES_PER_SERVER` sets the size of each of the two catalogs
+//! (22,000 by default).
+use super::as_json::get_catalog;
+use super::tests::request;
 use super::*;
 use crate::test_support::alloc;
 use serde_json::json;
@@ -17,7 +21,16 @@ use wiremock::{
     Mock, ResponseTemplate,
 };
 
-const EPISODES_PER_SERVER: usize = 22_000;
+/// Episodes on each of the two backends.
+fn episodes_per_server() -> usize {
+    static EPISODES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *EPISODES.get_or_init(|| {
+        std::env::var("SCALE_EPISODES_PER_SERVER")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(22_000)
+    })
+}
 const EPISODES_PER_SEASON: usize = 11;
 const SEASONS_PER_SERIES: usize = 10;
 
@@ -95,6 +108,38 @@ fn episode(server: usize, index: usize, second_viewer: bool) -> serde_json::Valu
     })
 }
 
+/// Shape `item` the way Jellyfin does for the request: `Etag` only when
+/// asked for, and with images disabled no image tags and only part of the
+/// blur hashes.
+fn shape_for(request: &wiremock::Request, mut item: serde_json::Value) -> serde_json::Value {
+    let fields = query_value(request, "Fields").unwrap_or_default();
+    let object = item.as_object_mut().unwrap();
+    if fields.split(',').any(|field| field == "Etag") {
+        let etag = format!("{:032x}", object["RunTimeTicks"].as_u64().unwrap());
+        object.insert("Etag".into(), etag.into());
+    }
+    if query_value(request, "EnableImages").as_deref() == Some("false") {
+        for key in [
+            "ImageTags",
+            "BackdropImageTags",
+            "ParentBackdropImageTags",
+            "ParentBackdropItemId",
+            "ParentPrimaryImageItemId",
+            "ParentPrimaryImageTag",
+        ] {
+            object.remove(key);
+        }
+        object["ImageBlurHashes"]
+            .as_object_mut()
+            .unwrap()
+            .remove("Backdrop");
+    }
+    if !fields.contains("PrimaryImageAspectRatio") {
+        object.remove("PrimaryImageAspectRatio");
+    }
+    item
+}
+
 fn query_value(request: &wiremock::Request, name: &str) -> Option<String> {
     request
         .url
@@ -103,14 +148,55 @@ fn query_value(request: &wiremock::Request, name: &str) -> Option<String> {
         .map(|(_, value)| value.into_owned())
 }
 
+fn walk_snapshots(dir: &std::path::Path) -> usize {
+    snapshot_files(dir).count()
+}
+
+fn walk_snapshot_bytes(dir: &std::path::Path) -> u64 {
+    snapshot_files(dir)
+        .map(|file| file.metadata().unwrap().len())
+        .sum()
+}
+
+fn snapshot_files(dir: &std::path::Path) -> impl Iterator<Item = std::fs::DirEntry> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .flat_map(|viewer| {
+            std::fs::read_dir(viewer.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+        })
+        .filter(|file| file.path().extension().is_some_and(|ext| ext == "snap"))
+        .collect::<Vec<_>>()
+        .into_iter()
+}
+
 fn mib(bytes: isize) -> String {
     format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
 }
 
-#[tokio::test]
-#[ignore = "builds two 22,000-episode catalogs and measures memory"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "builds two large catalogs and measures memory"]
 async fn scale_listing_memory() {
-    let (mut state, _, sessions, upstreams) = setup().await;
+    // A database file with the production settings: WAL and a pool of
+    // connections, so ID lookups of parallel pages do not queue on one.
+    let database = tempfile::tempdir().unwrap();
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(database.path().join("scale.db"))
+                .create_if_missing(true)
+                .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+                .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
+                .foreign_keys(true)
+                .busy_timeout(std::time::Duration::from_secs(30)),
+        )
+        .await
+        .unwrap();
+    let (mut state, _, sessions, upstreams) = super::tests::setup_with_pool(pool).await;
     // A budget large enough that every measured listing stays cached.
     state.services.catalog_snapshots = std::sync::Arc::new(snapshots::CatalogSnapshots::new(
         crate::config::CatalogCacheSettings {
@@ -118,29 +204,57 @@ async fn scale_listing_memory() {
             ..crate::config::CatalogCacheSettings::default()
         },
     ));
+    let sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for (server, upstream) in upstreams.iter().enumerate() {
+        let sent = std::sync::Arc::clone(&sent);
+        // A real backend answers while the proxy works, so responses are
+        // built once and replayed: the timings measure the proxy, not this
+        // mock building JSON in the same process.
+        let built = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
+            String,
+            Vec<u8>,
+        >::new()));
         Mock::given(method("GET"))
             .and(path("/Items"))
             .respond_with(move |request: &wiremock::Request| {
-                let start: usize = query_value(request, "StartIndex")
-                    .and_then(|value| value.parse().ok())
-                    .unwrap_or(0);
-                let limit: usize = query_value(request, "Limit")
-                    .and_then(|value| value.parse().ok())
-                    .unwrap_or(EPISODES_PER_SERVER);
                 let second_viewer = request.headers.values().any(|value| {
                     value
                         .to_str()
                         .is_ok_and(|value| value.contains("upstream-token-2"))
                 });
-                let items = (start..EPISODES_PER_SERVER.min(start + limit))
-                    .map(|index| episode(server, index, second_viewer))
-                    .collect::<Vec<_>>();
-                ResponseTemplate::new(200).set_body_json(json!({
+                let key = format!("{second_viewer}{}", request.url);
+                if let Some(body) = built.lock().unwrap().get(&key) {
+                    sent.fetch_add(body.len(), std::sync::atomic::Ordering::Relaxed);
+                    return ResponseTemplate::new(200)
+                        .set_body_raw(body.clone(), "application/json");
+                }
+                let start: usize = query_value(request, "StartIndex")
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(0);
+                let limit: usize = query_value(request, "Limit")
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(episodes_per_server());
+                // Batch lookups name their items, as user-data refreshes do.
+                let items = match query_value(request, "Ids") {
+                    Some(ids) => ids
+                        .split(',')
+                        .filter_map(|id| usize::from_str_radix(id.get(16..)?, 16).ok())
+                        .filter(|index| *index < episodes_per_server())
+                        .map(|index| shape_for(request, episode(server, index, second_viewer)))
+                        .collect::<Vec<_>>(),
+                    None => (start..episodes_per_server().min(start + limit))
+                        .map(|index| shape_for(request, episode(server, index, second_viewer)))
+                        .collect::<Vec<_>>(),
+                };
+                let body = serde_json::to_vec(&json!({
                     "Items": items,
-                    "TotalRecordCount": EPISODES_PER_SERVER,
+                    "TotalRecordCount": episodes_per_server(),
                     "StartIndex": start
                 }))
+                .unwrap();
+                sent.fetch_add(body.len(), std::sync::atomic::Ordering::Relaxed);
+                built.lock().unwrap().insert(key, body.clone());
+                ResponseTemplate::new(200).set_body_raw(body, "application/json")
             })
             .mount(upstream)
             .await;
@@ -171,38 +285,85 @@ async fn scale_listing_memory() {
     };
 
     let base = "/Items?Recursive=true&IncludeItemTypes=Episode&Fields=PrimaryImageAspectRatio,MediaSourceCount&Limit=20";
-    let listings: Vec<(&str, crate::application::request::input::OperationRequest)> = vec![
-        (
-            "first listing",
-            request(&format!("{base}&SortBy=SortName"), &sessions),
-        ),
-        (
-            "second sort, same viewer",
-            request(&format!("{base}&SortBy=PremiereDate,SortName"), &sessions),
-        ),
-        ("second device, same viewer", {
-            let mut operation = request(&format!("{base}&SortBy=SortName"), &sessions);
-            operation
-                .original_request
-                .headers_mut()
-                .insert("User-Agent", "second-device".parse().unwrap());
-            operation
-        }),
-        (
-            "second viewer, different watched state",
-            as_second_viewer(request(&format!("{base}&SortBy=SortName"), &sessions)),
-        ),
-    ];
+    let make_listings = || -> Vec<(&str, crate::application::request::input::OperationRequest)> {
+        vec![
+            (
+                "first listing",
+                request(&format!("{base}&SortBy=SortName"), &sessions),
+            ),
+            (
+                "second sort, same viewer",
+                request(&format!("{base}&SortBy=PremiereDate,SortName"), &sessions),
+            ),
+            ("second device, same viewer", {
+                let mut operation = request(&format!("{base}&SortBy=SortName"), &sessions);
+                operation
+                    .original_request
+                    .headers_mut()
+                    .insert("User-Agent", "second-device".parse().unwrap());
+                operation
+            }),
+            (
+                "second viewer, different watched state",
+                as_second_viewer(request(&format!("{base}&SortBy=SortName"), &sessions)),
+            ),
+        ]
+    };
 
     // Warm up mapping storage so that the measured builds only add listings.
+    let began = Instant::now();
     let warmup = get_catalog(
         &state.services,
         request(&format!("{base}&SortBy=Name"), &sessions),
     )
     .await
     .unwrap();
-    assert_eq!(warmup["TotalRecordCount"], 2 * EPISODES_PER_SERVER);
+    assert_eq!(warmup["TotalRecordCount"], 2 * episodes_per_server());
+    eprintln!(
+        "first build, creating every ID mapping: {:?}",
+        began.elapsed()
+    );
     drop(warmup);
+
+    // Prime the mock with every response the measured listings request, on
+    // a cache of their own, then seed fresh shared item data as the warm-up
+    // did.
+    let fresh = || {
+        std::sync::Arc::new(snapshots::CatalogSnapshots::new(
+            crate::config::CatalogCacheSettings {
+                max_bytes: 8 << 30,
+                ..crate::config::CatalogCacheSettings::default()
+            },
+        ))
+    };
+    for _ in 0..2 {
+        state.services.catalog_snapshots = fresh();
+        get_catalog(
+            &state.services,
+            request(&format!("{base}&SortBy=Name"), &sessions),
+        )
+        .await
+        .unwrap();
+    }
+    for (_, operation) in make_listings() {
+        get_catalog(&state.services, operation).await.unwrap();
+    }
+    state.catalog_snapshots.settle().await;
+    // And the full pages of a build without shared item data.
+    state.services.catalog_snapshots = fresh();
+    get_catalog(
+        &state.services,
+        request(&format!("{base}&SortBy=SortName"), &sessions),
+    )
+    .await
+    .unwrap();
+    state.services.catalog_snapshots = fresh();
+    get_catalog(
+        &state.services,
+        request(&format!("{base}&SortBy=Name"), &sessions),
+    )
+    .await
+    .unwrap();
     state.catalog_snapshots.expire();
     tokio::task::yield_now().await;
 
@@ -213,19 +374,21 @@ async fn scale_listing_memory() {
     for upstream in &upstreams {
         requests_before += upstream.received_requests().await.unwrap().len();
     }
-    for (label, operation) in listings {
+    for (label, operation) in make_listings() {
+        let sent_before = sent.load(std::sync::atomic::Ordering::Relaxed);
         let began = Instant::now();
         let page = get_catalog(&state.services, operation).await.unwrap();
         let elapsed = began.elapsed();
-        assert_eq!(page["TotalRecordCount"], 2 * EPISODES_PER_SERVER);
+        assert_eq!(page["TotalRecordCount"], 2 * episodes_per_server());
         assert_eq!(page["Items"].as_array().unwrap().len(), 20);
         drop(page);
         let live = alloc::live_bytes();
         eprintln!(
-            "{label:<40} retained +{:>10}  process peak so far +{:>10}  cold {:>8.0?}",
+            "{label:<40} retained +{:>10}  process peak so far +{:>10}  first page {:>10.1?}  backends sent {:>10}",
             mib(live - previous),
             mib(alloc::peak_bytes() - start),
             elapsed,
+            mib((sent.load(std::sync::atomic::Ordering::Relaxed) - sent_before) as isize),
         );
         previous = live;
     }
@@ -234,13 +397,14 @@ async fn scale_listing_memory() {
         requests_after += upstream.received_requests().await.unwrap().len();
     }
     eprintln!(
-        "upstream requests for 4 cold listings: {}",
+        "upstream requests for the 4 listings: {}",
         requests_after - requests_before
     );
 
     // Warm deep pages must be served from the retained listing.
     let began = Instant::now();
-    for start in [0, 21_000, 43_980] {
+    let total = 2 * episodes_per_server();
+    for start in [0, total / 2, total - 20] {
         let page = get_catalog(
             &state.services,
             request(
@@ -260,6 +424,62 @@ async fn scale_listing_memory() {
     assert_eq!(requests_warm, requests_after, "warm pages must not scan");
 
     eprintln!("total retained by 4 listings: {}", mib(previous - start));
+    let stats = state.catalog_snapshots.store_stats();
+    eprintln!(
+        "registry: {} items shared by all listings, {} records, {} in all",
+        stats.keyed,
+        stats.records,
+        mib(stats.bytes as isize)
+    );
+
+    // A restart: listings kept on disk are served without scanning.
+    let dir = tempfile::tempdir().unwrap();
+    let with_disk = || {
+        std::sync::Arc::new(
+            snapshots::CatalogSnapshots::new(crate::config::CatalogCacheSettings {
+                max_bytes: 8 << 30,
+                ..crate::config::CatalogCacheSettings::default()
+            })
+            .with_disk(dir.path().to_owned()),
+        )
+    };
+    state.services.catalog_snapshots = with_disk();
+    let listing = format!("{base}&SortBy=SortName");
+    let began = Instant::now();
+    get_catalog(&state.services, request(&listing, &sessions))
+        .await
+        .unwrap();
+    eprintln!("cold build with disk enabled: {:?}", began.elapsed());
+    let began = Instant::now();
+    loop {
+        let saved = walk_snapshots(dir.path());
+        if saved > 0 || began.elapsed() > std::time::Duration::from_secs(60) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    eprintln!(
+        "saved to disk: {} in {:?}",
+        mib(walk_snapshot_bytes(dir.path()) as isize),
+        began.elapsed()
+    );
+    state.services.catalog_snapshots = with_disk();
+    let mut before = 0;
+    for upstream in &upstreams {
+        before += upstream.received_requests().await.unwrap().len();
+    }
+    let began = Instant::now();
+    let page = get_catalog(&state.services, request(&listing, &sessions))
+        .await
+        .unwrap();
+    eprintln!("first page after restart: {:?}", began.elapsed());
+    assert_eq!(page["TotalRecordCount"], 2 * episodes_per_server());
+    let mut after = 0;
+    for upstream in &upstreams {
+        after += upstream.received_requests().await.unwrap().len();
+    }
+    eprintln!("upstream requests before serving it: {}", after - before);
+    state.catalog_snapshots.settle().await;
     state.catalog_snapshots.expire();
     tokio::task::yield_now().await;
     eprintln!(

@@ -7,7 +7,41 @@ This guide follows authentication and client operations through the modules in
 
 Startup constructs services in [startup/composition.rs](src/startup/composition.rs) and
 assembles the client API and management UI in [http/router.rs](src/http/router.rs).
-Handlers receive their service handles from `http/state.rs`.
+Handlers receive their service handles from `http/state.rs`. Both the state and
+`MediaServices` sit behind one `Arc`, because axum clones the matched route's
+state for every request. Only the management UI's routes run the cookie,
+session, login and flash-message layers; client API requests skip them.
+
+Pages of cached listings are rendered from the stored item JSON as text
+(`StoredListing::raw_page`) and sent as they are: only items with a
+per-viewer overlay, or refreshed `UserData`, have their top-level fields
+re-encoded. Each listing can keep its last rendered page before the caller's
+token is inserted. Pages up to 256 KiB share at most 1/32 of the catalog
+budget and are discarded before listings under memory pressure. A changed
+range, a replacement in the shared item registry or a new user-data revision
+forces a fresh render. Incomplete progress lookups are retried on the next
+view. The remote-control metadata cache takes a given page once per credential
+every five minutes and again when shared item data changes.
+
+The proxy aims to add well under a millisecond to a request. The benchmark in
+[http_tests/latency.rs](src/http_tests/latency.rs) times each kind of request
+through the proxy and directly against instant backends; run it in release
+with `--ignored --nocapture`. Set `BENCH_LOAD=listing` to load the cached
+library with 64 clients. Adding `BENCH_PHASE=load` skips the other scenarios,
+including the playback progress writes that trigger a user-data refresh.
+
+Requests read little from SQLite. The lookups almost every request makes are
+kept in memory once read:
+- the caller's login, backend sessions and mapped servers;
+- the server registry;
+- media-ID mappings and movie-version groups;
+- library groups.
+
+Code that writes those tables marks them changed once its transaction has
+committed, which discards everything read before
+([persistence/epochs.rs](src/persistence/epochs.rs)). Streaming, HLS segments
+and progress reports therefore normally run no queries. A library scan writes
+its items in a few batched statements per 500 items.
 
 ## Authenticating with backend servers
 
@@ -148,6 +182,24 @@ The diagram shows a federated listing; single-owner requests can delegate to
 already contains the processed listing; cache hits only paginate it. Incomplete
 results are not cached, and incomplete or stale fetches must not erase newer
 inventory.
+
+Snapshots belong to a viewer, not a session: every device and login of a
+viewer shares them, and the caller's token is written into delivery URLs only
+when a page is served. Complete listings that do not depend on watched state
+are also kept on disk, so a restart serves them at once and refreshes them
+behind the first view. Home-screen feeds and library roots are cached briefly
+as whole responses; Resume and Next Up refresh behind every view.
+
+Each viewer's listing still comes from their own backend account, which
+decides what they may see. Item data is shared between viewers, though: the
+proxy keeps one registry of translated items from all backends, and each
+listing holds only pointers into it plus what belongs to its viewer, such as
+watched state and per-viewer counts. Once one viewer scanned a library, other
+viewers scan it lean, asking only for IDs, `Etag`s and their own values. An
+item whose `Etag` changed has its page fetched again in full, and the new
+version replaces the registered one, so every cached listing of every viewer
+serves it at once. Listings that ask for `MediaSources` or `MediaStreams`,
+which follow each viewer's language preferences, are not shared.
 
 ## Starting and delivering playback
 

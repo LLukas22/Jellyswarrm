@@ -111,9 +111,15 @@ impl ServerHealthStatus {
     }
 }
 
+const REGISTRY_DOMAINS: &[&crate::persistence::epochs::Epoch] =
+    &[&crate::persistence::epochs::SERVERS];
+
 #[derive(Debug, Clone)]
 pub(crate) struct ServerStorageService {
     pool: SqlitePool,
+    /// Every server, in priority order. The table is tiny and read by almost
+    /// every request.
+    registry: crate::persistence::epochs::EpochCache<(), Arc<[Server]>>,
     health_status: Arc<RwLock<HashMap<ServerId, ServerHealthStatus>>>,
     pub(crate) http_client: reqwest::Client,
     pub(crate) client_info: ClientInfo,
@@ -137,6 +143,11 @@ impl ServerStorageService {
             });
         Self {
             pool,
+            registry: crate::persistence::epochs::EpochCache::new(
+                REGISTRY_DOMAINS,
+                1,
+                std::time::Duration::from_secs(3600),
+            ),
             health_status: Arc::new(RwLock::new(HashMap::new())),
             http_client,
             client_info: ClientInfo::default(),
@@ -176,6 +187,7 @@ impl ServerStorageService {
         .bind(now)
         .execute(&self.pool)
         .await?;
+        crate::persistence::epochs::SERVERS.bump();
 
         let server_id = ServerId::new(result.last_insert_rowid());
         info!(
@@ -226,6 +238,7 @@ impl ServerStorageService {
         .bind(existing_id)
         .execute(&self.pool)
         .await?;
+        crate::persistence::epochs::SERVERS.bump();
 
         info!("Updated preconfigured server: {} ({})", name, url);
         Ok(ServerId::new(existing_id))
@@ -235,32 +248,35 @@ impl ServerStorageService {
         &self,
         id: ServerId,
     ) -> Result<Option<Server>, sqlx::Error> {
-        let row = sqlx::query(
-            r#"
-            SELECT id, name, url, priority, media_streaming_mode, created_at, updated_at
-            FROM servers 
-            WHERE id = ?
-            "#,
-        )
-        .bind(id.as_i64())
-        .fetch_optional(&self.pool)
-        .await?;
-
-        row.map(Server::from_row).transpose()
+        Ok(self
+            .registry()
+            .await?
+            .iter()
+            .find(|server| server.id == id)
+            .cloned())
     }
 
     pub(crate) async fn list_servers(&self) -> Result<Vec<Server>, sqlx::Error> {
-        let rows = sqlx::query(
-            r#"
-            SELECT id, name, url, priority, media_streaming_mode, created_at, updated_at
-            FROM servers 
-            ORDER BY priority DESC, name ASC
-            "#,
-        )
-        .fetch_all(&self.pool)
-        .await?;
+        Ok(self.registry().await?.to_vec())
+    }
 
-        rows.into_iter().map(Server::from_row).collect()
+    async fn registry(&self) -> Result<Arc<[Server]>, sqlx::Error> {
+        self.registry
+            .get_or_load((), async {
+                let rows = sqlx::query(
+                    r#"
+                    SELECT id, name, url, priority, media_streaming_mode, created_at, updated_at
+                    FROM servers
+                    ORDER BY priority DESC, name ASC
+                    "#,
+                )
+                .fetch_all(&self.pool)
+                .await?;
+                rows.into_iter()
+                    .map(Server::from_row)
+                    .collect::<Result<Arc<[Server]>, sqlx::Error>>()
+            })
+            .await
     }
 
     pub(crate) async fn update_server_priority(
@@ -282,6 +298,7 @@ impl ServerStorageService {
         .bind(server_id.as_i64())
         .execute(&self.pool)
         .await?;
+        crate::persistence::epochs::SERVERS.bump();
 
         Ok(result.rows_affected() > 0)
     }
@@ -305,6 +322,7 @@ impl ServerStorageService {
         .bind(server_id.as_i64())
         .execute(&self.pool)
         .await?;
+        crate::persistence::epochs::SERVERS.bump();
 
         Ok(result.rows_affected() > 0)
     }
@@ -319,6 +337,7 @@ impl ServerStorageService {
         .bind(server_id.as_i64())
         .execute(&self.pool)
         .await?;
+        crate::persistence::epochs::SERVERS.bump();
 
         self.health_status.write().await.remove(&server_id);
 
@@ -336,6 +355,7 @@ impl ServerStorageService {
         .bind(name)
         .execute(&self.pool)
         .await?;
+        crate::persistence::epochs::SERVERS.bump();
 
         Ok(result.rows_affected() > 0)
     }

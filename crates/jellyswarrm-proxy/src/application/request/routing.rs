@@ -225,6 +225,8 @@ mod tests {
             .is_none());
         pool.close().await;
 
+        // Known misses are cached; an ID not looked up before needs the database.
+        let unknown = "fedcba9876543210fedcba9876543210";
         assert!(matches!(
             state
                 .url_selection
@@ -234,7 +236,7 @@ mod tests {
         ));
         let request = reqwest::Request::new(
             reqwest::Method::GET,
-            format!("http://proxy.example/Items/{unknown}")
+            "http://proxy.example/Items/00000000000000000000000000000abc"
                 .parse()
                 .unwrap(),
         );

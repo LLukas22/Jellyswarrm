@@ -19,7 +19,7 @@ pub(crate) struct VirtualLibraryMember {
     pub(crate) server: Server,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct VirtualLibraryAccessScope {
     user_id: crate::domain::user_id::UserId,
     server_ids: Vec<ServerId>,

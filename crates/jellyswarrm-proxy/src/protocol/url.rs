@@ -48,18 +48,24 @@ pub(crate) fn decoded_path_segments(path: &str) -> Vec<String> {
         .collect()
 }
 
+/// The ID segment right after the `name` segments (`/`-separated, any case).
+/// Routing calls this for every known tag on every request, so it only
+/// allocates for the match.
 pub(crate) fn contains_id(url: &Url, name: &str) -> Option<String> {
-    let tags = name.split('/').collect::<Vec<_>>();
-    decoded_path_segments(url.path())
-        .windows(tags.len() + 1)
-        .find(|parts| {
+    let decoded = percent_encoding::percent_decode_str(url.path()).decode_utf8_lossy();
+    let mut rest = decoded.strip_prefix('/').unwrap_or(&decoded);
+    loop {
+        let mut parts = rest.split('/');
+        let tags_match = name.split('/').all(|tag| {
             parts
-                .iter()
-                .zip(&tags)
-                .all(|(part, tag)| part.eq_ignore_ascii_case(tag))
-                && is_id_like(&parts[tags.len()])
-        })
-        .map(|parts| parts[tags.len()].clone())
+                .next()
+                .is_some_and(|part| part.eq_ignore_ascii_case(tag))
+        });
+        if let Some(id) = parts.next().filter(|id| tags_match && is_id_like(id)) {
+            return Some(id.to_owned());
+        }
+        rest = &rest[rest.find('/')? + 1..];
+    }
 }
 
 pub(crate) fn replace_id(url: Url, original: &str, replacement: &str) -> Url {

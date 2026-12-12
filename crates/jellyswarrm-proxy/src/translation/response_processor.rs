@@ -48,6 +48,28 @@ impl ResponseProcessor {
         }
     }
 
+    /// The virtual ID for a backend media ID, or, while collecting, the ID
+    /// itself after recording it.
+    async fn media_id(
+        &self,
+        id: &str,
+        context: &ResponseProcessingContext,
+    ) -> anyhow::Result<String> {
+        if let Some(known) = &context.known_media_ids {
+            if let Some(virtual_id) = known.get(&crate::domain::ids::normalize_media_id(id)) {
+                return Ok(virtual_id.clone());
+            }
+        }
+        if let Some(collected) = &context.collected_media_ids {
+            collected
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(id.to_owned());
+            return Ok(id.to_owned());
+        }
+        self.virtual_media_id(id, &context.server).await
+    }
+
     async fn virtual_media_id(&self, id: &str, server: &Server) -> anyhow::Result<String> {
         self.media_storage
             .get_or_create_media_mapping(&id.into(), server)
@@ -148,6 +170,13 @@ pub(crate) struct ResponseProcessingContext {
     pub(crate) proxy_server_id: String,
     pub(crate) proxy_api_key: Option<String>,
     pub(crate) profile: ResponseProcessingProfile,
+    /// Collect the backend media IDs the translation maps instead of mapping
+    /// them, so their mappings can be created in one batch first.
+    pub(crate) collected_media_ids:
+        Option<std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>>,
+    /// Mappings already looked up for this response, by normalized backend
+    /// ID. Consulted before the shared cache, which a large scan outgrows.
+    pub(crate) known_media_ids: Option<std::sync::Arc<crate::media::storage::PageMappings>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,7 +240,7 @@ impl JsonProcessor<ResponseProcessingContext> for ResponseProcessor {
                 || MEDIA_ID_LIST_PARENT_FIELDS.contains(last_segment(&json_context.parent_path)))
         {
             if let Some(id) = value.as_str().map(str::to_string) {
-                match self.virtual_media_id(&id, &context.server).await {
+                match self.media_id(&id, context).await {
                     Ok(virtual_id) => {
                         debug!("Replacing response array media ID {} -> {}", id, virtual_id);
                         *value = Value::String(virtual_id);
@@ -225,7 +254,7 @@ impl JsonProcessor<ResponseProcessingContext> for ResponseProcessor {
 
         if context.rewrites_media_fields() && should_remap_map_value(&json_context.parent_path) {
             if let Some(id) = value.as_str().map(str::to_string) {
-                match self.virtual_media_id(&id, &context.server).await {
+                match self.media_id(&id, context).await {
                     Ok(virtual_id) => {
                         debug!("Replacing response map media ID {} -> {}", id, virtual_id);
                         *value = Value::String(virtual_id);
@@ -238,10 +267,7 @@ impl JsonProcessor<ResponseProcessingContext> for ResponseProcessor {
         }
 
         if context.rewrites_media_fields() && should_remap_map_key(&json_context.parent_path) {
-            match self
-                .virtual_media_id(&json_context.key, &context.server)
-                .await
-            {
+            match self.media_id(&json_context.key, context).await {
                 Ok(virtual_id) => {
                     debug!(
                         "Replacing response map key media ID {} -> {}",
@@ -259,7 +285,7 @@ impl JsonProcessor<ResponseProcessingContext> for ResponseProcessor {
             && !is_legacy_unmapped_media_id_field(json_context)
         {
             if let Some(id) = value.as_str().map(str::to_string) {
-                match self.virtual_media_id(&id, &context.server).await {
+                match self.media_id(&id, context).await {
                     Ok(virtual_id) => {
                         debug!(
                             "Replacing response media ID {} -> {} for field {}",

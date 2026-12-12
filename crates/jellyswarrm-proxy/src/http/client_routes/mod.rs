@@ -120,6 +120,24 @@ pub(crate) fn item_detail_routes() -> MethodRouter<AppState> {
 }
 
 type JsonResult<T = Value> = Result<Json<T>, ApplicationError>;
+type CatalogResult = Result<catalog::CatalogResponse, ApplicationError>;
+
+/// Cached listing pages are already JSON text and go out as they are.
+impl IntoResponse for catalog::CatalogResponse {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Json(value) => Json(value).into_response(),
+            Self::Encoded(json) => (
+                [(
+                    hyper::header::CONTENT_TYPE,
+                    hyper::header::HeaderValue::from_static("application/json"),
+                )],
+                json,
+            )
+                .into_response(),
+        }
+    }
+}
 
 // --- Users and system -------------------------------------------------------
 
@@ -180,31 +198,29 @@ async fn server_info(
 async fn all_servers(
     State(state): State<MediaServices>,
     CatalogInput(request): CatalogInput,
-) -> JsonResult {
-    catalog::get_catalog(&state, request).await.map(Json)
+) -> CatalogResult {
+    catalog::get_catalog(&state, request).await
 }
 
 pub(crate) async fn unless_restricted(
     State(state): State<MediaServices>,
     CatalogInput(request): CatalogInput,
-) -> JsonResult {
-    catalog::get_items_from_all_servers_if_not_restricted(&state, request)
-        .await
-        .map(Json)
+) -> CatalogResult {
+    catalog::get_items_from_all_servers_if_not_restricted(&state, request).await
 }
 
 async fn show_children(
     State(state): State<MediaServices>,
     CatalogInput(request): CatalogInput,
-) -> JsonResult {
-    catalog::get_show_children(&state, request).await.map(Json)
+) -> CatalogResult {
+    catalog::get_show_children(&state, request).await
 }
 
 async fn media_folders(
     State(state): State<MediaServices>,
     CatalogInput(request): CatalogInput,
-) -> JsonResult {
-    catalog::get_media_folders(&state, request).await.map(Json)
+) -> CatalogResult {
+    catalog::get_media_folders(&state, request).await
 }
 
 async fn filters(
@@ -217,10 +233,8 @@ async fn filters(
 async fn live_tv_programs(
     State(state): State<MediaServices>,
     CatalogInput(request): CatalogInput,
-) -> JsonResult {
-    catalog::get_live_tv_programs(&state, request)
-        .await
-        .map(Json)
+) -> CatalogResult {
+    catalog::get_live_tv_programs(&state, request).await
 }
 
 /// Treat the legacy guide DTO and modern query form as the same catalog policy,

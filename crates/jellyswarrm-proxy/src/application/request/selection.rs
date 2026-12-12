@@ -60,11 +60,15 @@ impl UrlSelection {
         url: &url::Url,
         scope: Option<&VirtualLibraryAccessScope>,
     ) -> Result<Option<Server>> {
+        // Scan the path once; the passes below reuse its IDs in tag order.
+        let path_ids: Vec<String> = MEDIA_ID_PATH_TAGS
+            .iter()
+            .filter_map(|tag| contains_id(url, tag))
+            .collect();
         if let Some(scope) = scope {
-            for tag in MEDIA_ID_PATH_TAGS {
-                if let Some(id) = contains_id(url, tag) {
-                    self.validate_media_access(&id.into(), scope).await?;
-                }
+            for id in &path_ids {
+                self.validate_media_access(&id.as_str().into(), scope)
+                    .await?;
             }
             for (key, value) in url.query_pairs() {
                 if matches_case_insensitive(&key, MEDIA_ID_QUERY_TAGS) {
@@ -76,12 +80,14 @@ impl UrlSelection {
         }
         if let Some(source) = selected_media_source(url).map_err(RoutingError::InvalidSelection)? {
             let mut aggregate = None;
-            for tag in MEDIA_ID_PATH_TAGS {
-                if let Some(id) = contains_id(url, tag) {
-                    if let Some(group) = self.media.get_media_version_group(&id.into()).await? {
-                        aggregate = Some(group);
-                        break;
-                    }
+            for id in &path_ids {
+                if let Some(group) = self
+                    .media
+                    .get_media_version_group(&id.as_str().into())
+                    .await?
+                {
+                    aggregate = Some(group);
+                    break;
                 }
             }
             if let Some(group) = aggregate {
@@ -106,11 +112,12 @@ impl UrlSelection {
                 return Ok(Some(server));
             }
         }
-        for tag in MEDIA_ID_PATH_TAGS {
-            if let Some(id) = contains_id(url, tag) {
-                if let Some(server) = self.server_from_media_id(&id.into(), scope).await? {
-                    return Ok(Some(server));
-                }
+        for id in &path_ids {
+            if let Some(server) = self
+                .server_from_media_id(&id.as_str().into(), scope)
+                .await?
+            {
+                return Ok(Some(server));
             }
         }
         for (key, value) in url.query_pairs() {

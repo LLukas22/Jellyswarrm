@@ -24,6 +24,7 @@ impl VirtualLibraryService {
     }
 
     pub(crate) async fn create_group(&self, name: &str) -> Result<LibraryGroup, sqlx::Error> {
+        let _changed = super::LibraryChange;
         let virtual_id = Uuid::new_v4().simple().to_string();
         sqlx::query(
             "INSERT INTO library_groups (virtual_id, name, sort_order) \
@@ -33,6 +34,7 @@ impl VirtualLibraryService {
         .bind(name.trim())
         .execute(&self.pool)
         .await?;
+        self.assignments_changed();
 
         self.get_group(&virtual_id)
             .await?
@@ -44,21 +46,25 @@ impl VirtualLibraryService {
         virtual_id: &str,
         name: &str,
     ) -> Result<bool, sqlx::Error> {
+        let _changed = super::LibraryChange;
         let virtual_id = normalize_library_id(virtual_id);
         let result = sqlx::query("UPDATE library_groups SET name = ? WHERE virtual_id = ?")
             .bind(name.trim())
             .bind(virtual_id)
             .execute(&self.pool)
             .await?;
+        self.assignments_changed();
         Ok(result.rows_affected() > 0)
     }
 
     pub(crate) async fn delete_group(&self, virtual_id: &str) -> Result<bool, sqlx::Error> {
+        let _changed = super::LibraryChange;
         let virtual_id = normalize_library_id(virtual_id);
         let result = sqlx::query("DELETE FROM library_groups WHERE virtual_id = ?")
             .bind(virtual_id)
             .execute(&self.pool)
             .await?;
+        self.assignments_changed();
         Ok(result.rows_affected() > 0)
     }
 
@@ -70,6 +76,7 @@ impl VirtualLibraryService {
         library_name: &str,
         collection_type: &str,
     ) -> Result<(), AssignLibraryError> {
+        let _changed = super::LibraryChange;
         let group_virtual_id = normalize_library_id(group_virtual_id);
         let original_library_id = normalize_library_id(original_library_id);
         let collection_type = collection_type.trim().to_ascii_lowercase();
@@ -136,6 +143,7 @@ impl VirtualLibraryService {
         }
 
         tx.commit().await?;
+        self.assignments_changed();
 
         debug!(
             "Assigned library {} on server {} to group {}",
@@ -150,6 +158,7 @@ impl VirtualLibraryService {
         server_id: ServerId,
         original_library_id: &str,
     ) -> Result<bool, sqlx::Error> {
+        let _changed = super::LibraryChange;
         let group_virtual_id = normalize_library_id(group_virtual_id);
         let original_library_id = normalize_library_id(original_library_id);
         let mut tx = self.pool.begin().await?;
@@ -166,6 +175,7 @@ impl VirtualLibraryService {
             reset_empty_group_type(&mut tx, &group_virtual_id).await?;
         }
         tx.commit().await?;
+        self.assignments_changed();
         Ok(result.rows_affected() > 0)
     }
 

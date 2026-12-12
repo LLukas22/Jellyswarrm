@@ -70,7 +70,7 @@ Three kinds of "session" exist and are kept apart by name:
 |---|---|
 | `translation/` | Inspects and translates JSON, URLs and identifiers between the virtual server and a selected backend. |
 | `upstream/` | Makes backend requests and delivers JSON, streams and HLS playlists. |
-| `persistence/` | Opens SQLite, runs migrations and converts shared values to database representations. SQL also still lives in feature services. |
+| `persistence/` | Opens SQLite, runs migrations and converts shared values to database representations. Its change counters keep the feature services' in-memory read caches exact. SQL also still lives in feature services. |
 | `config/` | Loads configuration, provides startup and runtime settings, and serializes save/reload operations. |
 
 Handlers read runtime settings through `SettingsView`; configuration changes go

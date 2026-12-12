@@ -21,8 +21,11 @@ use crate::{
 use axum::extract::FromRef;
 use std::sync::Arc;
 
-#[derive(Clone, FromRef)]
-pub(crate) struct AppState {
+/// Cheap to clone: axum clones the state of the matched route for every request.
+#[derive(Clone)]
+pub(crate) struct AppState(Arc<AppStateParts>);
+
+struct AppStateParts {
     media: MediaServices,
     sessions: SessionOperations,
     syncplay: SyncPlayOperations,
@@ -44,7 +47,7 @@ impl AppState {
         quick_connect: crate::auth::quick_connect::QuickConnectStorage,
     ) -> Self {
         let paths = management.paths.clone();
-        Self {
+        Self(Arc::new(AppStateParts {
             media,
             sessions,
             syncplay,
@@ -53,23 +56,44 @@ impl AppState {
             settings,
             quick_connect,
             paths,
-        }
+        }))
     }
+}
+
+macro_rules! state_parts {
+    ($($field:ident: $type:ty),* $(,)?) => {
+        $(impl FromRef<AppState> for $type {
+            fn from_ref(state: &AppState) -> Self {
+                state.0.$field.clone()
+            }
+        })*
+    };
+}
+
+state_parts! {
+    media: MediaServices,
+    sessions: SessionOperations,
+    syncplay: SyncPlayOperations,
+    authentication: AuthenticationService,
+    management: ManagementState,
+    settings: SettingsState,
+    quick_connect: crate::auth::quick_connect::QuickConnectStorage,
+    paths: AdapterPaths,
 }
 
 impl FromRef<AppState> for reqwest::Client {
     fn from_ref(state: &AppState) -> Self {
-        state.media.reqwest_client.clone()
+        state.0.media.reqwest_client.clone()
     }
 }
 impl FromRef<AppState> for std::sync::Arc<crate::auth::UserAuthorizationService> {
     fn from_ref(state: &AppState) -> Self {
-        state.media.user_authorization.clone()
+        state.0.media.user_authorization.clone()
     }
 }
 impl FromRef<AppState> for std::sync::Arc<crate::servers::ServerStorageService> {
     fn from_ref(state: &AppState) -> Self {
-        state.media.server_storage.clone()
+        state.0.media.server_storage.clone()
     }
 }
 

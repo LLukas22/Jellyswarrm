@@ -341,7 +341,7 @@ async fn observe_success(state: &MediaServices, prepared: &PreparedForward, is_m
         if let Some(user) = context.user() {
             if is_user_data_write(&prepared.path) {
                 state.catalog_snapshots.user_data_changed(&user.id);
-            } else {
+            } else if !is_write_without_catalog_effect(&prepared.path) {
                 state.catalog_snapshots.invalidate_viewer(&user.id);
             }
         }
@@ -388,6 +388,34 @@ async fn observe_success(state: &MediaServices, prepared: &PreparedForward, is_m
         }
         Ok(None) => {}
         Err(_) => warn!("Could not retain episode server preference after playback report"),
+    }
+}
+
+/// Writes that cannot change any listing: client preferences, logs and
+/// playback negotiation. Clients send some of these on every start or view
+/// change, so treating them as inventory writes would discard every cached
+/// listing of the caller.
+fn is_write_without_catalog_effect(path: &str) -> bool {
+    let segments = decoded_path_segments(path);
+    let segments = segments.iter().map(String::as_str).collect::<Vec<_>>();
+    let is = |segment: &str, name: &str| segment.eq_ignore_ascii_case(name);
+    match segments.as_slice() {
+        [first, ..]
+            if [
+                "DisplayPreferences",
+                "ClientLog",
+                "Sessions",
+                "SyncPlay",
+                "QuickConnect",
+            ]
+            .iter()
+            .any(|name| is(first, name)) =>
+        {
+            true
+        }
+        [items, _, tag] if is(items, "Items") => is(tag, "PlaybackInfo"),
+        [videos, tag, ..] if is(videos, "Videos") => is(tag, "ActiveEncodings"),
+        _ => false,
     }
 }
 
@@ -566,6 +594,29 @@ mod tests {
             "/Users/u/Policy",
         ] {
             assert!(!super::is_user_data_write(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn client_housekeeping_writes_keep_cached_listings() {
+        for path in [
+            "/DisplayPreferences/usersettings",
+            "/ClientLog/Document",
+            "/Sessions/Capabilities/Full",
+            "/Items/item/PlaybackInfo",
+            "/Videos/ActiveEncodings",
+            "/SyncPlay/Join",
+        ] {
+            assert!(super::is_write_without_catalog_effect(path), "{path}");
+        }
+        for path in [
+            "/Items/item",
+            "/Items/item/Refresh",
+            "/Users/u/Configuration",
+            "/Playlists/list/Items",
+            "/Collections",
+        ] {
+            assert!(!super::is_write_without_catalog_effect(path), "{path}");
         }
     }
 

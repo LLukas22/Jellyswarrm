@@ -302,19 +302,13 @@ impl MappingAuthenticator {
         servers: &crate::servers::ServerStorageService,
     ) -> Result<(), sqlx::Error> {
         use crate::domain::ids::ServerId;
-        let bindings: Vec<(i64, i64, bool, bool)> = sqlx::query_as(
-            "SELECT m.id, m.server_id, m.key_password_rejected, a.id IS NOT NULL
-             FROM client_logins l JOIN server_mappings m ON m.user_id=l.user_id
-             LEFT JOIN login_sessions a ON a.login_id=l.id AND a.mapping_id=m.id
-             WHERE l.user_id=? AND l.id=? AND l.api_key_id IS NOT NULL",
-        )
-        .bind(&user.id)
-        .bind(login_id)
-        .fetch_all(&self.authorization.pool)
-        .await?;
+        let bindings = self
+            .authorization
+            .key_session_bindings(&user.id, login_id)
+            .await?;
         let mut usable = false;
         let mut missing = Vec::new();
-        for (mapping_id, server_id, rejected, bound) in bindings {
+        for &(mapping_id, server_id, rejected, bound) in bindings.iter() {
             if servers
                 .server_status(ServerId::new(server_id))
                 .await
@@ -366,6 +360,7 @@ impl MappingAuthenticator {
         login_id: i64,
         mapping_id: i64,
     ) -> Result<(), sqlx::Error> {
+        let _changed = crate::auth::service::AuthChange;
         use sqlx::{FromRow, Row};
         let pool = &self.authorization.pool;
         if self.failed_keys.contains_key(&(login_id, mapping_id)) {

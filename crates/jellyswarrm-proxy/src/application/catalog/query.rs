@@ -156,9 +156,14 @@ impl CatalogQuery {
         }
     }
 
+    /// The query's identity for caching. Credentials passed in the query string
+    /// are left out, so the same listing requested with different tokens has
+    /// one identity.
     pub(crate) fn identity(&self) -> String {
         let query = url::form_urlencoded::Serializer::new(String::new())
-            .extend_pairs(&self.parameters)
+            .extend_pairs(self.parameters.iter().filter(|(key, _)| {
+                !key.eq_ignore_ascii_case("api_key") && !key.eq_ignore_ascii_case("ApiKey")
+            }))
             .finish();
         format!("{}?{query}", self.path)
     }

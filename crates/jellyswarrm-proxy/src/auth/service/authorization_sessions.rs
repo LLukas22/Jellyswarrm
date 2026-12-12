@@ -9,6 +9,7 @@ impl UserAuthorizationService {
         &mut self,
         secret: &[u8],
     ) -> Result<(), sqlx::Error> {
+        let _changed = super::AuthChange;
         let key = MappingEncryptionKey::for_authorization_sessions(secret)
             .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -49,6 +50,7 @@ impl UserAuthorizationService {
         name: &str,
         password: &Password,
     ) -> Result<LocalUser, sqlx::Error> {
+        let _changed = super::AuthChange;
         let mut user = self.create_user(name, password).await?;
         let id = sqlx::query_scalar("INSERT INTO client_logins(user_id,token_hash,client,device,device_id,version) VALUES(?,?,'Test','Device','fixture','1') RETURNING id")
            .bind(&user.id)
@@ -96,6 +98,7 @@ impl UserAuthorizationService {
         original_user_id: String,
         expires_at: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<i64, sqlx::Error> {
+        let _changed = super::AuthChange;
         let mapping = self
             .get_server_mapping_by_server_id(user_id, server_id)
             .await?
@@ -189,6 +192,7 @@ impl UserAuthorizationService {
         upstream_device_id: &str,
         backends: &[BackendLogin],
     ) -> Result<(String, usize, i64), sqlx::Error> {
+        let _changed = super::AuthChange;
         if backends.is_empty() {
             return Err(sqlx::Error::RowNotFound);
         }
@@ -392,6 +396,7 @@ impl UserAuthorizationService {
     }
 
     pub(crate) async fn revoke_login(&self, token: &str) -> Result<(), sqlx::Error> {
+        let _changed = super::AuthChange;
         sqlx::query("DELETE FROM client_logins WHERE token_hash=?")
             .bind(Sha256::digest(token.as_bytes()).to_vec())
             .execute(&self.pool)
@@ -400,6 +405,7 @@ impl UserAuthorizationService {
         Ok(())
     }
     pub(crate) async fn expire_idle_logins(&self, days: u32) -> Result<(), sqlx::Error> {
+        let _changed = super::AuthChange;
         if days > 0 {
             sqlx::query("DELETE FROM client_logins WHERE token_hash IS NOT NULL AND last_used_at<unixepoch()-?")
                 .bind(i64::from(days)*86400)
@@ -468,6 +474,28 @@ impl UserAuthorizationService {
         user_id: &str,
         credential: Option<CallerCredential>,
     ) -> Result<Vec<(AuthorizationSession, Server)>, sqlx::Error> {
+        let key = (user_id.to_owned(), credential);
+        let cache = &self.caches.sessions;
+        if let Some(cached) = cache.get(&key) {
+            if cached
+                .expires_at
+                .is_none_or(|expires_at| expires_at > chrono::Utc::now())
+            {
+                return Ok(cached.sessions.to_vec());
+            }
+        }
+        let stamp = cache.stamp();
+        let cached = self.load_user_sessions(user_id, credential).await?;
+        let sessions = cached.sessions.to_vec();
+        cache.insert(key, stamp, cached);
+        Ok(sessions)
+    }
+
+    async fn load_user_sessions(
+        &self,
+        user_id: &str,
+        credential: Option<CallerCredential>,
+    ) -> Result<super::CachedSessions, sqlx::Error> {
         let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
             r#"
     SELECT
@@ -482,6 +510,7 @@ impl UserAuthorizationService {
         auth.jellyfin_token,
 
         auth.original_user_id,
+        auth.expires_at,
 
         s.id as server_id,
         s.name as server_name,
@@ -508,9 +537,15 @@ impl UserAuthorizationService {
             .fetch_all(&self.pool)
             .await?;
 
-        let sessions: Vec<(AuthorizationSession, Server)> = rows
+        let mut expires_at = None::<chrono::DateTime<chrono::Utc>>;
+        let sessions: std::sync::Arc<[(AuthorizationSession, Server)]> = rows
             .into_iter()
             .map(|row| {
+                if let Some(expiry) =
+                    row.try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("expires_at")?
+                {
+                    expires_at = Some(expires_at.map_or(expiry, |earliest| earliest.min(expiry)));
+                }
                 let mut session = AuthorizationSession::from_user_sessions_row(&row)?;
                 session.jellyfin_token = self.decrypt_session_token(session.jellyfin_token)?;
                 Ok((session, Server::from_session_join_row(&row)?))
@@ -519,7 +554,10 @@ impl UserAuthorizationService {
 
         debug!("Found {} sessions for user_id: {}", sessions.len(), user_id);
 
-        Ok(sessions)
+        Ok(super::CachedSessions {
+            sessions,
+            expires_at,
+        })
     }
 
     /// Get counts of authorization sessions per server for a user.
@@ -549,6 +587,7 @@ impl UserAuthorizationService {
         &self,
         user_id: &str,
     ) -> Result<u64, sqlx::Error> {
+        let _changed = super::AuthChange;
         let mut tx = self.pool.begin().await?;
         let res = sqlx::query("DELETE FROM login_sessions WHERE user_id = ?")
             .bind(user_id)
@@ -569,6 +608,7 @@ impl UserAuthorizationService {
         &self,
         mapping_id: i64,
     ) -> Result<u64, sqlx::Error> {
+        let _changed = super::AuthChange;
         let res = sqlx::query("DELETE FROM login_sessions WHERE mapping_id = ?")
             .bind(mapping_id)
             .execute(&self.pool)

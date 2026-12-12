@@ -3,10 +3,11 @@
 //! Counts are global, so a measurement is only meaningful when its test runs
 //! alone, for example `cargo test -- --ignored --test-threads=1 <name>`.
 use cap::Cap;
-use std::alloc::System;
+use mimalloc::MiMalloc;
 
+/// The production allocator (see `main.rs`), counted.
 #[global_allocator]
-static ALLOCATOR: Cap<System> = Cap::new(System, usize::MAX);
+static ALLOCATOR: Cap<MiMalloc> = Cap::new(MiMalloc, usize::MAX);
 
 /// Bytes currently allocated by the process.
 pub(crate) fn live_bytes() -> isize {

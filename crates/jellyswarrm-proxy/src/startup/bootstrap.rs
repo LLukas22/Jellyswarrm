@@ -182,6 +182,13 @@ pub(crate) async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
+    // axum 0.8 leaves Nagle's algorithm on. With it, the small writes of a
+    // streamed response can wait for the client's delayed ACK (up to 40 ms).
+    let listener = axum::serve::ListenerExt::tap_io(listener, |stream| {
+        if let Err(error) = stream.set_nodelay(true) {
+            warn!("Failed to set TCP_NODELAY on a client connection: {error}");
+        }
+    });
     axum::serve(listener, app.into_make_service())
         .with_graceful_shutdown(shutdown_signal())
         .await?;
@@ -190,12 +197,17 @@ pub(crate) async fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Initialize console and rotating-file tracing; callers retain the worker guard until shutdown.
-fn initialize_logging(paths: &crate::config::Paths) -> tracing_appender::non_blocking::WorkerGuard {
+/// Initialize console and rotating-file tracing; callers retain the worker guards until shutdown.
+fn initialize_logging(
+    paths: &crate::config::Paths,
+) -> [tracing_appender::non_blocking::WorkerGuard; 2] {
     // Initialize file logging
 
     let file_appender = tracing_appender::rolling::daily(&paths.logs, "jellyswarm.log");
     let (non_blocking, _guard) = tracing_appender::non_blocking(file_appender);
+    // Request handlers log from async worker threads; a writer thread keeps a
+    // slow console or container log pipe from stalling them.
+    let (stdout, stdout_guard) = tracing_appender::non_blocking(std::io::stdout());
 
     // Create an environment filter with configurable log level
     // Defaults to "jellyswarrm_proxy=info" but can be overridden with RUST_LOG env var
@@ -214,10 +226,10 @@ fn initialize_logging(paths: &crate::config::Paths) -> tracing_appender::non_blo
                 .with_writer(non_blocking)
                 .with_ansi(false),
         )
-        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stdout))
+        .with(tracing_subscriber::fmt::layer().with_writer(stdout))
         .init();
 
-    _guard
+    [_guard, stdout_guard]
 }
 
 /// Wait for termination signals. Runtime resources stop after HTTP requests drain.
