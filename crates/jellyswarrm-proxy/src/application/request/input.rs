@@ -5,6 +5,7 @@ use crate::{
     application::request::remap_authorization,
     application::{
         error::ApplicationError,
+        media_services::MediaServices,
         request::{
             context::{AuthorizedTarget, RequestContext, TargetError},
             selection::UrlSelection,
@@ -27,6 +28,36 @@ pub(crate) struct ResolvedTarget {
 }
 
 impl OperationRequest {
+    /// A conditional, ranged or cache-controlled request needs the
+    /// upstream's status and headers, even when a JSON page is available.
+    pub(crate) fn can_reuse_read(&self) -> bool {
+        use reqwest::header;
+        let request = &self.original_request;
+        request.method() == reqwest::Method::GET
+            && request
+                .body()
+                .is_none_or(|body| body.as_bytes() == Some(&[]))
+            && ![
+                header::IF_NONE_MATCH,
+                header::IF_MODIFIED_SINCE,
+                header::RANGE,
+                header::CACHE_CONTROL,
+            ]
+            .iter()
+            .any(|key| request.headers().contains_key(key))
+    }
+
+    pub(crate) async fn build_for(
+        &self,
+        state: &MediaServices,
+        target: &AuthorizedTarget,
+    ) -> Result<reqwest::Request, ApplicationError> {
+        Ok(state
+            .request_builder()
+            .build(target, &self.original_request)
+            .await?)
+    }
+
     /// Validate client-selected media in `url` against the full mapped scope, not
     /// the set of healthy sessions, so an offline selected ID cannot bypass access
     /// validation. A scoped caller also needs at least one usable backend session.
@@ -35,10 +66,13 @@ impl OperationRequest {
         url: &url::Url,
         selection: &UrlSelection,
     ) -> Result<(), ApplicationError> {
-        self.context
-            .validate_media_ids(url, self.body_analysis.as_ref(), selection)
-            .await?;
         if let Some(scope) = self.context.access_scope() {
+            selection.validated_path_ids(url, Some(scope)).await?;
+            if let Some(analysis) = &self.body_analysis {
+                selection
+                    .validate_body_ids(&analysis.found_ids, scope)
+                    .await?;
+            }
             if self
                 .context
                 .backends()
@@ -59,7 +93,7 @@ impl OperationRequest {
     /// Select the backend for this request, then authorize it as a target.
     pub(crate) async fn resolve_target(
         &self,
-        state: &crate::application::media_services::MediaServices,
+        state: &MediaServices,
     ) -> Result<ResolvedTarget, ApplicationError> {
         let (server, session, server_matched_request) = super::routing::resolve_server(
             &self.context.backends().sessions,
@@ -82,7 +116,7 @@ impl OperationRequest {
     /// backend session's.
     pub(crate) async fn authorize_target(
         &self,
-        state: &crate::application::media_services::MediaServices,
+        state: &MediaServices,
         server: Server,
         session: Option<AuthorizationSession>,
     ) -> Result<AuthorizedTarget, ApplicationError> {

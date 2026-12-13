@@ -7,15 +7,18 @@ use std::collections::HashSet;
 
 use crate::application::error::{ApplicationError, FailureStage};
 use crate::domain::ids::{BackendItemId, VirtualItemId};
-use tracing::{debug, error};
+use tracing::debug;
 
-use super::query::CatalogEndpoint;
+use super::query::{CatalogEndpoint, CatalogQuery};
 use crate::application::media_services::MediaServices;
 use crate::{
     application::request::input::OperationRequest,
     auth::service::AuthorizationSession,
-    libraries::service::{normalize_library_id, LibraryGrouping, VirtualLibraryResolution},
+    libraries::service::{
+        normalize_library_id, VirtualLibraryAccessScope, VirtualLibraryResolution,
+    },
     media::scope::{MediaCatalogScope, MediaScopeKind},
+    media::storage::MappedMember,
     servers::storage::Server,
 };
 
@@ -28,8 +31,6 @@ pub(crate) enum CatalogPlan {
         skipped_targets: usize,
     },
     Interleaved(Vec<CatalogFetchTarget>),
-    AutomaticRoot(Vec<CatalogFetchTarget>),
-    ConfiguredRoot(Vec<CatalogFetchTarget>),
 }
 
 pub(crate) struct CatalogFetchTarget {
@@ -45,6 +46,37 @@ pub(crate) struct ResolvedCatalogParent {
     pub(crate) requested: VirtualItemId,
     pub(crate) member: VirtualItemId,
     pub(crate) backend: BackendItemId,
+}
+
+/// Exclude inaccessible members and count unavailable sessions as missing.
+fn request_targets(
+    request: &OperationRequest,
+    requested: &str,
+    members: Vec<MappedMember>,
+) -> Result<(Vec<CatalogFetchTarget>, usize), ApplicationError> {
+    let sessions = available_sessions(request)?;
+    let scope = request.context.access_scope();
+    let mut skipped = 0;
+    let mut targets = Vec::with_capacity(members.len());
+    for MappedMember { mapping, server } in members {
+        if !VirtualLibraryAccessScope::permits(server.id, scope, None) {
+            continue;
+        }
+        let Some((session, _)) = sessions.iter().find(|(_, s)| s.id == server.id) else {
+            skipped += 1;
+            continue;
+        };
+        targets.push(CatalogFetchTarget {
+            session: session.clone(),
+            server,
+            parent: Some(ResolvedCatalogParent {
+                requested: requested.into(),
+                member: mapping.virtual_media_id,
+                backend: mapping.original_media_id,
+            }),
+        });
+    }
+    Ok((targets, skipped))
 }
 
 pub(super) fn unavailable_source_count(
@@ -64,51 +96,30 @@ pub(crate) async fn resolve_catalog_plan(
     state: &MediaServices,
     preprocessed: &OperationRequest,
 ) -> Result<CatalogPlan, ApplicationError> {
-    if let Some(parent_id) = parent_id(preprocessed.original_request.url()) {
+    resolve_plan(state, preprocessed, &preprocessed.catalog_query(), false).await
+}
+
+/// A global search inventory follows search deduplication even when the
+/// viewer keeps their individual library folders separate.
+pub(super) async fn resolve_plan(
+    state: &MediaServices,
+    preprocessed: &OperationRequest,
+    query: &CatalogQuery,
+    search_inventory: bool,
+) -> Result<CatalogPlan, ApplicationError> {
+    let url = preprocessed.original_request.url();
+    let parent = parent_id(url);
+    if let Some(parent_id) = parent.as_deref() {
         let resolution = state
             .virtual_library_service
-            .resolve(&parent_id, preprocessed.context.access_scope())
+            .resolve(parent_id, preprocessed.context.access_scope())
             .await
             .map_err(ApplicationError::Storage)?;
 
         match resolution {
             VirtualLibraryResolution::Resolved(resolved) => {
-                let sessions = available_sessions(preprocessed)?;
-                let mut skipped_targets = 0;
-                let member_count = resolved.members.len();
-                let targets = resolved
-                    .members
-                    .into_iter()
-                    .filter_map(|member| {
-                        let session = sessions
-                            .iter()
-                            .find(|(_, server)| server.id == member.server.id)
-                            .map(|(session, _)| session.clone());
-                        let Some(session) = session else {
-                            error!(
-                                "No active session for server '{}' - skipping",
-                                member.server.name
-                            );
-                            skipped_targets += 1;
-                            return None;
-                        };
-
-                        Some(CatalogFetchTarget {
-                            session,
-                            server: member.server,
-                            parent: Some(ResolvedCatalogParent {
-                                backend: member.mapping.original_media_id,
-                                member: member.mapping.virtual_media_id,
-                                requested: parent_id.clone().into(),
-                            }),
-                        })
-                    })
-                    .collect();
-
-                debug!(
-                    "ParentId {} is virtual library '{}' - fanning out to {} members",
-                    parent_id, resolved.name, member_count
-                );
+                let (targets, skipped_targets) =
+                    request_targets(preprocessed, parent_id, resolved.members)?;
                 return Ok(CatalogPlan::Virtual {
                     catalog_scope_key: resolved.catalog_scope_key,
                     targets,
@@ -120,60 +131,64 @@ pub(crate) async fn resolve_catalog_plan(
                 return Ok(CatalogPlan::EmptyVirtual);
             }
             VirtualLibraryResolution::Unknown => {
-                if let Some(plan) = resolve_aggregate_plan(state, preprocessed, &parent_id).await? {
+                if let Some(plan) = resolve_aggregate_plan(state, preprocessed, parent_id).await? {
                     return Ok(plan);
                 }
-                if is_single_server_parent(state, &parent_id).await? {
-                    return Ok(CatalogPlan::SingleServer);
+                if let Some(mapping) = state
+                    .media_storage
+                    .get_media_mapping_by_virtual(&parent_id.into())
+                    .await
+                    .map_err(ApplicationError::Storage)?
+                {
+                    return owner_plan(state, preprocessed, query, mapping).await;
                 }
             }
         }
-    }
-
-    // Series/season scoped queries (e.g. Episodes?SeriesId=<aggregate>) fan out
-    // the same way as ParentId so aggregate shows merge their children.
-    if parent_id(preprocessed.original_request.url()).is_none() {
-        if let Some(series_parent_id) = series_parent_id(preprocessed.original_request.url()) {
-            if let Some(plan) =
-                resolve_aggregate_plan(state, preprocessed, &series_parent_id).await?
-            {
-                return Ok(plan);
-            }
+    } else if let Some(series) = series_parent_id(url) {
+        if let Some(plan) = resolve_aggregate_plan(state, preprocessed, &series).await? {
+            return Ok(plan);
         }
     }
 
-    let query = preprocessed.catalog_query();
     let endpoint = query.endpoint();
-    let grouping = if endpoint.is_library_root() {
-        state
-            .virtual_library_service
-            .library_grouping(state.merge_libraries_enabled().await)
-            .await
-            .map_err(ApplicationError::Storage)?
-    } else {
-        LibraryGrouping::None
+    let targets = unique_targets(available_sessions(preprocessed)?).collect::<Vec<_>>();
+
+    let kind = match endpoint {
+        endpoint if endpoint.is_library_root() => None,
+        _ if query
+            .parameters()
+            .iter()
+            .any(|(key, _)| key.eq_ignore_ascii_case("SearchTerm")) =>
+        {
+            Some(MediaScopeKind::Search)
+        }
+        CatalogEndpoint::Items if search_inventory => Some(MediaScopeKind::Catalog),
+        CatalogEndpoint::Resume => Some(MediaScopeKind::Resume),
+        CatalogEndpoint::NextUp => Some(MediaScopeKind::NextUp),
+        CatalogEndpoint::Latest => Some(MediaScopeKind::Latest),
+        CatalogEndpoint::Items if query.is_uncounted_item_listing() => Some(MediaScopeKind::Row),
+        CatalogEndpoint::Artists => Some(MediaScopeKind::Catalog),
+        CatalogEndpoint::Items
+            if query.included_media_types().next().is_some()
+                || query.parameters().iter().any(|(key, value)| {
+                    (key.eq_ignore_ascii_case("MediaTypes") && value.eq_ignore_ascii_case("Video"))
+                        || (key.eq_ignore_ascii_case("Recursive")
+                            && value.eq_ignore_ascii_case("true"))
+                }) =>
+        {
+            Some(MediaScopeKind::Catalog)
+        }
+        _ => None,
     };
-
-    let targets: Vec<_> = available_sessions(preprocessed)?
-        .into_iter()
-        .map(|(session, server)| CatalogFetchTarget {
-            session,
-            server,
-            parent: None,
-        })
-        .collect();
-
-    let is_search = preprocessed
-        .original_request
-        .url()
-        .query_pairs()
-        .any(|(key, _)| key.eq_ignore_ascii_case("SearchTerm"));
-    let is_resume = endpoint == CatalogEndpoint::Resume;
-    let is_next_up = endpoint == CatalogEndpoint::NextUp;
-    let is_row = query.is_uncounted_item_listing();
-    if (is_search || is_resume || is_next_up || is_row || endpoint == CatalogEndpoint::Latest)
-        && state.deduplicate_media_enabled().await
-    {
+    if let Some(kind) = kind {
+        // Unmerged browsing keeps the compact, shared listing cache.
+        if !state.deduplicate_media_enabled().await
+            || (!search_inventory
+                && kind == MediaScopeKind::Catalog
+                && !state.merge_libraries_enabled().await)
+        {
+            return Ok(CatalogPlan::Interleaved(targets));
+        }
         let viewer = preprocessed
             .context
             .access_scope()
@@ -183,26 +198,20 @@ pub(crate) async fn resolve_catalog_plan(
                 ApplicationError::MissingIdentity("catalog viewer")
                     .at(FailureStage::CallerAuthentication)
             })?;
-        // Latest, search and home-screen rows are additive feeds, not
-        // inventories. Keep their identity scopes stable across windows,
-        // terms and missing sessions.
+        // Keep one identity scope across windows, terms and missing sessions.
+        let resource = if kind == MediaScopeKind::Catalog {
+            "all".to_owned()
+        } else {
+            parent
+                .as_deref()
+                .map(normalize_library_id)
+                .unwrap_or_default()
+        };
         return Ok(CatalogPlan::Virtual {
             catalog_scope_key: MediaCatalogScope {
-                kind: if is_search {
-                    MediaScopeKind::Search
-                } else if is_resume {
-                    MediaScopeKind::Resume
-                } else if is_next_up {
-                    MediaScopeKind::NextUp
-                } else if is_row {
-                    MediaScopeKind::Row
-                } else {
-                    MediaScopeKind::Latest
-                },
+                kind,
                 viewer,
-                resource_id: &parent_id(preprocessed.original_request.url())
-                    .map(|id| normalize_library_id(&id))
-                    .unwrap_or_default(),
+                resource_id: &resource,
             }
             .to_string(),
             skipped_targets: unavailable_source_count(preprocessed, &targets),
@@ -210,16 +219,28 @@ pub(crate) async fn resolve_catalog_plan(
         });
     }
 
-    Ok(match grouping {
-        LibraryGrouping::Automatic => CatalogPlan::AutomaticRoot(targets),
-        LibraryGrouping::Configured => CatalogPlan::ConfiguredRoot(targets),
-        LibraryGrouping::None => CatalogPlan::Interleaved(targets),
-    })
+    Ok(CatalogPlan::Interleaved(targets))
+}
+
+/// Keep session order stable for both index identity and backend fetches.
+pub(super) fn unique_targets(
+    sessions: &[(AuthorizationSession, Server)],
+) -> impl Iterator<Item = CatalogFetchTarget> + '_ {
+    let mut seen = HashSet::new();
+    sessions
+        .iter()
+        .filter(move |(_, server)| seen.insert(server.id))
+        .cloned()
+        .map(|(session, server)| CatalogFetchTarget {
+            session,
+            server,
+            parent: None,
+        })
 }
 
 fn available_sessions(
     preprocessed: &OperationRequest,
-) -> Result<Vec<(AuthorizationSession, Server)>, ApplicationError> {
+) -> Result<&[(AuthorizationSession, Server)], ApplicationError> {
     let sessions = preprocessed
         .context
         .backends()
@@ -229,13 +250,6 @@ fn available_sessions(
             ApplicationError::MissingIdentity("catalog sessions")
                 .at(FailureStage::CallerAuthentication)
         })?;
-    let mut seen_servers = HashSet::new();
-    let sessions = sessions
-        .iter()
-        .filter(|(_, server)| seen_servers.insert(server.id))
-        .cloned()
-        .collect::<Vec<_>>();
-
     if sessions.is_empty() {
         Err(ApplicationError::MissingIdentity("active catalog session")
             .at(FailureStage::CallerAuthentication))
@@ -258,14 +272,18 @@ fn series_parent_id(url: &url::Url) -> Option<String> {
         .map(|(_, value)| value.into_owned())
 }
 
-async fn resolve_aggregate_plan(
+pub(super) struct AggregateTargets {
+    pub(super) id: String,
+    pub(super) targets: Vec<CatalogFetchTarget>,
+    pub(super) skipped_targets: usize,
+}
+
+pub(super) async fn aggregate_targets(
     state: &MediaServices,
     preprocessed: &OperationRequest,
     parent_id: &str,
-) -> Result<Option<CatalogPlan>, ApplicationError> {
-    // A collapsed series/season (aggregate version group) fans out to its
-    // member items so seasons/episodes merge across backends the same way
-    // movies merge at the library level.
+) -> Result<Option<AggregateTargets>, ApplicationError> {
+    // A merged series, season, artist or album fans out to its member IDs.
     let Some(group) = state
         .media_storage
         .get_media_version_group(&parent_id.into())
@@ -282,38 +300,27 @@ async fn resolve_aggregate_plan(
     if members.is_empty() {
         return Ok(None);
     }
-    let sessions = available_sessions(preprocessed)?;
-    let mut skipped_targets = 0;
-    let mut targets = Vec::new();
-    for member in members {
-        if preprocessed
-            .context
-            .access_scope()
-            .is_some_and(|scope| !scope.allows(member.server.id))
-        {
-            continue;
-        }
-        let Some((session, server)) = sessions
-            .iter()
-            .find(|(_, server)| server.id == member.server.id)
-            .cloned()
-        else {
-            skipped_targets += 1;
-            continue;
-        };
-        targets.push(CatalogFetchTarget {
-            session,
-            server,
-            parent: Some(ResolvedCatalogParent {
-                backend: member.mapping.original_media_id,
-                member: member.mapping.virtual_media_id,
-                requested: parent_id.into(),
-            }),
-        });
-    }
-    if targets.is_empty() {
+    let (targets, skipped_targets) = request_targets(preprocessed, parent_id, members)?;
+    Ok((!targets.is_empty()).then(|| AggregateTargets {
+        id: group.virtual_media_id.into_string(),
+        targets,
+        skipped_targets,
+    }))
+}
+
+async fn resolve_aggregate_plan(
+    state: &MediaServices,
+    preprocessed: &OperationRequest,
+    parent_id: &str,
+) -> Result<Option<CatalogPlan>, ApplicationError> {
+    let Some(AggregateTargets {
+        id,
+        targets,
+        skipped_targets,
+    }) = aggregate_targets(state, preprocessed, parent_id).await?
+    else {
         return Ok(None);
-    }
+    };
     let viewer = preprocessed
         .context
         .access_scope()
@@ -322,14 +329,14 @@ async fn resolve_aggregate_plan(
     debug!(
         "ParentId {} is version aggregate '{}' - fanning out to {} members",
         parent_id,
-        group.virtual_media_id.as_str(),
+        id.as_str(),
         targets.len()
     );
     Ok(Some(CatalogPlan::Virtual {
         catalog_scope_key: MediaCatalogScope {
             kind: MediaScopeKind::Aggregate,
             viewer,
-            resource_id: group.virtual_media_id.as_str(),
+            resource_id: id.as_str(),
         }
         .to_string(),
         targets,
@@ -337,17 +344,47 @@ async fn resolve_aggregate_plan(
     }))
 }
 
-async fn is_single_server_parent(
+// A discovered singleton still has a complete catalog. Index it with the
+// ordinary listing pipeline, scoped strictly to its one authorized owner.
+async fn owner_plan(
     state: &MediaServices,
-    parent_id: &str,
-) -> Result<bool, ApplicationError> {
-    let parent_id = normalize_library_id(parent_id);
-    Ok(state
-        .media_storage
-        .get_media_mapping_by_virtual(&parent_id.as_str().into())
-        .await
-        .map_err(ApplicationError::Storage)?
-        .is_some())
+    request: &OperationRequest,
+    query: &CatalogQuery,
+    mapping: crate::media::storage::MediaMapping,
+) -> Result<CatalogPlan, ApplicationError> {
+    let Some(scope) = request.context.access_scope() else {
+        return Ok(CatalogPlan::SingleServer);
+    };
+    if !state.catalog_snapshots.caching_enabled()
+        || !scope.allows(mapping.server_id)
+        || !(query.endpoint() == CatalogEndpoint::Items || query.is_search_directory())
+        || !state
+            .virtual_library_service
+            .is_viewer_library(
+                scope.user_id(),
+                mapping.server_id,
+                mapping.original_media_id.as_str(),
+            )
+            .await
+            .map_err(ApplicationError::Storage)?
+    {
+        return Ok(CatalogPlan::SingleServer);
+    }
+    let Some((session, server)) = available_sessions(request)?
+        .iter()
+        .find(|(_, s)| s.id == mapping.server_id)
+    else {
+        return Ok(CatalogPlan::SingleServer);
+    };
+    Ok(CatalogPlan::Interleaved(vec![CatalogFetchTarget {
+        server: server.clone(),
+        session: session.clone(),
+        parent: Some(ResolvedCatalogParent {
+            requested: mapping.virtual_media_id.clone(),
+            member: mapping.virtual_media_id,
+            backend: mapping.original_media_id,
+        }),
+    }]))
 }
 
 // Library eligibility and grouping used by planning, roots, and presentation.
@@ -355,20 +392,19 @@ pub(super) fn is_live_tv_user_view(item: &MediaItem) -> bool {
     item.collection_type == Some(CollectionType::LiveTv) && item.item_type == BaseItemKind::UserView
 }
 
-pub(super) fn automatic_library_key(item: &MediaItem) -> Option<String> {
-    let collection_type = presentable_library_collection_type(item)?;
-    let name = item.name.as_deref().unwrap_or("").to_lowercase();
-    Some(format!("{}:{name}", collection_type.as_str()))
-}
-
-pub(super) fn presentable_library_collection_type(item: &MediaItem) -> Option<&CollectionType> {
-    let is_library = matches!(
+pub(super) fn is_library_folder(item: &MediaItem) -> bool {
+    matches!(
         item.item_type,
         BaseItemKind::UserView | BaseItemKind::CollectionFolder
-    );
-    item.collection_type
-        .as_ref()
-        .filter(|collection_type| is_library && **collection_type != CollectionType::LiveTv)
+    ) && item.collection_type != Some(CollectionType::LiveTv)
+}
+
+/// Discovery and grouping must agree on which folders can back a virtual ID.
+pub(super) fn library_metadata(item: &MediaItem) -> Option<(&str, &str)> {
+    let kind = item.collection_type.as_ref()?.as_str().trim();
+    let name = item.name.as_deref()?.trim();
+    (is_library_folder(item) && !item.id.trim().is_empty() && !kind.is_empty() && !name.is_empty())
+        .then_some((kind, name))
 }
 
 #[cfg(test)]
@@ -384,9 +420,10 @@ mod tests {
         }))
         .unwrap();
         item.name = Some("Anime".to_string());
+        let (kind, name) = library_metadata(&item).unwrap();
         assert_eq!(
-            automatic_library_key(&item).as_deref(),
-            Some("movies:anime")
+            crate::libraries::service::automatic_library_key(kind, name),
+            "movies:anime"
         );
     }
 

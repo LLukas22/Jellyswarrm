@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, Utc};
 use jellyswarrm_macros::multi_case_struct;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+
 use uuid::Uuid;
 
 fn utc_now() -> DateTime<Utc> {
@@ -241,23 +241,15 @@ pub(crate) struct SyncPlayGroup {
     pub(super) is_playing: bool,
     pub(super) shuffle_mode: GroupShuffleMode,
     pub(super) repeat_mode: GroupRepeatMode,
-    pub(super) waiting_resume_playing: bool,
     pub(super) last_updated_at: DateTime<Utc>,
 }
 
 impl SyncPlayGroup {
-    pub(crate) fn participant_user_ids(&self) -> Vec<String> {
-        self.participants
-            .values()
-            .map(|participant| participant.user_id.clone())
-            .collect()
-    }
-
     pub(crate) fn to_group_info(&self) -> GroupInfoDto {
         let mut unique_names = HashSet::new();
         let mut participants = Vec::new();
         for p in self.participants.values() {
-            if unique_names.insert(p.user_name.clone()) {
+            if unique_names.insert(&p.user_name) {
                 participants.push(p.user_name.clone());
             }
         }
@@ -320,9 +312,8 @@ impl SyncPlayGroup {
     }
 
     /// Transition the group into the Waiting state, marking all participants as buffering.
-    pub(super) fn transition_to_waiting(&mut self, resume_playing: bool) {
+    pub(super) fn transition_to_waiting(&mut self) {
         self.state = GroupStateType::Waiting;
-        self.waiting_resume_playing = resume_playing;
         for member in self.participants.values_mut() {
             member.is_buffering = true;
         }
@@ -337,17 +328,17 @@ impl SyncPlayGroup {
             .map(|p| p.ping as i64)
             .max()
             .unwrap_or(super::service::DEFAULT_PING_MS);
-        std::cmp::max(highest * 2, super::service::DEFAULT_PING_MS)
+        (highest * 2).max(super::service::DEFAULT_PING_MS)
     }
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "PascalCase")]
-pub(super) struct GroupUpdateEnvelope {
+pub(super) struct GroupUpdateEnvelope<T> {
     pub(crate) group_id: Uuid,
     #[serde(rename = "Type")]
     pub(crate) update_type: GroupUpdateType,
-    pub(crate) data: Value,
+    pub(crate) data: T,
 }
 
 #[derive(Serialize)]
@@ -370,10 +361,10 @@ pub(super) struct GroupStateUpdate {
 
 #[derive(Serialize)]
 #[serde(rename_all = "PascalCase")]
-pub(super) struct PlayQueueUpdate {
+pub(super) struct PlayQueueUpdate<'a> {
     pub(crate) reason: PlayQueueUpdateReason,
     pub(crate) last_update: DateTime<Utc>,
-    pub(crate) playlist: Vec<SyncPlayQueueItem>,
+    pub(crate) playlist: &'a [SyncPlayQueueItem],
     pub(crate) playing_item_index: i64,
     pub(crate) start_position_ticks: i64,
     pub(crate) is_playing: bool,

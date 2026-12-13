@@ -163,6 +163,19 @@ impl JellyfinClient {
             .header(header::USER_AGENT, user_agent))
     }
 
+    /// Return the upstream image response with its content type and status.
+    pub async fn primary_image(&self, item_id: &str) -> Result<reqwest::Response, Error> {
+        if matches!(item_id, "" | "." | "..") {
+            return Err(Error::NotFound);
+        }
+        let id: String = url::form_urlencoded::byte_serialize(item_id.as_bytes()).collect();
+        Ok(self
+            .request_builder(reqwest::Method::GET, &format!("Items/{id}/Images/Primary"))
+            .await?
+            .send()
+            .await?)
+    }
+
     async fn parse_response<T: DeserializeOwned>(response: reqwest::Response) -> Result<T, Error> {
         if response.status().is_success() {
             return Ok(response.json::<T>().await?);

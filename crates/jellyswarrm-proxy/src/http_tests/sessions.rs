@@ -755,3 +755,144 @@ async fn distinct_clients_with_the_same_device_id_are_not_merged() {
         a
     );
 }
+
+#[tokio::test]
+async fn syncplay_two_devices_share_queue_and_resume_clock_across_servers() {
+    use crate::http_tests::support::Scenario;
+    use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+    async fn event(ws: &mut WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>) -> Value {
+        let msg = timeout(Duration::from_secs(3), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(msg.to_text().unwrap()).unwrap()
+    }
+
+    let f = Fixture::for_scenario(Scenario::MergedLibraries).await;
+    let mut tv = f.socket("tv").await;
+    let mut phone = f.socket("phone").await;
+    let post = |device: &str, action: &str, data: Value| {
+        let request = f
+            .request(
+                reqwest::Method::POST,
+                &format!("/SyncPlay/{action}"),
+                &f.user,
+                device,
+            )
+            .json(&data);
+        async move { request.send().await.unwrap().error_for_status().unwrap() }
+    };
+    let group: Value = post("tv", "New", json!({"GroupName":"Party"}))
+        .await
+        .json()
+        .await
+        .unwrap();
+    let join = json!({"GroupId":group["GroupId"]});
+    assert_eq!(event(&mut tv).await["Data"]["Type"], "GroupJoined");
+    post("tv", "Join", join.clone()).await;
+    post("phone", "Join", join).await;
+    assert_eq!(event(&mut phone).await["Data"]["Type"], "GroupJoined");
+    assert_eq!(event(&mut phone).await["Data"]["Type"], "PlayQueue");
+    // The second device belongs to the same user. No duplicate UserJoined.
+
+    post(
+        "tv",
+        "SetNewQueue",
+        json!({"PlayingQueue":f.items,"PlayingItemPosition":1,"StartPositionTicks":12345}),
+    )
+    .await;
+    let queue = event(&mut tv).await;
+    assert_eq!(queue, event(&mut phone).await);
+    let active = &queue["Data"]["Data"]["Playlist"][1];
+    assert_eq!(active["ItemId"], f.items[1]);
+    assert_eq!(event(&mut tv).await["Data"]["Data"]["State"], "Waiting");
+    assert_eq!(event(&mut phone).await["Data"]["Data"]["State"], "Waiting");
+    let report = json!({"PlaylistItemId":active["PlaylistItemId"],"When":chrono::Utc::now()});
+    post("tv", "Ready", report.clone()).await;
+    post("phone", "Buffering", report.clone()).await;
+    post("phone", "Ready", report).await;
+    let play = event(&mut tv).await;
+    assert_eq!(play, event(&mut phone).await);
+    assert_eq!(play["Data"]["Command"], "Unpause");
+    assert_eq!(play["Data"]["PlaylistItemId"], active["PlaylistItemId"]);
+    assert_eq!(play["Data"]["PositionTicks"], 12345);
+    f.no_upstream_requests().await;
+}
+
+/// jellyfin-kodi (ws_client.py) sends lists as comma-separated strings, not JSON arrays.
+#[tokio::test]
+async fn kodi_comma_separated_capabilities_are_accepted() {
+    let f = Fixture::new().await;
+    let _tv = f.socket("tv").await;
+    let kodi = json!({
+        "PlayableMediaTypes": "Audio,Video",
+        "SupportsMediaControl": true,
+        "SupportedCommands": "MoveUp,MoveDown,Select,Back,DisplayMessage,SetVolume,Play,Playstate,PlayMediaSource",
+    });
+    let response = caps_full(&f, kodi).await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let caps = &f.list().await[0]["Capabilities"];
+    assert_eq!(caps["PlayableMediaTypes"], json!(["Audio", "Video"]));
+    assert_eq!(caps["SupportedCommands"][0], "MoveUp");
+    assert_eq!(caps["SupportedCommands"][8], "PlayMediaSource");
+    // Variant without remote control: space after the comma.
+    let response = caps_full(
+        &f,
+        json!({"PlayableMediaTypes": "Audio, Video", "SupportsMediaControl": false}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    // Without SupportsMediaControl the session is not controllable, so query without ControllableByUserId.
+    let sessions: Vec<Value> = f
+        .request(
+            reqwest::Method::GET,
+            "/Sessions?DeviceId=tv",
+            &f.user,
+            "web",
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        sessions[0]["Capabilities"]["PlayableMediaTypes"],
+        json!(["Audio", "Video"])
+    );
+}
+
+/// Generated SDK clients send null for unset lists; arrays may carry blank entries.
+#[tokio::test]
+async fn null_and_blank_capability_lists_are_accepted() {
+    let f = Fixture::new().await;
+    let _tv = f.socket("tv").await;
+    let response = caps_full(
+        &f,
+        json!({
+            "PlayableMediaTypes": ["Audio", " ", "Video"],
+            "SupportsMediaControl": true,
+            "SupportedCommands": null,
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let caps = &f.list().await[0]["Capabilities"];
+    assert_eq!(caps["PlayableMediaTypes"], json!(["Audio", "Video"]));
+    assert_eq!(caps["SupportedCommands"], json!([]));
+}
+
+async fn caps_full(f: &Fixture, body: Value) -> reqwest::Response {
+    f.request(
+        reqwest::Method::POST,
+        "/Sessions/Capabilities/Full",
+        &f.user,
+        "tv",
+    )
+    .json(&body)
+    .send()
+    .await
+    .unwrap()
+}

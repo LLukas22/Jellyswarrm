@@ -112,6 +112,32 @@ impl SessionOperations {
         })
     }
 
+    pub(crate) fn library_changes(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<(String, Option<i64>)> {
+        self.authorization.library_changes.subscribe()
+    }
+
+    /// Warm a connected player's new bindings even when the client is idle.
+    /// No network work runs in the socket loop.
+    pub(crate) fn refresh_mappings(
+        &self,
+        user: &LocalUser,
+        servers: Arc<crate::servers::ServerStorageService>,
+    ) {
+        let Some(id) = user.login_id else { return };
+        let user = user.clone();
+        let authenticator = self.mapping_authenticator.clone();
+        tokio::spawn(async move {
+            if let Err(error) = authenticator
+                .ensure_sessions(&user, id, &servers, true)
+                .await
+            {
+                tracing::warn!(%error, "Could not refresh mapped sessions");
+            }
+        });
+    }
+
     pub(crate) async fn valid_session(
         &self,
         session: &ClientSession,

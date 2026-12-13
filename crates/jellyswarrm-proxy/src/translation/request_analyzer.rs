@@ -8,10 +8,10 @@ use crate::{
     auth::service::LocalUser,
     auth::UserAuthorizationService,
     domain::ids::{PlaybackSessionId, VirtualItemId},
+    media::storage::MappedMember,
     media::MediaStorageService,
     playback::{PlaybackRegistry, RevisionedPlaybackSession},
     protocol::routes::PlaybackSessionAction,
-    servers::compare_routes,
     servers::storage::Server,
     servers::ServerStorageService,
     translation::{
@@ -47,28 +47,11 @@ impl RequestAnalyzer {
             .media_storage
             .get_media_version_members_by_virtual_id(aggregate_id)
             .await?;
-        let mut healthy_members = Vec::new();
-        for member in members {
-            if self
-                .server_storage
-                .server_status(member.server.id)
+        Ok(
+            MappedMember::preferred_healthy(members, &self.server_storage)
                 .await
-                .is_healthy()
-            {
-                healthy_members.push(member);
-            }
-        }
-        Ok(healthy_members
-            .into_iter()
-            .max_by(|left, right| {
-                compare_routes(
-                    &left.server,
-                    left.mapping.original_media_id.as_str(),
-                    &right.server,
-                    right.mapping.original_media_id.as_str(),
-                )
-            })
-            .map(|member| member.server))
+                .map(|member| member.server),
+        )
     }
 }
 

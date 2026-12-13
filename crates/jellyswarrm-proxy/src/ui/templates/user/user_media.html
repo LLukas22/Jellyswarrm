@@ -8,12 +8,19 @@
                 <h2><i class="fas fa-server"></i> {{ server.name }}</h2>
             </header>
             
+            {% if let Some(libraries) = server.libraries %}
+            {% let server_id = server.id %}
+            <div class="libraries-container">
+                {% include "user/server_libraries.html" %}
+            </div>
+            {% else %}
             <div class="libraries-container"
                  hx-get="/{{ ui_route }}/user/media/server/{{ server.id }}/libraries"
                  hx-trigger="load"
                  hx-swap="innerHTML">
                 <div aria-busy="true">Loading libraries...</div>
             </div>
+            {% endif %}
         </article>
         {% endfor %}
     </div>

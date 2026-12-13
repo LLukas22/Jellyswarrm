@@ -24,26 +24,31 @@ pub(crate) struct QualityKey {
 }
 
 pub(crate) fn quality_key(source: &MediaSource) -> QualityKey {
-    let video = source
-        .media_streams
-        .as_deref()
-        .unwrap_or_default()
-        .iter()
-        .find(|stream| {
+    let streams = source.media_streams.as_deref().unwrap_or_default();
+    let stream = |kind: &str| {
+        streams.iter().find(|stream| {
             stream
                 .stream_type
                 .as_deref()
-                .is_some_and(|kind| kind.eq_ignore_ascii_case("Video"))
-        });
+                .is_some_and(|ty| ty.eq_ignore_ascii_case(kind))
+        })
+    };
+    let video = stream("Video");
+    let audio = video.is_none().then(|| stream("Audio")).flatten();
     let bitrate = source
         .bitrate
-        .or_else(|| video.and_then(|stream| stream.bit_rate))
+        .or_else(|| video.or(audio).and_then(|stream| stream.bit_rate))
         .unwrap_or(0)
         .max(0);
     QualityKey {
         resolution: video.map_or(0, resolution_class),
         dynamic_range: video.map_or(0, dynamic_range_rank),
-        bitrate_bucket: bitrate / BITRATE_BUCKET_BPS,
+        // Video buckets would put almost every audio encode in the same class.
+        bitrate_bucket: if audio.is_some() {
+            bitrate
+        } else {
+            bitrate / BITRATE_BUCKET_BPS
+        },
     }
 }
 
@@ -173,6 +178,19 @@ mod tests {
         ];
         order_by_quality(&mut sources);
         assert_eq!(ids(&sources), ["primary-dv-only", "other-hdr10"]);
+    }
+
+    #[test]
+    fn audio_versions_use_stream_bitrate_when_the_source_omits_it() {
+        let audio = |id: &str, rate| {
+            serde_json::from_value(json!({
+                "Id": id, "MediaStreams":[{"Type":"Audio","Index":0,"BitRate":rate}]
+            }))
+            .unwrap()
+        };
+        let mut versions = [audio("low", 128000), audio("high", 320000)];
+        order_by_quality(&mut versions);
+        assert_eq!(ids(&versions), ["high", "low"]);
     }
 
     #[test]

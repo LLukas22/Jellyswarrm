@@ -28,6 +28,7 @@ struct CatalogGroup {
 #[derive(Debug)]
 pub(crate) struct MediaDedupPlan {
     groups: Vec<CatalogGroup>,
+    retain_titles: bool,
 }
 
 impl MediaDedupPlan {
@@ -37,12 +38,13 @@ impl MediaDedupPlan {
             .iter()
             .map(|tagged| MediaAlias::from_item(&tagged.item))
             .collect::<Vec<_>>();
-        Self::with_aliases(items, aliases)
+        Self::with_aliases(items, aliases, false)
     }
 
     pub(crate) fn with_aliases(
         items: Vec<TaggedMediaItem>,
         aliases: Vec<std::collections::BTreeSet<MediaAlias>>,
+        retain_titles: bool,
     ) -> Self {
         assert_eq!(items.len(), aliases.len());
         let mut parents = (0..items.len()).collect::<Vec<_>>();
@@ -78,7 +80,10 @@ impl MediaDedupPlan {
             })
             .collect();
 
-        Self { groups }
+        Self {
+            groups,
+            retain_titles,
+        }
     }
 
     pub(crate) fn collapse(
@@ -144,11 +149,25 @@ impl MediaDedupPlan {
                     (true, Some(stable_group))
                         if stable_group.published && !stable_group.ambiguous =>
                     {
-                        vec![merge_media_group(
-                            group.members,
-                            stable_group.virtual_media_id.as_str(),
-                        )
-                        .into()]
+                        let presentation = if self.retain_titles && group.members.len() > 1 {
+                            ItemPresentation::Merged(
+                                group
+                                    .members
+                                    .iter()
+                                    .flat_map(|m| m.item.name.iter().chain(&m.item.original_title))
+                                    .cloned()
+                                    .collect(),
+                            )
+                        } else {
+                            ItemPresentation::Original
+                        };
+                        vec![CatalogItem {
+                            item: merge_media_group(
+                                group.members,
+                                stable_group.virtual_media_id.as_str(),
+                            ),
+                            presentation,
+                        }]
                     }
                     _ => label_duplicate_group(group.members),
                 }
@@ -201,9 +220,7 @@ pub(crate) fn merge_media_group(mut members: Vec<TaggedMediaItem>, group_id: &st
     if advertises_versions {
         merge_playback_user_data(
             &mut best.item.user_data,
-            members
-                .iter()
-                .filter_map(|member| member.item.user_data.as_ref()),
+            members.iter().map(|member| member.item.user_data.as_ref()),
         );
     }
 
@@ -211,10 +228,7 @@ pub(crate) fn merge_media_group(mut members: Vec<TaggedMediaItem>, group_id: &st
     if let Some(data) = &mut best.item.user_data {
         data.item_id = group_id.to_string();
     }
-    // Movies and (Jellyfin v12+) episodes carry one MediaSource per version,
-    // so the collapsed item advertises the summed count. Series/seasons have
-    // no versions on the item itself — keep their original count instead of
-    // inventing one.
+    // Only playable items advertise the combined version count.
     if advertises_versions {
         best.item.media_source_count = Some(media_source_count);
     }
@@ -225,11 +239,13 @@ pub(crate) fn merge_media_group(mut members: Vec<TaggedMediaItem>, group_id: &st
 /// fields together from the most recently played copy. In particular, a newer
 /// completion (zero position) must beat an older, partially watched version.
 /// Older servers can omit LastPlayedDate; only then use evidence of playback
-/// as a fallback, keeping the preferred copy on ties.
+/// as a fallback, keeping the preferred copy on ties. The returned index
+/// identifies the winner when the preferred copy is candidate zero.
 pub(crate) fn merge_playback_user_data<'a>(
     base: &mut Option<crate::protocol::models::UserData>,
-    candidates: impl IntoIterator<Item = &'a crate::protocol::models::UserData>,
-) {
+    candidates: impl IntoIterator<Item = Option<&'a crate::protocol::models::UserData>>,
+) -> usize {
+    let mut selected = 0;
     fn rank(
         data: &crate::protocol::models::UserData,
     ) -> (Option<chrono::DateTime<chrono::FixedOffset>>, bool) {
@@ -241,12 +257,15 @@ pub(crate) fn merge_playback_user_data<'a>(
         )
     }
 
-    for candidate in candidates {
+    for (index, candidate) in candidates.into_iter().enumerate() {
+        let Some(candidate) = candidate else { continue };
         let Some(current) = base else {
+            selected = index;
             *base = Some(candidate.clone());
             continue;
         };
         if rank(candidate) > rank(current) {
+            selected = index;
             current.playback_position_ticks = candidate.playback_position_ticks;
             current.play_count = candidate.play_count;
             current.played = candidate.played;
@@ -254,6 +273,7 @@ pub(crate) fn merge_playback_user_data<'a>(
             current.last_played_date = candidate.last_played_date.clone();
         }
     }
+    selected
 }
 
 pub(crate) fn label_duplicates(items: Vec<TaggedMediaItem>) -> Vec<CatalogItem> {

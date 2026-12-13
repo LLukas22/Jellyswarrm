@@ -22,6 +22,21 @@ async fn source_owned_requests_reject_foreign_viewers_before_upstream() {
         ),
         (
             reqwest::Method::GET,
+            format!("/Items/{}?Fields=Overview", f.items[1]),
+            Value::Null,
+        ),
+        (
+            reqwest::Method::GET,
+            format!("/Items/{}/Ancestors", f.items[1]),
+            Value::Null,
+        ),
+        (
+            reqwest::Method::GET,
+            format!("/UserItems/{}/UserData", f.items[1]),
+            Value::Null,
+        ),
+        (
+            reqwest::Method::GET,
             format!("/Items/{}/Images/Primary", f.items[1]),
             Value::Null,
         ),

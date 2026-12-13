@@ -33,6 +33,8 @@ pub(crate) enum CatalogEndpoint {
     ShowEpisodes,
     /// `/LiveTv/Programs`
     LiveTvPrograms,
+    /// Artist and album-artist directories.
+    Artists,
     /// Listings without endpoint-specific policy, such as `/Genres`.
     Other,
 }
@@ -67,6 +69,7 @@ impl CatalogEndpoint {
             [.., "shows", _, "seasons"] => Self::ShowSeasons,
             [.., "shows", _, "episodes"] => Self::ShowEpisodes,
             [.., "livetv", "programs"] => Self::LiveTvPrograms,
+            [.., "artists"] | [.., "artists", "albumartists"] => Self::Artists,
             [.., "items"] => Self::Items,
             _ => Self::Other,
         }
@@ -156,58 +159,116 @@ pub(crate) struct CatalogQuery {
 
 impl CatalogQuery {
     pub(crate) fn from_url(url: &url::Url) -> Self {
-        let mut pairs = url
-            .query_pairs()
-            .filter(|(key, _)| {
-                !key.eq_ignore_ascii_case("StartIndex") && !key.eq_ignore_ascii_case("Limit")
-            })
-            .map(|(key, value)| (key.into_owned(), value.into_owned()))
-            .collect::<Vec<_>>();
+        let mut pagination = Pagination::unbounded();
+        let mut pairs = Vec::new();
+        for (key, value) in url.query_pairs() {
+            if key.eq_ignore_ascii_case("StartIndex") {
+                if let Ok(start) = value.parse() {
+                    pagination.start_index = start;
+                }
+            } else if key.eq_ignore_ascii_case("Limit") {
+                if let Ok(limit) = value.parse() {
+                    pagination.limit = Some(limit);
+                }
+            } else {
+                pairs.push((key.into_owned(), value.into_owned()));
+            }
+        }
         // Jellyfin keys are case-insensitive. Stable grouping must preserve the
         // relative order of mixed-case duplicates (notably SortBy/SortOrder),
         // because their value order determines primary and secondary criteria.
         pairs.sort_by_key(|(key, _)| key.to_ascii_lowercase());
         Self {
             endpoint: CatalogEndpoint::from_url(url),
-            pagination: Pagination::from_url(url),
+            pagination,
             path: url.path().to_string(),
             parameters: pairs,
         }
     }
 
-    /// Request-independent, exhaustive inventory intent. This is not a client
-    /// request template: credentials, origin, headers and transport are absent.
-    pub(super) fn inventory(parent_id: &str) -> Self {
-        Self {
-            endpoint: CatalogEndpoint::Items,
-            pagination: Pagination::unbounded(),
-            path: "/Items".into(),
-            parameters: vec![
-                (
-                    "IncludeItemTypes".into(),
-                    "Movie,Series,Season,Episode".into(),
-                ),
-                ("ParentId".into(), parent_id.into()),
-                ("Recursive".into(), "true".into()),
-            ],
-        }
+    /// Normalize only the cache lookup. Keep the client's wire route and
+    /// unknown extension parameters intact for a cold fetch.
+    pub(super) fn for_viewer(mut self, viewer: &str) -> Self {
+        use crate::domain::ids::normalize_media_id;
+        let viewer = normalize_media_id(viewer);
+        let path = self.path.trim_end_matches('/');
+        let parent = parent_path(path);
+        let (prefix, canonical) = match self.endpoint {
+            CatalogEndpoint::UserViews => (parent, "UserViews"),
+            CatalogEndpoint::Items => (parent, "Items"),
+            CatalogEndpoint::Latest => (parent_path(parent), "Items/Latest"),
+            CatalogEndpoint::Resume => (parent_path(parent), "UserItems/Resume"),
+            _ if self.is_search_directory() => (parent, last_segment(path)),
+            _ => return self,
+        };
+        let users = parent_path(prefix);
+        let base = if last_segment(users).eq_ignore_ascii_case("Users")
+            && normalize_media_id(last_segment(prefix)) == viewer
+        {
+            parent_path(users)
+        } else {
+            prefix
+        };
+        self.path = format!("{base}/{canonical}");
+        self.parameters.retain_mut(|(key, value)| {
+            if key.eq_ignore_ascii_case("UserId") && normalize_media_id(value) == viewer {
+                return false;
+            }
+            if key.eq_ignore_ascii_case("ParentId") {
+                *value = normalize_media_id(value);
+            }
+            if matches!(
+                key.to_ascii_lowercase().as_str(),
+                "parentid"
+                    | "userid"
+                    | "fields"
+                    | "sortby"
+                    | "sortorder"
+                    | "recursive"
+                    | "includeitemtypes"
+                    | "enableimagetypes"
+                    | "imagetypelimit"
+                    | "enableimages"
+                    | "enableuserdata"
+                    | "enabletotalrecordcount"
+                    | "searchterm"
+            ) {
+                key.make_ascii_lowercase();
+            }
+            true
+        });
+        self
     }
 
+    /// The query's identity for caching. Credentials passed in the query string
+    /// are left out, so the same listing requested with different tokens has
+    /// one identity.
     pub(crate) fn identity(&self) -> String {
         let query = url::form_urlencoded::Serializer::new(String::new())
-            .extend_pairs(&self.parameters)
+            .extend_pairs(self.parameters.iter().filter(|(key, _)| {
+                !key.eq_ignore_ascii_case("api_key") && !key.eq_ignore_ascii_case("ApiKey")
+            }))
             .finish();
         format!("{}?{query}", self.path)
     }
 
-    /// Materialize only at the wire boundary. The query itself does not require
-    /// an HTTP request or a placeholder incoming origin.
-    pub(super) fn to_url(&self, mut base: url::Url) -> url::Url {
-        base.set_path(&self.path);
-        base.set_query(None);
-        base.set_fragment(None);
-        base.query_pairs_mut().extend_pairs(&self.parameters);
-        base
+    pub(super) fn metadata_identity(&self) -> String {
+        format!("{}|{:?}", self.identity(), self.pagination)
+    }
+
+    pub(super) fn is_search_directory(&self) -> bool {
+        self.endpoint == CatalogEndpoint::Artists
+            || (self.endpoint == CatalogEndpoint::Other
+                && matches!(
+                    last_segment(self.path.trim_end_matches('/'))
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "persons" | "studios" | "genres" | "years"
+                ))
+    }
+
+    pub(super) fn path(&self) -> &str {
+        &self.path
     }
 
     pub(crate) fn endpoint(&self) -> CatalogEndpoint {
@@ -218,6 +279,31 @@ impl CatalogQuery {
     /// keys keep their relative order.
     pub(super) fn parameters(&self) -> &[(String, String)] {
         &self.parameters
+    }
+
+    pub(super) fn included_media_types(
+        &self,
+    ) -> impl Iterator<Item = crate::media::identity::MediaKind> + '_ {
+        self.parameters
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case("IncludeItemTypes"))
+            .flat_map(|(_, value)| value.split(','))
+            .filter_map(|kind| {
+                crate::media::identity::MediaKind::parse(&kind.trim().to_ascii_lowercase())
+            })
+    }
+
+    /// On these listing routes, a concrete SeriesId restricts the fallback
+    /// to one server. Other endpoints keep their own targeting rules.
+    pub(super) fn restricted_series(&self) -> Option<&str> {
+        use CatalogEndpoint::*;
+        if !matches!(self.endpoint, Items | Latest | Suggestions | NextUp) {
+            return None;
+        }
+        self.parameters.iter().find_map(|(key, value)| {
+            key.eq_ignore_ascii_case("SeriesId")
+                .then_some(value.as_str())
+        })
     }
 
     /// `Ids` selects individual items only on the item listing. Elsewhere it is
@@ -244,15 +330,8 @@ impl CatalogQuery {
         self.endpoint == CatalogEndpoint::Items && count_declined && !self.is_batch_lookup()
     }
 
-    pub(crate) fn policy(&self, materialize: bool) -> CatalogRequestPolicy {
-        CatalogRequestPolicy::from_query(
-            self,
-            if materialize {
-                Pagination::unbounded()
-            } else {
-                self.pagination
-            },
-        )
+    pub(crate) fn policy(&self) -> CatalogRequestPolicy {
+        CatalogRequestPolicy::from_query(self)
     }
 }
 
@@ -268,18 +347,18 @@ impl OperationRequest {
         &self,
         state: &MediaServices,
     ) -> Result<(), ApplicationError> {
-        let mut access_url = self.original_request.url().clone();
-        if CatalogEndpoint::from_url(&access_url) == CatalogEndpoint::Items {
-            // Batch lookup authorizes/partitions each Id in RequestedItems.
-            // Its established contract returns authorized results and omits
-            // forbidden entries, rather than rejecting the entire batch.
-            let pairs = access_url
-                .query_pairs()
-                .filter(|(key, _)| !key.eq_ignore_ascii_case("Ids"))
-                .map(|(key, value)| (key.into_owned(), value.into_owned()))
-                .collect::<Vec<_>>();
-            access_url.query_pairs_mut().clear().extend_pairs(pairs);
+        let url = self.original_request.url();
+        if CatalogEndpoint::from_url(url) != CatalogEndpoint::Items
+            || !super::has_query_key(url, &["Ids"])
+        {
+            return self.validate_access(url, &state.url_selection).await;
         }
+        // RequestedItems authorizes each batch ID individually and omits forbidden entries.
+        let mut access_url = url.clone();
+        access_url.query_pairs_mut().clear().extend_pairs(
+            url.query_pairs()
+                .filter(|(key, _)| !key.eq_ignore_ascii_case("Ids")),
+        );
         self.validate_access(&access_url, &state.url_selection)
             .await
     }
@@ -288,6 +367,55 @@ impl OperationRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_valid_page_values_win_without_changing_listing_identity() {
+        let url = url::Url::parse("http://proxy/Items?Limit=1&limit=3&Limit=bad&STARTINDEX=4&StartIndex=-1&Recursive=true").unwrap();
+        let query = CatalogQuery::from_url(&url);
+        assert_eq!(
+            query.pagination,
+            Pagination {
+                start_index: 4,
+                limit: Some(3)
+            }
+        );
+        assert_eq!(query.identity(), "/Items?Recursive=true");
+    }
+
+    #[test]
+    fn only_equivalent_viewer_routes_share_identity() {
+        let identity = |path: &str| {
+            CatalogQuery::from_url(&format!("http://proxy{path}").parse().unwrap())
+                .for_viewer("viewer")
+                .identity()
+        };
+        for (legacy, modern) in [
+            ("Items/Latest", "Items/Latest"),
+            ("Items/Resume", "UserItems/Resume"),
+        ] {
+            assert_eq!(
+                identity(&format!("/prefix/Users/viewer/{legacy}")),
+                identity(&format!("/prefix/{modern}?userId=viewer"))
+            );
+        }
+        let root = identity("/prefix/UserViews?userId=viewer");
+        assert_eq!(root, identity("/prefix/Users/viewer/Views?Limit=1"));
+        for other in [
+            "/prefix/Users/other/Views",
+            "/prefix/UserViews?userId=other",
+            "/UserViews",
+            "/prefix/UserViews?Future=1",
+        ] {
+            assert_ne!(root, identity(other));
+        }
+        let items = identity("/prefix/Items?userId=viewer&parentId=folder");
+        assert_eq!(
+            items,
+            identity("/prefix/Users/viewer/Items?ParentId=folder")
+        );
+        assert_ne!(items, identity("/prefix/Items?parentId=other"));
+        assert_ne!(items, identity("/prefix/Users/other/Items?ParentId=folder"));
+    }
 
     #[test]
     fn pages_share_identity_without_losing_extensions_or_mutating_input() {
@@ -309,7 +437,9 @@ mod tests {
             2
         );
         assert_eq!(query.pagination.limit, Some(2));
-        assert!(query.policy(true).pagination.limit.is_none());
+        let mut policy = query.policy();
+        policy.materialize();
+        assert!(policy.pagination.limit.is_none());
         assert!(first.query().unwrap().contains("Limit=2"));
     }
 
@@ -319,12 +449,16 @@ mod tests {
         let original = url::Url::parse("http://proxy/Items?sortBy=AlbumArtist&SortBy=DateCreated,SortName&sortOrder=Ascending&SortOrder=Descending,Ascending").unwrap();
         let query = CatalogQuery::from_url(&original);
         let single_keys = url::Url::parse("http://proxy/Items?SortBy=AlbumArtist,DateCreated,SortName&SortOrder=Ascending,Descending,Ascending").unwrap();
-        let SortPolicy::Fields(expected) = CatalogQuery::from_url(&single_keys).policy(false).sort
+        let SortPolicy::Fields(expected) = CatalogQuery::from_url(&single_keys).policy().sort
         else {
             panic!("expected field sorting")
         };
         for materialize in [false, true] {
-            let SortPolicy::Fields(actual) = query.policy(materialize).sort else {
+            let mut policy = query.policy();
+            if materialize {
+                policy.materialize();
+            }
+            let SortPolicy::Fields(actual) = policy.sort else {
                 panic!("expected field sorting")
             };
             assert_eq!(actual, expected);
@@ -363,6 +497,8 @@ mod tests {
             ("/LiveTv/Channels", Other),
             ("/Items/Filters", Other),
             ("/Genres", Other),
+            ("/Artists", Artists),
+            ("/Artists/AlbumArtists", Artists),
         ] {
             assert_eq!(endpoint(path), expected, "{path}");
             for spelling in [
@@ -457,19 +593,14 @@ mod tests {
     }
 
     #[test]
-    fn materialized_query_forwards_unknown_parameters_and_their_duplicates() {
+    fn query_identity_preserves_unknown_parameters_and_duplicate_order() {
         let url = url::Url::parse(
             "http://proxy/jellyfin/Items?X-Future=a&Limit=2&x-future=b&Other=%20c&StartIndex=1",
         )
         .unwrap();
-        let wire = CatalogQuery::from_url(&url).to_url(url::Url::parse("http://server").unwrap());
-        assert_eq!(wire.path(), "/jellyfin/Items");
         assert_eq!(
-            wire.query_pairs()
-                .map(|(key, value)| (key.into_owned(), value.into_owned()))
-                .collect::<Vec<_>>(),
-            [("Other", " c"), ("X-Future", "a"), ("x-future", "b")]
-                .map(|(key, value)| (key.to_string(), value.to_string()))
+            CatalogQuery::from_url(&url).identity(),
+            "/jellyfin/Items?Other=+c&X-Future=a&x-future=b"
         );
     }
 

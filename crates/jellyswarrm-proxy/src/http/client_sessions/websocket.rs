@@ -3,6 +3,7 @@ use crate::application::{client_sessions::SessionOperations, syncplay::SyncPlayO
 use crate::client_sessions::{
     connections::OUTBOUND_CAPACITY, models::InboundMessage, SessionCaller,
 };
+use crate::servers::ServerStorageService;
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -12,6 +13,7 @@ use axum::{
     response::Response,
 };
 use futures_util::{SinkExt, StreamExt};
+use std::sync::Arc;
 use tokio::{
     sync::mpsc,
     time::{Duration, Instant, MissedTickBehavior},
@@ -20,12 +22,13 @@ use tokio::{
 pub(crate) async fn websocket(
     State(operations): State<SessionOperations>,
     State(syncplay): State<SyncPlayOperations>,
+    State(servers): State<Arc<ServerStorageService>>,
     session: SessionCaller,
     ws: WebSocketUpgrade,
 ) -> Result<Response, StatusCode> {
     Ok(ws
         .max_message_size(64 * 1024)
-        .on_upgrade(move |socket| handle(operations, syncplay, session, socket)))
+        .on_upgrade(move |socket| handle(operations, syncplay, servers, session, socket)))
 }
 
 /// Jellyfin's periodic subscription data is "initialDelayMs,intervalMs".
@@ -46,9 +49,11 @@ fn subscription_interval(data: &serde_json::Value) -> Option<(Duration, Duration
 async fn handle(
     operations: SessionOperations,
     syncplay: SyncPlayOperations,
+    servers: Arc<ServerStorageService>,
     session: SessionCaller,
     socket: WebSocket,
 ) {
+    let mut changes = operations.library_changes();
     let (mut sender, mut receiver) = socket.split();
     let (tx, mut rx) = mpsc::channel(OUTBOUND_CAPACITY);
     let generation = syncplay
@@ -63,6 +68,27 @@ async fn handle(
     let mut last_inbound = Instant::now();
     loop {
         tokio::select! {
+            change = changes.recv() => {
+                if !connections.is_current(&session.session_id, generation) { break; }
+                match change {
+                    Ok((user, login)) => {
+                        if user != session.user.id.as_str() || login.is_some() && login != session.user.login_id { continue; }
+                        if login.is_none() {
+                            operations.refresh_mappings(&session.user, servers.clone());
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        operations.refresh_mappings(&session.user, servers.clone());
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+                // Signal a view change without exposing any backend item IDs.
+                let data = serde_json::json!({
+                    "ViewsChanged": true, "ItemsAdded": [], "ItemsRemoved": [], "ItemsUpdated": [],
+                    "FoldersAddedTo": [], "FoldersRemovedFrom": [], "CollectionFolders": []
+                });
+                let _ = connections.send(&session.session_id, "LibraryChanged", &data);
+            }
             outbound = rx.recv() => {
                 let Some(text) = outbound else { break; };
                 if !connections.is_current(&session.session_id, generation) { break; }
