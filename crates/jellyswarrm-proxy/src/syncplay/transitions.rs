@@ -24,10 +24,11 @@ impl SyncPlayService {
                 group.playing_item_index = Some(index);
                 group.set_position(0, Utc::now());
                 group.pending_position_ticks = Some(0);
-                group.transition_to_waiting(group.is_playing);
+                group.transition_to_waiting();
                 group.touch();
                 state.broadcast_queue_update(group, PlayQueueUpdateReason::SetCurrentItem);
                 state.broadcast_state_update(group, "SetPlaylistItem");
+                state.resolve_waiting(group, "Ready");
             }
         })
         .await;
@@ -39,40 +40,40 @@ impl SyncPlayService {
         payload: RemoveFromPlaylistRequestDto,
     ) {
         self.with_group_for_session(session, |group, state| {
+            let current = group.current_playlist_item_id();
             if payload.clear_playlist {
                 group.playlist.clear();
-                group.playing_item_index = None;
-                reset_playback(group);
-                group.touch();
-                state.broadcast_queue_update(group, PlayQueueUpdateReason::RemoveItems);
-                state.broadcast_command(group, SendCommandType::Stop, None, 0);
-                state.broadcast_state_update(group, "RemoveFromPlaylist");
-                return;
+            } else {
+                let to_remove: HashSet<_> = payload.playlist_item_ids.into_iter().collect();
+                group
+                    .playlist
+                    .retain(|item| !to_remove.contains(&item.playlist_item_id));
             }
-            let to_remove: HashSet<_> = payload.playlist_item_ids.into_iter().collect();
-            let old_current = group
-                .playing_item_index
-                .and_then(|i| group.playlist.get(i))
-                .map(|item| item.playlist_item_id);
-            group
-                .playlist
-                .retain(|item| !to_remove.contains(&item.playlist_item_id));
-            if payload.clear_playing_item {
-                group.playing_item_index = None;
-            } else if let Some(current) = old_current {
-                group.playing_item_index = group
+            group.playing_item_index = if payload.clear_playing_item {
+                None
+            } else {
+                group
                     .playlist
                     .iter()
-                    .position(|item| item.playlist_item_id == current);
-            }
-            if group.playlist.is_empty() {
+                    .position(|item| item.playlist_item_id == current)
+            };
+            let stop = group.playlist.is_empty()
+                || (!current.is_nil() && group.playing_item_index.is_none());
+            if stop {
                 reset_playback(group);
             }
             group.touch();
             state.broadcast_queue_update(group, PlayQueueUpdateReason::RemoveItems);
-            if group.playlist.is_empty() {
-                state.broadcast_command(group, SendCommandType::Stop, None, 0);
-                state.broadcast_state_update(group, "Stop");
+            if stop {
+                state.broadcast_command(group, SendCommandType::Stop, None);
+                state.broadcast_state_update(
+                    group,
+                    if payload.clear_playlist {
+                        "RemoveFromPlaylist"
+                    } else {
+                        "Stop"
+                    },
+                );
             }
         })
         .await;
@@ -112,33 +113,27 @@ impl SyncPlayService {
 
     pub(crate) async fn unpause(&self, session: &SessionCaller) {
         self.with_group_for_session(session, |group, state| {
-            let delay = group.ping_delay_ms();
-            group.state = GroupStateType::Playing;
+            if group.state == GroupStateType::Playing || group.playing_item_index.is_none() {
+                return;
+            }
             group.is_playing = true;
-            group.waiting_resume_playing = true;
-            group.pending_position_ticks = None;
-            group.position_base_when = Utc::now() + Duration::milliseconds(delay.max(0));
-            group.touch();
-            state.broadcast_command(
-                group,
-                SendCommandType::Unpause,
-                Some(group.start_position_ticks),
-                delay,
-            );
-            state.broadcast_state_update(group, "Unpause");
+            group.state = GroupStateType::Waiting;
+            state.resolve_waiting(group, "Unpause");
         })
         .await;
     }
 
     pub(crate) async fn pause(&self, session: &SessionCaller) {
         self.with_group_for_session(session, |group, state| {
+            if matches!(group.state, GroupStateType::Idle | GroupStateType::Paused) {
+                return;
+            }
             let position = group.freeze_at_estimated_position(Utc::now());
             group.state = GroupStateType::Paused;
             group.is_playing = false;
-            group.waiting_resume_playing = false;
             group.pending_position_ticks = None;
             group.touch();
-            state.broadcast_command(group, SendCommandType::Pause, Some(position), 0);
+            state.broadcast_command(group, SendCommandType::Pause, Some(position));
             state.broadcast_state_update(group, "Pause");
         })
         .await;
@@ -148,7 +143,7 @@ impl SyncPlayService {
         self.with_group_for_session(session, |group, state| {
             reset_playback(group);
             group.touch();
-            state.broadcast_command(group, SendCommandType::Stop, None, 0);
+            state.broadcast_command(group, SendCommandType::Stop, None);
             state.broadcast_state_update(group, "Stop");
         })
         .await;
@@ -156,85 +151,77 @@ impl SyncPlayService {
 
     pub(crate) async fn seek(&self, session: &SessionCaller, payload: SeekRequestDto) {
         self.with_group_for_session(session, |group, state| {
-            group.set_position(payload.position_ticks.max(0), Utc::now());
+            if group.playing_item_index.is_none() {
+                return;
+            }
+            group.set_position(payload.position_ticks, Utc::now());
             group.pending_position_ticks = Some(group.start_position_ticks);
-            group.transition_to_waiting(group.is_playing);
+            group.transition_to_waiting();
             group.touch();
             state.broadcast_command(
                 group,
                 SendCommandType::Seek,
                 Some(group.start_position_ticks),
-                0,
             );
             state.broadcast_state_update(group, "Seek");
+            state.resolve_waiting(group, "Ready");
         })
         .await;
     }
 
     pub(crate) async fn buffering(&self, session: &SessionCaller, payload: BufferRequestDto) {
-        self.with_group_for_session(session, |group, state| {
-            let when = sanitize_client_when(payload.when);
-            if correct_playlist(group, state, payload.playlist_item_id, &session.session_id) {
-                return;
-            }
-            if let Some(member) = group.participants.get_mut(&session.session_id) {
-                if is_stale(member.last_client_when, when) {
-                    return;
-                }
-                member.last_client_when = Some(when);
-                member.is_buffering = true;
-            }
-            let entering_waiting = group.state != GroupStateType::Waiting;
-            let was_playing = group.state == GroupStateType::Playing && group.is_playing;
-            if group.pending_position_ticks.is_none() {
-                group.pending_position_ticks = Some(if was_playing {
-                    group.freeze_at_estimated_position(Utc::now())
-                } else {
-                    payload.position_ticks.max(0)
-                });
-            }
-            group.is_playing = was_playing || payload.is_playing;
-            if entering_waiting {
-                group.state = GroupStateType::Waiting;
-                group.waiting_resume_playing = was_playing || payload.is_playing;
-            }
-            group.touch();
-            if entering_waiting && was_playing {
-                state.broadcast_command(
-                    group,
-                    SendCommandType::Pause,
-                    Some(group.start_position_ticks),
-                    0,
-                );
-            }
-            state.broadcast_state_update(group, "Buffer");
-        })
-        .await;
+        self.report_buffering(session, payload, true).await;
     }
 
     pub(crate) async fn ready(&self, session: &SessionCaller, payload: BufferRequestDto) {
+        self.report_buffering(session, payload, false).await;
+    }
+
+    async fn report_buffering(
+        &self,
+        session: &SessionCaller,
+        payload: BufferRequestDto,
+        buffering: bool,
+    ) {
         self.with_group_for_session(session, |group, state| {
+            if group.state == GroupStateType::Idle
+                || group.playing_item_index.is_none()
+                || correct_playlist(group, state, payload.playlist_item_id, &session.session_id)
+            {
+                return;
+            }
+            let Some(member) = group.participants.get_mut(&session.session_id) else {
+                return;
+            };
             let when = sanitize_client_when(payload.when);
-            if correct_playlist(group, state, payload.playlist_item_id, &session.session_id) {
+            if !member.is_connected || member.last_client_when.is_some_and(|last| when < last) {
                 return;
             }
-            if let Some(member) = group.participants.get_mut(&session.session_id) {
-                if is_stale(member.last_client_when, when) {
-                    return;
-                }
-                member.last_client_when = Some(when);
-                member.is_buffering = false;
-            }
-            if group.pending_position_ticks.is_none() && group.state != GroupStateType::Waiting {
-                group.touch();
+            member.last_client_when = Some(when);
+            member.is_buffering = buffering;
+            if !buffering {
+                state.resolve_waiting(group, "Ready");
                 return;
             }
+            // Only the first buffering device freezes the group clock. Later reports
+            // describe local playback and cannot change the group's resume intent.
+            if member.ignore_wait || group.state == GroupStateType::Waiting {
+                return;
+            }
+            let was_playing = group.state == GroupStateType::Playing;
+            let position = if was_playing {
+                group.freeze_at_estimated_position(Utc::now())
+            } else {
+                payload.position_ticks.max(0)
+            };
+            group.pending_position_ticks = Some(position);
+            group.is_playing = was_playing || payload.is_playing;
             group.state = GroupStateType::Waiting;
-            if group.pending_position_ticks.is_none() {
-                group.pending_position_ticks = Some(payload.position_ticks.max(0));
-            }
             group.touch();
-            state.resolve_waiting(group, "Ready");
+            if was_playing {
+                state.broadcast_command(group, SendCommandType::Pause, Some(position));
+            }
+            state.broadcast_state_update(group, "Buffer");
         })
         .await;
     }
@@ -311,18 +298,20 @@ impl SyncPlayService {
     pub(crate) async fn ping(&self, session: &SessionCaller, payload: PingRequestDto) {
         self.with_group_for_session(session, |group, _| {
             if let Some(member) = group.participants.get_mut(&session.session_id) {
-                member.ping = payload.ping.max(0.0).round() as u64;
+                // Bound scheduling even if a device reports an invalid RTT.
+                member.ping = payload.ping.clamp(0.0, 2500.0).round() as u64;
             }
-            group.touch();
         })
         .await;
     }
 }
 
 fn reset_playback(group: &mut SyncPlayGroup) {
+    for member in group.participants.values_mut() {
+        member.is_buffering = false;
+    }
     group.state = GroupStateType::Idle;
     group.is_playing = false;
-    group.waiting_resume_playing = false;
     group.set_position(0, Utc::now());
     group.pending_position_ticks = None;
 }
@@ -340,11 +329,7 @@ fn correct_playlist(
             .and_then(|index| group.playlist.get(index)),
     ) {
         if current.playlist_item_id != expected {
-            state.send_queue_update_to(
-                group,
-                PlayQueueUpdateReason::SetCurrentItem,
-                vec![session.to_owned()],
-            );
+            state.send_queue_update_to(group, PlayQueueUpdateReason::SetCurrentItem, [session]);
             return true;
         }
     }
@@ -354,10 +339,6 @@ fn correct_playlist(
 fn sanitize_client_when(when: DateTime<Utc>) -> DateTime<Utc> {
     when.min(Utc::now() + Duration::seconds(2))
 }
-fn is_stale(last: Option<DateTime<Utc>>, when: DateTime<Utc>) -> bool {
-    last.is_some_and(|last| when + Duration::milliseconds(500) < last)
-}
-
 fn navigate(
     group: &mut SyncPlayGroup,
     state: &mut SyncPlayState,
@@ -382,10 +363,11 @@ fn navigate(
         Some((current as isize + direction).rem_euclid(group.playlist.len() as isize) as usize);
     group.set_position(0, Utc::now());
     group.pending_position_ticks = Some(0);
-    group.transition_to_waiting(group.is_playing);
+    group.transition_to_waiting();
     group.touch();
     state.broadcast_queue_update(group, reason);
     state.broadcast_state_update(group, label);
+    state.resolve_waiting(group, "Ready");
 }
 
 #[cfg(test)]
@@ -580,8 +562,80 @@ mod tests {
         service.stop(&session).await;
         let group = snapshot(&service, &session).await;
         assert_eq!(group.start_position_ticks, 0);
-        assert!(!group.waiting_resume_playing);
+        assert!(!group.is_playing);
         assert_eq!(group.state, GroupStateType::Idle);
+    }
+
+    #[tokio::test]
+    async fn ignored_buffering_and_duplicate_unpause_leave_the_playback_clock_alone() {
+        let (service, session, mut rx) = fixture().await;
+        service.ping(&session, PingRequestDto { ping: 1e30 }).await;
+        service
+            .set_ignore_wait(&session, IgnoreWaitRequestDto { ignore_wait: true })
+            .await;
+        let playing = snapshot(&service, &session).await;
+        assert_eq!(playing.ping_delay_ms(), 5000);
+        drain(&mut rx);
+        service
+            .buffering(
+                &session,
+                BufferRequestDto {
+                    when: Utc::now(),
+                    position_ticks: 0,
+                    is_playing: false,
+                    playlist_item_id: None,
+                },
+            )
+            .await;
+        service.unpause(&session).await;
+        let after = snapshot(&service, &session).await;
+        assert_eq!(after.position_base_when, playing.position_base_when);
+        assert!(drain(&mut rx).is_empty());
+        service
+            .seek(
+                &session,
+                SeekRequestDto {
+                    position_ticks: 345,
+                },
+            )
+            .await;
+        let after = snapshot(&service, &session).await;
+        assert_eq!(after.state, GroupStateType::Playing);
+        assert_eq!(after.start_position_ticks, 345);
+    }
+
+    #[tokio::test]
+    async fn removing_active_item_stops_even_with_other_items_queued() {
+        let (service, session, mut rx) = fixture().await;
+        let current = snapshot(&service, &session)
+            .await
+            .current_playlist_item_id();
+        service
+            .remove_from_playlist(
+                &session,
+                RemoveFromPlaylistRequestDto {
+                    playlist_item_ids: vec![current],
+                    clear_playlist: false,
+                    clear_playing_item: false,
+                },
+            )
+            .await;
+        let group = snapshot(&service, &session).await;
+        assert_eq!(group.state, GroupStateType::Idle);
+        assert_eq!(group.playlist.len(), 2);
+        assert_eq!(drain(&mut rx)[1]["Data"]["Command"], "Stop");
+        service
+            .buffering(
+                &session,
+                BufferRequestDto {
+                    when: Utc::now(),
+                    position_ticks: 0,
+                    is_playing: true,
+                    playlist_item_id: Some(current),
+                },
+            )
+            .await;
+        assert!(drain(&mut rx).is_empty());
     }
 
     #[tokio::test]
@@ -604,7 +658,7 @@ mod tests {
             .buffering(
                 &session,
                 BufferRequestDto {
-                    when: when - Duration::seconds(1),
+                    when: when - Duration::milliseconds(10),
                     position_ticks: 42,
                     is_playing: false,
                     playlist_item_id: None,

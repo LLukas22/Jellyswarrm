@@ -18,13 +18,18 @@ impl ApplicationRuntime {
         health_interval: u64,
         sessions: crate::application::client_sessions::SessionOperations,
         expiry_days: u32,
+        media: crate::application::media_services::MediaServices,
     ) -> Self {
         let mut tasks = JoinSet::new();
         tasks.spawn(async move {
             sessions.maintenance_loop(expiry_days).await;
         });
         tasks.spawn(async move {
-            servers.health_check_loop(health_interval).await;
+            servers.check_servers_health().await;
+            tokio::join!(
+                servers.health_check_loop(health_interval),
+                crate::application::catalog::preload::run(media),
+            );
         });
         tasks.spawn(async move {
             quick_connect.cleanup_loop().await;

@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 npm --prefix ui ci
-npm --prefix ui run build:production
+(cd ui && NODE_ENV=production ./node_modules/.bin/webpack --config ../web/webpack.config.cjs)
 test -s ui/dist/index.html
 
 # Stage the complete bundle before replacing the previously embedded UI.

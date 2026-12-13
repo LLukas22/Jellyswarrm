@@ -34,6 +34,10 @@ fn next_revision() -> u64 {
 }
 
 impl Signal {
+    pub(in super::super) fn playback_revision(&self) -> u64 {
+        self.playback.load(Ordering::Acquire)
+    }
+
     pub(super) fn read(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
     }

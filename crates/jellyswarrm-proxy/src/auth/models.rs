@@ -106,10 +106,6 @@ pub(crate) struct ServerMapping {
         reason = "Retain timestamp decoding and mapping diagnostics"
     )]
     pub(crate) created_at: chrono::DateTime<chrono::Utc>,
-    #[expect(
-        dead_code,
-        reason = "Retain timestamp decoding and mapping diagnostics"
-    )]
     pub(crate) updated_at: chrono::DateTime<chrono::Utc>,
 }
 

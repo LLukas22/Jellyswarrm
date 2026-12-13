@@ -131,13 +131,7 @@ pub(crate) async fn users_page(State(state): State<ManagementState>) -> impl Int
     let template = UsersPageTemplate {
         ui_route: state.paths.ui_route(),
     };
-    match template.render() {
-        Ok(html) => Html(html).into_response(),
-        Err(e) => {
-            error!("Failed to render users template: {}", e);
-            (StatusCode::INTERNAL_SERVER_ERROR, "Template error").into_response()
-        }
-    }
+    crate::ui::render(template)
 }
 
 pub(crate) async fn get_user_item(state: &ManagementState, user_id: &str) -> impl IntoResponse {
@@ -170,13 +164,7 @@ pub(crate) async fn get_user_item(state: &ManagementState, user_id: &str) -> imp
         uwm,
         ui_route: state.paths.ui_route(),
     };
-    match template.render() {
-        Ok(html) => Html(html).into_response(),
-        Err(e) => {
-            error!("Render error: {}", e);
-            (StatusCode::INTERNAL_SERVER_ERROR, "Template error").into_response()
-        }
-    }
+    crate::ui::render(template)
 }
 
 fn with_popup(mut response: Response, message: String) -> Response {
@@ -229,13 +217,7 @@ async fn get_user_list_impl(
                 ui_route: state.paths.ui_route(),
                 sync_report: report,
             };
-            match template.render() {
-                Ok(html) => Html(html).into_response(),
-                Err(e) => {
-                    error!("Render error: {}", e);
-                    (StatusCode::INTERNAL_SERVER_ERROR, "Template error").into_response()
-                }
-            }
+            crate::ui::render(template)
         }
         Err(e) => {
             error!("Failed to list users: {}", e);

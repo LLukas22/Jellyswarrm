@@ -8,10 +8,7 @@ use super::{
     request_policy::replace_aggregate_parent_id,
 };
 use crate::application::media_services::MediaServices;
-use crate::{
-    application::request::input::OperationRequest,
-    translation::response_processor::ResponseProcessingProfile,
-};
+use crate::application::request::input::OperationRequest;
 
 /// Facet IDs remain source-owned. Partition OR lists for each backend instead
 /// of sending another server's virtual IDs (or accidentally dropping a filter).
@@ -81,6 +78,20 @@ pub(crate) async fn get_filters(
     state: &MediaServices,
     preprocessed: OperationRequest,
 ) -> Result<Value, ApplicationError> {
+    let modern = preprocessed
+        .original_request
+        .url()
+        .path_segments()
+        .and_then(Iterator::last)
+        .is_some_and(|s| s.eq_ignore_ascii_case("Filters2"));
+    let projection = if modern {
+        super::derived::Projection::Filters2
+    } else {
+        super::derived::Projection::Filters
+    };
+    if let Some(value) = super::derived::read(state, &preprocessed, projection).await {
+        return Ok(value);
+    }
     let targets = match resolve_catalog_plan(state, &preprocessed).await? {
         CatalogPlan::EmptyVirtual => {
             return Ok(json!({"Genres":[],"Tags":[],"Years":[],"OfficialRatings":[]}))
@@ -129,12 +140,9 @@ pub(crate) async fn get_filters(
             let request = state.request_builder().build(&authorized, &request).await?;
             tokio::time::timeout(
                 timeout,
-                state.execute_processed_json(
-                    request,
-                    &target.server,
-                    ResponseProcessingProfile::Media,
-                    token,
-                ),
+                state
+                    .catalog_snapshots
+                    .metadata(state, request, &authorized, token),
             )
             .await
             .map_err(|error| {

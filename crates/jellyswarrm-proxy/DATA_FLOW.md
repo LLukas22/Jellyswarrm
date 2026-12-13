@@ -96,7 +96,12 @@ Tokens can arrive in supported Jellyfin authorization/token headers or an
 `api_key`/`ApiKey` query parameter. The proxy resolves the credential to a
 login ID and loads that login's sessions on healthy backends. Players can
 change their client name or device ID while retaining the same login.
-Read-only application keys establish their own sessions for password mappings.
+A new mapping wakes connected players through their WebSockets. Other players
+and application keys discover missing sessions on their next request. Each
+login signs in to healthy password mappings with its stored device metadata.
+When another backend is available, player library requests give new logins
+one shared second to finish. Slower logins continue in the background.
+A completed login signals its own client to refresh library views.
 For Quick Connect mappings, both players and keys use the mapping's credential.
 
 **Code:** [token resolution](src/application/accounts.rs),
@@ -161,7 +166,10 @@ servers into one listing.
 flowchart TD
     Client[Client: GET /Items] --> HTTP[HTTP: authenticate and validate input]
     HTTP --> Plan[Application: resolve authorized libraries and backends]
-    Plan --> Snapshot{Reusable snapshot?}
+    Plan --> Index{Fresh inventory covers the request?}
+    Index -->|Yes| Local[Select indexed IDs or filter and sort positions]
+    Local --> Page
+    Index -->|No| Snapshot{Reusable query snapshot?}
     Snapshot -->|Yes| Page[Select requested page]
     Snapshot -->|No| Fetch[Translate requests and fetch through upstream]
     Fetch --> Backends[Authorized Jellyfin servers]
@@ -176,7 +184,10 @@ flowchart TD
 [input extraction](src/http/extractors.rs) →
 [catalog workflow](src/application/catalog/mod.rs).
 
-The diagram shows a federated listing; single-owner requests can delegate to
+The diagram shows a federated listing. The [index](src/application/catalog/search.rs)
+selects positions in the [item store](src/application/catalog/item_store.rs).
+[Derived reads](src/application/catalog/derived.rs) use the same coverage checks.
+Single-owner requests can delegate to
 `application/details/`. Application combines `translation/` for ID and URL rewriting,
 `upstream/` for transport and `media/` for identity storage. A reusable snapshot
 already contains the processed listing; cache hits only paginate it. Incomplete
@@ -187,7 +198,28 @@ Snapshots belong to a viewer, not a session: every device and login of a
 viewer shares them, and the caller's token is written into delivery URLs only
 when a page is served. Complete listings that do not depend on watched state
 are also kept on disk, so a restart serves them at once and refreshes them
-behind the first view.
+on the next read, including a background read.
+
+After the first health check, the [catalog worker](src/application/catalog/preload.rs)
+prepares each mapped viewer's library views, recursive media inventory,
+video search and people, artist and studio directories. It waits for the
+refreshed folder list before warming grids, folder details, studios and
+filters for recognized types. These include movies, TV, music, music videos,
+collections, books, photos, home videos and trailers. It uses existing backend sessions
+where possible. Otherwise it authenticates the saved mapping without creating
+a client login. Temporary password sessions use their own device IDs and
+the existing durable logout queue. Quick Connect tokens belong to the mapping.
+
+The worker checks local health and library revisions every 30 seconds and
+wakes on mapping changes. It revisits the catalog at the configured freshness
+interval, bounded to 30 seconds through five minutes. These reads share
+the ordinary cache, scan limits and ongoing builds with clients. Custom
+fields, filters and other incompatible requests still load on demand.
+Disabling the catalog cache also disables the worker.
+
+At INFO level, inventory scans log the backend, media types, item total and
+elapsed time. Discovery counts include only newly mapped top-level media
+per page. A duplicate on another server counts separately before merging.
 
 The proxy shares a Jellyfin event socket per active backend account and URL.
 A library notification or lost connection makes affected snapshots due on
@@ -223,13 +255,15 @@ with no visible members. The catalog then applies sorting and pagination.
 A compatible manual assignment takes precedence over automatic grouping
 both when building a root and when resolving a saved ID.
 
-The index describes grouping only. The latest complete folder inventory for
-each viewer and server determines availability. The catalog, My Media and
+The index describes grouping only. Each viewer has a folder inventory per
+server that determines availability. The catalog, My Media and
 mapped discovery record fresh reads in the same transaction as the discovery
 board sightings. A per-server, per-viewer generation rejects older results.
 A complete empty response removes that viewer's folders on that server.
-Filtered sightings can seed an inventory at generation zero. They cannot
-overwrite a complete inventory or remove unseen folders.
+Filtered reads and reads with missing folder metadata update only the
+folders they can identify. They preserve all omitted routes. Until the first
+complete read, the inventory stays at generation zero so configured groups
+can still use their fallback routes.
 
 Automatic IDs are stable names for groups. The publication record remembers
 which IDs the viewer has seen. Routing derives membership directly from
@@ -263,13 +297,94 @@ to rebuild the merge. Reusing an input preserves its original scan time.
 Home rows that request up to 100 items without a total count reuse an
 existing inventory when possible. Otherwise the proxy requests one window
 per backend and caches the combined row separately by size and viewer state.
-Random samples bypass the cache. Playback filters that need every copy still
-use a full scan. Latest, library roots and bounded rows are checked after
+A plain random sort shuffles indexed positions for each request. When a
+backend owns the ranking or no compatible inventory exists, the proxy samples
+upstream. Playback filters that need every copy can use a current merged
+inventory. Otherwise they require a full scan. Cached upstream windows for
+Latest, library roots and bounded rows are checked after
 at most 30 seconds. They can reuse an input while its event stream has
 continuous coverage, with a forced read at the first check after two
 minutes. Suggestions still refresh after at most 30 seconds. Resume and
-Next Up share the full merged result across page sizes and refresh in the
-background on every hit.
+Next Up share the full merged result across page sizes. Playback writes and
+backend user-data notifications invalidate them. Without a notification, a
+read after at most 30 seconds triggers a background check.
+
+### Local browsing and search
+
+For the authenticated viewer, modern and legacy views and media-folder
+requests share the same complete root listing. Pagination happens after
+grouping. Equivalent item, Resume and Latest routes also share results.
+Latest uses indexed creation dates. For grouped results the proxy resolves
+episodes to shows and tracks to albums in the same inventory, then removes
+duplicate parents before applying the limit. Missing dates or unresolved
+parents send the original request to the backend.
+The proxy preserves the original request for backend calls and change probes.
+
+Single-server folders discovered in the viewer's library inventory use
+the same listing cache, with only their owner as a source. New collection
+types can build an index on first browse without a predefined grid.
+An arbitrary media mapping alone does not identify a library root.
+
+A complete recursive item listing or a complete people, studio or artist
+directory keeps an index in the listing's memory budget. Each entry
+points to a position in the finished listing. It includes the original title
+and the titles of merged copies, before server labels are applied. Matching
+is case-insensitive. Exact matches precede prefixes and then substrings,
+unless the client specifies an order. Only the requested page is rendered.
+
+Search reuses a fresh listing for the same viewer, source accounts, parents,
+response fields and filters. Repeated and comma-separated field and type
+lists are supported. A listing may cover more item types than requested.
+Compatible sorts reuse the stored items and keep one alternate ordering in
+memory. The proxy applies the order before pagination. Cast and studio credits on a film do not establish directory coverage.
+Bounded rows, failed scans, search results and listings restored from disk
+cannot establish a local index. On a miss the existing federated query runs.
+
+The background preload builds a complete recursive inventory for each
+viewer. Search keeps its deduplication policy even when automatic library
+merging is off. Library-specific inventories cover seasons and episodes in
+TV libraries and tracks and playlists in music libraries. The index records
+child positions under the translated series and album IDs. Season, episode
+and track requests use these positions when the inventory covers the parent,
+child type and requested fields. Directory results, merged
+results and results with individual copies retain distinct coverage.
+
+`Ids` first resolves membership and checks authorization for each requested
+ID. The lookup can then reuse exact client IDs from global and library
+inventories for the same viewer and active accounts. It fetches missing
+items from their owners, restores request order and paginates once. Explicit
+source requests, incompatible fields and playback refreshes still use the
+backend. A user-data change prevents an old ID lookup or filtered page from
+answering for the new revision.
+
+The index evaluates favorites, played state, resume positions, media types,
+years, age ratings, genres and tags before pagination. It also supplies
+search hints, counts and legacy filter options when coverage is sufficient.
+Resume requires a current user-data revision. During inventory builds the
+proxy remembers which copy supplied each resume position. Next Up uses
+regular episodes in season and episode order and ranks shows by the last
+watched episode's playback date. Rewatching, ambiguous progress and missing
+episode coverage fall back to the original feed.
+
+Filters2 and genre ID or language filters can reuse translated genre IDs
+and stream metadata from complete listings. Local language options use the
+stream code as both name and value. The default preload omits MediaStreams
+to limit bandwidth and memory. Incomplete filter data falls back to the
+server. The backend owns recommendations and playlist membership and order.
+Upcoming, recommendations, playlist items and fallback search hints can
+reuse a successful source page for up to 30 seconds. Access and translation
+run for each caller.
+
+Explicit item detail projections can reuse indexed series, seasons, albums
+and artists. Playable items also require a single ungrouped item with user
+data and explicitly requested media sources. Full details, version selection
+and playback negotiation retain their existing source paths.
+
+Filter and detail lookups retain successful source documents in a separate
+memory cache for at most five minutes. Its budget is one thirty-second of
+the configured listing budget, capped at 16 MiB. Keys include the viewer,
+backend account, request and current revisions. Access checks, response
+translation and version selection still run on every read.
 
 Music uses the same inventory and source routing as video. Artist, album and
 track identities use the corresponding MusicBrainz IDs. Recording IDs are a
@@ -313,7 +428,18 @@ flowchart TD
     Bind --> Response[Client receives virtual IDs and delivery URLs]
 ```
 
-Explicit source selections win over episode-server preferences. Bindings are
+When a player resumes a merged item, the proxy matches the positive start
+position to the viewer's copy. Continue Watching and item details supply
+the backend progress, including after a restart. Successful playback reports
+also identify the exact media source within that copy. The playback registry
+keeps up to 20,000 hints for 24 hours of inactivity, keyed by viewer, backend
+account and member ID. After eviction, Jellyfin progress still identifies the
+copy but may omit which edition on that server was playing.
+
+The details page puts the resume source first. A specific selection takes
+precedence. Without one, a matching resume position takes precedence over
+episode continuity. Unavailable copies fall back to normal routing.
+Bindings are
 published only after reconciliation and final-response validation.
 
 **Code:** [negotiation](src/application/playback/negotiation/mod.rs),

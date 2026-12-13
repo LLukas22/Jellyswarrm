@@ -59,9 +59,8 @@ struct CachedSessions {
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
-/// An API key's server mapping: mapping, server, whether the key's password
-/// was rejected and whether the key has a session there.
-pub(crate) type KeyBinding = (i64, i64, bool, bool);
+/// Mapping ID, server ID, saved password rejected, login already bound, last mapping edit.
+pub(crate) type SessionBinding = (i64, i64, bool, bool, chrono::DateTime<chrono::Utc>);
 
 /// Lookups every authenticated request makes, until an auth write.
 #[derive(Clone, Debug)]
@@ -70,7 +69,7 @@ struct AuthCaches {
     sessions: EpochCache<(String, Option<CallerCredential>), CachedSessions>,
     mapped_servers: EpochCache<String, std::sync::Arc<[Server]>>,
     read_only_keys: EpochCache<[u8; 32], bool>,
-    key_bindings: EpochCache<(String, i64), std::sync::Arc<[KeyBinding]>>,
+    bindings: EpochCache<(String, i64), std::sync::Arc<[SessionBinding]>>,
 }
 
 impl Default for AuthCaches {
@@ -81,7 +80,7 @@ impl Default for AuthCaches {
             sessions: EpochCache::new(SESSION_DOMAINS, 20_000, IDLE),
             mapped_servers: EpochCache::new(SESSION_DOMAINS, 10_000, IDLE),
             read_only_keys: EpochCache::new(AUTH_DOMAINS, 20_000, IDLE),
-            key_bindings: EpochCache::new(SESSION_DOMAINS, 10_000, IDLE),
+            bindings: EpochCache::new(SESSION_DOMAINS, 10_000, IDLE),
         }
     }
 }
@@ -89,6 +88,8 @@ impl Default for AuthCaches {
 #[derive(Debug, Clone)]
 pub(crate) struct UserAuthorizationService {
     pub(crate) session_changes: tokio::sync::watch::Sender<()>,
+    /// Mapping changes concern one viewer. A completed binding concerns one login.
+    pub(crate) library_changes: tokio::sync::broadcast::Sender<(String, Option<i64>)>,
     pub(crate) pool: SqlitePool,
     caches: AuthCaches,
     preserved_devices: moka::future::Cache<String, std::sync::Arc<tokio::sync::Mutex<()>>>,
@@ -191,6 +192,7 @@ impl UserAuthorizationService {
         Self {
             pool,
             session_changes: tokio::sync::watch::channel(()).0,
+            library_changes: tokio::sync::broadcast::channel(128).0,
             caches: AuthCaches::default(),
             preserved_devices: moka::future::Cache::builder()
                 .time_to_idle(std::time::Duration::from_secs(3600))
@@ -207,6 +209,7 @@ impl UserAuthorizationService {
         Self {
             pool,
             session_changes: tokio::sync::watch::channel(()).0,
+            library_changes: tokio::sync::broadcast::channel(128).0,
             caches: AuthCaches::default(),
             preserved_devices: moka::future::Cache::builder()
                 .time_to_idle(std::time::Duration::from_secs(3600))

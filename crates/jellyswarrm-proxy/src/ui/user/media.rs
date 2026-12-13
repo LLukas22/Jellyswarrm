@@ -5,14 +5,14 @@ use axum::{
     body::Body,
     extract::{Path, Query, State},
     http::{header, StatusCode},
-    response::{Html, IntoResponse, Response},
+    response::{IntoResponse, Response},
 };
 use tracing::error;
 
 use crate::{
     domain::ids::ServerId,
     http::state::ManagementState,
-    ui::{auth::AuthenticatedUser, user::authenticate_user_on_server},
+    ui::{auth::AuthenticatedUser, render, user::authenticate_user_on_server},
 };
 
 pub(crate) struct ServerSummary {
@@ -109,16 +109,6 @@ fn view_error(error: ViewError) -> Response {
         ViewError::Upstream => (StatusCode::BAD_GATEWAY, "Failed to fetch media"),
     }
     .into_response()
-}
-
-fn render(template: impl Template) -> Response {
-    match template.render() {
-        Ok(html) => Html(html).into_response(),
-        Err(e) => {
-            error!(%e,"Failed to render media template");
-            (StatusCode::INTERNAL_SERVER_ERROR, "Template error").into_response()
-        }
-    }
 }
 
 pub(crate) async fn get_library_items(

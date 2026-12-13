@@ -364,8 +364,8 @@ impl ServerStorageService {
     pub(crate) async fn health_check_loop(&self, wait_time_secs: u64) {
         info!("Starting server health check loop");
         loop {
-            self.check_servers_health().await;
             tokio::time::sleep(tokio::time::Duration::from_secs(wait_time_secs)).await;
+            self.check_servers_health().await;
         }
     }
 

@@ -207,7 +207,11 @@ impl UserAuthorizationService {
         }
 
         tx.commit().await?;
+        drop(_changed);
         self.session_changes.send_replace(());
+        if existing_mapping.is_none() || credentials_changed {
+            let _ = self.library_changes.send((user_id.to_owned(), None));
+        }
 
         info!(
             "Added or updated server mapping for user {} to server {}",
@@ -253,7 +257,7 @@ impl UserAuthorizationService {
                 backend_user_id = excluded.backend_user_id,
                 encrypted_token = excluded.encrypted_token,
                 credential_format = excluded.credential_format,
-                updated_at = CURRENT_TIMESTAMP
+                updated_at = ?
             RETURNING id"#,
         )
         .bind(user_id)
@@ -263,6 +267,7 @@ impl UserAuthorizationService {
         .bind(backend_user_id)
         .bind(encrypted.as_str())
         .bind(credential_format.as_str())
+        .bind(chrono::Utc::now())
         .fetch_one(&mut *tx)
         .await?;
         sqlx::query("DELETE FROM login_sessions WHERE mapping_id = ?")
@@ -270,7 +275,9 @@ impl UserAuthorizationService {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        drop(_changed);
         self.session_changes.send_replace(());
+        let _ = self.library_changes.send((user_id.to_owned(), None));
         Ok(id)
     }
 
@@ -360,13 +367,13 @@ impl UserAuthorizationService {
         user_password_plain: Option<&Password>,
         admin_password_plain: Option<&Password>,
     ) -> Result<ServerMapping, sqlx::Error> {
-        let _changed = super::AuthChange;
         let Some(key) = &self.mapping_key else {
             return Ok(mapping);
         };
         if mapping.credential_format != CredentialFormat::Legacy {
             return Ok(mapping);
         }
+        let _changed = super::AuthChange;
         let user = self
             .get_user_by_id(&mapping.user_id)
             .await?
@@ -577,15 +584,20 @@ impl UserAuthorizationService {
             .execute(&mut *tx)
             .await?;
 
-        let res = sqlx::query("DELETE FROM server_mappings WHERE id = ?")
-            .bind(mapping_id)
-            .execute(&mut *tx)
-            .await?;
+        let owner: Option<String> =
+            sqlx::query_scalar("DELETE FROM server_mappings WHERE id = ? RETURNING user_id")
+                .bind(mapping_id)
+                .fetch_optional(&mut *tx)
+                .await?;
 
         tx.commit().await?;
+        drop(_changed);
         self.session_changes.send_replace(());
-
-        Ok(res.rows_affected() > 0)
+        if let Some(user_id) = owner {
+            let _ = self.library_changes.send((user_id, None));
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Get all servers mapped to a user, sorted by priority

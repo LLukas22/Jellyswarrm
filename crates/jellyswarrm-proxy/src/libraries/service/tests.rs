@@ -10,11 +10,11 @@ async fn viewer_inventories_are_isolated_and_fence_delayed_refreshes() {
     let new = f.service.begin_viewer_inventory().await.unwrap();
     let libraries = [discovered_library(1, "movies", "Movies")];
     f.service
-        .record_viewer_libraries("alice", ServerId::new(1), Some(new), &[])
+        .record_viewer_libraries("alice", ServerId::new(1), new, true, &[])
         .await
         .unwrap();
     f.service
-        .record_viewer_libraries("alice", ServerId::new(1), Some(old), &libraries)
+        .record_viewer_libraries("alice", ServerId::new(1), old, true, &libraries)
         .await
         .unwrap();
     // Another server completing an older request still commits independently.
@@ -22,7 +22,8 @@ async fn viewer_inventories_are_isolated_and_fence_delayed_refreshes() {
         .record_viewer_libraries(
             "alice",
             ServerId::new(2),
-            Some(old),
+            old,
+            true,
             &[DiscoveredLibrary {
                 server_id: ServerId::new(2),
                 ..libraries[0].clone()
@@ -31,7 +32,7 @@ async fn viewer_inventories_are_isolated_and_fence_delayed_refreshes() {
         .await
         .unwrap();
     f.service
-        .record_viewer_libraries("bob", ServerId::new(1), Some(old), &libraries)
+        .record_viewer_libraries("bob", ServerId::new(1), old, true, &libraries)
         .await
         .unwrap();
     // The global discovery cache is additive and not generation-fenced.
@@ -207,7 +208,7 @@ impl Fixture {
             .collect();
         assert!(self
             .service
-            .record_viewer_libraries(user, ServerId::new(server), Some(generation), &folders)
+            .record_viewer_libraries(user, ServerId::new(server), generation, true, &folders)
             .await
             .unwrap());
     }
@@ -624,7 +625,7 @@ async fn unchanged_home_refresh_keeps_members_and_fences_older_results() {
     fixture.inventory("user", 1, &["shows", "movies"]).await;
     assert!(!fixture
         .service
-        .record_viewer_libraries(scope.user_id(), ServerId::new(1), Some(old), &[])
+        .record_viewer_libraries(scope.user_id(), ServerId::new(1), old, true, &[])
         .await
         .unwrap());
     assert_members(
@@ -670,7 +671,8 @@ async fn only_successful_refreshes_supersede_older_generations() {
             .record_viewer_libraries(
                 "user",
                 ServerId::new(1),
-                Some(generation),
+                generation,
+                true,
                 &[discovered_library(1, id, "Anime")],
             )
             .await
@@ -734,23 +736,26 @@ async fn renamed_folder_moves_between_published_ids_without_another_merge() {
     f.inventory("user", 1, &["same-id"]).await;
     f.publish("user", &films).await;
     assert_members(&f.service, &films.virtual_id, &viewer, &[]).await;
+    let delayed = f.service.begin_viewer_inventory().await.unwrap();
     let generation = f.service.begin_viewer_inventory().await.unwrap();
     f.service
         .record_viewer_libraries(
             "user",
             member.0,
-            Some(generation),
+            generation,
+            true,
             &[discovered_library(1, "same-id", "Films")],
         )
         .await
         .unwrap();
-    // A cached or filtered response must not restore the old name.
+    // A delayed filtered response must not restore the old name.
     assert!(!f
         .service
         .record_viewer_libraries(
             "user",
             member.0,
-            None,
+            delayed,
+            false,
             &[discovered_library(1, "same-id", "Anime")]
         )
         .await

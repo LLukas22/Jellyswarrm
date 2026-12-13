@@ -174,7 +174,11 @@ impl FederatedItems {
         policy: &super::request_policy::CatalogRequestPolicy,
         shape: ResponseShape,
     ) -> ItemsResponseVariants {
-        let pagination = policy.pagination;
+        self.order(policy);
+        self.present(policy.pagination, shape)
+    }
+
+    pub(super) fn order(&mut self, policy: &super::request_policy::CatalogRequestPolicy) {
         self.items.retain(|item| policy.matches_playback(item));
         policy.sort.apply(&mut self.items);
         if let Some(start_id) = &policy.episode_start_id {
@@ -185,6 +189,13 @@ impl FederatedItems {
                 .unwrap_or(self.items.len());
             self.items.drain(..start);
         }
+    }
+
+    pub(super) fn present(
+        self,
+        pagination: Pagination,
+        shape: ResponseShape,
+    ) -> ItemsResponseVariants {
         let total_count = self.items.len();
         let items = pagination
             .apply(self.items)
@@ -201,7 +212,7 @@ pub(super) struct SortCriterion {
     order: SortOrder,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum SortPolicy {
     Random,
     PreserveUpstream,
@@ -211,6 +222,7 @@ pub(super) enum SortPolicy {
 }
 
 pub(super) struct SortKey {
+    pub(super) title: Option<super::search::Title>,
     values: Box<[MediaSortValue<'static>]>,
     id: String,
     pub(super) live_tv_view: bool,
@@ -328,6 +340,7 @@ impl SortPolicy {
     pub(super) fn key(&self, item: &MediaItem) -> SortKey {
         let criteria = self.criteria();
         SortKey {
+            title: None,
             values: criteria
                 .iter()
                 .map(|criterion| item.sort_value(criterion.field).into_owned())

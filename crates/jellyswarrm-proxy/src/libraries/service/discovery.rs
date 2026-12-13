@@ -72,25 +72,39 @@ impl VirtualLibraryService {
         self.media_storage.begin_media_reconciliation().await
     }
 
-    /// Only a complete viewer read can remove a member. Filtered views can
-    /// seed a new viewer but cannot overwrite an established inventory.
+    /// Every fresh read can supply routes. Only an unfiltered inventory
+    /// with complete metadata proves that omitted folders disappeared.
     pub(crate) async fn record_viewer_libraries(
         &self,
         user: &str,
         server: ServerId,
-        generation: Option<crate::media::storage::ReconciliationGeneration>,
-        libraries: &[DiscoveredLibrary],
+        generation: crate::media::storage::ReconciliationGeneration,
+        unfiltered: bool,
+        observed: &[DiscoveredLibrary],
     ) -> Result<bool, sqlx::Error> {
+        let libraries: Vec<_> = observed
+            .iter()
+            .filter(|l| {
+                l.server_id == server
+                    && !l.collection_type.trim().is_empty()
+                    && !l.name.trim().is_empty()
+                    && !l.original_library_id.trim().is_empty()
+            })
+            .cloned()
+            .collect();
+        let complete = unfiltered && libraries.len() == observed.len();
         let mut tx = self.pool.begin().await?;
-        let clock = generation.map_or(0, |g| g.as_i64());
-        // A first complete scan changes the meaning of omitted folders even
-        // if its rows exactly match the earlier filtered sightings.
+        let clock = generation.as_i64();
+        // Generation zero keeps configured fallback routes available until
+        // the first complete inventory. Later partial reads advance the clock
+        // too, so delayed responses cannot undo newer sightings.
         let initial = sqlx::query(
             "INSERT INTO library_viewer_inventories(user_id, server_id, generation) VALUES (?, ?, ?)
              ON CONFLICT(user_id, server_id) DO UPDATE SET generation = excluded.generation
              WHERE library_viewer_inventories.generation = 0",
         )
-        .bind(user).bind(server.as_i64()).bind(clock).execute(&mut *tx).await?.rows_affected() > 0;
+        .bind(user).bind(server.as_i64()).bind(if complete { clock } else { 0 })
+        .execute(&mut *tx).await?.rows_affected() > 0;
         if !initial {
             let advanced = sqlx::query(
                 "UPDATE library_viewer_inventories SET generation = ?
@@ -106,11 +120,6 @@ impl VirtualLibraryService {
                 return Ok(false);
             }
         }
-        let libraries: Vec<_> = libraries
-            .iter()
-            .filter(|l| l.server_id == server)
-            .cloned()
-            .collect();
         let data = libraries
             .iter()
             .map(|l| {
@@ -123,7 +132,7 @@ impl VirtualLibraryService {
             .collect::<Vec<_>>();
         let data = serde_json::json!(data).to_string();
         let mut changed = upsert_discovered_libraries(&mut tx, &libraries).await?;
-        if generation.is_some() {
+        if complete {
             let removed = sqlx::query(
                 "DELETE FROM library_viewer_members WHERE user_id = ? AND server_id = ?
                  AND original_library_id NOT IN (SELECT json_extract(value, '$[0]') FROM json_each(?))",
@@ -139,7 +148,7 @@ impl VirtualLibraryService {
              WHERE collection_type IS NOT excluded.collection_type OR merge_key IS NOT excluded.merge_key",
         ).bind(user).bind(server.as_i64()).bind(&data).execute(&mut *tx).await?;
         tx.commit().await?;
-        if changed || upsert.rows_affected() > 0 || (initial && generation.is_some()) {
+        if changed || upsert.rows_affected() > 0 || (initial && complete) {
             crate::persistence::epochs::LIBRARIES.bump();
         }
         Ok(true)
@@ -199,6 +208,18 @@ impl VirtualLibraryService {
                 },
             )
             .collect())
+    }
+
+    /// A media mapping alone may also denote a playlist, album or episode.
+    pub(crate) async fn is_viewer_library(
+        &self,
+        user: &str,
+        server: ServerId,
+        original: &str,
+    ) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM library_viewer_members WHERE user_id = ? AND server_id = ? AND original_library_id = ?)")
+            .bind(user).bind(server.as_i64()).bind(normalize_library_id(original))
+            .fetch_one(&self.pool).await
     }
 
     pub(crate) async fn get_discovered_library(

@@ -185,6 +185,7 @@ impl MediaStorageService {
     ) -> Result<(), sqlx::Error> {
         self.create_media_mappings_into(ids, server, &mut PageMappings::new())
             .await
+            .map(drop)
     }
 
     /// [`Self::create_media_mappings`], also adding the mappings to `known`.
@@ -193,9 +194,9 @@ impl MediaStorageService {
         ids: &BTreeSet<String>,
         server: &Server,
         known: &mut PageMappings,
-    ) -> Result<(), sqlx::Error> {
+    ) -> Result<BTreeSet<String>, sqlx::Error> {
         if ids.is_empty() {
-            return Ok(());
+            return Ok(BTreeSet::new());
         }
         let ids = ids
             .iter()
@@ -203,6 +204,7 @@ impl MediaStorageService {
             .collect::<Vec<_>>();
         let now = chrono::Utc::now();
         let mut transaction = self.pool.begin().await?;
+        let mut inserted = BTreeSet::new();
         for chunk in ids.chunks(MAPPING_BATCH) {
             let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
                 "INSERT INTO media_mappings \
@@ -215,8 +217,15 @@ impl MediaStorageService {
                     .push_bind(server.url.as_str())
                     .push_bind(now);
             });
-            query.push(" ON CONFLICT(original_media_id, server_id) DO NOTHING");
-            query.build().execute(&mut *transaction).await?;
+            query.push(
+                " ON CONFLICT(original_media_id, server_id) DO NOTHING RETURNING original_media_id",
+            );
+            inserted.extend(
+                query
+                    .build_query_scalar::<String>()
+                    .fetch_all(&mut *transaction)
+                    .await?,
+            );
         }
         transaction.commit().await?;
         debug!(
@@ -226,7 +235,7 @@ impl MediaStorageService {
         );
         self.lookup_media_mappings(ids.iter().map(String::as_str), server, known)
             .await
-            .map(drop)
+            .map(|_| inserted)
     }
 
     /// Canonical form of a wire ID that has not entered a typed namespace yet.

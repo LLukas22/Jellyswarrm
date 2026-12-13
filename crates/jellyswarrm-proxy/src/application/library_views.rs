@@ -289,18 +289,8 @@ impl LibraryViews {
                     .cloned()
                     .filter_map(|f| discovered(server.id, f))
                     .collect();
-                // A failed collection-type lookup is not evidence that an
-                // existing folder became incompatible or disappeared.
-                let complete = observed
-                    .iter()
-                    .all(|l| !l.collection_type.trim().is_empty());
                 self.libraries
-                    .record_viewer_libraries(
-                        user,
-                        server.id,
-                        complete.then_some(generation),
-                        &observed,
-                    )
+                    .record_viewer_libraries(user, server.id, generation, true, &observed)
                     .await
                     .map_err(|_| ViewError::Storage)?;
                 *local = Some(

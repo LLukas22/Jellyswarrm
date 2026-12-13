@@ -19,7 +19,7 @@ use crate::{
 use super::{
     fetch::{fetch_inventory, process_items_response_json, FetchedCatalog, RawServerItems},
     finalize_snapshot_response,
-    library_resolution::presentable_library_collection_type,
+    library_resolution::library_metadata,
     library_resolution::CatalogFetchTarget,
     postprocessing::FederatedItems,
     snapshots::SnapshotResponse,
@@ -124,12 +124,12 @@ pub(super) async fn build(
                 if !grouped {
                     return None;
                 }
-                let kind = presentable_library_collection_type(item)?.as_str();
+                let (kind, name) = library_metadata(item)?;
                 if let Some(position) = index.compatible_position(server.id, &item.id, kind) {
                     return Some(FolderGroup::Configured(position));
                 }
                 let key = if automatic {
-                    automatic_library_key(kind, item.name.as_deref().unwrap_or_default())
+                    automatic_library_key(kind, name)
                 } else {
                     format!("{}:{}", server.id, normalize_library_id(&item.id))
                 };

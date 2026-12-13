@@ -311,6 +311,66 @@ pub(crate) fn library_items(count: usize) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn filtered_views_add_routes_and_incomplete_metadata_preserves_them() {
+    let (state, _, sessions, upstreams) = setup().await;
+    state.config.write().await.merge_libraries = true;
+    let scope =
+        VirtualLibraryAccessScope::new("viewer", sessions.iter().map(|(_, server)| server.id));
+    let views = async |url: &str, items: Vec<Value>| {
+        for upstream in &upstreams {
+            upstream.reset().await;
+            Mock::given(method("GET"))
+                .and(path("/UserViews"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "Items":items, "TotalRecordCount":items.len(), "StartIndex":0
+                })))
+                .mount(upstream)
+                .await;
+        }
+        get_catalog(&state, request(url, &sessions)).await.unwrap()
+    };
+    let check_routes = async |id: &str| {
+        let resolved = state
+            .virtual_library_service
+            .resolve(id, Some(&scope))
+            .await
+            .unwrap();
+        let crate::libraries::service::VirtualLibraryResolution::Resolved(group) = resolved else {
+            panic!("published library {id} has no route");
+        };
+        assert_eq!(group.members.len(), sessions.len());
+    };
+    let first = views("/UserViews", library_items(1)).await;
+    let original = first["Items"][0]["Id"].as_str().unwrap();
+    let filtered = views(
+        "/UserViews?SearchTerm=1",
+        vec![library_items(2).pop().unwrap()],
+    )
+    .await;
+    assert_eq!(filtered["TotalRecordCount"], 1);
+    let added = filtered["Items"][0]["Id"].as_str().unwrap();
+    assert_ne!(original, added);
+    check_routes(original).await;
+    check_routes(added).await;
+    let mut incomplete = library_items(2);
+    incomplete[1]
+        .as_object_mut()
+        .unwrap()
+        .remove("CollectionType");
+    views("/UserViews?EnableImages=false", incomplete).await;
+    check_routes(added).await;
+    views("/UserViews?EnableImages=true", library_items(1)).await;
+    assert!(matches!(
+        state
+            .virtual_library_service
+            .resolve(added, Some(&scope))
+            .await
+            .unwrap(),
+        crate::libraries::service::VirtualLibraryResolution::Empty { .. }
+    ));
+}
+
+#[tokio::test]
 async fn same_viewer_inventory_supports_plain_automatic_and_configured_roots() {
     let (state, _pool, sessions, upstreams) = setup().await;
     for upstream in &upstreams {
@@ -1668,7 +1728,9 @@ async fn latest_routes_collapse_before_sort_and_limit_and_retain_partial_identit
         }
     }
     for upstream in &upstreams {
-        for request in upstream.received_requests().await.unwrap() {
+        let requests = upstream.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1, "both latest aliases share one window");
+        for request in requests {
             let fields = request
                 .url
                 .query_pairs()
@@ -1796,7 +1858,8 @@ async fn latest_virtual_parent_reuses_browse_scope_and_member_routes() {
                 }
                 ResponseTemplate::new(200).set_body_json(items)
             })
-            .expect(4)
+            // The bare listing takes two pages. Both Latest aliases share one request.
+            .expect(3)
             .mount(&upstreams[index])
             .await;
     }
@@ -1951,4 +2014,364 @@ async fn latest_preserves_unknown_identity_and_disabled_behavior() {
             CatalogPlan::Interleaved(_)
         ));
     }
+}
+
+#[tokio::test]
+async fn local_search_uses_merged_titles_filters_and_pages_without_backend_reads() {
+    let (state, _, sessions, upstreams) = setup().await;
+    state.config.write().await.merge_libraries = true;
+    for (index, server) in upstreams.iter().enumerate() {
+        let title = if index == 0 { "The Red Planet" } else { "Mars" };
+        Mock::given(path("/Items")).respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "Items":[
+                {"Id":"1","Type":"Movie","Name":title,"OriginalTitle":"Roter Planet","ProviderIds":{"Tmdb":"1"}},
+                {"Id":"2","Type":"Movie","Name":"Mars Attacks","ProviderIds":{"Tmdb":"2"}},
+                {"Id":"3","Type":"Movie","Name":"A Trip to Mars","ProviderIds":{"Tmdb":"3"}},
+                {"Id":"4","Type":"Series","Name":"Mars","ProviderIds":{"Tmdb":"4"}}
+            ], "TotalRecordCount":4,"StartIndex":0
+        }))).expect(1).mount(server).await;
+    }
+    let all = get_catalog(
+        &state,
+        request(
+            "/Items?Recursive=true&IncludeItemTypes=Movie,Series&SortBy=SortName&Limit=1",
+            &sessions,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(all["TotalRecordCount"], 4);
+    let search = async |term: &str| {
+        get_catalog(
+            &state,
+            request(
+                &format!("/Items?Recursive=true&IncludeItemTypes=Movie&SearchTerm={term}"),
+                &sessions,
+            ),
+        )
+        .await
+        .unwrap()
+    };
+    let page = search("mArS&Limit=1&StartIndex=1").await;
+    assert_eq!(page["TotalRecordCount"], 3);
+    assert_eq!(page["StartIndex"], 1);
+    assert_eq!(page["Items"][0]["Name"], "Mars Attacks");
+    let id = search("Mars").await["Items"][0]["Id"].clone();
+    assert!(id.is_string());
+    for name in ["Red%20Planet", "Roter"] {
+        assert_eq!(search(name).await["Items"][0]["Id"], id);
+    }
+    assert_eq!(search("nothing").await["TotalRecordCount"], 0);
+    assert_eq!(
+        search("mars&SortBy=SortName").await["Items"][0]["Name"],
+        "A Trip to Mars"
+    );
+}
+
+#[tokio::test]
+async fn local_search_reuses_only_complete_matching_directories() {
+    let (state, _, sessions, upstreams) = setup().await;
+    for (route, kind, filter) in [
+        (
+            "/Persons",
+            "Person",
+            "ExcludePersonTypes=Artist,AlbumArtist",
+        ),
+        ("/Studios", "Studio", ""),
+        ("/Artists", "MusicArtist", ""),
+    ] {
+        for (i, server) in upstreams.iter().enumerate() {
+            Mock::given(path(route))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "Items":[{"Id":"id","Type":kind,"Name":if i==0 {"Jane"} else {"John"}}],
+                    "TotalRecordCount":1,"StartIndex":0
+                })))
+                .expect(1)
+                .mount(server)
+                .await;
+        }
+        let url = format!("{route}?{filter}");
+        let all = get_catalog(&state, request(&url, &sessions)).await.unwrap();
+        let results = get_catalog(
+            &state,
+            request(
+                &format!("{url}&SearchTerm=jAn&EnableTotalRecordCount=false&Limit=100"),
+                &sessions,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(results["TotalRecordCount"], 1, "{route}");
+        assert_eq!(results["Items"][0]["Id"], all["Items"][0]["Id"]);
+    }
+}
+
+#[tokio::test]
+async fn local_search_falls_back_for_missing_coverage_or_changed_accounts() {
+    let (state, _, sessions, upstreams) = setup().await;
+    state.config.write().await.merge_libraries = true;
+    for server in &upstreams {
+        Mock::given(path("/Items")).respond_with(|r: &wiremock::Request| {
+            let name = if r.url.query_pairs().any(|(k,_)| k=="SearchTerm") {"Backend"} else {"Cached"};
+            ResponseTemplate::new(200).set_body_json(json!({"Items":[{"Id":"1","Name":name,"Type":"Movie"}],"TotalRecordCount":1,"StartIndex":0}))
+        }).mount(server).await;
+    }
+    let base = "/Items?Recursive=true&IncludeItemTypes=Movie";
+    get_catalog(&state, request(base, &sessions)).await.unwrap();
+    let mut changed = sessions.clone();
+    changed[0].0.original_user_id = "another-account".into();
+    for (query, targets) in [
+        ("&SearchTerm=Backend&Filters=IsFavorite", &sessions),
+        ("&SearchTerm=Backend&Fields=People", &sessions),
+        ("&SearchTerm=Backend", &changed),
+        ("&SearchTerm=Backend&ParentId=unknown", &sessions),
+    ] {
+        let result = get_catalog(&state, request(&format!("{base}{query}"), targets))
+            .await
+            .unwrap();
+        assert_eq!(result["TotalRecordCount"], 2, "{query}");
+    }
+    state.catalog_snapshots.age();
+    let stale = get_catalog(
+        &state,
+        request(&format!("{base}&SearchTerm=stale"), &sessions),
+    )
+    .await
+    .unwrap();
+    assert_eq!(stale["TotalRecordCount"], 2);
+    state.catalog_snapshots.expire();
+    get_catalog(&state, request(base, &sessions)).await.unwrap();
+    state.catalog_snapshots.invalidate_viewer("viewer");
+    let result = get_catalog(
+        &state,
+        request(&format!("{base}&SearchTerm=Backend"), &sessions),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["TotalRecordCount"], 2);
+}
+
+#[tokio::test]
+async fn local_search_never_uses_a_bounded_home_row_as_a_complete_inventory() {
+    let (state, _, sessions, upstreams) = setup().await;
+    state.config.write().await.merge_libraries = true;
+    for server in &upstreams {
+        Mock::given(path("/Items"))
+            .respond_with(|r: &wiremock::Request| {
+                let search = r.url.query_pairs().any(|(key, _)| key == "SearchTerm");
+                let name = if search { "Outside" } else { "Row" };
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "Items":[{"Id":name,"Name":name,"Type":"Movie"}],
+                    "TotalRecordCount":1,"StartIndex":0
+                }))
+            })
+            .expect(2)
+            .mount(server)
+            .await;
+    }
+    let base = "/Items?Recursive=true&IncludeItemTypes=Movie&EnableTotalRecordCount=false&Limit=1";
+    get_catalog(&state, request(base, &sessions)).await.unwrap();
+    let results = get_catalog(
+        &state,
+        request(&format!("{base}&SearchTerm=Outside"), &sessions),
+    )
+    .await
+    .unwrap();
+    assert!(results["Items"][0]["Name"]
+        .as_str()
+        .unwrap()
+        .starts_with("Outside"));
+}
+
+#[tokio::test]
+async fn local_sort_reorders_before_paging_and_filter_reads_follow_access_changes() {
+    let (state, _, sessions, upstreams) = setup().await;
+    state.config.write().await.merge_libraries = true;
+    for backend in &upstreams {
+        Mock::given(path("/Items")).respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "Items":[
+                {"Id":"1","Type":"Movie","Name":"Alpha","ProductionYear":2025,"ProviderIds":{"Tmdb":"1"}},
+                {"Id":"2","Type":"Movie","Name":"Beta","ProductionYear":2000,"ProviderIds":{"Tmdb":"2"}}
+            ],"TotalRecordCount":2,"StartIndex":0
+        }))).expect(1).mount(backend).await;
+        Mock::given(path("/Items/Filters2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"Years":[2000,2025]})))
+            .expect(2)
+            .mount(backend)
+            .await;
+    }
+    let base = "/Items?recursive=true&includeItemTypes=Movie&limit=1";
+    for (sort, page, expected) in [
+        ("SortName", 0, "Alpha"),
+        ("ProductionYear", 0, "Beta"),
+        ("ProductionYear", 1, "Alpha"),
+    ] {
+        let response = get_catalog(
+            &state,
+            request(
+                &format!("{base}&sortBy={sort}&startIndex={page}"),
+                &sessions,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response["Items"][0]["Name"], expected);
+        assert_eq!(response["TotalRecordCount"], 2);
+    }
+    for i in 0..3 {
+        if i == 2 {
+            state.catalog_snapshots.invalidate_viewer("viewer");
+        }
+        let mut input = request("/Items/Filters2?includeItemTypes=Movie", &sessions);
+        *input.original_request.body_mut() = Some(reqwest::Body::from(""));
+        let filters = super::filters::get_filters(&state, input).await.unwrap();
+        assert_eq!(filters["Years"], json!([2000, 2025]));
+    }
+}
+
+#[tokio::test]
+async fn warm_inventory_serves_batches_rows_and_filters_without_upstream_reads() {
+    let (state, _, sessions, servers) = setup().await;
+    state.config.write().await.merge_libraries = true;
+    for server in &servers {
+        Mock::given(path("/Items")).respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "Items": (1..=3).map(|id|json!({
+                "Id":format!("{id:032}"), "Type":"Movie","Name":format!("Movie {id}"),"ProviderIds":{"Tmdb":id.to_string()},
+                "ProductionYear": 2000+id, "Genres":["Drama"],"Tags":["Tag"],"OfficialRating":"PG",
+                "ImageTags":{"Primary":"cover","Thumb":"thumb"},
+                "UserData":{"PlaybackPositionTicks":if id==2 {42} else {0},"PlayCount":0,"Played":id==1,"IsFavorite":id==3,"Key":"key","ItemId":format!("{id:032}")}
+            })).collect::<Vec<_>>(), "TotalRecordCount":3,"StartIndex":0
+        }))).expect(1).mount(server).await;
+    }
+    let read = async |url: &str| get_catalog(&state, request(url, &sessions)).await.unwrap();
+    let all = read("/Items?Recursive=true&IncludeItemTypes=Movie,Series&Fields=Genres,Tags").await;
+    let ids = all["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["Id"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(ids.len(), 3);
+    for _ in 0..2 {
+        let batch = read(&format!(
+            "/Items?Ids={},{},{}&StartIndex=1&Limit=1",
+            ids[2], ids[0], ids[2]
+        ))
+        .await;
+        assert_eq!(batch["Items"][0]["Id"], ids[0]);
+        assert_eq!(batch["TotalRecordCount"], 2);
+    }
+    for (params, selected) in [
+        ("Filters=IsFavorite", 2),
+        ("IsPlayed=true", 0),
+        ("Filters=IsResumable", 1),
+        ("Years=2002&Genres=Drama&Tags=Tag&OfficialRatings=PG", 1),
+    ] {
+        let result = read(&format!(
+            "/Items?Recursive=true&IncludeItemTypes=Movie&{params}"
+        ))
+        .await;
+        assert_eq!(result["TotalRecordCount"], 1, "{params}");
+        assert_eq!(result["Items"][0]["Id"], ids[selected], "{params}");
+    }
+    let random = read("/Items?Recursive=true&IncludeItemTypes=Movie&SortBy=Random&EnableTotalRecordCount=false&Limit=2").await;
+    assert_eq!(random["Items"].as_array().unwrap().len(), 2);
+    assert_ne!(random["Items"][0]["Id"], random["Items"][1]["Id"]);
+    let row=read("/Items?Recursive=true&IncludeItemTypes=Movie&EnableTotalRecordCount=false&Limit=2&EnableImageTypes=Primary").await;
+    assert_eq!(row["Items"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        row["Items"][0]["ImageTags"],
+        json!({"Primary":all["Items"][0]["ImageTags"]["Primary"]})
+    );
+}
+
+#[tokio::test]
+async fn mixed_batch_fetches_only_missing_ids_and_keeps_request_order() {
+    let (state, _, mut sessions, servers) = setup().await;
+    sessions.truncate(1);
+    let backend = &servers[0];
+    let response = |id: &str| {
+        ResponseTemplate::new(200).set_body_json(json!({
+            "Items":[{"Id":id,"Type":"Movie","Name":id}],"TotalRecordCount":1,"StartIndex":0
+        }))
+    };
+    Mock::given(path("/Items"))
+        .and(query_param("Recursive", "true"))
+        .respond_with(response("indexed"))
+        .expect(1)
+        .mount(backend)
+        .await;
+    Mock::given(path("/Items"))
+        .and(query_param("Ids", "missing"))
+        .respond_with(response("missing"))
+        .expect(1)
+        .mount(backend)
+        .await;
+    let page = get_catalog(
+        &state,
+        request("/Items?Recursive=true&IncludeItemTypes=Movie", &sessions),
+    )
+    .await
+    .unwrap();
+    let indexed = page["Items"][0]["Id"].as_str().unwrap();
+    let missing = state
+        .media_storage
+        .get_or_create_media_mapping(&"missing".into(), &sessions[0].1)
+        .await
+        .unwrap()
+        .virtual_media_id;
+    let page = get_catalog(
+        &state,
+        request(
+            &format!("/Items?Ids={},{}", missing.as_str(), indexed),
+            &sessions,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(page["TotalRecordCount"], 2);
+    assert_eq!(page["Items"][0]["Id"], missing.as_str());
+    assert_eq!(page["Items"][1]["Id"], indexed);
+}
+
+#[tokio::test]
+async fn indexed_ids_require_current_account_fields_and_playback_revision() {
+    let (state, _, mut sessions, servers) = setup().await;
+    sessions.truncate(1);
+    let response = |name: &str| {
+        ResponseTemplate::new(200).set_body_json(json!({
+            "Items":[{"Id":"movie","Type":"Movie","Name":name}],"TotalRecordCount":1,"StartIndex":0
+        }))
+    };
+    Mock::given(path("/Items"))
+        .and(query_param("Recursive", "true"))
+        .respond_with(response("Inventory"))
+        .expect(1)
+        .mount(&servers[0])
+        .await;
+    Mock::given(path("/Items"))
+        .and(query_param("Ids", "movie"))
+        .respond_with(response("Upstream"))
+        .expect(3)
+        .mount(&servers[0])
+        .await;
+    let page = get_catalog(&state, request("/Items?Recursive=true", &sessions))
+        .await
+        .unwrap();
+    let url = format!("/Items?Ids={}", page["Items"][0]["Id"].as_str().unwrap());
+    let mut other = sessions.clone();
+    other[0].0.original_user_id = "another-account".into();
+    for (accounts, extra, expected) in [
+        (&sessions, "", page["Items"][0]["Name"].as_str().unwrap()),
+        (&other, "", "Upstream"),
+        (&sessions, "&Fields=People", "Upstream"),
+    ] {
+        let items = get_catalog(&state, request(&format!("{url}{extra}"), accounts))
+            .await
+            .unwrap();
+        assert_eq!(items["Items"][0]["Name"], expected);
+    }
+    state.catalog_snapshots.user_data_changed("viewer");
+    let items = get_catalog(&state, request(&url, &sessions)).await.unwrap();
+    assert_eq!(items["Items"][0]["Name"], "Upstream");
 }

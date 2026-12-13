@@ -1815,7 +1815,16 @@ async fn next_up_and_resume_page_the_same_scan_across_window_sizes() {
             .iter()
             .all(|item| item["Id"] != first["Items"][0]["Id"]));
         state.catalog_snapshots.settle().await;
-        assert_eq!(all_requests(&upstreams).await, 4, "refresh still runs");
+        assert_eq!(all_requests(&upstreams).await, 2, "fresh feed is local");
+        state.catalog_snapshots.user_data_changed("viewer");
+        assert!(get_catalog(&state.services, request(endpoint, &sessions))
+            .await
+            .is_err());
+        assert_eq!(
+            all_requests(&upstreams).await,
+            4,
+            "playback invalidates the feed"
+        );
     }
 }
 
@@ -1977,8 +1986,10 @@ async fn other_viewers_scan_lean_and_complete_items_from_shared_records() {
         assert_eq!(without_user_data, original);
     }
 
-    // Only the edited item needs a full metadata read.
+    // A sort alone now reuses the inventory. Signal an edit to force the
+    // second viewer's lean scan. Only the edited item needs a full read.
     changed.store(true, Ordering::SeqCst);
+    state.catalog_snapshots.invalidate_viewer("viewer-2");
     let edited = get_catalog(
         &state.services,
         as_second_viewer(&listing.replace("SortName", "Name")),
@@ -2406,6 +2417,12 @@ async fn automatic_root_refreshes_only_the_server_that_sent_the_event() {
             .collect::<Vec<_>>()
     };
     assert_eq!(counts(), [2, 2]);
+    state.catalog_snapshots.user_data_changed("viewer");
+    assert_eq!(root().await.unwrap(), first);
+    state.catalog_snapshots.age();
+    assert_eq!(root().await.unwrap(), first);
+    state.catalog_snapshots.settle().await;
+    assert_eq!(counts(), [2, 2], "playback must preserve both baselines");
     sockets[0]
         .send(Message::Text(
             r#"{"MessageType":"LibraryChanged","Data":{"FoldersAdded":["music"]}}"#.into(),

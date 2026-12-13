@@ -14,7 +14,6 @@ use crate::{
     application::request::{context::TargetError, input::OperationRequest},
     libraries::service::VirtualLibraryResolution,
     protocol::url::{contains_id, ensure_query_list_value},
-    translation::response_processor::ResponseProcessingProfile,
 };
 
 /// Fetch item JSON, applying the established fallback and optional source merge.
@@ -24,6 +23,15 @@ pub(crate) async fn get_item_detail(
     merge_media_versions: bool,
 ) -> Result<serde_json::Value, ApplicationError> {
     let mut target = input.resolve_target(state).await?.target;
+    if state
+        .remove_prefix(input.original_request.url().path())
+        .eq_ignore_ascii_case("/Items/Counts")
+    {
+        use crate::application::catalog::derived;
+        if let Some(counts) = derived::read(state, &input, derived::Projection::Counts).await {
+            return Ok(counts);
+        }
+    }
     let virtual_library = input
         .original_request
         .url()
@@ -56,6 +64,18 @@ pub(crate) async fn get_item_detail(
             selected_group = Some(group);
         }
     }
+    if let (true, Some(id)) = (merge_media_versions, requested_item_id.as_deref()) {
+        if let Some(detail) = crate::application::catalog::derived::detail(
+            state,
+            &input,
+            id,
+            selected_group.is_some(),
+        )
+        .await
+        {
+            return Ok(detail);
+        }
+    }
     let source_generation = if merge_media_versions {
         Some(
             state
@@ -81,12 +101,8 @@ pub(crate) async fn get_item_detail(
     let request = builder.build(&target, &normalized_request).await?;
     let failed_id = contains_id(request.url(), "Items");
     let result = state
-        .execute_processed_json(
-            request,
-            &server,
-            ResponseProcessingProfile::Media,
-            proxy_api_key.as_deref(),
-        )
+        .catalog_snapshots
+        .metadata(state, request, &target, proxy_api_key.as_deref())
         .await;
     let mut response = match result {
         Ok(response) => response,
@@ -126,12 +142,8 @@ pub(crate) async fn get_item_detail(
                 normalize_detail_member(&mut request, &member.mapping)?;
                 let request = builder.build(&member_target, &request).await?;
                 match state
-                    .execute_processed_json(
-                        request,
-                        &member.server,
-                        ResponseProcessingProfile::Media,
-                        proxy_api_key.as_deref(),
-                    )
+                    .catalog_snapshots
+                    .metadata(state, request, &member_target, proxy_api_key.as_deref())
                     .await
                 {
                     Ok(response) => {

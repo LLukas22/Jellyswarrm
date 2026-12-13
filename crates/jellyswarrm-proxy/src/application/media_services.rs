@@ -136,7 +136,13 @@ impl MediaServices {
         &self,
         payload: &serde_json::Value,
         server: &Server,
-    ) -> Result<crate::media::storage::PageMappings, ApplicationError> {
+    ) -> Result<
+        (
+            crate::media::storage::PageMappings,
+            std::collections::BTreeSet<String>,
+        ),
+        ApplicationError,
+    > {
         let mut candidates = Vec::new();
         collect_id_like(payload, &mut candidates);
         let mut known = crate::media::storage::PageMappings::new();
@@ -146,7 +152,7 @@ impl MediaServices {
             .await
             .map_err(ApplicationError::Storage)?;
         if missing.is_empty() {
-            return Ok(known);
+            return Ok((known, Default::default()));
         }
         // New items. Only translation knows which strings are media IDs, so
         // let it name them on a copy before creating their mappings.
@@ -180,11 +186,12 @@ impl MediaServices {
         self.media_storage
             .remember_unmapped_ids(unmapped, server)
             .await;
-        self.media_storage
+        let inserted = self
+            .media_storage
             .create_media_mappings_into(&created, server, &mut known)
             .await
             .map_err(ApplicationError::Storage)?;
-        Ok(known)
+        Ok((known, inserted))
     }
 
     pub(crate) async fn execute_processed_json(

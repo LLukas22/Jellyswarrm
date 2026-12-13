@@ -130,13 +130,7 @@ pub(crate) async fn libraries_page(State(state): State<ManagementState>) -> impl
         merge_libraries_error: String::new(),
         ui_route: state.paths.ui_route(),
     };
-    match template.render() {
-        Ok(html) => Html(html).into_response(),
-        Err(e) => {
-            error!("Failed to render libraries page: {}", e);
-            (StatusCode::INTERNAL_SERVER_ERROR, "Template error").into_response()
-        }
-    }
+    crate::ui::render(template)
 }
 
 fn render_merge_libraries_control(
@@ -150,13 +144,7 @@ fn render_merge_libraries_control(
         merge_libraries_error: error_message.unwrap_or_default().to_string(),
         ui_route,
     };
-    match template.render() {
-        Ok(html) => Html(html).into_response(),
-        Err(error) => {
-            error!("Failed to render automatic merge control: {error}");
-            (StatusCode::INTERNAL_SERVER_ERROR, "Template error").into_response()
-        }
-    }
+    crate::ui::render(template)
 }
 
 pub(crate) async fn update_merge_libraries(
@@ -218,6 +206,13 @@ async fn discovery_response(
             Html(format!("<div class=\"alert alert-error\">{message}</div>")),
         )
             .into_response(),
+    }
+}
+
+async fn library_groups_response(state: &ManagementState) -> Response {
+    match render_library_groups_list(state).await {
+        Ok(html) => Html(html).into_response(),
+        Err(message) => (StatusCode::INTERNAL_SERVER_ERROR, message).into_response(),
     }
 }
 
@@ -358,10 +353,7 @@ pub(crate) async fn create_group(
     {
         Ok(group) => {
             info!("Created library group: {}", group.name);
-            match render_library_groups_list(&state).await {
-                Ok(html) => Html(html).into_response(),
-                Err(message) => (StatusCode::INTERNAL_SERVER_ERROR, message).into_response(),
-            }
+            library_groups_response(&state).await
         }
         Err(e) => {
             error!("Failed to create library group: {}", e);
@@ -388,10 +380,7 @@ pub(crate) async fn delete_group(
         .delete_group(&virtual_id)
         .await
     {
-        Ok(true) => match render_library_groups_list(&state).await {
-            Ok(html) => Html(html).into_response(),
-            Err(message) => (StatusCode::INTERNAL_SERVER_ERROR, message).into_response(),
-        },
+        Ok(true) => library_groups_response(&state).await,
         Ok(false) => (
             StatusCode::NOT_FOUND,
             Html("<div class=\"alert alert-error\">Group not found</div>"),
@@ -447,10 +436,7 @@ pub(crate) async fn assign_library(
         )
         .await
     {
-        Ok(()) => match render_library_groups_list(&state).await {
-            Ok(html) => Html(html).into_response(),
-            Err(message) => (StatusCode::INTERNAL_SERVER_ERROR, message).into_response(),
-        },
+        Ok(()) => library_groups_response(&state).await,
         Err(AssignLibraryError::CollectionTypeMismatch {
             group_type,
             library_type,
@@ -500,10 +486,7 @@ pub(crate) async fn rename_group(
         .rename_group(&virtual_id, form.name.trim())
         .await
     {
-        Ok(true) => match render_library_groups_list(&state).await {
-            Ok(html) => Html(html).into_response(),
-            Err(message) => (StatusCode::INTERNAL_SERVER_ERROR, message).into_response(),
-        },
+        Ok(true) => library_groups_response(&state).await,
         Ok(false) => (
             StatusCode::NOT_FOUND,
             Html("<div class=\"alert alert-error\">Group not found</div>"),
@@ -532,10 +515,7 @@ pub(crate) async fn remove_member(
         .remove_member(&group_virtual_id, server_id, &form.library_id)
         .await
     {
-        Ok(true) => match render_library_groups_list(&state).await {
-            Ok(html) => Html(html).into_response(),
-            Err(message) => (StatusCode::INTERNAL_SERVER_ERROR, message).into_response(),
-        },
+        Ok(true) => library_groups_response(&state).await,
         Ok(false) => (
             StatusCode::NOT_FOUND,
             Html("<div class=\"alert alert-error\">Library assignment not found</div>"),

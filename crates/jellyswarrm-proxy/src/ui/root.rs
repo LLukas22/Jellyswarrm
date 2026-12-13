@@ -1,11 +1,7 @@
 //! Render the management UI landing page and its common layout context.
 use askama::Template;
-use axum::{
-    extract::State,
-    http::StatusCode,
-    response::{Html, IntoResponse},
-};
-use tracing::{error, info};
+use axum::{extract::State, response::IntoResponse};
+use tracing::info;
 
 use crate::{
     http::{
@@ -38,7 +34,7 @@ pub(crate) async fn index(
     State(state): State<AdapterPaths>,
     AuthenticatedUser(user): AuthenticatedUser,
 ) -> impl IntoResponse {
-    let response = if user.role == UserRole::User {
+    if user.role == UserRole::User {
         let template = UserIndexTemplate {
             version: Some(env!("CARGO_PKG_VERSION").to_string()),
             ui_route: state.ui_route(),
@@ -46,13 +42,7 @@ pub(crate) async fn index(
             jellyfin_ui_version: JELLYFIN_UI_VERSION.clone(),
         };
 
-        match template.render() {
-            Ok(html) => Html(html).into_response(),
-            Err(e) => {
-                error!("Failed to render index template: {}", e);
-                (StatusCode::INTERNAL_SERVER_ERROR, "Template error").into_response()
-            }
-        }
+        crate::ui::render(template)
     } else {
         info!("Rendering admin dashboard for {}", user.username);
         let template = AdminIndexTemplate {
@@ -62,13 +52,6 @@ pub(crate) async fn index(
             jellyfin_ui_version: JELLYFIN_UI_VERSION.clone(),
         };
 
-        match template.render() {
-            Ok(html) => Html(html).into_response(),
-            Err(e) => {
-                error!("Failed to render index template: {}", e);
-                (StatusCode::INTERNAL_SERVER_ERROR, "Template error").into_response()
-            }
-        }
-    };
-    response
+        crate::ui::render(template)
+    }
 }

@@ -60,14 +60,25 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) type DocumentIdentity = ([u8; 32], (u64, u64));
+
 type BuildOutcome = Result<Arc<Snapshot>, Arc<ApplicationError>>;
 type SharedBuild = Shared<BoxFuture<'static, BuildOutcome>>;
 type SharedRestore = Shared<BoxFuture<'static, Option<Arc<Snapshot>>>>;
+
+#[derive(Clone)]
+struct SourceDocument {
+    stored_at: Instant,
+    json: Arc<str>,
+    // Filter options and library folders survive playback changes.
+    playback: Option<(u64, u64)>,
+}
 
 /// Bounded, token/viewer/target-scoped materialized query results. Failed or
 /// incomplete builds are returned to their waiters but never cached.
 pub(crate) struct CatalogSnapshots {
     monitors: Option<changes::Monitors>,
+    metadata: moka::sync::Cache<[u8; 32], SourceDocument>,
     settings: CatalogCacheSettings,
     store: Arc<ItemStore>,
     cache: Mutex<ListingCache>,
@@ -90,13 +101,10 @@ pub(crate) struct CatalogSnapshots {
 /// [`UPSTREAM_SCAN_CONCURRENCY`]: super::request_policy::UPSTREAM_SCAN_CONCURRENCY
 const SCAN_PAGES_PER_BACKEND: usize = 2 * super::request_policy::UPSTREAM_SCAN_CONCURRENCY;
 
-/// Home-screen feeds and library roots are one request per backend, cheap
-/// enough to refresh often, and their content changes more often than a
-/// library's. They stay fresh this long, except Resume and Next Up, which are
-/// refreshed behind every view so that progress made directly on a backend
-/// shows up on the next one...
+/// Playback writes and backend events invalidate feeds immediately. Poll
+/// only as a fallback for changes we did not observe.
 const FEED_FRESH_FOR: Duration = Duration::from_secs(30);
-/// ...and are served while they refresh for at most this long.
+/// Maximum age while a feed refresh runs.
 const FEED_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 
 /// How long a cached response is served, and which builds may be cached.
@@ -112,6 +120,7 @@ struct Freshness {
 #[derive(Default, Clone, Copy)]
 struct ViewerRevisions {
     playback_event: u64,
+    resume_scan: u64,
     inventory: u64,
     user_data: u64,
 }
@@ -147,6 +156,15 @@ struct BuildOptions {
     stale: Option<Arc<Snapshot>>,
 }
 
+fn build_identity(key: &str, user_data_revision: u64) -> String {
+    format!("{key}@{user_data_revision}")
+}
+
+fn next_id() -> u64 {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 impl Snapshot {
     fn new(
         listing: StoredListing,
@@ -155,9 +173,8 @@ impl Snapshot {
         refresh_at: Instant,
         fresh_for: Duration,
     ) -> Self {
-        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         Self {
-            id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            id: next_id(),
             listing,
             report,
             user_data_revision,
@@ -208,6 +225,7 @@ struct CachedListing {
     page: Option<ServedPage>,
     snapshot: Arc<Snapshot>,
     inserted: Instant,
+    verified: Instant,
     max_age: Duration,
     last_used: u64,
     bytes: usize,
@@ -260,6 +278,13 @@ impl CatalogSnapshots {
         Self {
             settings,
             monitors: None,
+            metadata: moka::sync::Cache::builder()
+                .max_capacity((settings.max_bytes / 32).min(16 * 1024 * 1024))
+                .weigher(|_, value: &SourceDocument| {
+                    u32::try_from(value.json.len() + 128).unwrap_or(u32::MAX)
+                })
+                .time_to_live(settings.fresh_for.min(Duration::from_secs(300)))
+                .build(),
             store: Arc::clone(&store),
             cache: Mutex::default(),
             builds: Arc::default(),
@@ -272,11 +297,152 @@ impl CatalogSnapshots {
         }
     }
 
+    pub(super) fn resume_scanned(&self, viewer: &str) {
+        let mut revisions = self.revisions.lock().expect("snapshot revisions poisoned");
+        revisions.entry(viewer.to_owned()).or_default().resume_scan += 1;
+    }
+
+    pub(crate) fn document_identity(
+        &self,
+        request: &reqwest::Request,
+        target: &crate::application::request::context::AuthorizedTarget,
+    ) -> Option<DocumentIdentity> {
+        let server = target.server();
+        target
+            .session()
+            .filter(|_| {
+                self.caching_enabled()
+                    && request.method() == reqwest::Method::GET
+                    && request
+                        .body()
+                        .is_none_or(|body| body.as_bytes() == Some(&[]))
+                    && target.access_scope().is_some()
+            })
+            .map(|session| {
+                let event = self.monitors.as_ref().map_or(0, |monitors| {
+                    monitors
+                        .watch(&CatalogFetchTarget {
+                            server: server.clone(),
+                            session: session.clone(),
+                            parent: None,
+                        })
+                        .playback_revision()
+                });
+                let revision = self.observe_playback(&session.user_id, event);
+                let mut hash = Sha256::new();
+                hash.update(format!(
+                    "{}|{}|{}|{}|{}|{}",
+                    server.id,
+                    session.user_id,
+                    session.original_user_id,
+                    revision.inventory,
+                    self.library_revision(server.id),
+                    super::query::CatalogQuery::from_url(request.url()).metadata_identity()
+                ));
+                let key: [u8; 32] = hash.finalize().into();
+                (key, (revision.user_data, revision.resume_scan))
+            })
+    }
+
+    /// Backend-owned playlist order and recommendations cannot be inferred
+    /// from titles. Keep the untranslated result under its exact account,
+    /// query and revisions, and translate it anew on each authorized read.
+    pub(crate) fn source_page(&self, (key, revision): DocumentIdentity) -> Option<Bytes> {
+        self.metadata
+            .get(&key)
+            .filter(|doc| {
+                doc.playback == Some(revision) && doc.stored_at.elapsed() < FEED_FRESH_FOR
+            })
+            .map(|doc| Bytes::copy_from_slice(doc.json.as_bytes()))
+    }
+
+    pub(crate) fn remember_source_page(&self, (key, revision): DocumentIdentity, bytes: &[u8]) {
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            self.metadata.insert(
+                key,
+                SourceDocument {
+                    stored_at: Instant::now(),
+                    json: text.into(),
+                    playback: Some(revision),
+                },
+            );
+        }
+    }
+
+    // Cache source documents before translation. Each read still checks access,
+    // rewrites URLs for this session and reconciles the current playback source.
+    pub(crate) async fn metadata(
+        &self,
+        state: &MediaServices,
+        request: reqwest::Request,
+        target: &crate::application::request::context::AuthorizedTarget,
+        token: Option<&str>,
+    ) -> Result<serde_json::Value, ApplicationError> {
+        use crate::translation::response_processor::ResponseProcessingProfile;
+        let server = target.server();
+        let filters = request
+            .url()
+            .path_segments()
+            .and_then(Iterator::last)
+            .is_some_and(|path| {
+                path.eq_ignore_ascii_case("Filters") || path.eq_ignore_ascii_case("Filters2")
+            });
+        let identity = self.document_identity(&request, target);
+        let cached = identity.and_then(|(key, revision)| {
+            self.metadata
+                .get(&key)
+                .filter(|doc| doc.playback.is_none_or(|r| r == revision))
+        });
+        let hit = cached.is_some();
+        let document: Arc<str> = match cached {
+            Some(data) => data.json,
+            None => crate::upstream::json::execute(&state.reqwest_client, request)
+                .await?
+                .into(),
+        };
+        let mut payload: serde_json::Value =
+            serde_json::from_str(&document).map_err(ApplicationError::InvalidUpstreamJson)?;
+        state
+            .process_response_json(
+                &mut payload,
+                server,
+                ResponseProcessingProfile::Media,
+                token,
+            )
+            .await?;
+        // An incomplete playable detail cannot establish the resume position.
+        let folder = matches!(
+            payload["Type"].as_str(),
+            Some("CollectionFolder" | "UserView" | "Folder")
+        );
+        let stable = filters || folder;
+        let complete = payload.is_array()
+            || (payload.is_object()
+                && (stable || payload["UserData"].is_object() || payload["Items"].is_array()));
+        if let Some((key, revision)) = identity.filter(|_| !hit && complete) {
+            self.metadata.insert(
+                key,
+                SourceDocument {
+                    stored_at: Instant::now(),
+                    json: document,
+                    playback: (!stable).then_some(revision),
+                },
+            );
+        }
+        Ok(payload)
+    }
+
     pub(crate) fn with_change_tracking(mut self) -> Self {
         if self.settings.max_bytes > 0 {
             self.monitors = Some(Default::default());
         }
         self
+    }
+
+    pub(super) fn preload_interval(&self) -> Duration {
+        self.settings
+            .fresh_for
+            .clamp(Duration::from_secs(30), Duration::from_secs(300))
     }
 
     pub(crate) fn caching_enabled(&self) -> bool {
@@ -441,6 +607,7 @@ impl CatalogSnapshots {
                     page: None,
                     snapshot,
                     inserted: Instant::now(),
+                    verified: Instant::now(),
                     max_age,
                     last_used: clock,
                     bytes,
@@ -595,7 +762,9 @@ impl CatalogSnapshots {
                     let admitted_key = key.to_owned();
                     let load = tokio::task::spawn_blocking(move || {
                         let began = Instant::now();
-                        let listing = disk.load(&target, freshness.max_age, &snapshots.store)?;
+                        let (listing, remaining) =
+                            disk.load(&target, freshness.max_age, &snapshots.store)?;
+                        let remaining = remaining.checked_sub(began.elapsed())?;
                         tracing::debug!(
                             items = listing.len(),
                             elapsed = ?began.elapsed(),
@@ -607,7 +776,7 @@ impl CatalogSnapshots {
                             freshness.fresh_for,
                         ));
                         if snapshots.settings.max_bytes > 0 {
-                            snapshots.admit(admitted_key, Arc::clone(&snapshot), freshness.max_age);
+                            snapshots.admit(admitted_key, Arc::clone(&snapshot), remaining);
                         }
                         Some(snapshot)
                     });
@@ -655,13 +824,9 @@ impl CatalogSnapshots {
         }
     }
 
-    fn feed_freshness(&self, live: bool) -> Freshness {
+    fn feed_freshness(&self) -> Freshness {
         Freshness {
-            fresh_for: if live {
-                Duration::ZERO
-            } else {
-                FEED_FRESH_FOR.min(self.settings.fresh_for)
-            },
+            fresh_for: FEED_FRESH_FOR.min(self.settings.fresh_for),
             max_age: FEED_MAX_AGE.min(self.settings.max_age),
             bounded: true,
         }
@@ -682,7 +847,7 @@ impl CatalogSnapshots {
         // Requests join a running build only if it started at the same
         // user-data revision, so a caller that needs current user data never
         // receives a build that predates the change.
-        let build_key = format!("{key}@{user_data_revision}");
+        let build_key = build_identity(&key, user_data_revision);
         let mut builds = self.builds.lock().expect("snapshot builds poisoned");
         if let Some(running) = builds.get(&build_key) {
             return running.clone();
@@ -705,6 +870,13 @@ impl CatalogSnapshots {
                 if previous.user_data_revision == user_data_revision {
                     if let Some(baseline) = &previous.baseline {
                         if plan.unchanged(baseline).await {
+                            // A successful probe renews local search coverage, but
+                            // never extends the hard expiry or a replacement listing.
+                            if let Some(entry) = snapshots.cache().entries.get_mut(&key) {
+                                if Arc::ptr_eq(&entry.snapshot, &previous) {
+                                    entry.verified = Instant::now();
+                                }
+                            }
                             return Ok(previous);
                         }
                     }
@@ -832,6 +1004,7 @@ impl CatalogSnapshots {
             disk.clear();
         }
         drop(fence);
+        self.metadata.invalidate_all();
         self.shared_items.clear();
         let dropped = self.cache().take_all();
         release(dropped);
@@ -887,6 +1060,7 @@ mod registry_invalidation_tests {
 #[cfg(test)]
 impl CatalogSnapshots {
     pub(crate) fn expire(&self) {
+        self.metadata.invalidate_all();
         let dropped = self.cache().take_all();
         release(dropped);
     }
@@ -957,6 +1131,7 @@ pub(crate) struct SnapshotResponse {
 }
 
 pub(crate) struct SnapshotRequest {
+    search: Option<super::search::Request>,
     key: Option<String>,
     pagination: Pagination,
     token: Option<String>,
@@ -993,11 +1168,12 @@ fn hash_request_identity(
     request: &OperationRequest,
     scope: &str,
     has_token: bool,
+    query: &str,
 ) {
     hash.update(format!(
         "{scope}|{}|{}|{:?}|{:?}|{has_token}",
         request.original_request.method(),
-        request.catalog_query().identity(),
+        query,
         request.context.access_scope(),
         request.context.user().map(|user| &user.id),
     ));
@@ -1106,12 +1282,20 @@ impl SnapshotRequest {
         let revisions = state
             .catalog_snapshots
             .observe_playback(&viewer, changes.as_ref().map_or(0, |p| p.playback()));
-        let uncached = Self {
+        // Playback cannot change folder membership. Keep the same root and
+        // per-source baselines across progress writes and watched-state events.
+        let user_data_revision = if endpoint.is_library_root() {
+            0
+        } else {
+            revisions.user_data
+        };
+        let mut uncached = Self {
+            search: None,
             key: None,
             pagination,
             token: token.clone(),
             viewer: viewer.clone(),
-            user_data_revision: revisions.user_data,
+            user_data_revision,
             hydration: None,
             current_user_data: false,
             reuse: None,
@@ -1123,23 +1307,28 @@ impl SnapshotRequest {
         // Resume and Next Up already scan all sources before merging. Share
         // that work across devices requesting different page sizes.
         let feed = endpoint.is_feed() || endpoint.is_library_root();
-        let windowed = endpoint.is_upstream_limited() || endpoint.is_library_root();
+        // Views are always fully scanned before grouping. Slice the same
+        // complete result for every page and every alias of this viewer.
+        let windowed = endpoint.is_upstream_limited();
         let row = !feed && policy.is_bounded_row();
-        // A random tie-breaker also asks the backend for a fresh sample.
-        if row
+        // A random row can sample a complete index, but must never reuse
+        // a rendered window. Unsupported tie-breakers still sample upstream.
+        let random_row = row
             && query.parameters().iter().any(|(key, value)| {
                 key.eq_ignore_ascii_case("SortBy")
                     && value
                         .split(',')
                         .any(|sort| sort.trim().eq_ignore_ascii_case("Random"))
-            })
-        {
-            return uncached;
-        }
+            });
         let hydration = (patchable
-            && pagination
-                .limit
-                .is_some_and(|limit| limit <= MAX_REFRESHED_PAGE))
+            && pagination.limit.is_some_and(|limit| {
+                limit <= MAX_REFRESHED_PAGE
+                    || (limit <= 800
+                        && query
+                            .parameters()
+                            .iter()
+                            .any(|(key, _)| key.eq_ignore_ascii_case("SearchTerm")))
+            }))
         .then(|| {
             Some(OperationRequest {
                 original_request: request.original_request.try_clone()?,
@@ -1149,6 +1338,11 @@ impl SnapshotRequest {
         })
         .flatten();
         let current_user_data = patchable && hydration.is_none();
+        let query = if request.context.access_scope().is_some() {
+            query.for_viewer(&viewer)
+        } else {
+            query
+        };
         // What the listing is, independent of this run's revisions: the key
         // on disk. Revisions fence it in memory.
         let mut hash = Sha256::new();
@@ -1157,19 +1351,24 @@ impl SnapshotRequest {
                 "feed|{}|{:?}",
                 pagination.start_index, pagination.limit
             ));
-            if endpoint.is_library_root() {
-                // Library roots present the configured library groups.
-                hash.update(
-                    state
-                        .virtual_library_service
-                        .assignments_revision()
-                        .to_le_bytes(),
-                );
-            }
         }
-        hash_request_identity(&mut hash, request, scope, token.is_some());
+        if endpoint.is_library_root() {
+            hash.update(
+                state
+                    .virtual_library_service
+                    .assignments_revision()
+                    .to_le_bytes(),
+            );
+        }
+        hash_request_identity(
+            &mut hash,
+            request,
+            scope,
+            token.is_some(),
+            &query.identity(),
+        );
         let config = state.config.read().await;
-        hash.update(format!(
+        let mut sources = format!(
             "{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}",
             config.deduplicate_media,
             config.include_server_name_in_media,
@@ -1178,14 +1377,18 @@ impl SnapshotRequest {
             config.public_address,
             config.server_name,
             config.media_streaming_mode
-        ));
+        );
+        let deduplicate = config.deduplicate_media;
         drop(config);
+        let config_len = sources.len();
         // The backend account decides what a source returns, not the session.
         // Only server settings that shape the response count: startup saves
         // configured servers again, which must not change every key.
         for target in targets {
             let server = &target.server;
-            hash.update(format!(
+            use std::fmt::Write;
+            write!(
+                sources,
                 "{}|{}|{}|{}|{:?}|{:?}|{}",
                 server.id,
                 server.name,
@@ -1194,14 +1397,88 @@ impl SnapshotRequest {
                 server.media_streaming_mode,
                 target.parent,
                 target.session.original_user_id,
-            ));
+            )
+            .unwrap();
+        }
+        hash.update(&sources);
+        // The global search and browse plans have different reconciliation
+        // scopes. Local reads use the published inventory IDs, without writing.
+        if request.original_request.method() == reqwest::Method::GET
+            && request
+                .original_request
+                .body()
+                .is_none_or(|b| b.as_bytes() == Some(&[]))
+            && !targets.is_empty()
+            && state.catalog_snapshots.settings.max_bytes > 0
+        {
+            uncached.search = super::search::Request::new(&query, &viewer, |params| {
+                let mut h = Sha256::new();
+                let scope = if targets.iter().all(|t| t.parent.is_none()) {
+                    "global"
+                } else {
+                    scope
+                };
+                hash_request_identity(
+                    &mut h,
+                    request,
+                    scope,
+                    token.is_some(),
+                    &format!("{}?{params}", query.path()),
+                );
+                h.update(revisions.inventory.to_le_bytes());
+                h.update(&sources);
+                h.finalize().into()
+            });
+        }
+        if let Some(search) = uncached.search.as_mut() {
+            // Exact IDs are already scoped identities. A library may supply
+            // them to a global batch, but only for the same viewer and set
+            // of active source accounts, and never from a directory.
+            if query.endpoint() == super::query::CatalogEndpoint::Items
+                && request.context.access_scope().is_some()
+            {
+                let mut h = Sha256::new();
+                hash_request_identity(&mut h, request, "item-ids", token.is_some(), query.path());
+                h.update(&sources.as_bytes()[..config_len]);
+                h.update(revisions.inventory.to_le_bytes());
+                for (session, server) in request.context.backends().sessions.iter().flatten() {
+                    h.update(format!(
+                        "{:?}",
+                        (
+                            server.id,
+                            &server.name,
+                            &server.url,
+                            server.priority,
+                            server.media_streaming_mode,
+                            &session.original_user_id
+                        )
+                    ));
+                }
+                for (key, value) in query.parameters() {
+                    if ["EnableImages", "EnableUserData", "UserId"]
+                        .iter()
+                        .any(|k| k.eq_ignore_ascii_case(key))
+                    {
+                        h.update(format!("{:?}", (key.to_ascii_lowercase(), value)));
+                    }
+                }
+                search.scope.id_key = Some(h.finalize().into());
+            }
+            search.scope.library_feed = token.as_deref() == Some(SHARED_TOKEN)
+                && targets.iter().all(|target| target.parent.is_some());
+            search.scope.separate_copies = deduplicate
+                && scope == "listing"
+                && query.endpoint() == super::query::CatalogEndpoint::Items;
+        }
+        if random_row {
+            return uncached;
         }
         let identity = hex::encode(hash.finalize());
         let mut hash = Sha256::new();
         hash.update(identity.as_bytes());
         hash.update(revisions.inventory.to_le_bytes());
         if !patchable {
-            hash.update(revisions.user_data.to_le_bytes());
+            hash.update(user_data_revision.to_le_bytes());
         }
         let key = hex::encode(hash.finalize());
         let reuse = if row {
@@ -1222,8 +1499,9 @@ impl SnapshotRequest {
                     pagination.limit, revisions.user_data
                 )),
                 pagination: Pagination::unbounded(),
+                hydration,
                 windowed: true,
-                freshness: state.catalog_snapshots.feed_freshness(false),
+                freshness: state.catalog_snapshots.feed_freshness(),
                 ..uncached
             };
         }
@@ -1245,7 +1523,7 @@ impl SnapshotRequest {
             reuse,
             windowed,
             freshness: if feed {
-                state.catalog_snapshots.feed_freshness(!windowed)
+                state.catalog_snapshots.feed_freshness()
             } else {
                 state.catalog_snapshots.listing_freshness()
             },
@@ -1281,19 +1559,213 @@ impl SnapshotRequest {
         let mut policy = request
             .catalog_query()
             .policy(self.key.is_some() && !self.windowed && self.reuse.is_none());
+        if self.is_materialized() {
+            policy.search = self
+                .search
+                .as_ref()
+                .filter(|s| s.is_inventory())
+                .map(|s| s.scope.clone());
+        }
         policy.changes = self.changes.clone();
         policy
     }
 
+    fn candidates(&self, state: &MediaServices, by_id: bool) -> Vec<Arc<Snapshot>> {
+        let Some(search) = self.search.as_ref() else {
+            return Vec::new();
+        };
+        let cache = &state.catalog_snapshots;
+        let revision = cache.store.revision();
+        let mut matches = {
+            let mut listings = cache.cache();
+            listings.clock += 1;
+            let clock = listings.clock;
+            listings
+                .entries
+                .values_mut()
+                .filter_map(|entry| {
+                    let s = &entry.snapshot;
+                    let index = s.listing.search.as_ref()?;
+                    let compatible = if by_id {
+                        search.accepts_ids(&index.scope)
+                    } else {
+                        search.accepts(index)
+                    };
+                    (compatible
+                        && index.store_revision.is_none_or(|r| r == revision)
+                        && (s.user_data_revision == self.user_data_revision
+                            || (!by_id && self.hydration.is_some()))
+                        && entry.inserted.elapsed() < entry.max_age
+                        && entry.verified.elapsed() < s.fresh_for
+                        && *s.refresh_at.lock().unwrap() > Instant::now()
+                        && !s.baseline.as_ref().is_some_and(|b| b.dirty()))
+                    .then(|| {
+                        // An index hit keeps its backing listing in the LRU.
+                        if !by_id {
+                            entry.last_used = clock;
+                        }
+                        (entry.inserted, s.clone())
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        matches.sort_unstable_by_key(|(time, _)| std::cmp::Reverse(*time));
+        matches.into_iter().map(|(_, snapshot)| snapshot).collect()
+    }
+
+    /// Exact client IDs may be present in several complete type inventories.
+    /// Never use a stale user overlay for a batch or for the refresh of one.
+    pub(super) async fn indexed_items(
+        &self,
+        state: &MediaServices,
+        ids: &[String],
+    ) -> HashMap<String, serde_json::Value> {
+        let mut found = HashMap::new();
+        for snapshot in self.candidates(state, true) {
+            let missing = ids
+                .iter()
+                .filter(|id| !found.contains_key(*id))
+                .cloned()
+                .collect::<Vec<_>>();
+            if missing.is_empty() {
+                break;
+            }
+            if !snapshot
+                .listing
+                .search
+                .as_ref()
+                .is_some_and(|index| missing.iter().any(|id| index.position(id).is_some()))
+            {
+                continue;
+            }
+            let source = snapshot.clone();
+            let Ok(Some(raw)) =
+                tokio::task::spawn_blocking(move || source.listing.by_ids(&missing)).await
+            else {
+                continue;
+            };
+            let bytes = raw.into_bytes();
+            let bytes = match self.token.as_deref() {
+                Some(token) => restore_token_text(&bytes, token),
+                None => bytes.into(),
+            };
+            #[derive(serde::Deserialize)]
+            struct Batch {
+                #[serde(rename = "Items")]
+                items: Vec<serde_json::Value>,
+            }
+            if let Ok(batch) = serde_json::from_slice::<Batch>(&bytes) {
+                for mut item in batch.items {
+                    if let Some(search) = &self.search {
+                        if let Some(index) = &snapshot.listing.search {
+                            search.project_item(&mut item, &index.scope);
+                        }
+                    }
+                    if let Some(id) = item["Id"].as_str() {
+                        found.insert(id.to_owned(), item);
+                    }
+                }
+            }
+        }
+        tracing::debug!(
+            hits = found.len(),
+            requested = ids.len(),
+            "Indexed item lookup"
+        );
+        found
+    }
+
+    pub(super) async fn project(
+        mut self,
+        state: &MediaServices,
+        projection: super::derived::Projection,
+        selection: Option<super::search::Selection>,
+    ) -> Option<serde_json::Value> {
+        self.search.as_mut()?.selection = selection;
+        use super::derived::Projection;
+        self.key = None;
+        self.hydration = None;
+        if matches!(
+            projection,
+            Projection::Counts | Projection::Filters | Projection::Filters2
+        ) {
+            let snapshot = self.candidates(state, false).into_iter().next()?;
+            let search = self.search.take()?;
+            return tokio::task::spawn_blocking(move || {
+                snapshot
+                    .listing
+                    .search
+                    .as_ref()?
+                    .summary(&search, projection)
+            })
+            .await
+            .ok()?;
+        }
+        let page = self.local_page(state).await?;
+        page.deliver(state, self.token.as_deref())
+            .await
+            .ok()?
+            .into_json()
+            .ok()
+    }
+
+    async fn local_page(&mut self, state: &MediaServices) -> Option<ServedPage> {
+        let cache = &state.catalog_snapshots;
+        let search = self.search.as_ref()?;
+        // Exact full snapshots have a cheaper rendered-page cache. A bounded
+        // row may still be answered from a broader complete inventory.
+        if search.is_inventory()
+            && !self.windowed
+            && self
+                .key
+                .as_ref()
+                .is_some_and(|key| cache.cached(key).is_some())
+        {
+            return None;
+        }
+        let revision = cache.store.revision();
+        let snapshot = self.candidates(state, false).into_iter().next()?;
+        // A new order can require decoding a large library. Keep it off
+        // the HTTP worker and never hold the listing cache lock while sorting.
+        let page = search.page;
+        let search = self.search.take()?;
+        let source = snapshot.clone();
+        let mut raw = tokio::task::spawn_blocking(move || source.listing.search_page(&search))
+            .await
+            .ok()??;
+        if snapshot.user_data_revision < self.user_data_revision {
+            refresh_user_data(
+                state,
+                self.hydration.take()?,
+                &snapshot,
+                self.user_data_revision,
+                &mut raw,
+            )
+            .await;
+        }
+        tracing::debug!(snapshot = snapshot.id, "Served page from catalog index");
+        let id = PageId {
+            snapshot: next_id(),
+            revision,
+            start: page.start_index,
+            limit: page.limit,
+        };
+        Some(ServedPage::new(id, raw, None))
+    }
+
     /// `build` runs as its own task, so it owns everything it uses.
     pub(crate) async fn serve(
-        self,
+        mut self,
         state: &MediaServices,
         build: impl std::future::Future<Output = Result<SnapshotResponse, ApplicationError>>
             + Send
             + 'static,
     ) -> Result<CatalogResponse, ApplicationError> {
+        if let Some(page) = self.local_page(state).await {
+            return page.deliver(state, self.token.as_deref()).await;
+        }
         let Self {
+            search: _,
             key,
             pagination,
             token,
@@ -1372,6 +1844,24 @@ impl SnapshotRequest {
                     .await?
             }
         };
+        // The indexer uses Views to decide which folders to warm next. Join
+        // its refresh (including one started by a client) in this same pass.
+        // Foreground callers can keep using the previous complete page.
+        if token == Some(SHARED_TOKEN) && freshness.bounded {
+            drop(refresh);
+            let cache = &state.catalog_snapshots;
+            let running = cache
+                .builds
+                .lock()
+                .expect("snapshot builds poisoned")
+                .get(&build_identity(&key, user_data_revision))
+                .cloned();
+            if let Some(running) = running {
+                let _ = running.await;
+            }
+            let page = serve_page(key.clone(), cache.cached(&key).unwrap_or(snapshot)).await;
+            return page.deliver(state, token).await;
+        }
         let page = serve_page(key, snapshot).await;
         drop(refresh);
         page.deliver(state, token).await
@@ -1717,7 +2207,13 @@ mod materialization_tests {
             body_analysis: None,
         };
         let mut hash = Sha256::new();
-        hash_request_identity(&mut hash, &request, "library", !token.is_empty());
+        hash_request_identity(
+            &mut hash,
+            &request,
+            "library",
+            !token.is_empty(),
+            &request.catalog_query().identity(),
+        );
         hex::encode(hash.finalize())
     }
 

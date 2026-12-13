@@ -148,6 +148,35 @@ async fn get_reconciled_catalog_uncached(
     )
     .await?;
 
+    // Jellyfin owns progress. Rebuild routing after restart or playback
+    // outside this proxy, before the merge replaces member IDs.
+    if policy.endpoint() == CatalogEndpoint::Resume {
+        if let Some(scope) = preprocessed.context.access_scope() {
+            state.catalog_snapshots.resume_scanned(scope.user_id());
+        }
+    }
+    if policy.endpoint() == CatalogEndpoint::Resume
+        || (policy.endpoint() == CatalogEndpoint::Items && policy.search.is_some())
+    {
+        for fetch in &server_items {
+            let Ok(target) = preprocessed.context.target(fetch.server_items.server.id) else {
+                continue;
+            };
+            let Some(session) = target.session() else {
+                continue;
+            };
+            for item in fetch.server_items.response.items() {
+                if let Some(data) = item.user_data.as_ref().filter(|d| {
+                    policy.endpoint() == CatalogEndpoint::Resume || d.playback_position_ticks > 0
+                }) {
+                    state
+                        .playback_registry
+                        .observe_resume(session, &item.id.as_str().into(), data)
+                        .await;
+                }
+            }
+        }
+    }
     let viewer = preprocessed
         .context
         .access_scope()
@@ -365,7 +394,8 @@ async fn reconcile_fetched_catalog(
     let catalog_aliases = item_aliases.into_iter().flatten().collect::<Vec<_>>();
 
     let mut items = if let Some(generation) = generation {
-        let plan = MediaDedupPlan::with_aliases(tagged_items, catalog_aliases);
+        let plan =
+            MediaDedupPlan::with_aliases(tagged_items, catalog_aliases, policy.search.is_some());
         let update = if authoritative_inventory && !report.outcomes().is_empty() {
             let evidence = report
                 .outcomes()

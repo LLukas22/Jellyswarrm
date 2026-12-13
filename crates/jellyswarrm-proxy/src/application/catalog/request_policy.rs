@@ -10,6 +10,7 @@ const MAX_BOUNDED_ROW_LIMIT: usize = 100;
 
 /// One interpretation of the client query, shared by fetching and finalization.
 pub(crate) struct CatalogRequestPolicy {
+    pub(super) search: Option<super::search::Scope>,
     pub(super) changes: Option<std::sync::Arc<super::changes::Plan>>,
     endpoint: CatalogEndpoint,
     pub(super) pagination: Pagination,
@@ -74,6 +75,7 @@ impl CatalogRequestPolicy {
                 .is_some_and(|limit| (1..=MAX_BOUNDED_ROW_LIMIT).contains(&limit))
             && playback_filters.is_empty();
         Self {
+            search: None,
             changes: None,
             endpoint,
             pagination,

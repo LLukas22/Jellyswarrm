@@ -110,6 +110,135 @@ impl RequestedItems {
         Ok((!entries.is_empty()).then_some(Self(entries)))
     }
 
+    /// Reuse only full, authorized client-facing items. Explicit sorts and
+    /// queue projections that require new source observations stay upstream.
+    pub(super) async fn read(
+        mut self,
+        state: &MediaServices,
+        mut request: OperationRequest,
+    ) -> Result<serde_json::Value, ApplicationError> {
+        let query = request.catalog_query();
+        if !state.catalog_snapshots.caching_enabled()
+            || request.context.access_scope().is_none()
+            || query.parameters().iter().any(|(key, value)| {
+                match key.to_ascii_lowercase().as_str() {
+                    "ids" | "userid" | "api_key" | "apikey" | "imagetypelimit" | "enableimages"
+                    | "enableimagetypes" | "enableuserdata" => false,
+                    "fields" => value
+                        .split(',')
+                        .any(|f| f.trim().eq_ignore_ascii_case("MediaSources")),
+                    "recursive" => !value.eq_ignore_ascii_case("true"),
+                    _ => true,
+                }
+            })
+        {
+            return self.fetch(state, request).await;
+        }
+        let Some(mut original_request) = request.original_request.try_clone() else {
+            return self.fetch(state, request).await;
+        };
+        let pairs = original_request
+            .url()
+            .query_pairs()
+            .filter(|(k, _)| {
+                !["ids", "recursive", "startindex", "limit"]
+                    .iter()
+                    .any(|name| k.eq_ignore_ascii_case(name))
+            })
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect::<Vec<_>>();
+        original_request
+            .url_mut()
+            .query_pairs_mut()
+            .clear()
+            .extend_pairs(pairs)
+            .append_pair("Recursive", "true");
+        let probe = OperationRequest {
+            original_request,
+            context: request.context.clone(),
+            body_analysis: None,
+        };
+        let mut seen = HashSet::new();
+        let targets = probe
+            .context
+            .backends()
+            .sessions
+            .iter()
+            .flatten()
+            .filter(|(_, server)| seen.insert(server.id))
+            .map(|(session, server)| CatalogFetchTarget {
+                session: session.clone(),
+                server: server.clone(),
+                parent: None,
+            })
+            .collect::<Vec<_>>();
+        let snapshot =
+            super::snapshots::SnapshotRequest::prepare(state, &probe, &targets, "lookup").await;
+        let ids = self
+            .0
+            .iter()
+            .filter(|entry| !entry.members.is_empty())
+            .map(|entry| entry.id.clone())
+            .collect::<Vec<_>>();
+        let mut indexed = snapshot.indexed_items(state, &ids).await;
+        if indexed.is_empty() {
+            return self.fetch(state, request).await;
+        }
+        self.0
+            .retain(|entry| !indexed.contains_key(&entry.id) && !entry.members.is_empty());
+        let token = request
+            .context
+            .authorization()
+            .and_then(|a| a.token_ref())
+            .map(str::to_owned);
+        if !self.0.is_empty() {
+            // Apply the client's window once, after restoring mixed hits and misses.
+            let pairs = request
+                .original_request
+                .url()
+                .query_pairs()
+                .filter(|(k, _)| {
+                    !k.eq_ignore_ascii_case("StartIndex") && !k.eq_ignore_ascii_case("Limit")
+                })
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect::<Vec<_>>();
+            request
+                .original_request
+                .url_mut()
+                .query_pairs_mut()
+                .clear()
+                .extend_pairs(pairs);
+            match self.fetch(state, request).await {
+                Ok(mut result) => {
+                    for item in result["Items"].as_array_mut().into_iter().flatten() {
+                        if let Some(id) = item["Id"].as_str() {
+                            indexed.insert(id.to_owned(), item.take());
+                        }
+                    }
+                }
+                Err(ApplicationError::SourcesFailed(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let total = indexed.len();
+        let page = query.pagination;
+        let items = ids
+            .iter()
+            .filter_map(|id| indexed.remove(id))
+            .skip(page.start_index)
+            .take(page.limit.unwrap_or(usize::MAX))
+            .collect::<Vec<_>>();
+        let response = serde_json::json!({"Items":items, "TotalRecordCount":total, "StartIndex":page.start_index});
+        if let Some(token) = token {
+            state
+                .client_sessions
+                .cache_media_response(&token, &response)
+                .await;
+        }
+        Ok(response)
+    }
+
+    /// The playback refresh path deliberately bypasses indexed user data.
     pub(crate) async fn fetch(
         self,
         state: &MediaServices,

@@ -96,6 +96,16 @@ pub(crate) async fn resolve_catalog_plan(
     state: &MediaServices,
     preprocessed: &OperationRequest,
 ) -> Result<CatalogPlan, ApplicationError> {
+    resolve_plan(state, preprocessed, false).await
+}
+
+/// A global search inventory follows search deduplication even when the
+/// viewer keeps their individual library folders separate.
+pub(super) async fn resolve_plan(
+    state: &MediaServices,
+    preprocessed: &OperationRequest,
+    search_inventory: bool,
+) -> Result<CatalogPlan, ApplicationError> {
     let url = preprocessed.original_request.url();
     let parent = parent_id(url);
     if let Some(parent_id) = parent.as_deref() {
@@ -123,8 +133,13 @@ pub(crate) async fn resolve_catalog_plan(
                 if let Some(plan) = resolve_aggregate_plan(state, preprocessed, parent_id).await? {
                     return Ok(plan);
                 }
-                if is_single_server_parent(state, parent_id).await? {
-                    return Ok(CatalogPlan::SingleServer);
+                if let Some(mapping) = state
+                    .media_storage
+                    .get_media_mapping_by_virtual(&parent_id.into())
+                    .await
+                    .map_err(ApplicationError::Storage)?
+                {
+                    return owner_plan(state, preprocessed, mapping).await;
                 }
             }
         }
@@ -157,12 +172,20 @@ pub(crate) async fn resolve_catalog_plan(
         {
             Some(MediaScopeKind::Search)
         }
+        CatalogEndpoint::Items if search_inventory => Some(MediaScopeKind::Catalog),
         CatalogEndpoint::Resume => Some(MediaScopeKind::Resume),
         CatalogEndpoint::NextUp => Some(MediaScopeKind::NextUp),
         CatalogEndpoint::Latest => Some(MediaScopeKind::Latest),
         CatalogEndpoint::Items if query.is_uncounted_item_listing() => Some(MediaScopeKind::Row),
         CatalogEndpoint::Artists => Some(MediaScopeKind::Catalog),
-        CatalogEndpoint::Items if query.included_media_types().next().is_some() => {
+        CatalogEndpoint::Items
+            if query.included_media_types().next().is_some()
+                || query.parameters().iter().any(|(key, value)| {
+                    (key.eq_ignore_ascii_case("MediaTypes") && value.eq_ignore_ascii_case("Video"))
+                        || (key.eq_ignore_ascii_case("Recursive")
+                            && value.eq_ignore_ascii_case("true"))
+                }) =>
+        {
             Some(MediaScopeKind::Catalog)
         }
         _ => None,
@@ -170,7 +193,9 @@ pub(crate) async fn resolve_catalog_plan(
     if let Some(kind) = kind {
         // Unmerged browsing keeps the compact, shared listing cache.
         if !state.deduplicate_media_enabled().await
-            || (kind == MediaScopeKind::Catalog && !state.merge_libraries_enabled().await)
+            || (!search_inventory
+                && kind == MediaScopeKind::Catalog
+                && !state.merge_libraries_enabled().await)
         {
             return Ok(CatalogPlan::Interleaved(targets));
         }
@@ -313,17 +338,47 @@ async fn resolve_aggregate_plan(
     }))
 }
 
-async fn is_single_server_parent(
+// A discovered singleton still has a complete catalog. Index it with the
+// ordinary listing pipeline, scoped strictly to its one authorized owner.
+async fn owner_plan(
     state: &MediaServices,
-    parent_id: &str,
-) -> Result<bool, ApplicationError> {
-    let parent_id = normalize_library_id(parent_id);
-    Ok(state
-        .media_storage
-        .get_media_mapping_by_virtual(&parent_id.as_str().into())
-        .await
-        .map_err(ApplicationError::Storage)?
-        .is_some())
+    request: &OperationRequest,
+    mapping: crate::media::storage::MediaMapping,
+) -> Result<CatalogPlan, ApplicationError> {
+    let query = request.catalog_query();
+    let Some(scope) = request.context.access_scope() else {
+        return Ok(CatalogPlan::SingleServer);
+    };
+    if !state.catalog_snapshots.caching_enabled()
+        || !scope.allows(mapping.server_id)
+        || !(query.endpoint() == CatalogEndpoint::Items || query.is_search_directory())
+        || !state
+            .virtual_library_service
+            .is_viewer_library(
+                scope.user_id(),
+                mapping.server_id,
+                mapping.original_media_id.as_str(),
+            )
+            .await
+            .map_err(ApplicationError::Storage)?
+    {
+        return Ok(CatalogPlan::SingleServer);
+    }
+    let Some((session, server)) = available_sessions(request)?
+        .iter()
+        .find(|(_, s)| s.id == mapping.server_id)
+    else {
+        return Ok(CatalogPlan::SingleServer);
+    };
+    Ok(CatalogPlan::Interleaved(vec![CatalogFetchTarget {
+        server: server.clone(),
+        session: session.clone(),
+        parent: Some(ResolvedCatalogParent {
+            requested: mapping.virtual_media_id.clone(),
+            member: mapping.virtual_media_id,
+            backend: mapping.original_media_id,
+        }),
+    }]))
 }
 
 // Library eligibility and grouping used by planning, roots, and presentation.
@@ -331,14 +386,19 @@ pub(super) fn is_live_tv_user_view(item: &MediaItem) -> bool {
     item.collection_type == Some(CollectionType::LiveTv) && item.item_type == BaseItemKind::UserView
 }
 
-pub(super) fn presentable_library_collection_type(item: &MediaItem) -> Option<&CollectionType> {
-    let is_library = matches!(
+pub(super) fn is_library_folder(item: &MediaItem) -> bool {
+    matches!(
         item.item_type,
         BaseItemKind::UserView | BaseItemKind::CollectionFolder
-    );
-    item.collection_type
-        .as_ref()
-        .filter(|collection_type| is_library && **collection_type != CollectionType::LiveTv)
+    ) && item.collection_type != Some(CollectionType::LiveTv)
+}
+
+/// Discovery and grouping must agree on which folders can back a virtual ID.
+pub(super) fn library_metadata(item: &MediaItem) -> Option<(&str, &str)> {
+    let kind = item.collection_type.as_ref()?.as_str().trim();
+    let name = item.name.as_deref()?.trim();
+    (is_library_folder(item) && !item.id.trim().is_empty() && !kind.is_empty() && !name.is_empty())
+        .then_some((kind, name))
 }
 
 #[cfg(test)]
@@ -354,11 +414,9 @@ mod tests {
         }))
         .unwrap();
         item.name = Some("Anime".to_string());
+        let (kind, name) = library_metadata(&item).unwrap();
         assert_eq!(
-            crate::libraries::service::automatic_library_key(
-                presentable_library_collection_type(&item).unwrap().as_str(),
-                item.name.as_deref().unwrap()
-            ),
+            crate::libraries::service::automatic_library_key(kind, name),
             "movies:anime"
         );
     }

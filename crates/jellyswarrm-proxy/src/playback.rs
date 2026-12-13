@@ -6,6 +6,7 @@ use std::{
 
 use tokio::sync::{RwLock, RwLockWriteGuard};
 
+use crate::auth::service::AuthorizationSession;
 use crate::domain::ids::{
     BackendItemId, BackendLiveStreamId, PlaybackSessionId, ServerId, ViewerId, VirtualItemId,
     VirtualLiveStreamId,
@@ -61,7 +62,25 @@ impl From<PlaybackSession> for RevisionedPlaybackSession {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct ResumePoint {
+    pub(crate) played_at: Option<chrono::DateTime<chrono::FixedOffset>>,
+    pub(crate) ticks: i64,
+    pub(crate) source: Option<VirtualItemId>,
+}
+
+type ResumeKey = (UserId, String, VirtualItemId);
+
+fn resume_key(session: &AuthorizationSession, member: &VirtualItemId) -> ResumeKey {
+    (
+        session.user_id.clone(),
+        session.original_user_id.clone(),
+        member.normalized(),
+    )
+}
+
 pub(crate) struct PlaybackRegistry {
+    resume: moka::future::Cache<ResumeKey, ResumePoint>,
     sessions: RwLock<Vec<TrackedPlaybackSession>>,
     live_streams: RwLock<LiveStreams>,
     session_ttl: Duration,
@@ -112,9 +131,81 @@ impl PlaybackRegistry {
 
     pub(crate) fn with_session_ttl(session_ttl: Duration) -> Self {
         PlaybackRegistry {
+            resume: moka::future::Cache::builder()
+                .max_capacity(20_000)
+                .time_to_idle(Duration::from_secs(86400))
+                .build(),
             sessions: RwLock::new(Vec::new()),
             live_streams: RwLock::new(LiveStreams::default()),
             session_ttl,
+        }
+    }
+
+    pub(crate) async fn resume_point(
+        &self,
+        session: &AuthorizationSession,
+        member: &VirtualItemId,
+    ) -> Option<ResumePoint> {
+        self.resume.get(&resume_key(session, member)).await
+    }
+
+    /// Rebuild the preference from Jellyfin after restart. A catalog read
+    /// knows the member but usually omits which edition was playing.
+    pub(crate) async fn observe_resume(
+        &self,
+        session: &AuthorizationSession,
+        member: &VirtualItemId,
+        data: &crate::protocol::models::UserData,
+    ) -> Option<ResumePoint> {
+        let ticks = data.playback_position_ticks;
+        if ticks <= 0 {
+            return None;
+        }
+        let key = resume_key(session, member);
+        let source = self
+            .resume
+            .get(&key)
+            .await
+            .filter(|p| p.ticks == ticks)
+            .and_then(|p| p.source);
+        let played_at = data
+            .last_played_date
+            .as_deref()
+            .and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok());
+        let point = ResumePoint {
+            ticks,
+            source,
+            played_at,
+        };
+        self.resume.insert(key, point.clone()).await;
+        Some(point)
+    }
+
+    pub(crate) async fn remember_resume(
+        &self,
+        session: &AuthorizationSession,
+        member: &VirtualItemId,
+        ticks: i64,
+        source: Option<VirtualItemId>,
+    ) {
+        let key = resume_key(session, member);
+        if ticks <= 0 {
+            self.resume.invalidate(&key).await;
+        } else {
+            let source = match source {
+                Some(id) => Some(id.normalized()),
+                None => self.resume.get(&key).await.and_then(|p| p.source),
+            };
+            self.resume
+                .insert(
+                    key,
+                    ResumePoint {
+                        ticks,
+                        source,
+                        played_at: Some(chrono::Utc::now().fixed_offset()),
+                    },
+                )
+                .await;
         }
     }
 

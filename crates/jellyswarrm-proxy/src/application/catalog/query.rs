@@ -141,6 +141,60 @@ impl CatalogQuery {
         }
     }
 
+    /// Normalize only the cache lookup. Keep the client's wire route and
+    /// unknown extension parameters intact for a cold fetch.
+    pub(super) fn for_viewer(mut self, viewer: &str) -> Self {
+        use crate::domain::ids::normalize_media_id;
+        let viewer = normalize_media_id(viewer);
+        let path = self.path.trim_end_matches('/');
+        let parent = parent_path(path);
+        let (prefix, canonical) = match self.endpoint {
+            CatalogEndpoint::UserViews => (parent, "UserViews"),
+            CatalogEndpoint::Items => (parent, "Items"),
+            CatalogEndpoint::Latest => (parent_path(parent), "Items/Latest"),
+            CatalogEndpoint::Resume => (parent_path(parent), "UserItems/Resume"),
+            _ if self.is_search_directory() => (parent, last_segment(path)),
+            _ => return self,
+        };
+        let users = parent_path(prefix);
+        let base = if last_segment(users).eq_ignore_ascii_case("Users")
+            && normalize_media_id(last_segment(prefix)) == viewer
+        {
+            parent_path(users)
+        } else {
+            prefix
+        };
+        self.path = format!("{base}/{canonical}");
+        self.parameters.retain_mut(|(key, value)| {
+            if key.eq_ignore_ascii_case("UserId") && normalize_media_id(value) == viewer {
+                return false;
+            }
+            if key.eq_ignore_ascii_case("ParentId") {
+                *value = normalize_media_id(value);
+            }
+            if matches!(
+                key.to_ascii_lowercase().as_str(),
+                "parentid"
+                    | "userid"
+                    | "fields"
+                    | "sortby"
+                    | "sortorder"
+                    | "recursive"
+                    | "includeitemtypes"
+                    | "enableimagetypes"
+                    | "imagetypelimit"
+                    | "enableimages"
+                    | "enableuserdata"
+                    | "enabletotalrecordcount"
+                    | "searchterm"
+            ) {
+                key.make_ascii_lowercase();
+            }
+            true
+        });
+        self
+    }
+
     /// The query's identity for caching. Credentials passed in the query string
     /// are left out, so the same listing requested with different tokens has
     /// one identity.
@@ -151,6 +205,25 @@ impl CatalogQuery {
             }))
             .finish();
         format!("{}?{query}", self.path)
+    }
+
+    pub(super) fn metadata_identity(&self) -> String {
+        format!("{}|{:?}", self.identity(), self.pagination)
+    }
+
+    pub(super) fn is_search_directory(&self) -> bool {
+        self.endpoint == CatalogEndpoint::Artists
+            || (self.endpoint == CatalogEndpoint::Other
+                && matches!(
+                    last_segment(self.path.trim_end_matches('/'))
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "persons" | "studios" | "genres"
+                ))
+    }
+
+    pub(super) fn path(&self) -> &str {
+        &self.path
     }
 
     pub(crate) fn endpoint(&self) -> CatalogEndpoint {
@@ -243,6 +316,41 @@ impl OperationRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_equivalent_viewer_routes_share_identity() {
+        let identity = |path: &str| {
+            CatalogQuery::from_url(&format!("http://proxy{path}").parse().unwrap())
+                .for_viewer("viewer")
+                .identity()
+        };
+        for (legacy, modern) in [
+            ("Items/Latest", "Items/Latest"),
+            ("Items/Resume", "UserItems/Resume"),
+        ] {
+            assert_eq!(
+                identity(&format!("/prefix/Users/viewer/{legacy}")),
+                identity(&format!("/prefix/{modern}?userId=viewer"))
+            );
+        }
+        let root = identity("/prefix/UserViews?userId=viewer");
+        assert_eq!(root, identity("/prefix/Users/viewer/Views?Limit=1"));
+        for other in [
+            "/prefix/Users/other/Views",
+            "/prefix/UserViews?userId=other",
+            "/UserViews",
+            "/prefix/UserViews?Future=1",
+        ] {
+            assert_ne!(root, identity(other));
+        }
+        let items = identity("/prefix/Items?userId=viewer&parentId=folder");
+        assert_eq!(
+            items,
+            identity("/prefix/Users/viewer/Items?ParentId=folder")
+        );
+        assert_ne!(items, identity("/prefix/Items?parentId=other"));
+        assert_ne!(items, identity("/prefix/Users/other/Items?ParentId=folder"));
+    }
 
     #[test]
     fn pages_share_identity_without_losing_extensions_or_mutating_input() {

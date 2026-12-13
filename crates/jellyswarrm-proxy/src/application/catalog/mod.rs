@@ -10,8 +10,14 @@ use tracing::debug;
 use crate::application::{media_services::MediaServices, request::input::OperationRequest};
 
 mod query;
+mod search;
+
+pub(super) fn is_library_root(url: &url::Url) -> bool {
+    query::CatalogEndpoint::from_url(url).is_library_root()
+}
 
 mod changes;
+pub(crate) mod derived;
 mod disk_cache;
 mod episode_queue;
 mod fetch;
@@ -22,13 +28,16 @@ mod library_resolution;
 mod library_root;
 mod media_reconciliation;
 mod postprocessing;
+pub(crate) mod preload;
 mod request_policy;
 pub(crate) mod scan;
 mod shared_items;
 pub(crate) mod snapshots;
 
 use fetch::{fetch_catalog, FetchMode, FetchedCatalog};
-use library_resolution::{resolve_catalog_plan, CatalogFetchTarget, CatalogPlan};
+#[cfg(test)]
+use library_resolution::resolve_catalog_plan;
+use library_resolution::{CatalogFetchTarget, CatalogPlan};
 
 use postprocessing::{FederatedItems, ResponseShape};
 use request_policy::{has_query_key, CatalogRequestPolicy};
@@ -175,6 +184,12 @@ pub(crate) async fn get_items_from_all_servers_if_not_restricted(
 ) -> Result<CatalogResponse, ApplicationError> {
     let original_request = &preprocessed.original_request;
 
+    if preprocessed.catalog_query().endpoint() == query::CatalogEndpoint::NextUp {
+        if let Some(value) = derived::read(state, &preprocessed, derived::Projection::NextUp).await
+        {
+            return Ok(value.into());
+        }
+    }
     if has_query_key(original_request.url(), &["SeriesId"])
         && !is_aggregate_id(state, original_request.url()).await?
     {
@@ -193,6 +208,15 @@ pub(crate) async fn get_show_children(
     mut preprocessed: OperationRequest,
 ) -> Result<CatalogResponse, ApplicationError> {
     let queue = episode_queue::WebEpisodeQueue::from_request(&preprocessed);
+    if queue.is_none() {
+        let projection = match preprocessed.catalog_query().endpoint() {
+            query::CatalogEndpoint::ShowSeasons => derived::Projection::Seasons,
+            _ => derived::Projection::Episodes,
+        };
+        if let Some(value) = derived::read(state, &preprocessed, projection).await {
+            return Ok(value.into());
+        }
+    }
     if let Some(queue) = &queue {
         // Validate the client's anchor before removing it from the upstream URL.
         preprocessed
@@ -286,12 +310,41 @@ pub(crate) async fn get_catalog(
     preprocessed: OperationRequest,
 ) -> Result<CatalogResponse, ApplicationError> {
     let query = preprocessed.catalog_query();
-    if query.is_batch_lookup() {
-        if let Some(lookup) = item_lookup::RequestedItems::resolve(state, &preprocessed).await? {
-            return lookup.fetch(state, preprocessed).await.map(Into::into);
+    let projection = match query.endpoint() {
+        query::CatalogEndpoint::Latest => Some(derived::Projection::Latest),
+        query::CatalogEndpoint::Resume => Some(derived::Projection::Resume),
+        _ => None,
+    };
+    if let Some(projection) = projection {
+        if let Some(value) = derived::read(state, &preprocessed, projection).await {
+            return Ok(value.into());
         }
     }
-    let plan = resolve_catalog_plan(state, &preprocessed).await?;
+    if query.is_batch_lookup() {
+        if let Some(lookup) = item_lookup::RequestedItems::resolve(state, &preprocessed).await? {
+            return lookup.read(state, preprocessed).await.map(Into::into);
+        }
+    }
+    get_listing(state, preprocessed, false).await
+}
+
+async fn get_listing(
+    state: &MediaServices,
+    preprocessed: OperationRequest,
+    search_inventory: bool,
+) -> Result<CatalogResponse, ApplicationError> {
+    let query = preprocessed.catalog_query();
+    let plan = library_resolution::resolve_plan(state, &preprocessed, search_inventory).await?;
+    if query.endpoint() == query::CatalogEndpoint::Items
+        && has_query_key(preprocessed.original_request.url(), &["ParentId"])
+        && (matches!(plan, CatalogPlan::SingleServer)
+            || matches!(&plan, CatalogPlan::Virtual{catalog_scope_key,..} if catalog_scope_key.starts_with("aggregate:")))
+    {
+        if let Some(value) = derived::read(state, &preprocessed, derived::Projection::Tracks).await
+        {
+            return Ok(value.into());
+        }
+    }
     match plan {
         CatalogPlan::EmptyVirtual => {
             let response_shape = if query.endpoint() == query::CatalogEndpoint::Latest {
@@ -340,7 +393,9 @@ async fn get_interleaved_root(
 ) -> Result<CatalogResponse, ApplicationError> {
     let root = endpoint.is_library_root();
     let automatic = root && state.merge_libraries_enabled().await;
+    let singleton = matches!(targets.as_slice(), [target] if target.parent.is_some());
     let scope = match (root, automatic) {
+        (false, _) if singleton => "owner-library",
         (true, true) => "automatic-root",
         (true, false) => "library-root",
         _ => "listing",
@@ -356,10 +411,30 @@ async fn get_interleaved_root(
                 return library_root::build(&build_state, preprocessed, targets, policy, automatic)
                     .await;
             }
+            // The one owner is the full source set. Keep its original names
+            // and don't count unrelated viewer accounts as missing inputs.
+            let (skipped, names) = if singleton {
+                (0, crate::media::presentation::ItemNamePolicy::Preserve)
+            } else {
+                (
+                    library_resolution::unavailable_source_count(&preprocessed, &targets),
+                    catalog_name_policy(&build_state).await,
+                )
+            };
             if compact {
-                return build_compact_listing(&build_state, preprocessed, targets, policy).await;
+                build_compact_listing(&build_state, preprocessed, targets, policy, skipped, names)
+                    .await
+            } else {
+                get_interleaved_root_uncached(
+                    &build_state,
+                    preprocessed,
+                    targets,
+                    policy,
+                    skipped,
+                    names,
+                )
+                .await
             }
-            get_interleaved_root_uncached(&build_state, preprocessed, targets, policy).await
         })
         .await
 }
@@ -369,9 +444,10 @@ async fn build_compact_listing(
     request: OperationRequest,
     targets: Vec<CatalogFetchTarget>,
     policy: CatalogRequestPolicy,
+    skipped_targets: usize,
+    name_policy: crate::media::presentation::ItemNamePolicy,
 ) -> Result<snapshots::SnapshotResponse, ApplicationError> {
-    let skipped_targets = library_resolution::unavailable_source_count(&request, &targets);
-    let name_policy = catalog_name_policy(state).await;
+    let store_revision = state.catalog_snapshots.item_store().revision();
     let FetchedCatalog {
         server_items,
         response_shape,
@@ -400,6 +476,16 @@ async fn build_compact_listing(
         .collect();
     let mut order = postprocessing::interleave_sources(keys, |(_, key)| key.live_tv_view);
     policy.sort.sort_compact(&mut order);
+    if let Some(scope) = policy.search {
+        listing.search = Some(Box::new(search::Index::new(
+            scope,
+            order
+                .iter_mut()
+                .map(|(_, key)| key.title.take().expect("searchable sort key"))
+                .collect(),
+            Some(store_revision),
+        )));
+    }
     listing.finish(
         order.into_iter().map(|(index, _)| index).collect(),
         response_shape,
@@ -424,8 +510,9 @@ async fn get_interleaved_root_uncached(
     preprocessed: OperationRequest,
     targets: Vec<CatalogFetchTarget>,
     policy: CatalogRequestPolicy,
+    skipped_targets: usize,
+    name_policy: crate::media::presentation::ItemNamePolicy,
 ) -> Result<snapshots::SnapshotResponse, ApplicationError> {
-    let skipped_targets = library_resolution::unavailable_source_count(&preprocessed, &targets);
     let original_request = preprocessed.original_request;
     let FetchedCatalog {
         server_items,
@@ -441,7 +528,6 @@ async fn get_interleaved_root_uncached(
     )
     .await?;
     let server_count = server_items.len();
-    let name_policy = catalog_name_policy(state).await;
     let items = FederatedItems::from_servers(
         server_items
             .into_iter()
@@ -479,6 +565,30 @@ pub(super) async fn finalize_snapshot_response(
         return finalize_items_response(state, request, items, policy, response_shape)
             .await
             .map(snapshots::SnapshotBody::Json);
+    }
+    if let Some(scope) = &policy.search {
+        use crate::media::presentation::ItemPresentation;
+        let mut items = items;
+        items.order(policy);
+        let titles = items
+            .items_mut()
+            .iter()
+            .map(|item| {
+                let aliases = match &item.presentation {
+                    ItemPresentation::Merged(names) => Some(names.as_slice()),
+                    _ => None,
+                };
+                search::Title::new(item, aliases)
+            })
+            .collect();
+        let response =
+            snapshots::SnapshotBody::Items(items.present(policy.pagination, response_shape));
+        let mut listing = state
+            .catalog_snapshots
+            .item_store()
+            .store_listing(response)?;
+        listing.search = Some(Box::new(search::Index::new(scope.clone(), titles, None)));
+        return Ok(snapshots::SnapshotBody::Stored(listing));
     }
     Ok(snapshots::SnapshotBody::Items(
         items.into_response_with_policy(policy, response_shape),

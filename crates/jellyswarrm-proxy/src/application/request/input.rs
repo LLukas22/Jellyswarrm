@@ -5,6 +5,7 @@ use crate::{
     application::request::remap_authorization,
     application::{
         error::ApplicationError,
+        media_services::MediaServices,
         request::{
             context::{AuthorizedTarget, RequestContext, TargetError},
             selection::UrlSelection,
@@ -27,6 +28,17 @@ pub(crate) struct ResolvedTarget {
 }
 
 impl OperationRequest {
+    pub(crate) async fn build_for(
+        &self,
+        state: &MediaServices,
+        target: &AuthorizedTarget,
+    ) -> Result<reqwest::Request, ApplicationError> {
+        Ok(state
+            .request_builder()
+            .build(target, &self.original_request)
+            .await?)
+    }
+
     /// Validate client-selected media in `url` against the full mapped scope, not
     /// the set of healthy sessions, so an offline selected ID cannot bypass access
     /// validation. A scoped caller also needs at least one usable backend session.
@@ -62,7 +74,7 @@ impl OperationRequest {
     /// Select the backend for this request, then authorize it as a target.
     pub(crate) async fn resolve_target(
         &self,
-        state: &crate::application::media_services::MediaServices,
+        state: &MediaServices,
     ) -> Result<ResolvedTarget, ApplicationError> {
         let (server, session, server_matched_request) = super::routing::resolve_server(
             &self.context.backends().sessions,
@@ -85,7 +97,7 @@ impl OperationRequest {
     /// backend session's.
     pub(crate) async fn authorize_target(
         &self,
-        state: &crate::application::media_services::MediaServices,
+        state: &MediaServices,
         server: Server,
         session: Option<AuthorizationSession>,
     ) -> Result<AuthorizedTarget, ApplicationError> {

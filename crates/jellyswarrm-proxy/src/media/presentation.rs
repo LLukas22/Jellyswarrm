@@ -4,6 +4,7 @@ use crate::protocol::models::MediaItem;
 #[derive(Debug, Clone)]
 pub(crate) enum ItemPresentation {
     Original,
+    Merged(Vec<String>),
     Server(String),
     Duplicate(String),
 }
@@ -40,7 +41,7 @@ impl std::ops::DerefMut for CatalogItem {
 impl CatalogItem {
     pub(crate) fn present(mut self) -> MediaItem {
         match &self.presentation {
-            ItemPresentation::Original => {}
+            ItemPresentation::Original | ItemPresentation::Merged(_) => {}
             ItemPresentation::Server(name) => {
                 ItemNamePolicy::IncludeServerName.apply(&mut self.item, name)
             }

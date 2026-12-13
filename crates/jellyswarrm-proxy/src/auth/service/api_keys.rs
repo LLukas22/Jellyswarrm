@@ -49,30 +49,6 @@ impl UserAuthorizationService {
         .await
     }
 
-    /// The server mappings of an API key's user.
-    pub(crate) async fn key_session_bindings(
-        &self,
-        user_id: &str,
-        login_id: i64,
-    ) -> Result<std::sync::Arc<[super::KeyBinding]>, sqlx::Error> {
-        self.caches
-            .key_bindings
-            .get_or_load((user_id.to_owned(), login_id), async {
-                sqlx::query_as(
-                    "SELECT m.id, m.server_id, m.key_password_rejected, a.id IS NOT NULL
-                     FROM client_logins l JOIN server_mappings m ON m.user_id=l.user_id
-                     LEFT JOIN login_sessions a ON a.login_id=l.id AND a.mapping_id=m.id
-                     WHERE l.user_id=? AND l.id=? AND l.api_key_id IS NOT NULL",
-                )
-                .bind(user_id)
-                .bind(login_id)
-                .fetch_all(&self.pool)
-                .await
-                .map(Into::into)
-            })
-            .await
-    }
-
     pub(crate) async fn is_read_only_api_key(&self, token: &str) -> Result<bool, sqlx::Error> {
         use sha2::{Digest, Sha256};
         let hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();

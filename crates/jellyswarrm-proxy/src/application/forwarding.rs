@@ -54,11 +54,30 @@ pub(crate) struct PreparedForward {
 
 /// `POST /Sessions/Playing[/Progress|/Stopped]`: parsed once in `prepare`.
 struct PlaybackReport {
+    member: crate::domain::ids::VirtualItemId,
     action: PlaybackSessionAction,
     /// The body as the client sent it.
     body: Value,
     /// Binding change to commit once the backend accepted the report.
     pending_update: Option<PendingPlaybackSessionUpdate>,
+}
+
+impl PlaybackReport {
+    fn field(&self, name: &str) -> Option<&Value> {
+        self.body
+            .as_object()?
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v)
+    }
+
+    fn resume_ticks(&self) -> Option<i64> {
+        if self.field("Failed").and_then(Value::as_bool) == Some(true) {
+            return None;
+        }
+        let ticks = self.field("PositionTicks")?.as_i64()?;
+        (ticks > 0 || self.action == PlaybackSessionAction::Remove).then_some(ticks)
+    }
 }
 
 /// Choose and authorize the backend. Sends nothing and changes no state.
@@ -148,6 +167,7 @@ async fn prepare_report(
     Ok((
         target,
         PlaybackReport {
+            member: member.virtual_media_id,
             action,
             body,
             pending_update,
@@ -162,7 +182,15 @@ pub(crate) async fn forward(
     prepared: PreparedForward,
     response_profile: ResponseProcessingProfile,
 ) -> Result<Response<Bytes>, ApplicationError> {
-    if let Some(response) = update_aggregate(state, &prepared).await? {
+    let local = if prepared.path.eq_ignore_ascii_case("/Search/Hints")
+        && prepared.input.original_request.method() == Method::GET
+    {
+        use crate::application::catalog::derived;
+        derived::read(state, &prepared.input, derived::Projection::Hints).await
+    } else {
+        update_aggregate(state, &prepared).await?
+    };
+    if let Some(response) = local {
         let bytes = serde_json::to_vec(&response).map_err(ApplicationError::Serialization)?;
         return Response::builder()
             .header(header::CONTENT_TYPE, "application/json")
@@ -171,6 +199,30 @@ pub(crate) async fn forward(
     }
 
     let upstream = build_upstream_request(state, &prepared).await?;
+    let page = if cacheable_page(&prepared.path, &upstream) {
+        state
+            .catalog_snapshots
+            .document_identity(&upstream, &prepared.target)
+    } else {
+        None
+    };
+    if let Some(body) = page.and_then(|key| state.catalog_snapshots.source_page(key)) {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        let body = translate_response(
+            state,
+            &prepared,
+            StatusCode::OK,
+            &mut headers,
+            body,
+            response_profile,
+        )
+        .await?;
+        return client_response(StatusCode::OK, &headers, body);
+    }
     let is_mutation = !matches!(*upstream.method(), Method::GET | Method::HEAD);
     let response = state
         .reqwest_client
@@ -193,6 +245,20 @@ pub(crate) async fn forward(
         .bytes()
         .await
         .map_err(|error| ApplicationError::UpstreamTransport(error.without_url()))?;
+    if let Some(key) = page.filter(|_| {
+        status == StatusCode::OK
+            && !headers.contains_key(header::SET_COOKIE)
+            && !headers.contains_key(header::CACHE_CONTROL)
+            && headers
+                .get(header::CONTENT_TYPE)
+                .is_some_and(|v| v.as_bytes().starts_with(b"application/json"))
+    }) {
+        if serde_json::from_slice::<Value>(&body)
+            .is_ok_and(|v| v.is_array() || v["Items"].is_array() || v["SearchHints"].is_array())
+        {
+            state.catalog_snapshots.remember_source_page(key, &body);
+        }
+    }
     let body = translate_response(
         state,
         &prepared,
@@ -205,11 +271,47 @@ pub(crate) async fn forward(
     let response = client_response(status, &headers, body)?;
 
     if status.is_success() {
-        if let Some(update) = prepared.report.and_then(|report| report.pending_update) {
-            update.commit(&state.playback_registry).await;
+        if let Some(report) = prepared.report {
+            if let (Some(session), Some(ticks)) = (prepared.target.session(), report.resume_ticks())
+            {
+                let source = prepared
+                    .input
+                    .body_analysis
+                    .and_then(|a| a.requested_play_source_id);
+                state
+                    .playback_registry
+                    .remember_resume(session, &report.member, ticks, source)
+                    .await;
+            }
+            if let Some(update) = report.pending_update {
+                update.commit(&state.playback_registry).await;
+            }
         }
     }
     Ok(response)
+}
+
+fn cacheable_page(path: &str, request: &reqwest::Request) -> bool {
+    if request.method() != Method::GET
+        || [
+            header::IF_NONE_MATCH,
+            header::IF_MODIFIED_SINCE,
+            header::RANGE,
+            header::CACHE_CONTROL,
+        ]
+        .iter()
+        .any(|key| request.headers().contains_key(key))
+    {
+        return false;
+    }
+    let path = path.trim_end_matches('/').to_ascii_lowercase();
+    matches!(
+        path.as_str(),
+        "/movies/recommendations" | "/shows/upcoming" | "/search/hints"
+    ) || matches!(
+        path.split('/').collect::<Vec<_>>().as_slice(),
+        ["", "playlists", _, "items"]
+    )
 }
 
 /// Backend URL and credentials, plus virtual→backend IDs in the JSON body.
@@ -364,12 +466,7 @@ async fn observe_success(state: &MediaServices, prepared: &PreparedForward, is_m
     if stopped {
         return;
     }
-    let Some(item) = report.body.as_object().and_then(|object| {
-        object
-            .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case("ItemId"))
-            .and_then(|(_, value)| value.as_str())
-    }) else {
+    let Some(item) = report.field("ItemId").and_then(Value::as_str) else {
         return;
     };
     match EpisodeContinuity::prepare(

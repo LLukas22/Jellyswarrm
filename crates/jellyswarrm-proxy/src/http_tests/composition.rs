@@ -799,3 +799,142 @@ async fn ui_login_keeps_its_session_and_client_api_gets_none() {
         .unwrap();
     assert!(api.headers().get(SET_COOKIE).is_none());
 }
+
+#[tokio::test]
+async fn active_player_discovers_a_new_mapping_without_signing_in_again() {
+    check_live_mapping(false).await;
+}
+
+#[tokio::test]
+async fn idle_socket_connects_a_new_mapping_before_the_next_request() {
+    check_live_mapping(true).await;
+}
+
+async fn check_live_mapping(connected: bool) {
+    use futures_util::StreamExt;
+    use wiremock::{
+        matchers::{body_json, header_regex, method, path},
+        Mock, ResponseTemplate,
+    };
+    let mut f = Fixture::new().await;
+    f.healthy().await;
+    let views = |index: usize| {
+        ResponseTemplate::new(200).set_body_json(json!({
+        "Items":[{"Id":format!("folder-{index}"),"Name":format!("Movies {index}"),"Type":"CollectionFolder","CollectionType":"movies"}],
+        "TotalRecordCount":1,"StartIndex":0
+    }))
+    };
+    let read = async |f: &Fixture| {
+        f.request(reqwest::Method::GET, "/UserViews", &f.user, "tv")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    for (index, upstream) in f.upstreams.iter().enumerate() {
+        Mock::given(path("/UserViews"))
+            .respond_with(views(index))
+            .mount(upstream)
+            .await;
+    }
+    assert_eq!(read(&f).await["TotalRecordCount"], 2);
+    let socket = if connected {
+        Some(f.socket("tv").await)
+    } else {
+        None
+    };
+
+    let added = wiremock::MockServer::start().await;
+    let id = f
+        .state
+        .server_storage
+        .add_server("New server", &added.uri(), 100, MediaStreamingMode::Proxy)
+        .await
+        .unwrap();
+    let server = f
+        .state
+        .server_storage
+        .get_server_by_id(id)
+        .await
+        .unwrap()
+        .unwrap();
+    f.upstreams.push(added);
+    f.healthy().await;
+    for (index, upstream) in f.upstreams[..2].iter().enumerate() {
+        Mock::given(path("/UserViews"))
+            .respond_with(views(index))
+            .mount(upstream)
+            .await;
+    }
+    // Server registration alone never grants access.
+    assert_eq!(read(&f).await["TotalRecordCount"], 2);
+    let added = &f.upstreams[2];
+    assert!(added.received_requests().await.unwrap().is_empty());
+    Mock::given(method("POST")).and(path("/Users/AuthenticateByName"))
+        .and(body_json(json!({"Username":"new-alice","Pw":"saved-password"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "User":{"Id":"remote","Name":"new-alice","ServerId":"new","Policy":{"IsAdministrator":false,"SyncPlayAccess":"None"}},
+            "AccessToken":"added-token","ServerId":"new","SessionInfo":{"UserId":"remote","UserName":"new-alice","ServerId":"new"}
+        }))).expect(1).mount(added).await;
+    Mock::given(path("/UserViews"))
+        .and(header_regex("authorization", "added-token"))
+        .respond_with(views(2))
+        .mount(added)
+        .await;
+    let mapping = f
+        .state
+        .user_authorization
+        .add_server_mapping(
+            &f.user.id,
+            &server,
+            "new-alice",
+            &"saved-password".into(),
+            None,
+        )
+        .await
+        .unwrap();
+    if let Some(mut socket) = socket {
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let event = socket.next().await.unwrap().unwrap();
+                let event: Value = serde_json::from_str(event.to_text().unwrap()).unwrap();
+                assert_eq!(event["MessageType"], "LibraryChanged");
+                assert_eq!(event["Data"]["ViewsChanged"], true);
+                if f.state
+                    .user_authorization
+                    .get_user_sessions(&f.user.id)
+                    .await
+                    .unwrap()
+                    .len()
+                    == 3
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("idle login did not connect the new server");
+    }
+    let (a, b) = tokio::join!(read(&f), read(&f));
+    for page in [a, b] {
+        assert_eq!(page["TotalRecordCount"], 3, "{page}");
+        assert!(
+            page["Items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["Name"] == "Movies 2 [New server]"),
+            "{page}"
+        );
+    }
+    f.state
+        .user_authorization
+        .delete_server_mapping(mapping)
+        .await
+        .unwrap();
+    assert_eq!(read(&f).await["TotalRecordCount"], 2);
+}

@@ -22,7 +22,6 @@ use crate::{
     protocol::url::{ensure_query_list_value, replace_path_id},
     servers::compare_routes,
     servers::storage::Server,
-    translation::response_processor::ResponseProcessingProfile,
 };
 
 const MEDIA_SOURCES_FIELD: &str = "MediaSources";
@@ -149,27 +148,30 @@ pub(crate) async fn merge_media_detail(
             (!is_aggregate).then_some(context.requested_item_id),
         );
     }
-    if !sources.is_empty() {
-        item.media_source_count = Some(sources.len().min(i32::MAX as usize) as i32);
-        item.media_sources = Some(sources);
-    }
     if is_aggregate {
         item.id = group.virtual_media_id.as_str().to_owned();
         if crate::media::identity::MediaKind::from_item_kind(&item.item_type)
             .is_some_and(|kind| kind.has_media_sources())
         {
-            crate::media::grouping::merge_playback_user_data(
+            let winner = crate::media::grouping::merge_playback_user_data(
                 &mut item.user_data,
                 hosted_sources
                     .iter()
-                    .filter_map(|hosted| hosted.user_data.as_ref()),
+                    .map(|hosted| hosted.user_data.as_ref()),
             );
+            if let Some(source) = resume_source(state, &context, &hosted_sources[winner]).await {
+                preselect_version(&mut sources, Some(source));
+            }
         }
         if let Some(data) = &mut item.user_data {
             data.item_id = item.id.clone();
         }
     }
 
+    if !sources.is_empty() {
+        item.media_source_count = Some(sources.len().min(i32::MAX as usize) as i32);
+        item.media_sources = Some(sources);
+    }
     // A static detail inventory cannot revoke a source negotiated by an active
     // player (for example the dynamic source returned by LiveStreams/Open).
     if let Some(scope) = context.access_scope {
@@ -412,12 +414,8 @@ async fn fetch_member_source(
         .await?;
 
     let response = state
-        .execute_processed_json(
-            request,
-            &host.member.server,
-            ResponseProcessingProfile::Media,
-            proxy_api_key.as_deref(),
-        )
+        .catalog_snapshots
+        .metadata(&state, request, &target, proxy_api_key.as_deref())
         .await?;
     let item: MediaItem = response_json_to_payload(response)?;
 
@@ -428,6 +426,31 @@ async fn fetch_member_source(
         user_data: item.user_data,
         is_primary: false,
     })
+}
+
+/// Keep the version selector in sync with the owner of the merged progress.
+async fn resume_source<'a>(
+    state: &MediaServices,
+    context: &DetailMergeContext<'_>,
+    hosted: &'a HostedMediaSources,
+) -> Option<&'a str> {
+    let data = hosted.user_data.as_ref()?;
+    let (session, _) = context
+        .sessions?
+        .iter()
+        .find(|(_, s)| s.id == hosted.server.id)?;
+    let member = &hosted.member_mapping.virtual_media_id;
+    let point = state
+        .playback_registry
+        .observe_resume(session, member, data)
+        .await?;
+    let selected = point
+        .source
+        .as_ref()
+        .and_then(|id| hosted.sources.iter().find(|s| s.id == id.as_str()));
+    selected
+        .or_else(|| hosted.sources.first())
+        .map(|s| s.id.as_str())
 }
 
 fn merge_sources(

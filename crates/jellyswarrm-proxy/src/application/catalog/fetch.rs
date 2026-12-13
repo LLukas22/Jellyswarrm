@@ -19,8 +19,7 @@ use crate::{
 
 use super::{
     item_store::StoredListing,
-    library_resolution::presentable_library_collection_type,
-    library_resolution::CatalogFetchTarget,
+    library_resolution::{is_library_folder, library_metadata, CatalogFetchTarget},
     postprocessing::{Pagination, ResponseShape, ServerItems, SortKey, SortPolicy},
     query::CatalogEndpoint,
     request_policy::{
@@ -240,6 +239,7 @@ pub(super) async fn fetch_compact_catalog(
     name_policy: crate::media::presentation::ItemNamePolicy,
 ) -> Result<FetchedCatalog<CompactSource>, ApplicationError> {
     let sort = Arc::new(policy.sort.clone());
+    let searchable = policy.search.is_some();
     fetch_catalog_operation(
         state,
         request,
@@ -247,7 +247,7 @@ pub(super) async fn fetch_compact_catalog(
         targets,
         FetchMode::Listing,
         failures,
-        move |source| fetch_compact_source(source, sort.clone(), name_policy),
+        move |source| fetch_compact_source(source, sort.clone(), name_policy, searchable),
     )
     .await
 }
@@ -256,6 +256,7 @@ async fn fetch_compact_source(
     source: SourceRequest,
     sort: Arc<SortPolicy>,
     name_policy: crate::media::presentation::ItemNamePolicy,
+    searchable: bool,
 ) -> Result<(FetchedServerItems<CompactSource>, ResponseShape), ApplicationError> {
     let SourceRequest {
         changes,
@@ -274,7 +275,14 @@ async fn fetch_compact_source(
     // overlay, so shared records keep the backend's names.
     let prepare = move |page: ItemsResponseVariants, records: Option<PageRecords>| {
         let items = page.into_items();
-        let keys = items.iter().map(|item| sort.key(item)).collect::<Vec<_>>();
+        let keys = items
+            .iter()
+            .map(|item| {
+                let mut key = sort.key(item);
+                key.title = searchable.then(|| super::search::Title::new(item, None));
+                key
+            })
+            .collect::<Vec<_>>();
         store
             .prepare(items, records, |item| {
                 name_policy.renamed(item, &server_name)
@@ -288,7 +296,7 @@ async fn fetch_compact_source(
         &target.session,
         &target.server,
         ScanPolicy::Items,
-        Arc::new(prepare),
+        Box::new(prepare),
         |(page_keys, items)| {
             keys.extend(page_keys);
             listing.extend_prepared(items);
@@ -529,10 +537,7 @@ async fn fetch_items_from_server(
     let mut request = request;
     normalize_upstream_pagination(request.url_mut(), pagination);
     let request = prepare_backend_request(request, &state, &session, &server).await?;
-    let RawServerItems {
-        mut response,
-        server,
-    } = execute_raw_items_request(index, state.clone(), request, server).await?;
+    let mut response = execute_raw_items_request(index, &state, request, &server).await?;
     track_discovered_libraries(&state, &server, &response).await;
     process_items_response_json(&mut response, &state, &server, proxy_api_key.as_deref()).await?;
 
@@ -567,7 +572,7 @@ async fn scan_items(
         session,
         server,
         policy,
-        Arc::new(|page, _| Ok(page)),
+        Box::new(|page, _| Ok(page)),
         |page: ItemsResponseVariants| {
             items.extend(page.into_items());
             Ok(())
@@ -596,12 +601,20 @@ async fn scan_pages<P: Send + 'static>(
     session: &AuthorizationSession,
     server: &Server,
     policy: ScanPolicy,
-    prepare: Arc<PreparePage<P>>,
+    prepare: Box<PreparePage<P>>,
     mut accept_page: impl FnMut(P) -> Result<(), ApplicationError>,
 ) -> Result<ResponseShape, ApplicationError> {
     let proxy_api_key = JellyfinAuthorization::from_headers_url(request.headers(), request.url())
         .and_then(|auth| auth.token_ref().map(str::to_string));
     let request = prepare_backend_request(request, state, session, server).await?;
+    let types = super::query::CatalogQuery::from_url(request.url())
+        .policy(false)
+        .inventory_types;
+    let inventory = matches!(policy, ScanPolicy::Items) && !types.is_empty();
+    let began = std::time::Instant::now();
+    if inventory {
+        tracing::info!(server = %server.name, server_id = %server.id, ?types, "Starting backend media scan");
+    }
     // Item scans built for a shared listing reuse the item data other
     // viewers' scans left behind.
     let shared = if matches!(policy, ScanPolicy::Items) {
@@ -609,16 +622,12 @@ async fn scan_pages<P: Send + 'static>(
         // token, or none, can be handed to other viewers.
         let token = proxy_api_key.as_deref();
         let context = translation_context(state, server, token.is_some()).await;
-        state
-            .catalog_snapshots
-            .shared_items()
-            .plan(
-                server.id,
-                &request,
-                context,
-                token.is_none_or(|token| token == super::snapshots::SHARED_TOKEN),
-            )
-            .map(Arc::new)
+        state.catalog_snapshots.shared_items().plan(
+            server.id,
+            &request,
+            context,
+            token.is_none_or(|token| token == super::snapshots::SHARED_TOKEN),
+        )
     } else {
         None
     };
@@ -633,7 +642,7 @@ async fn scan_pages<P: Send + 'static>(
     // the same short length again; one that returned a short page only once
     // keeps the full page size.
     let mut short_page: Option<usize> = None;
-    let job = PageJob {
+    let job = Arc::new(PageJob {
         index,
         state: state.clone(),
         server: server.clone(),
@@ -643,23 +652,25 @@ async fn scan_pages<P: Send + 'static>(
         page_timeout,
         translate: matches!(policy, ScanPolicy::Items),
         prepare,
+    });
+    let mut in_flight = InFlight {
+        pages: Default::default(),
     };
-    let mut in_flight = InFlight::default();
     loop {
         let offset = progress.offset();
+        let mut next = in_flight.pages.back().map_or(offset, |(end, _)| *end);
         let ahead = match (policy, known_total) {
             // Probe the next page alone after a short one.
             _ if short_page.is_some() => 1,
             (ScanPolicy::Items, Some(_)) => UPSTREAM_SCAN_CONCURRENCY,
             _ => 1,
         };
-        let mut next = in_flight.next_offset().unwrap_or(offset);
-        while in_flight.len() < ahead
-            && (in_flight.is_empty() || known_total.is_some_and(|total| next < total))
+        while in_flight.pages.len() < ahead
+            && (in_flight.pages.is_empty() || known_total.is_some_and(|total| next < total))
         {
             let (lean, template) = job
                 .shared
-                .as_deref()
+                .as_ref()
                 .map_or((false, &request), SharedScan::request);
             let mut page_request = template
                 .try_clone()
@@ -673,42 +684,20 @@ async fn scan_pages<P: Send + 'static>(
                 start: next,
                 limit: page_size,
             };
-            in_flight.spawn(next, page_size, job.clone().run(page));
+            in_flight
+                .pages
+                .push_back((next + page_size, tokio::spawn(job.clone().run(page))));
             next += page_size;
         }
-        let (limit, task) = in_flight.pop().expect("a page is in flight");
-        let page = match task.await {
-            Ok(page) => page,
-            Err(error) => {
-                return Err(ApplicationError::Internal(error.into()));
-            }
-        };
-        let page = match page {
-            Ok(page) => page,
-            Err(PageError::Status(status)) if progress.offset() == 0 => return Err(status),
-            Err(PageError::Elapsed(error)) if progress.offset() == 0 => {
-                return Err(
-                    ApplicationError::Internal(error.into()).at(FailureStage::CatalogDeadline)
-                )
-            }
-            Err(PageError::Status(error)) => {
-                return Err(ApplicationError::IncompleteCatalog {
-                    reason: PartialReason::Failed,
-                    cause: Some(Box::new(error)),
-                })
-            }
-            Err(PageError::Elapsed(error)) => {
-                return Err(ApplicationError::IncompleteCatalog {
-                    reason: PartialReason::Deadline,
-                    cause: Some(Box::new(ApplicationError::Internal(error.into()))),
-                })
-            }
-        };
+        let (_, task) = in_flight.pages.pop_front().expect("a page is in flight");
         let FetchedPage {
             meta,
             libraries: discovered,
             processed,
-        } = page;
+        } = task
+            .await
+            .map_err(|error| ApplicationError::Internal(error.into()))?
+            .map_err(|error| error.into_application_error(offset == 0))?;
         if let Some(total) = meta.total() {
             known_total = Some(total);
         }
@@ -721,7 +710,7 @@ async fn scan_pages<P: Send + 'static>(
         if step == super::scan::ScanStep::Complete || bare_inventory {
             break;
         }
-        if received < limit {
+        if received < page_size {
             // A backend may return a short page before the end. Pages
             // requested after it then start at the wrong offset, so drop
             // them and continue from what was actually received. Two short
@@ -741,7 +730,9 @@ async fn scan_pages<P: Send + 'static>(
         short_page = None;
     }
     in_flight.abort();
-
+    if inventory {
+        tracing::info!(server = %server.name, server_id = %server.id, items = progress.offset(), elapsed_ms = began.elapsed().as_millis(), "Finished backend media scan");
+    }
     if matches!(policy, ScanPolicy::Items) {
         track_libraries(state, server, &libraries).await;
     }
@@ -762,46 +753,13 @@ type PageTask<P> = tokio::task::JoinHandle<Result<FetchedPage<P>, PageError>>;
 
 /// Pages requested ahead of the one being consumed, in offset order.
 struct InFlight<P> {
-    /// Start, limit and task of each page.
-    pages: std::collections::VecDeque<(usize, usize, PageTask<P>)>,
+    // All queued requests have the same size until a short page clears the queue.
+    pages: std::collections::VecDeque<(usize, PageTask<P>)>,
 }
 
-impl<P> Default for InFlight<P> {
-    fn default() -> Self {
-        Self {
-            pages: std::collections::VecDeque::new(),
-        }
-    }
-}
-
-impl<P: Send + 'static> InFlight<P> {
-    fn spawn(
-        &mut self,
-        start: usize,
-        limit: usize,
-        page: impl Future<Output = Result<FetchedPage<P>, PageError>> + Send + 'static,
-    ) {
-        self.pages.push_back((start, limit, tokio::spawn(page)));
-    }
-
-    fn pop(&mut self) -> Option<(usize, PageTask<P>)> {
-        self.pages.pop_front().map(|(_, limit, task)| (limit, task))
-    }
-
-    fn next_offset(&self) -> Option<usize> {
-        self.pages.back().map(|(start, limit, _)| start + limit)
-    }
-
-    fn len(&self) -> usize {
-        self.pages.len()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.pages.is_empty()
-    }
-
+impl<P> InFlight<P> {
     fn abort(&mut self) {
-        for (_, _, task) in self.pages.drain(..) {
+        for (_, task) in self.pages.drain(..) {
             task.abort();
         }
     }
@@ -809,15 +767,35 @@ impl<P: Send + 'static> InFlight<P> {
 
 impl<P> Drop for InFlight<P> {
     fn drop(&mut self) {
-        for (_, _, task) in self.pages.drain(..) {
-            task.abort();
-        }
+        self.abort();
     }
 }
 
 enum PageError {
     Status(ApplicationError),
     Elapsed(tokio::time::error::Elapsed),
+}
+
+impl PageError {
+    // Preserve the original failure on the first request. A continuation
+    // or a full-page retry failed after we already received partial data.
+    fn into_application_error(self, first: bool) -> ApplicationError {
+        let (reason, cause) = match self {
+            Self::Status(error) if first => return error,
+            Self::Elapsed(error) if first => {
+                return ApplicationError::Internal(error.into()).at(FailureStage::CatalogDeadline)
+            }
+            Self::Status(error) => (PartialReason::Failed, error),
+            Self::Elapsed(error) => (
+                PartialReason::Deadline,
+                ApplicationError::Internal(error.into()),
+            ),
+        };
+        ApplicationError::IncompleteCatalog {
+            reason,
+            cause: Some(Box::new(cause)),
+        }
+    }
 }
 
 /// A fetched page: what paging validation needs of the upstream page, and
@@ -842,32 +820,16 @@ struct PageJob<P> {
     state: MediaServices,
     server: Server,
     proxy_api_key: Option<String>,
-    shared: Option<Arc<SharedScan>>,
+    shared: Option<SharedScan>,
     permits: Arc<tokio::sync::Semaphore>,
     page_timeout: Duration,
     /// Item scans translate their pages; inventory scans keep them raw.
     translate: bool,
-    prepare: Arc<PreparePage<P>>,
-}
-
-impl<P> Clone for PageJob<P> {
-    fn clone(&self) -> Self {
-        Self {
-            index: self.index,
-            state: self.state.clone(),
-            server: self.server.clone(),
-            proxy_api_key: self.proxy_api_key.clone(),
-            shared: self.shared.clone(),
-            permits: Arc::clone(&self.permits),
-            page_timeout: self.page_timeout,
-            translate: self.translate,
-            prepare: Arc::clone(&self.prepare),
-        }
-    }
+    prepare: Box<PreparePage<P>>,
 }
 
 impl<P: Send + 'static> PageJob<P> {
-    async fn run(self, page: PageRequest) -> Result<FetchedPage<P>, PageError> {
+    async fn run(self: Arc<Self>, page: PageRequest) -> Result<FetchedPage<P>, PageError> {
         let PageRequest {
             request,
             lean,
@@ -884,10 +846,10 @@ impl<P: Send + 'static> PageJob<P> {
             });
         }
         let libraries = discovered_libraries_from_response(self.server.id, &page);
-        let processed = match self.shared.clone() {
+        let processed = match &self.shared {
             Some(scan) => {
                 self.translate_shared(
-                    &scan,
+                    scan,
                     SharedPage {
                         page,
                         lean,
@@ -914,20 +876,13 @@ impl<P: Send + 'static> PageJob<P> {
     }
 
     async fn fetch(&self, request: reqwest::Request) -> Result<ItemsResponseVariants, PageError> {
-        match fetch_scan_page(
-            self.index,
-            &self.state,
-            request,
-            &self.server,
-            Arc::clone(&self.permits),
-            self.page_timeout,
-        )
-        .await
-        {
-            Ok(Ok(page)) => Ok(page.response),
-            Ok(Err(status)) => Err(PageError::Status(status)),
-            Err(elapsed) => Err(PageError::Elapsed(elapsed)),
-        }
+        // Waiting for a backend slot does not consume the request timeout.
+        let _permit = self.permits.acquire().await;
+        let page = execute_raw_items_request(self.index, &self.state, request, &self.server);
+        tokio::time::timeout(self.page_timeout, page)
+            .await
+            .map_err(PageError::Elapsed)?
+            .map_err(PageError::Status)
     }
 
     /// Translate a page of a scan that shares item data, with its items'
@@ -975,21 +930,10 @@ impl<P: Send + 'static> PageJob<P> {
             .try_clone()
             .ok_or(ApplicationError::MissingIdentity("cloneable catalog page"))?;
         set_upstream_page(request.url_mut(), start, limit);
-        let mut full = match self.fetch(request).await {
-            Ok(page) => page,
-            Err(PageError::Status(error)) => {
-                return Err(ApplicationError::IncompleteCatalog {
-                    reason: PartialReason::Failed,
-                    cause: Some(Box::new(error)),
-                })
-            }
-            Err(PageError::Elapsed(error)) => {
-                return Err(ApplicationError::IncompleteCatalog {
-                    reason: PartialReason::Deadline,
-                    cause: Some(Box::new(ApplicationError::Internal(error.into()))),
-                })
-            }
-        };
+        let mut full = self
+            .fetch(request)
+            .await
+            .map_err(|error| error.into_application_error(false))?;
         // The scan already accepted the lean page's length. A listing that
         // changed in between is caught by the next build.
         if full.len() != received {
@@ -1090,22 +1034,6 @@ impl<P: Send + 'static> PageJob<P> {
     }
 }
 
-/// One scan page, once a slot against the backend is free. The page timeout
-/// starts with the request, so queued pages do not time out behind other
-/// builds' scans.
-async fn fetch_scan_page(
-    index: usize,
-    state: &MediaServices,
-    request: reqwest::Request,
-    server: &Server,
-    permits: Arc<tokio::sync::Semaphore>,
-    page_timeout: Duration,
-) -> Result<Result<RawServerItems, ApplicationError>, tokio::time::error::Elapsed> {
-    let page = execute_raw_items_request(index, state.clone(), request, server.clone());
-    let _permit = permits.acquire_owned().await;
-    tokio::time::timeout(page_timeout, page).await
-}
-
 /// What shapes translated items besides the request: the backend, the
 /// proxy's public identity and whether delivery URLs carry a token.
 async fn translation_context(state: &MediaServices, server: &Server, token: bool) -> u64 {
@@ -1157,24 +1085,7 @@ async fn fetch_library_inventory(
     // Keep the first request unpaginated for ordinary Jellyfin user Views.
     // MediaFolders can be an administrator-wide inventory; filtered Views are
     // not evidence that omitted libraries are inaccessible to this viewer.
-    let viewer_views = CatalogEndpoint::from_url(request.url()) == CatalogEndpoint::UserViews;
-    let viewer_inventory = viewer_views
-        && request.url().query_pairs().all(|(key, _)| {
-            matches!(
-                key.to_ascii_lowercase().as_str(),
-                "userid"
-                    | "fields"
-                    | "startindex"
-                    | "limit"
-                    | "enableimages"
-                    | "enableuserdata"
-                    | "enableimagetypes"
-                    | "imagetypelimit"
-                    | "api_key"
-                    | "apikey"
-            )
-        });
-    let generation = if viewer_inventory {
+    let generation = if CatalogEndpoint::from_url(request.url()) == CatalogEndpoint::UserViews {
         Some(
             state
                 .virtual_library_service
@@ -1185,6 +1096,21 @@ async fn fetch_library_inventory(
     } else {
         None
     };
+    let unfiltered = request.url().query_pairs().all(|(key, _)| {
+        matches!(
+            key.to_ascii_lowercase().as_str(),
+            "userid"
+                | "fields"
+                | "startindex"
+                | "limit"
+                | "enableimages"
+                | "enableuserdata"
+                | "enableimagetypes"
+                | "imagetypelimit"
+                | "api_key"
+                | "apikey"
+        )
+    });
     normalize_upstream_pagination(request.url_mut(), Pagination::unbounded());
     let response = scan_items(
         index,
@@ -1198,10 +1124,25 @@ async fn fetch_library_inventory(
     // Commit discoveries only after all pages succeeded. A failed continuation
     // must not make a partial inventory look authoritative.
     let libraries = discovered_libraries_from_response(server.id, &response);
-    if viewer_views {
+    if let Some(generation) = generation {
+        // A folder without a usable name or type was skipped by discovery.
+        // Its absence from the typed list cannot justify removing a route.
+        let complete = unfiltered
+            && response
+                .items()
+                .iter()
+                .filter(|item| is_library_folder(item))
+                .count()
+                == libraries.len();
         state
             .virtual_library_service
-            .record_viewer_libraries(&session.user_id, server.id, generation, &libraries)
+            .record_viewer_libraries(
+                &session.user_id,
+                server.id,
+                generation,
+                complete,
+                &libraries,
+            )
             .await
             .map_err(ApplicationError::Storage)?;
     } else {
@@ -1235,10 +1176,10 @@ async fn prepare_backend_request(
 
 async fn execute_raw_items_request(
     index: usize,
-    state: MediaServices,
+    state: &MediaServices,
     request: reqwest::Request,
-    server: Server,
-) -> Result<RawServerItems, ApplicationError> {
+    server: &Server,
+) -> Result<ItemsResponseVariants, ApplicationError> {
     // Straight into items: a JSON value first would double the parsing.
     let items_response = crate::application::request::response::execute_json_request::<
         ItemsResponseVariants,
@@ -1254,10 +1195,7 @@ async fn execute_raw_items_request(
         index
     );
 
-    Ok(RawServerItems {
-        response: items_response,
-        server,
-    })
+    Ok(items_response)
 }
 
 async fn track_discovered_libraries(
@@ -1290,13 +1228,12 @@ fn discovered_libraries_from_response(
         .items()
         .iter()
         .filter_map(|item| {
-            let collection_type = presentable_library_collection_type(item)?;
-            let name = item.name.as_deref()?.trim();
-            (!name.is_empty()).then(|| DiscoveredLibrary {
+            let (kind, name) = library_metadata(item)?;
+            Some(DiscoveredLibrary {
                 server_id,
                 original_library_id: item.id.clone(),
-                name: name.to_string(),
-                collection_type: collection_type.as_str().to_string(),
+                name: name.to_owned(),
+                collection_type: kind.to_owned(),
             })
         })
         .collect()
@@ -1352,16 +1289,34 @@ async fn translate_page(
     proxy_api_key: Option<&str>,
 ) -> Result<ItemsResponseVariants, ApplicationError> {
     let mut page_json = serde_json::to_value(&page).map_err(ApplicationError::Serialization)?;
-    drop(page);
     // Resolve the page's media IDs in batches. If that fails, translation
     // still maps each ID on its own.
     let known = match state.prepare_media_mappings(&page_json, server).await {
-        Ok(known) => Some(Arc::new(known)),
+        Ok((known, mut inserted)) => {
+            // Exclude nested IDs, folders and mappings committed by a concurrent scan.
+            if !inserted.is_empty() {
+                let count = page
+                    .items()
+                    .iter()
+                    .filter(|item| {
+                        crate::media::identity::MediaKind::from_item_kind(&item.item_type).is_some()
+                    })
+                    .filter(|item| {
+                        inserted.remove(&crate::domain::ids::normalize_media_id(&item.id))
+                    })
+                    .count();
+                if count > 0 {
+                    tracing::info!(server = %server.name, server_id = %server.id, count, "Discovered new media in catalog page");
+                }
+            }
+            Some(Arc::new(known))
+        }
         Err(error) => {
             warn!("Batched media ID mapping failed, mapping one by one: {error:?}");
             None
         }
     };
+    drop(page);
     state
         .process_response_json_with(
             &mut page_json,

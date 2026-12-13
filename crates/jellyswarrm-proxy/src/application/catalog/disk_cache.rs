@@ -174,14 +174,14 @@ impl DiskCache {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Load the listing for `target` if a file younger than `max_age` exists.
+    /// Load a listing and its remaining lifetime if it is younger than `max_age`.
     /// Blocking. A damaged or outdated file is deleted.
     pub(crate) fn load(
         &self,
         target: &PersistTarget,
         max_age: Duration,
         store: &Arc<ItemStore>,
-    ) -> Option<StoredListing> {
+    ) -> Option<(StoredListing, Duration)> {
         let path = self.path(target);
         let file = match fs::File::open(&path) {
             Ok(file) => file,
@@ -191,7 +191,7 @@ impl DiskCache {
                 return None;
             }
         };
-        match Self::read(file, target, max_age, store) {
+        match Self::read(file, target, max_age, store, now_secs()) {
             Ok(Some(listing)) => {
                 // Recently used files are evicted last.
                 if let Ok(file) = fs::File::options().write(true).open(&path) {
@@ -219,7 +219,8 @@ impl DiskCache {
         target: &PersistTarget,
         max_age: Duration,
         store: &Arc<ItemStore>,
-    ) -> io::Result<Option<StoredListing>> {
+        now: u64,
+    ) -> io::Result<Option<(StoredListing, Duration)>> {
         let mut file = BufReader::new(file);
         let mut magic = [0; MAGIC.len()];
         file.read_exact(&mut magic)?;
@@ -230,7 +231,7 @@ impl DiskCache {
         let mut header = String::new();
         reader.read_line(&mut header)?;
         let header: Header = serde_json::from_str(&header)?;
-        let age = Duration::from_secs(now_secs().saturating_sub(header.built_at));
+        let age = Duration::from_secs(now.saturating_sub(header.built_at));
         if header.key != target.key || age >= max_age {
             return Ok(None);
         }
@@ -240,7 +241,7 @@ impl DiskCache {
         reader.read_to_end(&mut items)?;
         store
             .read_listing(header.envelope, &items)
-            .map(Some)
+            .map(|listing| Some((listing, max_age - age)))
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))
     }
 
@@ -421,7 +422,7 @@ mod tests {
         cache
             .store(&target("viewer", "key"), &original, || true)
             .unwrap();
-        let restored = cache
+        let (restored, _) = cache
             .load(&target("viewer", "key"), Duration::from_secs(60), &store)
             .unwrap();
         let unbounded = super::super::postprocessing::Pagination {
@@ -429,6 +430,18 @@ mod tests {
             limit: None,
         };
         assert_eq!(restored.page(unbounded), original.page(unbounded));
+        // A restart near expiry cannot give the listing a second lifetime.
+        let key = target("viewer", "key");
+        let (_, remaining) = DiskCache::read(
+            fs::File::open(cache.path(&key)).unwrap(),
+            &key,
+            DAY,
+            &store,
+            now_secs() + 3600,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(remaining <= DAY - Duration::from_secs(3600));
         // Another viewer or key finds nothing.
         assert!(cache
             .load(&target("other", "key"), Duration::from_secs(60), &store)

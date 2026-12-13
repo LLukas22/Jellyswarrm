@@ -516,3 +516,356 @@ async fn music_library_links_artists_albums_tracks_and_routes_each_audio_source(
         assert_eq!(response.status(), StatusCode::OK);
     }
 }
+
+#[tokio::test]
+async fn local_search_in_a_configured_library_uses_the_viewers_complete_snapshot() {
+    let f = Fixture::new().await;
+    f.state.config.write().await.deduplicate_media = true;
+    let group = configured(&f).await;
+    for (i, upstream) in f.upstreams.iter().enumerate() {
+        Mock::given(path("/Items")).respond_with(list(vec![
+            json!({"Id":"movie","Type":"Movie","Name":if i == 0 {"Sunrise"} else {"Sonnenaufgang"},"ProviderIds":{"Tmdb":"123"}}),
+            json!({"Id":"book","Type":"Book","Name":"Sunrise"})
+        ])).expect(1).mount(upstream).await;
+    }
+    let base = format!("/Items?ParentId={group}&Recursive=true&Fields=PrimaryImageAspectRatio,CanDelete,MediaSourceCount&ImageTypeLimit=1");
+    let full = catalog(&f, &base).await;
+    let movie = full["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["Type"] == "Movie")
+        .unwrap();
+    let result = catalog(&f, &format!("{base}&IncludeItemTypes=Movie&SearchTerm=Sunrise&Limit=800&EnableTotalRecordCount=false")).await;
+    assert_eq!(result["TotalRecordCount"], 1, "{result}");
+    assert_eq!(result["Items"][0]["Id"], movie["Id"]);
+    let batch = catalog(
+        &f,
+        &format!(
+            "/Items?Ids={}&ImageTypeLimit=1",
+            movie["Id"].as_str().unwrap()
+        ),
+    )
+    .await;
+    assert_eq!(batch["Items"][0]["Id"], movie["Id"]);
+    let books = catalog(
+        &f,
+        &format!("{base}&IncludeItemTypes=Book,AudioBook&SearchTerm=Sunrise"),
+    )
+    .await;
+    assert_eq!(books["TotalRecordCount"], 2);
+    assert_eq!(books["Items"][0]["Type"], "Book");
+}
+
+#[tokio::test]
+async fn root_aliases_share_pages_and_new_singleton_types_index_only_their_owner() {
+    let f = Fixture::new().await;
+    healthy(&f).await;
+    f.state.config.write().await.merge_libraries = true;
+    for (index, upstream) in f.upstreams.iter().enumerate() {
+        let folders = if index == 0 {
+            vec![
+                library("futurecollection"),
+                json!({"Id":"22222222222222222222222222222222","Name":"Other","Type":"CollectionFolder","CollectionType":"musicvideos"}),
+            ]
+        } else {
+            vec![]
+        };
+        Mock::given(path("/UserViews"))
+            .respond_with(list(folders))
+            .expect(1)
+            .mount(upstream)
+            .await;
+    }
+    let first = catalog(&f, &format!("/UserViews?userId={}&limit=1", f.user.id)).await;
+    assert_eq!(first["TotalRecordCount"], 2);
+    assert_eq!(first["Items"].as_array().unwrap().len(), 1);
+    let next = catalog(
+        &f,
+        &format!("/Users/{}/Views?StartIndex=1&Limit=1", f.user.id),
+    )
+    .await;
+    let all = catalog(&f, "/Library/MediaFolders").await;
+    assert_eq!(next["Items"][0], all["Items"][1]);
+    assert_eq!(all["Items"].as_array().unwrap().len(), 2);
+    let id = all["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["CollectionType"] == "futurecollection")
+        .unwrap()["Id"]
+        .as_str()
+        .unwrap();
+    Mock::given(path("/Items")).and(wiremock::matchers::query_param("ParentId",LIBRARY))
+        .respond_with(list(vec![
+            json!({"Id":"33333333333333333333333333333333","Name":"Alpha","Type":"Movie","ProductionYear":2025}),
+            json!({"Id":"44444444444444444444444444444444","Name":"Beta","Type":"Movie","ProductionYear":2000}),
+        ])).expect(1).mount(&f.upstreams[0]).await;
+    Mock::given(path("/Items"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&f.upstreams[1])
+        .await;
+    let base = format!("/Items?ParentId={id}&Recursive=true&IncludeItemTypes=Movie");
+    assert_eq!(
+        catalog(&f, &format!("{base}&Limit=1")).await["Items"][0]["Name"],
+        "Alpha"
+    );
+    let legacy = format!(
+        "/Users/{}/Items?parentId={id}&recursive=true&includeItemTypes=Movie",
+        f.user.id
+    );
+    for suffix in [
+        "&StartIndex=1",
+        "&SearchTerm=Beta",
+        "&SortBy=ProductionYear",
+    ] {
+        assert_eq!(
+            catalog(&f, &format!("{legacy}{suffix}&Limit=1")).await["Items"][0]["Name"],
+            "Beta",
+            "{suffix}"
+        );
+    }
+    for upstream in &f.upstreams {
+        upstream.verify().await;
+    }
+}
+
+#[tokio::test]
+async fn global_inventory_answers_media_routes_without_requerying_the_backends() {
+    let f = Fixture::new().await;
+    healthy(&f).await;
+    {
+        let mut settings = f.state.config.write().await;
+        settings.deduplicate_media = true;
+        settings.merge_libraries = true;
+    }
+    for server in &f.upstreams {
+        Mock::given(path("/Items")).respond_with(list(vec![json!({
+            "Id":"movie", "Name":"Sunrise", "Type":"Movie", "MediaType":"Video",
+            "ProductionYear":2020,"DateCreated":"2020-01-02T00:00:00Z",
+            "ProviderIds":{"Tmdb":"123"},"Genres":["Drama"],"Tags":["Day"],
+            "UserData":{"PlaybackPositionTicks":45,"PlayCount":1,"Played":false,
+                        "IsFavorite":true,"Key":"movie","ItemId":"movie","LastPlayedDate":"2021-01-01T00:00:00Z"}
+        })])).expect(1).mount(server).await;
+    }
+    let full = catalog(
+        &f,
+        "/Items?Recursive=true&Fields=DateCreated,Genres,Tags&Limit=1",
+    )
+    .await;
+    let id = full["Items"][0]["Id"].as_str().unwrap();
+    let viewer = &f.user.id;
+    for route in [
+        format!("/Users/{viewer}/Items?Ids={id}"),
+        "/Items?Recursive=true&Filters=IsFavorite&EnableTotalRecordCount=false&Limit=10".to_owned(),
+        "/UserItems/Resume?MediaTypes=Video&Limit=12".to_owned(),
+        format!("/Users/{viewer}/Items/Resume?Limit=12"),
+    ] {
+        let page = catalog(&f, &route).await;
+        assert_eq!(page["Items"][0]["Id"], id, "{route} {page}");
+    }
+    let latest = catalog(&f, "/Items/Latest?IncludeItemTypes=Movie&Limit=8").await;
+    assert_eq!(latest[0]["Id"], id);
+    let hints = catalog(&f, "/Search/Hints?SearchTerm=sun").await;
+    assert_eq!(hints["SearchHints"][0]["ItemId"], id);
+    let counts = catalog(&f, "/Items/Counts?IsFavorite=true").await;
+    assert_eq!(counts["MovieCount"], 1);
+    let filters = catalog(&f, "/Items/Filters?IncludeItemTypes=Movie").await;
+    assert_eq!(filters["Genres"], json!(["Drama"]));
+    assert_eq!(filters["Years"], json!([2020]));
+    assert_eq!(filters["Tags"], json!(["Day"]));
+}
+
+#[tokio::test]
+async fn backend_defined_pages_reuse_only_the_current_viewers_revision() {
+    let f = Fixture::new().await;
+    healthy(&f).await;
+    Mock::given(path("/Shows/Upcoming"))
+        .respond_with(list(vec![
+            json!({"Id":"upcoming","Type":"Episode","Name":"Next week"}),
+        ]))
+        .expect(2)
+        .mount(&f.upstreams[0])
+        .await;
+    let first = catalog(&f, "/Shows/Upcoming?Limit=4").await;
+    assert_eq!(catalog(&f, "/Shows/Upcoming?Limit=4").await, first);
+    f.state.catalog_snapshots.user_data_changed(&f.user.id);
+    assert_eq!(catalog(&f, "/Shows/Upcoming?Limit=4").await, first);
+}
+
+#[tokio::test]
+async fn indexed_show_links_drive_seasons_episodes_next_up_and_grouped_latest() {
+    let f = Fixture::new().await;
+    healthy(&f).await;
+    {
+        let mut settings = f.state.config.write().await;
+        settings.deduplicate_media = true;
+        settings.merge_libraries = true;
+    }
+    for (i, server) in f.upstreams.iter().enumerate() {
+        let series = format!("show-{i}");
+        let season = format!("season-{i}");
+        let mut items = vec![
+            json!({"Id":series,"Type":"Series","Name":"Winter","ProviderIds":{"Tmdb":"123"}}),
+            json!({"Id":season,"Type":"Season","SeriesId":series,"IndexNumber":1,"Name":"Season one"}),
+        ];
+        for n in 1..=3 {
+            items.push(json!({"Id":format!("ep-{i}-{n}"),"Type":"Episode","Name":format!("Episode {}",4-n),
+                "IndexNumber":n,"ParentIndexNumber":1,"SeriesId":series,"SeasonId":season,
+                "DateCreated":format!("2026-01-0{n}T00:00:00Z"),"Path":"/media/tv","Overview":"Plot",
+                "UserData":{"PlaybackPositionTicks":0,"PlayCount":1,"Played":n==1,"IsFavorite":false,
+                    "Key":"key","ItemId":format!("ep-{i}-{n}"),"LastPlayedDate":"2026-01-05T00:00:00Z"}}));
+        }
+        Mock::given(path("/Items"))
+            .respond_with(list(items))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+    let full = catalog(
+        &f,
+        "/Items?Recursive=true&Fields=DateCreated,MediaSourceCount,Overview,Path",
+    )
+    .await;
+    let items = full["Items"].as_array().unwrap();
+    let id = |kind: &str| {
+        items.iter().find(|item| item["Type"] == kind).unwrap()["Id"]
+            .as_str()
+            .unwrap()
+    };
+    let series = id("Series");
+    let season = id("Season");
+    let seasons = catalog(&f, &format!("/Shows/{series}/Seasons")).await;
+    assert_eq!(seasons["Items"][0]["Id"], season);
+    let episodes = catalog(
+        &f,
+        &format!("/Shows/{series}/Episodes?SeasonId={season}&StartIndex=1&Limit=1&Fields=Overview"),
+    )
+    .await;
+    assert_eq!(episodes["TotalRecordCount"], 3);
+    assert_eq!(episodes["Items"][0]["IndexNumber"], 2);
+    assert_eq!(episodes["Items"][0]["Overview"], "Plot");
+    assert!(episodes["Items"][0].get("Path").is_none());
+    let anchor = episodes["Items"][0]["Id"].as_str().unwrap();
+    let rest = catalog(
+        &f,
+        &format!("/Shows/{series}/Episodes?StartItemId={anchor}"),
+    )
+    .await;
+    assert_eq!(rest["TotalRecordCount"], 2);
+    assert_eq!(rest["Items"][0]["Id"], anchor);
+    let global = concat!(
+        "/Shows/NextUp?NextUpDateCutoff=2026-01-01",
+        "&EnableRewatching=false&EnableResumable=false&Limit=1"
+    );
+    for route in [
+        format!("/Shows/NextUp?SeriesId={series}&Fields=MediaSourceCount"),
+        global.to_owned(),
+    ] {
+        assert_eq!(catalog(&f, &route).await["Items"][0]["Id"], anchor);
+    }
+    assert_eq!(
+        catalog(&f, "/Shows/NextUp?NextUpDateCutoff=2026-02-01").await["TotalRecordCount"],
+        0
+    );
+    let latest = catalog(&f, "/Items/Latest?IncludeItemTypes=Episode&Limit=2").await;
+    assert_eq!(latest.as_array().unwrap().len(), 1);
+    assert_eq!(latest[0]["Id"], series);
+
+    for server in &f.upstreams {
+        Mock::given(path("/Shows/NextUp"))
+            .respond_with(list(vec![]))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+    let rewatch = catalog(&f, "/Shows/NextUp?EnableRewatching=true").await;
+    assert_eq!(rewatch["TotalRecordCount"], 0);
+}
+
+#[tokio::test]
+async fn album_tracks_and_explicit_container_details_use_the_index() {
+    let f = Fixture::new().await;
+    healthy(&f).await;
+    f.state.config.write().await.deduplicate_media = false;
+    for (i, server) in f.upstreams.iter().enumerate() {
+        let items = if i == 0 {
+            vec![
+                json!({"Id":"album","Type":"MusicAlbum","Name":"Record","Overview":"Notes","Path":"/music"}),
+                json!({"Id":"track2","Type":"Audio","Name":"Alpha","AlbumId":"album","IndexNumber":2,"ParentIndexNumber":1,"DateCreated":"2026-03-01T00:00:00Z"}),
+                json!({"Id":"track1","Type":"Audio","Name":"Bravo","AlbumId":"album","IndexNumber":1,"ParentIndexNumber":1,"DateCreated":"2026-03-02T00:00:00Z"}),
+            ]
+        } else {
+            Vec::new()
+        };
+        Mock::given(path("/Items"))
+            .respond_with(list(items))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+    let full = catalog(&f, "/Items?Recursive=true&Fields=DateCreated,Overview,Path").await;
+    let album = full["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["Type"] == "MusicAlbum")
+        .unwrap()["Id"]
+        .as_str()
+        .unwrap();
+    let detail = catalog(&f, &format!("/Items/{album}?Fields=Overview")).await;
+    assert_eq!(detail["Overview"], "Notes");
+    assert!(detail.get("Path").is_none());
+    let tracks = catalog(
+        &f,
+        &format!("/Items?ParentId={album}&SortBy=ParentIndexNumber,IndexNumber,SortName&Limit=1"),
+    )
+    .await;
+    assert_eq!(tracks["TotalRecordCount"], 2);
+    assert_eq!(tracks["Items"][0]["IndexNumber"], 1);
+    let latest = catalog(&f, "/Items/Latest?IncludeItemTypes=Audio&Limit=2").await;
+    assert_eq!(latest.as_array().unwrap().len(), 1);
+    assert_eq!(latest[0]["Id"], album);
+}
+
+#[tokio::test]
+async fn indexed_filters2_and_facet_queries_use_translated_ids_and_stream_languages() {
+    let f = Fixture::new().await;
+    healthy(&f).await;
+    f.state.config.write().await.deduplicate_media = false;
+    for (i, server) in f.upstreams.iter().enumerate() {
+        let lang = if i == 0 { "eng" } else { "deu" };
+        Mock::given(path("/Items")).respond_with(list(vec![json!({
+            "Id":"movie","Type":"Movie","Name":lang,"Genres":["Drama"],"Tags":["Popular"],
+            "GenreItems":[{"Id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","Name":"Drama"}],
+            "MediaStreams":[{"Index":0,"Type":"Audio","Language":lang},{"Index":1,"Type":"Subtitle","Language":"spa"}]
+        })])).expect(1).mount(server).await;
+    }
+    let all = catalog(
+        &f,
+        "/Items?Recursive=true&Fields=Genres,Tags,MediaStreams&IncludeItemTypes=Movie",
+    )
+    .await;
+    let modern = catalog(&f, "/Items/Filters2?IncludeItemTypes=Movie").await;
+    assert_eq!(modern["Genres"].as_array().unwrap().len(), 2);
+    assert_eq!(modern["AudioLanguages"].as_array().unwrap().len(), 2);
+    assert_eq!(modern["SubtitleLanguages"][0]["Value"], "spa");
+    let item = &all["Items"][0];
+    let genre = item["GenreItems"][0]["Id"].as_str().unwrap();
+    assert_ne!(genre, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    assert!(modern["Genres"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|g| g["Id"] == genre));
+    let language = item["MediaStreams"][0]["Language"].as_str().unwrap();
+    let query = format!(
+        "/Items?Recursive=true&IncludeItemTypes=Movie&GenreIds={genre}\
+         &AudioLanguages={language}&SubtitleLanguages=spa"
+    );
+    let results = catalog(&f, &query).await;
+    assert_eq!(results["TotalRecordCount"], 1);
+    assert_eq!(results["Items"][0]["Id"], item["Id"]);
+    assert!(results["Items"][0].get("MediaStreams").is_none());
+}

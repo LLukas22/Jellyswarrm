@@ -755,3 +755,68 @@ async fn distinct_clients_with_the_same_device_id_are_not_merged() {
         a
     );
 }
+
+#[tokio::test]
+async fn syncplay_two_devices_share_queue_and_resume_clock_across_servers() {
+    use crate::http_tests::support::Scenario;
+    use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+    async fn event(ws: &mut WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>) -> Value {
+        let msg = timeout(Duration::from_secs(3), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(msg.to_text().unwrap()).unwrap()
+    }
+
+    let f = Fixture::for_scenario(Scenario::MergedLibraries).await;
+    let mut tv = f.socket("tv").await;
+    let mut phone = f.socket("phone").await;
+    let post = |device: &str, action: &str, data: Value| {
+        let request = f
+            .request(
+                reqwest::Method::POST,
+                &format!("/SyncPlay/{action}"),
+                &f.user,
+                device,
+            )
+            .json(&data);
+        async move { request.send().await.unwrap().error_for_status().unwrap() }
+    };
+    let group: Value = post("tv", "New", json!({"GroupName":"Party"}))
+        .await
+        .json()
+        .await
+        .unwrap();
+    let join = json!({"GroupId":group["GroupId"]});
+    assert_eq!(event(&mut tv).await["Data"]["Type"], "GroupJoined");
+    post("tv", "Join", join.clone()).await;
+    post("phone", "Join", join).await;
+    assert_eq!(event(&mut phone).await["Data"]["Type"], "GroupJoined");
+    assert_eq!(event(&mut phone).await["Data"]["Type"], "PlayQueue");
+    // The second device belongs to the same user. No duplicate UserJoined.
+
+    post(
+        "tv",
+        "SetNewQueue",
+        json!({"PlayingQueue":f.items,"PlayingItemPosition":1,"StartPositionTicks":12345}),
+    )
+    .await;
+    let queue = event(&mut tv).await;
+    assert_eq!(queue, event(&mut phone).await);
+    let active = &queue["Data"]["Data"]["Playlist"][1];
+    assert_eq!(active["ItemId"], f.items[1]);
+    assert_eq!(event(&mut tv).await["Data"]["Data"]["State"], "Waiting");
+    assert_eq!(event(&mut phone).await["Data"]["Data"]["State"], "Waiting");
+    let report = json!({"PlaylistItemId":active["PlaylistItemId"],"When":chrono::Utc::now()});
+    post("tv", "Ready", report.clone()).await;
+    post("phone", "Buffering", report.clone()).await;
+    post("phone", "Ready", report).await;
+    let play = event(&mut tv).await;
+    assert_eq!(play, event(&mut phone).await);
+    assert_eq!(play["Data"]["Command"], "Unpause");
+    assert_eq!(play["Data"]["PlaylistItemId"], active["PlaylistItemId"]);
+    assert_eq!(play["Data"]["PositionTicks"], 12345);
+    f.no_upstream_requests().await;
+}

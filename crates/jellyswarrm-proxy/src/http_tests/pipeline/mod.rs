@@ -264,7 +264,7 @@ async fn same_server_episode_selection_survives_streams_and_all_playback_reports
 }
 
 #[tokio::test]
-async fn successful_mutations_refresh_cached_user_data_and_live_feeds_refresh_behind_each_view() {
+async fn successful_mutations_refresh_cached_user_data_and_feeds_poll_when_due() {
     let f = Fixture::new().await;
     // The mock feeds return the same non-resumable movie from every backend;
     // reconciled playback filtering would (correctly) drop it from Resume.
@@ -318,8 +318,7 @@ async fn successful_mutations_refresh_cached_user_data_and_live_feeds_refresh_be
         catalog(&f, "/Items?Recursive=true").await["Items"][0]["UserData"]["Played"],
         true
     );
-    // A change made directly on a backend: the next view is served at once
-    // and refreshes the feed behind it, so the one after shows the change.
+    // With no event, the next scheduled check picks up a backend change.
     for endpoint in ["/Shows/NextUp", "/UserItems/Resume"] {
         played.store(false, Ordering::SeqCst);
         assert_eq!(
@@ -327,6 +326,7 @@ async fn successful_mutations_refresh_cached_user_data_and_live_feeds_refresh_be
             false
         );
         played.store(true, Ordering::SeqCst);
+        f.state.catalog_snapshots.age();
         assert_eq!(
             catalog(&f, endpoint).await["Items"][0]["UserData"]["Played"],
             false

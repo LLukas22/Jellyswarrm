@@ -875,6 +875,7 @@ fn take_overlay(
 
 /// The ordered items of one cached listing, plus its response envelope.
 pub(crate) struct StoredListing {
+    pub(super) search: Option<Box<super::search::Index>>,
     store: Arc<ItemStore>,
     /// `None` for a bare array response.
     envelope: Option<Map<String, Value>>,
@@ -891,6 +892,7 @@ impl StoredListing {
     pub(super) fn new(store: Arc<ItemStore>) -> Self {
         Self {
             store,
+            search: None,
             envelope: None,
             entries: Vec::new(),
             new_bytes: 0,
@@ -1018,6 +1020,7 @@ impl StoredListing {
     /// Bytes owned by the listing itself, excluding shared records.
     pub(crate) fn own_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
+            + self.search.as_ref().map_or(0, |index| index.bytes())
             + self.entries.capacity() * std::mem::size_of::<Entry>()
             + self.envelope.as_ref().map_or(0, |envelope| {
                 Value::Object(envelope.clone()).to_string().len()
@@ -1048,9 +1051,68 @@ impl StoredListing {
         let end = pagination.limit.map_or(self.entries.len(), |limit| {
             start.saturating_add(limit).min(self.entries.len())
         });
+        self.render(&self.entries[start..end], pagination)
+    }
+
+    pub(super) fn by_ids(&self, ids: &[String]) -> Option<RawPage> {
+        let index = self.search.as_ref()?;
+        let entries = ids
+            .iter()
+            .filter_map(|id| index.position(id))
+            .map(|i| self.entries[i])
+            .collect::<Vec<_>>();
+        Some(self.render(&entries, Pagination::unbounded()))
+    }
+
+    pub(super) fn search_page(&self, request: &super::search::Request) -> Option<RawPage> {
+        let pagination = request.page;
+        let index = self.search.as_ref()?;
+        let sort = &request.scope.sort;
+        let (positions, total) = if *sort == super::postprocessing::SortPolicy::Random {
+            use rand::seq::SliceRandom;
+            let mut order = (0..self.len()).collect::<Vec<_>>();
+            order.shuffle(&mut rand::rng());
+            index.page(request, Some(&order))?
+        } else if request.selection.is_some() || sort == &index.scope.sort {
+            index.page(request, None)?
+        } else {
+            // Keep only the last alternate order, never another copy of the media.
+            let mut cached = index.order.lock().ok()?;
+            if cached.as_ref().is_none_or(|(previous, _)| previous != sort) {
+                let mut keys = Vec::with_capacity(self.len());
+                for chunk in self.entries.chunks(CHUNK) {
+                    for json in self.render(chunk, Pagination::unbounded()).items {
+                        let item = serde_json::from_slice(&json).ok()?;
+                        keys.push((keys.len(), sort.key(&item)));
+                    }
+                }
+                sort.sort_compact(&mut keys);
+                *cached = Some((sort.clone(), keys.into_iter().map(|(i, _)| i).collect()));
+            }
+            index.page(request, Some(&cached.as_ref()?.1))?
+        };
+        let entries = positions
+            .into_iter()
+            .map(|i| self.entries[i])
+            .collect::<Vec<_>>();
+        let mut page = self.render(&entries, pagination);
+        if request.projects_fields(&index.scope) {
+            for bytes in &mut page.items {
+                let mut value = serde_json::from_slice(bytes).ok()?;
+                request.project_item(&mut value, &index.scope);
+                *bytes = serde_json::to_vec(&value).ok()?;
+            }
+        }
+        page.envelope
+            .as_mut()?
+            .insert("TotalRecordCount".into(), total.into());
+        Some(page)
+    }
+
+    fn render(&self, entries: &[Entry], pagination: Pagination) -> RawPage {
         // Copy the records out under the lock; decode them after it.
-        let mut records = Vec::with_capacity(end - start);
-        for chunk in self.entries[start..end].chunks(CHUNK) {
+        let mut records = Vec::with_capacity(entries.len());
+        for chunk in entries.chunks(CHUNK) {
             let store = self.store.read();
             records.extend(chunk.iter().map(|entry| copy_entry(&store, *entry)));
         }

@@ -157,6 +157,7 @@ pub(crate) async fn run() -> Result<(), Box<dyn std::error::Error>> {
         startup.server_background_check_interval_secs,
         axum::extract::FromRef::from_ref(&app_state),
         loaded_config.login_idle_expiry_days,
+        axum::extract::FromRef::from_ref(&app_state),
     );
 
     // Create socket address

@@ -22,47 +22,12 @@ impl UserAuthorizationService {
         password: &Password,
     ) -> Result<LocalUser, sqlx::Error> {
         let _changed = super::AuthChange;
-        let username_key = Self::normalized_username_key(username);
-
         if let Some(user) = self.get_user_by_username(username).await? {
             return Ok(user);
         }
-
-        // Create new user
-        let local_credential = LocalCredential::from_password(password).await?;
-        let virtual_key = generate_token();
-        let user_id = UserId::from(generate_token());
-        let now = chrono::Utc::now();
-
-        sqlx::query(
-            r#"
-            INSERT INTO users
-                (id, virtual_key, original_username, original_password_hash, local_credential_kind, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            "#,
-        )
-        .bind(&user_id)
-        .bind(&virtual_key)
-        .bind(&username_key)
-        .bind(local_credential.stored_hash())
-        .bind(local_credential.kind())
-        .bind(now)
-        .bind(now)
-        .execute(&self.pool)
-        .await?;
-
+        let user = self.insert_user(username, password).await?;
         info!("Created new user for: {}", username);
-
-        Ok(LocalUser {
-            id: user_id.clone(),
-            login_id: None,
-            #[cfg(test)]
-            fixture_token: format!("fixture-login-{user_id}"),
-            original_username: username_key,
-            local_credential,
-            created_at: now,
-            updated_at: now,
-        })
+        Ok(user)
     }
 
     /// Resolve an existing login identity or create it after upstream authentication.
@@ -98,6 +63,14 @@ impl UserAuthorizationService {
         password: &Password,
     ) -> Result<LocalUser, sqlx::Error> {
         let _changed = super::AuthChange;
+        self.insert_user(username, password).await
+    }
+
+    async fn insert_user(
+        &self,
+        username: &str,
+        password: &Password,
+    ) -> Result<LocalUser, sqlx::Error> {
         let local_credential = LocalCredential::from_password(password).await?;
         let username_key = Self::normalized_username_key(username);
         let virtual_key = generate_token();

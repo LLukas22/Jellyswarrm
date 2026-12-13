@@ -1,0 +1,421 @@
+//! Prepare the same viewer-scoped snapshots used by ordinary catalog requests.
+//! Keep only temporary backend credentials here. The catalog owns all item data.
+use super::{get_catalog, snapshots::SHARED_TOKEN, MediaServices, OperationRequest};
+use crate::{
+    application::request::context::RequestContext,
+    auth::{
+        mapping_authentication::UncommittedLogin,
+        service::{AuthorizationSession, LocalUser, MappingAuth},
+    },
+    libraries::service::VirtualLibraryAccessScope,
+    protocol::caller::JellyfinAuthorization,
+};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
+
+struct Login {
+    auth: MappingAuth,
+    url: String,
+    session: AuthorizationSession,
+    _retirement: Option<UncommittedLogin>,
+    started: Instant,
+}
+
+#[derive(Default)]
+struct Indexer {
+    logins: HashMap<i64, Login>,
+}
+
+pub(crate) async fn run(state: MediaServices) {
+    if !state.catalog_snapshots.caching_enabled() {
+        return;
+    }
+    let mut indexer = Indexer::default();
+    let mut changes = state.user_authorization.library_changes.subscribe();
+    // Check cheap local signals frequently. Avoid cycling large evicted
+    // listings through the cache on every tick.
+    let mut previous = Vec::new();
+    let mut due = Instant::now();
+    loop {
+        let mut sources = Vec::new();
+        if let Ok(servers) = state.server_storage.list_servers().await {
+            for server in servers {
+                if state
+                    .server_storage
+                    .server_status(server.id)
+                    .await
+                    .is_healthy()
+                {
+                    sources.push((
+                        server.id,
+                        state.catalog_snapshots.library_revision(server.id),
+                    ));
+                }
+            }
+        }
+        if sources != previous || Instant::now() >= due {
+            previous = sources;
+            if let Err(error) = indexer.pass(&state).await {
+                tracing::warn!(%error, "Could not enumerate catalog viewers");
+            }
+            due = Instant::now() + state.catalog_snapshots.preload_interval();
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+            _ = changes.recv() => {
+                while changes.try_recv().is_ok() {}
+                due = Instant::now();
+            }
+        }
+    }
+}
+
+impl Indexer {
+    async fn pass(&mut self, state: &MediaServices) -> Result<(), sqlx::Error> {
+        let users = state.user_authorization.list_users().await?;
+        let mut previous = std::mem::take(&mut self.logins);
+        // One viewer at a time. The normal scanner handles parallel backends,
+        // per-server page limits and coalescing with foreground requests.
+        for user in users {
+            if let Err(error) = self.viewer(state, user, &mut previous).await {
+                tracing::warn!(%error, "Could not prepare viewer catalog");
+            }
+        }
+        Ok(())
+    }
+
+    async fn viewer(
+        &mut self,
+        state: &MediaServices,
+        user: LocalUser,
+        previous: &mut HashMap<i64, Login>,
+    ) -> Result<(), sqlx::Error> {
+        let auth = &state.user_authorization;
+        let servers = auth.get_mapped_servers(&user.id).await?;
+        if servers.is_empty() {
+            return Ok(());
+        }
+        let scope = VirtualLibraryAccessScope::new(&user.id, servers.iter().map(|s| s.id));
+        let active = auth.get_user_sessions(&user.id).await?;
+        let mappings = if servers.iter().all(|server| {
+            active
+                .iter()
+                .any(|(_, s)| s.id == server.id && s.url == server.url)
+        }) {
+            Vec::new()
+        } else {
+            auth.list_server_mappings(&user.id).await?
+        };
+        let mut sessions = Vec::new();
+        for server in servers {
+            if !state
+                .server_storage
+                .server_status(server.id)
+                .await
+                .is_healthy()
+            {
+                continue;
+            }
+            if let Some((session, _)) = active
+                .iter()
+                .find(|(_, s)| s.id == server.id && s.url == server.url)
+            {
+                sessions.push((session.clone(), server));
+                continue;
+            }
+            let Some(mapping) = mappings.iter().find(|m| m.server_id == server.id) else {
+                continue;
+            };
+            // Password logins have a durable one-hour retirement deadline.
+            let login = match previous.remove(&mapping.id).filter(|l| {
+                l.auth == mapping.auth
+                    && l.session.user_id == user.id
+                    && l.url == server.url.as_str()
+                    && l.started.elapsed() < Duration::from_secs(50 * 60)
+            }) {
+                Some(login) => login,
+                None => {
+                    let Some((session, guard)) = state
+                        .mapping_authenticator
+                        .index_login(&user, &server, mapping)
+                        .await?
+                    else {
+                        continue;
+                    };
+                    Login {
+                        auth: mapping.auth.clone(),
+                        url: server.url.as_str().to_owned(),
+                        session,
+                        _retirement: guard,
+                        started: Instant::now(),
+                    }
+                }
+            };
+            sessions.push((login.session.clone(), server));
+            self.logins.insert(mapping.id, login);
+        }
+        if sessions.is_empty() {
+            return Ok(());
+        }
+        Self::warm(state, &user, scope, sessions).await
+    }
+
+    async fn warm(
+        state: &MediaServices,
+        user: &LocalUser,
+        scope: VirtualLibraryAccessScope,
+        sessions: Vec<(AuthorizationSession, crate::servers::Server)>,
+    ) -> Result<(), sqlx::Error> {
+        let prefix = state
+            .url_prefix()
+            .map(|p| format!("/{p}"))
+            .unwrap_or_default();
+        let base = format!("http://localhost{prefix}");
+        let request = |path: &str| {
+            let original_request = reqwest::Request::new(
+                reqwest::Method::GET,
+                format!("{base}/{path}")
+                    .parse()
+                    .expect("internal catalog URL"),
+            );
+            let context = RequestContext::new(
+                &original_request,
+                Some(JellyfinAuthorization::XEmbyToken(SHARED_TOKEN.into())),
+                Some(user.clone()),
+                Some(sessions.clone()),
+                Some(scope.clone()),
+            );
+            OperationRequest {
+                original_request,
+                context,
+                body_analysis: None,
+            }
+        };
+        let views = get_catalog(state, request(&format!("UserViews?userId={}", user.id)))
+            .await
+            .and_then(|r| r.into_json());
+        // Request a single rendered result. The ordinary counted query builds
+        // the complete inventory and title index independently of page size.
+        // Match Jellyfin Web's search projections. Directories need their own
+        // IDs and visibility rules, which cannot be inferred from cast credits.
+        for path in [
+            "Items?Recursive=true",
+            "Items?Recursive=true&MediaTypes=Video&ExcludeItemTypes=Movie,Episode,TvChannel",
+            "Persons?ExcludePersonTypes=Artist,AlbumArtist",
+            "Artists?",
+            "Studios?",
+        ] {
+            let options = if path.starts_with("Items?") {
+                "DateCreated,Genres,Tags,PrimaryImageAspectRatio,CanDelete,MediaSourceCount,ItemCounts,Path"
+            } else {
+                "PrimaryImageAspectRatio,CanDelete,MediaSourceCount"
+            };
+            let inventory = request(&format!(
+                "{path}&userId={}&Fields={options}&Limit=1",
+                user.id
+            ));
+            if let Err(error) =
+                super::get_listing(state, inventory, path.starts_with("Items?")).await
+            {
+                tracing::warn!(%error, path, "Could not preload media inventory");
+            }
+        }
+        let views = match views {
+            Ok(views) => views,
+            Err(error) => {
+                tracing::warn!(%error, "Could not preload library views");
+                return Ok(());
+            }
+        };
+        for folder in views["Items"].as_array().into_iter().flatten() {
+            let Some(id) = folder["Id"].as_str() else {
+                continue;
+            };
+            let kind = match folder["CollectionType"].as_str() {
+                Some("movies") => "Movie",
+                Some("tvshows") => "Series",
+                Some("music") => "MusicAlbum",
+                Some("musicvideos") => "MusicVideo",
+                Some("boxsets") => "BoxSet",
+                Some("books") => "Book,AudioBook",
+                Some("photos") => "PhotoAlbum,Photo",
+                Some("homevideos") => "Video",
+                Some("trailers") => "Trailer",
+                _ => continue,
+            };
+            let search_types = match kind {
+                "Series" => "Series,Season,Episode",
+                "MusicAlbum" => "Playlist,MusicAlbum,Audio",
+                _ => kind,
+            };
+            let extra = if kind == "Series" { ",Overview" } else { "" };
+            let params = format!("userId={}&parentId={id}&includeItemTypes={kind}", user.id);
+            for path in [
+                format!("Items?userId={}&parentId={id}&includeItemTypes={search_types}&recursive=true&fields=PrimaryImageAspectRatio,CanDelete,MediaSourceCount,Genres,Tags,DateCreated,ItemCounts,Path{extra}&limit=1",user.id),
+                format!("Studios?{params}&fields=DateCreated&fields=PrimaryImageAspectRatio&enableImageTypes=Thumb&enableTotalRecordCount=false"),
+            ] {
+                if let Err(error) = get_catalog(state, request(&path)).await {
+                    tracing::warn!(%error,kind,"Could not preload merged library");
+                }
+            }
+            let folder = request(&format!("Items/{id}?userId={}", user.id));
+            if let Err(error) = super::get_item_detail(state, folder, true).await {
+                tracing::warn!(%error, kind, "Could not preload library details");
+            }
+            for endpoint in ["Filters", "Filters2"] {
+                let input = request(&format!("Items/{endpoint}?{params}"));
+                if let Err(error) = super::filters::get_filters(state, input).await {
+                    tracing::warn!(%error,kind,endpoint,"Could not preload library filters");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use wiremock::{matchers::path, Mock, ResponseTemplate};
+
+    #[tokio::test]
+    async fn a_refreshed_root_warms_new_folders_in_the_same_pass() {
+        let (state, _, mut sessions, servers) = super::super::tests::setup().await;
+        sessions.truncate(1);
+        let user = state
+            .user_authorization
+            .create_user("viewer", &"pw".into())
+            .await
+            .unwrap();
+        sessions[0].0.user_id = user.id.clone();
+        let scope = VirtualLibraryAccessScope::new(&user.id, [sessions[0].1.id]);
+        let backend = &servers[0];
+        let folder = "11111111111111111111111111111111";
+        let empty = ResponseTemplate::new(200)
+            .set_body_json(json!({"Items":[],"TotalRecordCount":0,"StartIndex":0}));
+        Mock::given(path("/UserViews"))
+            .respond_with(empty.clone())
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(backend)
+            .await;
+        Mock::given(path("/UserViews")).respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "Items":[{"Id":folder,"Name":"Clips","Type":"CollectionFolder","CollectionType":"musicvideos"}],
+            "TotalRecordCount":1,"StartIndex":0
+        }))).expect(1).mount(backend).await;
+        Mock::given(path("/Items"))
+            .and(wiremock::matchers::query_param("parentId", folder))
+            .respond_with(empty.clone())
+            .expect(1)
+            .mount(backend)
+            .await;
+        Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(empty)
+            .mount(backend)
+            .await;
+        Indexer::warm(&state, &user, scope.clone(), sessions.clone())
+            .await
+            .unwrap();
+        state.catalog_snapshots.age();
+        Indexer::warm(&state, &user, scope, sessions).await.unwrap();
+        state.catalog_snapshots.settle().await;
+        backend.verify().await;
+    }
+
+    #[tokio::test]
+    async fn saved_mappings_prime_local_search_without_a_client_login() {
+        let (state, pool, servers, upstreams) = super::super::tests::setup().await;
+        // The global search projection is deduplicated even when the viewer
+        // keeps individual libraries separate.
+        state.config.write().await.merge_libraries = false;
+        let auth = &state.user_authorization;
+        let user = auth.create_user("viewer", &"pw".into()).await.unwrap();
+        for ((_, server), backend) in servers.iter().zip(&upstreams) {
+            auth.add_server_mapping(&user.id, server, "alice", &"pw".into(), None)
+                .await
+                .unwrap();
+            Mock::given(path("/System/Info/Public"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(json!({"ServerName":"Test"})),
+                )
+                .mount(backend)
+                .await;
+            Mock::given(path("/Users/AuthenticateByName")).respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "User":{"Id":"remote","Name":"alice","ServerId":"test","Policy":{"IsAdministrator":false,"SyncPlayAccess":"None"}},
+                "SessionInfo":{"Id":"session","UserId":"remote","UserName":"alice","ServerId":"test"},
+                "AccessToken":"upstream","ServerId":"test"
+            }))).expect(1).mount(backend).await;
+            for (route, kind) in [
+                ("/Artists", "MusicArtist"),
+                ("/Persons", "Person"),
+                ("/Studios", "Studio"),
+            ] {
+                Mock::given(path(route)).respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "Items":[{"Id":"12345678901234567890123456789013","Type":kind,"Name":"Before login"}],
+                    "TotalRecordCount":1,"StartIndex":0
+                }))).expect(1).mount(backend).await;
+            }
+            Mock::given(path("/UserViews"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"Items":[],"TotalRecordCount":0,"StartIndex":0})),
+                )
+                .mount(backend)
+                .await;
+            Mock::given(path("/Items")).respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "Items":[{"Id":"12345678901234567890123456789012","Type":"Movie","Name":"Before login","ProviderIds":{"Tmdb":"123"}}],
+                "TotalRecordCount":1,"StartIndex":0
+            }))).expect(2).mount(backend).await;
+        }
+        state.server_storage.check_servers_health().await;
+        let mut indexer = Indexer::default();
+        indexer.pass(&state).await.unwrap();
+        assert_eq!(indexer.logins.len(), 2);
+        indexer.pass(&state).await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM client_logins")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            0
+        );
+        let sessions: Vec<_> = servers
+            .iter()
+            .map(|(_, server)| {
+                let mut session = indexer
+                    .logins
+                    .values()
+                    .find(|l| l.url == server.url.as_str())
+                    .unwrap()
+                    .session
+                    .clone();
+                session.jellyfin_token = "another-session".into();
+                (session, server.clone())
+            })
+            .collect();
+        let scope = VirtualLibraryAccessScope::new(&user.id, servers.iter().map(|(_, s)| s.id));
+        for path in [
+            "Items?recursive=true&includeItemTypes=Movie&includeItemTypes=Series&includeItemTypes=BoxSet&isMissing=false",
+            "Items?recursive=true&includeItemTypes=LiveTvProgram",
+            "Items?recursive=true&mediaTypes=Video&excludeItemTypes=Movie&excludeItemTypes=Episode&excludeItemTypes=TvChannel",
+            "Persons?excludePersonTypes=Artist&excludePersonTypes=AlbumArtist",
+            "Artists?",
+            "Studios?",
+        ] {
+            let original_request = reqwest::Request::new(reqwest::Method::GET,
+                format!("http://localhost/{path}&userId={}&fields=PrimaryImageAspectRatio&fields=CanDelete&fields=MediaSourceCount&imageTypeLimit=1&enableTotalRecordCount=false&limit=1&searchTerm=before",user.id).parse().unwrap());
+            let context = RequestContext::new(&original_request, Some(JellyfinAuthorization::XEmbyToken("client".into())),
+                Some(user.clone()),Some(sessions.clone()),Some(scope.clone()));
+            let result = get_catalog(&state,OperationRequest {original_request,context,body_analysis:None})
+                .await.unwrap().into_json().unwrap();
+            let expected = usize::from(!path.contains("LiveTvProgram"));
+            assert_eq!(result["Items"].as_array().unwrap().len(),expected,"{path}");
+        }
+        for backend in upstreams {
+            backend.verify().await;
+        }
+    }
+}

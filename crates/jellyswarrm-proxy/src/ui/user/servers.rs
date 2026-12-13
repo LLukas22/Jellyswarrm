@@ -214,13 +214,7 @@ pub(crate) async fn get_user_servers(
         ui_route: state.paths.ui_route(),
     };
 
-    match template.render() {
-        Ok(html) => Html(html).into_response(),
-        Err(e) => {
-            error!("Failed to render user server list template: {}", e);
-            (StatusCode::INTERNAL_SERVER_ERROR, "Template error").into_response()
-        }
-    }
+    crate::ui::render(template)
 }
 
 pub(crate) async fn connect_server(
