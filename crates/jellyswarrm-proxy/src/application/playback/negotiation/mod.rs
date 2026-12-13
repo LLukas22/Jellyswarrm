@@ -126,11 +126,18 @@ pub(crate) async fn playback_info(
         &requested_item_id,
     )
     .await?;
-    let mut initial_target = initial.target;
-    if selected_source
+    // Only a version the client named counts as the viewer's choice; a
+    // source picked from a resume point below does not.
+    let explicit_source = selected_source
         .as_ref()
-        .is_none_or(|source| source.as_str().trim().is_empty())
-    {
+        .is_some_and(|source| !source.as_str().trim().is_empty());
+    let viewer_key = initial
+        .target
+        .session()
+        .map(|session| session.user_id.as_str().to_owned())
+        .unwrap_or_default();
+    let mut initial_target = initial.target;
+    if !explicit_source {
         let ticks = input
             .original_request
             .url()
@@ -144,17 +151,32 @@ pub(crate) async fn playback_info(
         } else {
             None
         };
+        // A resume point names its copy. Otherwise successive episodes keep
+        // the server of the previous one, then the viewer's earlier choice or
+        // the preselected best version wins.
+        let mut preferred = None;
         if let Some((target, source)) = resume {
             initial_target = target;
             payload.media_source_id = source.as_ref().map(|id| id.as_str().to_owned());
             selected_source = source;
-        } else if let Some(continuity) = &continuity {
-            if let Some(preferred) = continuity
-                .preferred_target(state, &input.context, &requested_item_id)
-                .await?
-            {
-                initial_target = preferred;
+        } else {
+            if let Some(continuity) = &continuity {
+                preferred = continuity
+                    .preferred_target(state, &input.context, &requested_item_id)
+                    .await?;
             }
+            if preferred.is_none() {
+                preferred = super::best_version::preferred_target(
+                    state,
+                    &input.context,
+                    &requested_item_id,
+                    &viewer_key,
+                )
+                .await?;
+            }
+        }
+        if let Some(preferred) = preferred {
+            initial_target = preferred;
         }
     }
     // Explicit false is a preview, not a change to the client's playing server.
@@ -308,6 +330,15 @@ pub(crate) async fn playback_info(
             if is_playback && !response.media_sources.is_empty() {
                 if let Some(continuity) = &continuity {
                     continuity.remember(&state.client_sessions, server.id).await;
+                }
+                if explicit_source {
+                    super::best_version::remember_choice(
+                        state,
+                        &requested_item_id,
+                        &viewer_key,
+                        server.id,
+                    )
+                    .await;
                 }
             }
             debug!(server_id = %server.id, source_count = response.media_sources.len(), "Playback negotiation completed");
