@@ -30,6 +30,28 @@ fn list(items: Vec<Value>) -> ResponseTemplate {
         .set_body_json(json!({"TotalRecordCount": items.len(), "StartIndex": 0, "Items": items}))
 }
 
+/// Honours `StartIndex` and `Limit` like Jellyfin, reporting `total` as given.
+fn paged(items: Vec<Value>, total: usize) -> impl Fn(&wiremock::Request) -> ResponseTemplate {
+    move |request: &wiremock::Request| {
+        let param = |name: &str| {
+            request
+                .url
+                .query_pairs()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .and_then(|(_, v)| v.parse::<usize>().ok())
+        };
+        let start = param("StartIndex").unwrap_or(0);
+        let page = items
+            .iter()
+            .skip(start)
+            .take(param("Limit").unwrap_or(usize::MAX))
+            .cloned()
+            .collect::<Vec<_>>();
+        ResponseTemplate::new(200)
+            .set_body_json(json!({"TotalRecordCount": total, "StartIndex": start, "Items": page}))
+    }
+}
+
 #[tokio::test]
 async fn configured_and_automatic_libraries_survive_batch_lookup() {
     for automatic in [false, true] {
@@ -992,17 +1014,57 @@ async fn indexed_directory_details_use_exact_names_and_translated_ids() {
             } else {
                 vec![]
             };
-            Mock::given(path(format!("/{dir}")))
-                .respond_with(list(items))
-                .expect(1)
-                .mount(server)
-                .await;
+            let mock = Mock::given(path(format!("/{dir}")));
+            // Jellyfin's /Years total counts media items, so its scan
+            // ends on an empty page instead of the reported total.
+            let mock = if dir == "Years" {
+                mock.respond_with(paged(items, 40)).expect(1..=2)
+            } else {
+                mock.respond_with(list(items)).expect(1)
+            };
+            mock.mount(server).await;
         }
         let listing = catalog(&f, &format!("/{dir}")).await;
         let item = catalog(&f, &format!("/{dir}/{encoded}")).await;
         assert_eq!(item["Id"], listing["Items"][0]["Id"]);
         assert_eq!(item["Name"], listing["Items"][0]["Name"]);
     }
+}
+
+/// Jellyfin's `/Years` counts the media items behind the years, not the years
+/// it lists. The scan must not treat that count as an incomplete inventory.
+#[tokio::test]
+async fn years_scan_completes_despite_jellyfins_item_count_total() {
+    let f = Fixture::new().await;
+    f.healthy().await;
+    f.state.config.write().await.deduplicate_media = false;
+    f.state.config.write().await.include_server_name_in_media = false;
+    for (i, server) in f.upstreams.iter().enumerate() {
+        let years = if i == 0 {
+            vec!["2024", "2025"]
+        } else {
+            vec!["2026"]
+        };
+        let items = years
+            .iter()
+            .map(|year| json!({"Id":format!("year-{i}-{year}"),"Type":"Year","Name":year}))
+            .collect();
+        // As in Jellyfin 12.4: far more "records" than years.
+        Mock::given(path("/Years"))
+            .respond_with(paged(items, 40))
+            .mount(server)
+            .await;
+    }
+    let years = catalog(&f, "/Years").await;
+    let mut names = years["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|year| year["Name"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    names.sort();
+    assert_eq!(names, ["2024", "2025", "2026"]);
+    assert_eq!(years["TotalRecordCount"], 3);
 }
 
 #[tokio::test]

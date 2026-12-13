@@ -352,11 +352,32 @@ mod tests {
                 "SessionInfo":{"Id":"session","UserId":"remote","UserName":"alice","ServerId":"test"},
                 "AccessToken":"upstream","ServerId":"test"
             }))).expect(1).mount(backend).await;
+            // Jellyfin's /Years total counts media items, not years, so its
+            // scan ends on an empty page: page through it like Jellyfin does.
+            Mock::given(path("/Years"))
+                .respond_with(|request: &wiremock::Request| {
+                    let start = request
+                        .url
+                        .query_pairs()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("StartIndex"))
+                        .and_then(|(_, v)| v.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    let items = if start == 0 {
+                        json!([{"Id":"12345678901234567890123456789013","Type":"Year","Name":"Before login"}])
+                    } else {
+                        json!([])
+                    };
+                    ResponseTemplate::new(200).set_body_json(
+                        json!({"Items":items,"TotalRecordCount":7,"StartIndex":start}),
+                    )
+                })
+                .expect(2)
+                .mount(backend)
+                .await;
             for (route, kind) in [
                 ("/Artists", "MusicArtist"),
                 ("/Artists/AlbumArtists", "MusicArtist"),
                 ("/Genres", "Genre"),
-                ("/Years", "Year"),
                 ("/Persons", "Person"),
                 ("/Studios", "Studio"),
             ] {

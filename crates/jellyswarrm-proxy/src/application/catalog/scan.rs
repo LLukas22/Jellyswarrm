@@ -89,6 +89,9 @@ pub(super) enum ScanStep {
 pub(crate) struct PageMeta {
     /// `StartIndex` and `TotalRecordCount` of a counted page.
     count: Option<(i64, i64)>,
+    /// The page is counted, but its `TotalRecordCount` does not count the
+    /// rows it pages through. Only an empty page then ends the scan.
+    unreliable_total: bool,
     /// Backend item IDs, in order.
     ids: Vec<String>,
 }
@@ -102,16 +105,39 @@ impl PageMeta {
                 }
                 ItemsResponseVariants::Bare(_) => None,
             },
+            unreliable_total: false,
             ids: page.items().iter().map(|item| item.id.clone()).collect(),
         }
+    }
+
+    /// Jellyfin's `/Years` reports the number of media items behind the
+    /// years as `TotalRecordCount`, not the number of years it lists. Such a
+    /// count proves nothing, so the scan must end on an empty page instead.
+    /// The page keeps its counted shape for the client response.
+    pub(crate) fn of_listing(page: &ItemsResponseVariants, url: &url::Url) -> Self {
+        let mut meta = Self::of(page);
+        meta.unreliable_total = url
+            .path()
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .is_some_and(|segment| segment.eq_ignore_ascii_case("Years"));
+        meta
+    }
+
+    pub(crate) fn is_counted(&self) -> bool {
+        self.count.is_some()
     }
 
     pub(crate) fn len(&self) -> usize {
         self.ids.len()
     }
 
+    /// A total the scan can rely on to bound paging.
     pub(crate) fn total(&self) -> Option<usize> {
-        self.count.map(|(_, total)| total.max(0) as usize)
+        self.count
+            .filter(|_| !self.unreliable_total)
+            .map(|(_, total)| total.max(0) as usize)
     }
 }
 
@@ -151,7 +177,7 @@ impl ScanProgress {
         self.pages += 1;
         // A stable counted response already bounds the scan. Only uncounted
         // sources need a fixed work budget to detect an endless inventory.
-        if !counted
+        if (!counted || page.unreliable_total)
             && (self.pages > MAX_SCAN_PAGES
                 || self.offset().saturating_add(page.ids.len()) > MAX_SCAN_ITEMS)
         {
@@ -165,7 +191,7 @@ impl ScanProgress {
                 {
                     return Err(incomplete(PartialReason::Changed));
                 }
-                Some(total_record_count as usize)
+                (!page.unreliable_total).then_some(total_record_count as usize)
             }
             None => None,
         };

@@ -637,6 +637,8 @@ async fn scan_pages<P: Send + 'static>(
     let mut progress = ScanProgress::default();
 
     let mut known_total: Option<usize> = None;
+    // The client response keeps a counted shape even when the total is unreliable.
+    let mut counted = false;
     let mut page_size = UPSTREAM_PAGE_SIZE;
     // Length of the last short page. A backend that caps its pages returns
     // the same short length again; one that returned a short page only once
@@ -701,8 +703,8 @@ async fn scan_pages<P: Send + 'static>(
         if let Some(total) = meta.total() {
             known_total = Some(total);
         }
-        let bare_inventory =
-            matches!(policy, ScanPolicy::LibraryInventory) && meta.total().is_none();
+        counted |= meta.is_counted();
+        let bare_inventory = matches!(policy, ScanPolicy::LibraryInventory) && !meta.is_counted();
         let received = meta.len();
         let step = progress.accept_meta(&meta)?;
         libraries.extend(discovered);
@@ -736,7 +738,7 @@ async fn scan_pages<P: Send + 'static>(
     if matches!(policy, ScanPolicy::Items) {
         track_libraries(state, server, &libraries).await;
     }
-    Ok(if known_total.is_some() {
+    Ok(if counted {
         ResponseShape::Counted
     } else {
         ResponseShape::Bare
@@ -836,8 +838,9 @@ impl<P: Send + 'static> PageJob<P> {
             start,
             limit,
         } = page;
+        let url = request.url().clone();
         let page = self.fetch(request).await?;
-        let meta = super::scan::PageMeta::of(&page);
+        let meta = super::scan::PageMeta::of_listing(&page, &url);
         if !self.translate {
             return Ok(FetchedPage {
                 meta,
