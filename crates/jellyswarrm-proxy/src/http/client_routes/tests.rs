@@ -64,13 +64,14 @@ async fn check_selected_source_detail(catalog_scopes: &[&str]) {
             .and(path(format!("/Items/{owner_id}")))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "Id": owner_id, "Name": format!("Owner {index} [Server {index}]"),
+                "UserData": {"ItemId":owner_id,"Key":"movie","Played":false,"PlayCount":0,"IsFavorite":false,"PlaybackPositionTicks":0},
                 "Type": "Movie", "Overview": format!("Selected metadata {index}"),
                 "MediaSources": [{"Id": source_id, "Name": "Movie (2026) - theatrical", "Type": "Default",
                     "Path": format!("/media/{index}/Movie (2026)/Movie (2026) - theatrical.mkv"), "SupportsDirectPlay": true,
                     "DefaultAudioStreamIndex": index,
                     "MediaStreams": [{"Type": "Audio", "Index": index, "Language": "deu"}]}]
             })))
-            .expect(catalog_scopes.len() as u64 + 2)
+            .expect(1)
             .mount(&upstream)
             .await;
         let server_id = state
@@ -115,9 +116,7 @@ async fn check_selected_source_detail(catalog_scopes: &[&str]) {
         });
         sessions.push((
             AuthorizationSession {
-                id: index,
                 user_id: "viewer".into(),
-                server_url: upstream.uri(),
                 device: Device {
                     client: "test".into(),
                     device: "test".into(),

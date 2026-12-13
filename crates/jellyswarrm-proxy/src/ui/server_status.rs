@@ -27,36 +27,19 @@ pub(crate) async fn check_server_status(
 ) -> impl IntoResponse {
     // Get the server details first
     match state.get_server_by_id(server_id).await {
-        Ok(Some(_)) => match state.server_status(server_id).await {
-            ServerHealthStatus::Healthy(info) => {
-                let template = ServerStatusTemplate {
+        Ok(Some(_)) => {
+            let template = match state.server_status(server_id).await {
+                ServerHealthStatus::Healthy(info) => ServerStatusTemplate {
                     error_message: None,
                     server_version: info.version,
-                };
-
-                match template.render() {
-                    Ok(html) => Html(html).into_response(),
-                    Err(e) => {
-                        error!("Failed to render status template: {}", e);
-                        (StatusCode::INTERNAL_SERVER_ERROR, "Template error").into_response()
-                    }
-                }
-            }
-            ServerHealthStatus::Unhealthy(e) => {
-                let template = ServerStatusTemplate {
-                    error_message: Some(format!("Error: {}", e)),
+                },
+                ServerHealthStatus::Unhealthy(error) => ServerStatusTemplate {
+                    error_message: Some(format!("Error: {error}")),
                     server_version: None,
-                };
-
-                match template.render() {
-                    Ok(html) => Html(html).into_response(),
-                    Err(e) => {
-                        error!("Failed to render status template: {}", e);
-                        (StatusCode::INTERNAL_SERVER_ERROR, "Template error").into_response()
-                    }
-                }
-            }
-        },
+                },
+            };
+            crate::ui::render(template)
+        }
         Ok(None) => (
             StatusCode::NOT_FOUND,
             Html("<span style=\"color: #dc3545;\">Server not found</span>"),

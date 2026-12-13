@@ -109,6 +109,27 @@ To remove a user or unlink a specific server mapping, simply press the **Delete*
 When deleting a user, you can optionally choose to **Delete from all servers**, which will attempt to remove the user account from all connected Jellyfin instances where the admin has access.  
 
 
+## Browsing and refreshing libraries
+
+**My Media** shows each mapped server separately. Recently viewed folders and
+counts appear when the page opens. Uncached servers load independently, and
+opening a folder loads its first 20 items. An unavailable count is omitted.
+
+The admin **Libraries** page shows saved groups and discovered libraries
+immediately. A background check looks for changes. Choose **Refresh libraries**
+to request a fresh inventory from every backend. Only a successful inventory
+from a server administrator can remove missing libraries from the shared
+admin board. Mapped accounts contribute only the folders they can see.
+
+For each viewer, automatic and manual groups use the latest complete folder
+list fetched with that viewer’s account on each server. A successful empty
+list removes that server’s folders for the viewer. A failed request keeps the
+last known list. Filtered results cannot erase folders from a complete list.
+
+Both pages use library notifications from active Jellyfin sessions. Changes
+appear on the next request. Without notifications, the next request after
+30 seconds checks again. Reload an open page to see the latest results.
+
 ## Global Settings  
 
 <p align="center">

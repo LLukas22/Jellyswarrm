@@ -173,6 +173,10 @@ impl Fixture {
             session_store,
             addr,
         );
+        // Like production (`startup::bootstrap`).
+        let listener = axum::serve::ListenerExt::tap_io(listener, |stream| {
+            let _ = stream.set_nodelay(true);
+        });
         let task = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });

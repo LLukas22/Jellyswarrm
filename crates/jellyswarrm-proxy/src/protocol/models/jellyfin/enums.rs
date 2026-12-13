@@ -43,53 +43,57 @@ pub(crate) enum BaseItemKind {
     Unknown(String),
 }
 
+impl BaseItemKind {
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            Self::AggregateFolder => "AggregateFolder",
+            Self::Audio => "Audio",
+            Self::AudioBook => "AudioBook",
+            Self::BasePluginFolder => "BasePluginFolder",
+            Self::Book => "Book",
+            Self::BoxSet => "BoxSet",
+            Self::Channel => "Channel",
+            Self::ChannelFolderItem => "ChannelFolderItem",
+            Self::CollectionFolder => "CollectionFolder",
+            Self::Episode => "Episode",
+            Self::Folder => "Folder",
+            Self::Genre => "Genre",
+            Self::ManualPlaylistsFolder => "ManualPlaylistsFolder",
+            Self::Movie => "Movie",
+            Self::LiveTvChannel => "LiveTvChannel",
+            Self::LiveTvProgram => "LiveTvProgram",
+            Self::MusicAlbum => "MusicAlbum",
+            Self::MusicArtist => "MusicArtist",
+            Self::MusicGenre => "MusicGenre",
+            Self::MusicVideo => "MusicVideo",
+            Self::Person => "Person",
+            Self::Photo => "Photo",
+            Self::PhotoAlbum => "PhotoAlbum",
+            Self::Playlist => "Playlist",
+            Self::PlaylistsFolder => "PlaylistsFolder",
+            Self::Program => "Program",
+            Self::Recording => "Recording",
+            Self::Season => "Season",
+            Self::Series => "Series",
+            Self::Studio => "Studio",
+            Self::Trailer => "Trailer",
+            Self::TvChannel => "TvChannel",
+            Self::TvProgram => "TvProgram",
+            Self::UserRootFolder => "UserRootFolder",
+            Self::UserView => "UserView",
+            Self::Video => "Video",
+            Self::Year => "Year",
+            Self::Unknown(name) => name,
+        }
+    }
+}
+
 impl Serialize for BaseItemKind {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
-        match self {
-            BaseItemKind::AggregateFolder => serializer.serialize_str("AggregateFolder"),
-            BaseItemKind::Audio => serializer.serialize_str("Audio"),
-            BaseItemKind::AudioBook => serializer.serialize_str("AudioBook"),
-            BaseItemKind::BasePluginFolder => serializer.serialize_str("BasePluginFolder"),
-            BaseItemKind::Book => serializer.serialize_str("Book"),
-            BaseItemKind::BoxSet => serializer.serialize_str("BoxSet"),
-            BaseItemKind::Channel => serializer.serialize_str("Channel"),
-            BaseItemKind::ChannelFolderItem => serializer.serialize_str("ChannelFolderItem"),
-            BaseItemKind::CollectionFolder => serializer.serialize_str("CollectionFolder"),
-            BaseItemKind::Episode => serializer.serialize_str("Episode"),
-            BaseItemKind::Folder => serializer.serialize_str("Folder"),
-            BaseItemKind::Genre => serializer.serialize_str("Genre"),
-            BaseItemKind::ManualPlaylistsFolder => {
-                serializer.serialize_str("ManualPlaylistsFolder")
-            }
-            BaseItemKind::Movie => serializer.serialize_str("Movie"),
-            BaseItemKind::LiveTvChannel => serializer.serialize_str("LiveTvChannel"),
-            BaseItemKind::LiveTvProgram => serializer.serialize_str("LiveTvProgram"),
-            BaseItemKind::MusicAlbum => serializer.serialize_str("MusicAlbum"),
-            BaseItemKind::MusicArtist => serializer.serialize_str("MusicArtist"),
-            BaseItemKind::MusicGenre => serializer.serialize_str("MusicGenre"),
-            BaseItemKind::MusicVideo => serializer.serialize_str("MusicVideo"),
-            BaseItemKind::Person => serializer.serialize_str("Person"),
-            BaseItemKind::Photo => serializer.serialize_str("Photo"),
-            BaseItemKind::PhotoAlbum => serializer.serialize_str("PhotoAlbum"),
-            BaseItemKind::Playlist => serializer.serialize_str("Playlist"),
-            BaseItemKind::PlaylistsFolder => serializer.serialize_str("PlaylistsFolder"),
-            BaseItemKind::Program => serializer.serialize_str("Program"),
-            BaseItemKind::Recording => serializer.serialize_str("Recording"),
-            BaseItemKind::Season => serializer.serialize_str("Season"),
-            BaseItemKind::Series => serializer.serialize_str("Series"),
-            BaseItemKind::Studio => serializer.serialize_str("Studio"),
-            BaseItemKind::Trailer => serializer.serialize_str("Trailer"),
-            BaseItemKind::TvChannel => serializer.serialize_str("TvChannel"),
-            BaseItemKind::TvProgram => serializer.serialize_str("TvProgram"),
-            BaseItemKind::UserRootFolder => serializer.serialize_str("UserRootFolder"),
-            BaseItemKind::UserView => serializer.serialize_str("UserView"),
-            BaseItemKind::Video => serializer.serialize_str("Video"),
-            BaseItemKind::Year => serializer.serialize_str("Year"),
-            BaseItemKind::Unknown(s) => serializer.serialize_str(s),
-        }
+        serializer.serialize_str(self.as_str())
     }
 }
 

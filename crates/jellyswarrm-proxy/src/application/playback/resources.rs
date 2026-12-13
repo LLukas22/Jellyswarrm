@@ -3,7 +3,7 @@
 use super::target::{MediaTargetResolver, PlaybackIntent, ResolutionError, SelectionPolicy};
 use crate::application::error::{ApplicationError, FailureStage};
 use crate::application::media_services::MediaServices;
-use tracing::info;
+use tracing::debug;
 
 use crate::{
     application::request::{
@@ -133,7 +133,8 @@ async fn forward_media_request(
 
     match server.media_streaming_mode {
         MediaStreamingMode::Redirect => {
-            info!(
+            // Debug, not info: this runs for every segment and range request.
+            debug!(
                 "Redirecting {} via {}: {}",
                 log_label,
                 server.name,
@@ -144,7 +145,7 @@ async fn forward_media_request(
             delivery::redirect(&request, token.as_deref()).map_err(ApplicationError::from)
         }
         MediaStreamingMode::Proxy => {
-            info!(
+            debug!(
                 "Proxying {} from {}: {}",
                 log_label,
                 server.name,
@@ -185,18 +186,6 @@ fn request_user_id(context: &RequestContext) -> Option<&str> {
     })
 }
 
-async fn build_request(
-    state: &MediaServices,
-    target: &AuthorizedTarget,
-    request: &reqwest::Request,
-) -> Result<reqwest::Request, ApplicationError> {
-    state
-        .request_builder()
-        .build(target, request)
-        .await
-        .map_err(Into::into)
-}
-
 /// Downloads retain fallback-proxy ownership and credential resolution, but use
 /// streaming transport rather than buffering the entire file as an API response.
 pub(crate) async fn get_download(
@@ -204,7 +193,7 @@ pub(crate) async fn get_download(
     operation: OperationRequest,
 ) -> Result<DeliveryResponse, ApplicationError> {
     let resolved = operation.resolve_target(state).await?;
-    let request = build_request(state, &resolved.target, &operation.original_request).await?;
+    let request = operation.build_for(state, &resolved.target).await?;
     let timeout = state.config.read().await.timeout;
     let proxy_api_key = proxy_api_key(&operation.context);
     let context = delivery::DeliveryContext::new(
@@ -249,7 +238,7 @@ pub(crate) async fn get_video_resource(
         SelectionPolicy::Resource,
     )
     .await?;
-    let request = build_request(state, &target, &operation.original_request).await?;
+    let request = operation.build_for(state, &target).await?;
     forward_media_request(
         state,
         target.server(),
@@ -293,7 +282,7 @@ pub(crate) async fn get_stream(
         )
         .await?;
         let server = target.server().clone();
-        let request = build_request(state, &target, &operation.original_request).await?;
+        let request = operation.build_for(state, &target).await?;
         let original_item_id =
             extract_stream_item_id(request.url().path()).map(BackendItemId::from);
         let response = forward_media_request(
@@ -330,7 +319,7 @@ pub(crate) async fn get_stream(
         SelectionPolicy::Direct,
     )
     .await?;
-    let request = build_request(state, &target, &operation.original_request).await?;
+    let request = operation.build_for(state, &target).await?;
     forward_media_request(
         state,
         target.server(),

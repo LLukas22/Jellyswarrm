@@ -1,6 +1,9 @@
 //! Federated catalog regressions for merging, pagination, scoping, and backend failures.
 
-use super::media_reconciliation::{get_aggregate_show_items, get_virtual_library_items};
+use super::as_json::{
+    get_aggregate_show_items, get_catalog, get_live_tv_programs, get_show_children,
+    get_virtual_library_items,
+};
 use super::*;
 use crate::application::catalog::library_resolution::ResolvedCatalogParent;
 use crate::{
@@ -25,6 +28,18 @@ pub(crate) async fn setup() -> (
         .connect("sqlite::memory:")
         .await
         .unwrap();
+    setup_with_pool(pool).await
+}
+
+/// [`setup`] on a given, empty database.
+pub(crate) async fn setup_with_pool(
+    pool: sqlx::SqlitePool,
+) -> (
+    MediaFixture,
+    sqlx::SqlitePool,
+    Vec<(AuthorizationSession, Server)>,
+    Vec<MockServer>,
+) {
     MIGRATOR.run(&pool).await.unwrap();
     let state = MediaFixture::new(
         pool.clone(),
@@ -45,9 +60,7 @@ pub(crate) async fn setup() -> (
         let server = Server::from_row(row).unwrap();
         sessions.push((
             AuthorizationSession {
-                id: index,
                 user_id: "viewer".into(),
-                server_url: upstream.uri(),
                 device: Device {
                     client: "test".into(),
                     device: "test".into(),
@@ -105,8 +118,7 @@ pub(crate) fn request(path: &str, sessions: &[(AuthorizationSession, Server)]) -
 }
 
 #[tokio::test]
-async fn request_independent_refresh_shares_paging_reconciliation_and_interactive_identity() {
-    use crate::application::catalog::refresh::{refresh, CatalogRefresh};
+async fn paged_library_preserves_colliding_parent_ids_and_members_across_partial_refresh() {
     let (state, _pool, sessions, upstreams) = setup().await;
     let library = state
         .virtual_library_service
@@ -114,7 +126,7 @@ async fn request_independent_refresh_shares_paging_reconciliation_and_interactiv
         .await
         .unwrap();
     for (index, (_, server)) in sessions.iter().enumerate() {
-        // Same-backend ID collision also applies to refresh input: only virtual
+        // The backend parent collides with a different virtual ID. Only virtual
         // member IDs may enter the shared request construction stage.
         let decoy = state
             .media_storage
@@ -142,53 +154,32 @@ async fn request_independent_refresh_shares_paging_reconciliation_and_interactiv
                 ResponseTemplate::new(200).set_body_json(json!({"Items":items,"StartIndex":start,"TotalRecordCount":2}))
             }).mount(&upstreams[index]).await;
     }
-    let make_input = || CatalogRefresh {
-        library_id: library.virtual_id.clone(),
-        access_scope: VirtualLibraryAccessScope::new(
-            "viewer",
-            sessions.iter().map(|(_, server)| server.id),
-        ),
-        sessions: sessions
-            .iter()
-            .map(|(session, _)| session.clone())
-            .collect(),
-    };
-    // No reqwest/http request is constructed for either refresh invocation.
-    let first = refresh(&state, make_input()).await.unwrap();
-    assert!(first.report.is_complete_inventory());
-    assert_eq!(first.report.outcomes().len(), sessions.len());
-    assert_eq!(first.response["Items"].as_array().unwrap().len(), 2);
-    for upstream in &upstreams {
-        assert_eq!(upstream.received_requests().await.unwrap().len(), 2);
-    }
-    let interactive = get_catalog(
-        &state,
-        request(
-            &format!(
-                "/Items?ParentId={}&Recursive=true&IncludeItemTypes=Movie,Series,Season,Episode",
-                library.virtual_id
-            ),
-            &sessions,
-        ),
-    )
-    .await
-    .unwrap();
-    assert_eq!(interactive, first.response);
-    let first_ids = first.response["Items"]
+    let path = format!(
+        "/Items?ParentId={}&Recursive=true&IncludeItemTypes=Movie,Series,Season,Episode",
+        library.virtual_id
+    );
+    let load = || get_catalog(&state, request(&path, &sessions));
+    let first = load().await.unwrap();
+    let first_ids = first["Items"]
         .as_array()
         .unwrap()
         .iter()
         .map(|item| item["Id"].clone())
         .collect::<Vec<_>>();
+    assert_eq!(first_ids.len(), 2);
+    for upstream in &upstreams {
+        assert_eq!(upstream.received_requests().await.unwrap().len(), 2);
+    }
     // Losing a source does not turn a partial refresh into a pruning inventory.
     upstreams[1].reset().await;
     Mock::given(method("GET"))
         .respond_with(ResponseTemplate::new(503))
         .mount(&upstreams[1])
         .await;
-    let partial = refresh(&state, make_input()).await.unwrap();
-    assert!(!partial.report.is_complete_inventory());
-    let ids = partial.response["Items"]
+    state.catalog_snapshots.invalidate_viewer("viewer");
+    let partial = load().await.unwrap();
+    assert_eq!(upstreams[0].received_requests().await.unwrap().len(), 4);
+    let ids = partial["Items"]
         .as_array()
         .unwrap()
         .iter()
@@ -212,59 +203,12 @@ async fn request_independent_refresh_shares_paging_reconciliation_and_interactiv
             2
         );
     }
-    // The earlier interactive response was materialized. A refresh must fence
-    // it so the next interactive request does not silently return stale cache.
-    let before = upstreams[0].received_requests().await.unwrap().len();
-    let _ = get_catalog(
-        &state,
-        request(
-            &format!(
-                "/Items?ParentId={}&Recursive=true&IncludeItemTypes=Movie,Series,Season,Episode",
-                library.virtual_id
-            ),
-            &sessions,
-        ),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        upstreams[0].received_requests().await.unwrap().len(),
-        before + 2
-    );
-}
-
-#[tokio::test]
-async fn request_independent_refresh_rejects_foreign_viewer_credentials_before_traffic() {
-    use crate::application::{
-        catalog::refresh::{refresh, CatalogRefresh},
-        error::ApplicationError,
-    };
-    let (state, _pool, sessions, upstreams) = setup().await;
-    let result = refresh(
-        &state,
-        CatalogRefresh {
-            library_id: "unresolved".into(),
-            access_scope: VirtualLibraryAccessScope::new(
-                "other-viewer",
-                sessions.iter().map(|(_, server)| server.id),
-            ),
-            sessions: sessions
-                .iter()
-                .map(|(session, _)| session.clone())
-                .collect(),
-        },
-    )
-    .await;
-    assert!(matches!(result, Err(ApplicationError::AccessDenied)));
-    for upstream in upstreams {
-        assert!(upstream.received_requests().await.unwrap().is_empty());
-    }
 }
 
 #[tokio::test]
 async fn catalog_service_boundaries_preserve_source_and_storage_causes() {
     use crate::application::{
-        catalog::{filters::get_filters, get_catalog},
+        catalog::{as_json::get_catalog, filters::get_filters},
         request::input::OperationRequest,
     };
     let (state, pool, sessions, upstreams) = setup().await;
@@ -364,6 +308,117 @@ pub(crate) fn library_items(count: usize) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+#[tokio::test]
+async fn filtered_views_add_routes_and_incomplete_metadata_preserves_them() {
+    let (state, _, sessions, upstreams) = setup().await;
+    state.config.write().await.merge_libraries = true;
+    let scope =
+        VirtualLibraryAccessScope::new("viewer", sessions.iter().map(|(_, server)| server.id));
+    let views = async |url: &str, items: Vec<Value>| {
+        for upstream in &upstreams {
+            upstream.reset().await;
+            Mock::given(method("GET"))
+                .and(path("/UserViews"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "Items":items, "TotalRecordCount":items.len(), "StartIndex":0
+                })))
+                .mount(upstream)
+                .await;
+        }
+        get_catalog(&state, request(url, &sessions)).await.unwrap()
+    };
+    let check_routes = async |id: &str| {
+        let resolved = state
+            .virtual_library_service
+            .resolve(id, Some(&scope))
+            .await
+            .unwrap();
+        let crate::libraries::service::VirtualLibraryResolution::Resolved(group) = resolved else {
+            panic!("published library {id} has no route");
+        };
+        assert_eq!(group.members.len(), sessions.len());
+    };
+    let first = views("/UserViews", library_items(1)).await;
+    let original = first["Items"][0]["Id"].as_str().unwrap();
+    let filtered = views(
+        "/UserViews?SearchTerm=1",
+        vec![library_items(2).pop().unwrap()],
+    )
+    .await;
+    assert_eq!(filtered["TotalRecordCount"], 1);
+    let added = filtered["Items"][0]["Id"].as_str().unwrap();
+    assert_ne!(original, added);
+    check_routes(original).await;
+    check_routes(added).await;
+    let mut incomplete = library_items(2);
+    incomplete[1]
+        .as_object_mut()
+        .unwrap()
+        .remove("CollectionType");
+    views("/UserViews?EnableImages=false", incomplete).await;
+    check_routes(added).await;
+    views("/UserViews?EnableImages=true", library_items(1)).await;
+    assert!(matches!(
+        state
+            .virtual_library_service
+            .resolve(added, Some(&scope))
+            .await
+            .unwrap(),
+        crate::libraries::service::VirtualLibraryResolution::Empty { .. }
+    ));
+}
+
+#[tokio::test]
+async fn same_viewer_inventory_supports_plain_automatic_and_configured_roots() {
+    let (state, _pool, sessions, upstreams) = setup().await;
+    for upstream in &upstreams {
+        Mock::given(method("GET"))
+            .and(path("/UserViews"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "Items": library_items(1), "TotalRecordCount": 1, "StartIndex": 0
+            })))
+            .mount(upstream)
+            .await;
+    }
+    let views = || get_catalog(&state, request("/UserViews", &sessions));
+    let plain = views().await.unwrap();
+    assert_eq!(plain["TotalRecordCount"], 2);
+    assert_ne!(plain["Items"][0]["Id"], plain["Items"][1]["Id"]);
+    // A search parameter on Views must not send folders through media deduplication.
+    let filtered = get_catalog(&state, request("/UserViews?SearchTerm=Library", &sessions))
+        .await
+        .unwrap();
+    assert_eq!(filtered["Items"], plain["Items"]);
+    state.config.write().await.merge_libraries = true;
+    let automatic = views().await.unwrap();
+    assert_eq!(automatic["TotalRecordCount"], 1);
+    let group = state
+        .virtual_library_service
+        .create_group("Cinema")
+        .await
+        .unwrap();
+    for (_, server) in &sessions {
+        state
+            .virtual_library_service
+            .add_member(
+                &group.virtual_id,
+                server.id,
+                "library-0",
+                "Library 0",
+                "movies",
+            )
+            .await
+            .unwrap();
+    }
+    for automatic in [true, false] {
+        state.config.write().await.merge_libraries = automatic;
+        let configured = views().await.unwrap();
+        assert_eq!(configured["TotalRecordCount"], 1);
+        assert_eq!(configured["Items"][0]["Id"], group.virtual_id);
+        assert_eq!(configured["Items"][0]["Name"], "Cinema");
+    }
 }
 
 #[tokio::test]
@@ -1277,9 +1332,7 @@ async fn search_merges_movies_and_series_without_server_tags() {
 
 #[tokio::test]
 async fn item_catalog_seasons_use_their_provider_matched_series_parent() {
-    use super::{
-        library_resolution::CatalogFetchTarget, media_reconciliation::get_virtual_library_items,
-    };
+    use super::{as_json::get_virtual_library_items, library_resolution::CatalogFetchTarget};
 
     let (state, _pool, sessions, upstreams) = setup().await;
     let targets = || {
@@ -1353,9 +1406,7 @@ async fn item_catalog_seasons_use_their_provider_matched_series_parent() {
 
 #[tokio::test]
 async fn first_recursive_catalog_merges_series_and_numbered_seasons_together() {
-    use super::{
-        library_resolution::CatalogFetchTarget, media_reconciliation::get_virtual_library_items,
-    };
+    use super::{as_json::get_virtual_library_items, library_resolution::CatalogFetchTarget};
     let (state, _pool, sessions, upstreams) = setup().await;
     for (index, upstream) in upstreams.iter().enumerate() {
         Mock::given(method("GET")).and(path("/Items"))
@@ -1446,9 +1497,7 @@ async fn first_recursive_catalog_merges_series_and_numbered_seasons_together() {
 
 #[tokio::test]
 async fn numbered_seasons_with_same_server_duplicates_are_not_hidden() {
-    use super::{
-        library_resolution::CatalogFetchTarget, media_reconciliation::get_aggregate_show_items,
-    };
+    use super::{as_json::get_aggregate_show_items, library_resolution::CatalogFetchTarget};
     let (state, _pool, sessions, upstreams) = setup().await;
     let member_parent_ids = fixture_member_parent_ids(&state, &sessions, "series").await;
     let aggregate = "00000000000000000000000000000100";
@@ -1505,9 +1554,7 @@ async fn show_seasons_with_reused_or_conflicting_provider_ids_merge_by_number() 
 }
 
 async fn check_show_season_navigation(with_provider_ids: bool) {
-    use super::{
-        library_resolution::CatalogFetchTarget, media_reconciliation::get_aggregate_show_items,
-    };
+    use super::{as_json::get_aggregate_show_items, library_resolution::CatalogFetchTarget};
     use wiremock::matchers::{path, query_param};
 
     let (state, _pool, sessions, upstreams) = setup().await;
@@ -1660,10 +1707,7 @@ async fn latest_routes_collapse_before_sort_and_limit_and_retain_partial_identit
         "/Users/viewer/Items/Latest?Limit=2&Fields=Path",
         "/Items/Latest?UserId=viewer&Limit=2&Fields=Path",
     ] {
-        let response =
-            get_items_from_all_servers_if_not_restricted(&state, request(path, &sessions))
-                .await
-                .unwrap();
+        let response = get_catalog(&state, request(path, &sessions)).await.unwrap();
         let items = response
             .as_array()
             .expect("latest must remain a bare array");
@@ -1681,7 +1725,9 @@ async fn latest_routes_collapse_before_sort_and_limit_and_retain_partial_identit
         }
     }
     for upstream in &upstreams {
-        for request in upstream.received_requests().await.unwrap() {
+        let requests = upstream.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1, "both latest aliases share one window");
+        for request in requests {
             let fields = request
                 .url
                 .query_pairs()
@@ -1785,7 +1831,10 @@ async fn latest_virtual_parent_reuses_browse_scope_and_member_routes() {
                     "ProviderIds",
                 ];
                 if request.url.path().eq_ignore_ascii_case("/Items") {
-                    expected.push("SortName");
+                    // A listing scan also asks for what shared item data
+                    // needs.
+                    expected.extend(["Etag", "SortName"]);
+                    expected.sort_unstable();
                 }
                 if values != expected {
                     return ResponseTemplate::new(400);
@@ -1806,7 +1855,8 @@ async fn latest_virtual_parent_reuses_browse_scope_and_member_routes() {
                 }
                 ResponseTemplate::new(200).set_body_json(items)
             })
-            .expect(4)
+            // The bare listing takes two pages. Both Latest aliases share one request.
+            .expect(3)
             .mount(&upstreams[index])
             .await;
     }
@@ -1961,4 +2011,364 @@ async fn latest_preserves_unknown_identity_and_disabled_behavior() {
             CatalogPlan::Interleaved(_)
         ));
     }
+}
+
+#[tokio::test]
+async fn local_search_uses_merged_titles_filters_and_pages_without_backend_reads() {
+    let (state, _, sessions, upstreams) = setup().await;
+    state.config.write().await.merge_libraries = true;
+    for (index, server) in upstreams.iter().enumerate() {
+        let title = if index == 0 { "The Red Planet" } else { "Mars" };
+        Mock::given(path("/Items")).respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "Items":[
+                {"Id":"1","Type":"Movie","Name":title,"OriginalTitle":"Roter Planet","ProviderIds":{"Tmdb":"1"}},
+                {"Id":"2","Type":"Movie","Name":"Mars Attacks","ProviderIds":{"Tmdb":"2"}},
+                {"Id":"3","Type":"Movie","Name":"A Trip to Mars","ProviderIds":{"Tmdb":"3"}},
+                {"Id":"4","Type":"Series","Name":"Mars","ProviderIds":{"Tmdb":"4"}}
+            ], "TotalRecordCount":4,"StartIndex":0
+        }))).expect(1).mount(server).await;
+    }
+    let all = get_catalog(
+        &state,
+        request(
+            "/Items?Recursive=true&IncludeItemTypes=Movie,Series&SortBy=SortName&Limit=1",
+            &sessions,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(all["TotalRecordCount"], 4);
+    let search = async |term: &str| {
+        get_catalog(
+            &state,
+            request(
+                &format!("/Items?Recursive=true&IncludeItemTypes=Movie&SearchTerm={term}"),
+                &sessions,
+            ),
+        )
+        .await
+        .unwrap()
+    };
+    let page = search("mArS&Limit=1&StartIndex=1").await;
+    assert_eq!(page["TotalRecordCount"], 3);
+    assert_eq!(page["StartIndex"], 1);
+    assert_eq!(page["Items"][0]["Name"], "Mars Attacks");
+    let id = search("Mars").await["Items"][0]["Id"].clone();
+    assert!(id.is_string());
+    for name in ["Red%20Planet", "Roter"] {
+        assert_eq!(search(name).await["Items"][0]["Id"], id);
+    }
+    assert_eq!(search("nothing").await["TotalRecordCount"], 0);
+    assert_eq!(
+        search("mars&SortBy=SortName").await["Items"][0]["Name"],
+        "A Trip to Mars"
+    );
+}
+
+#[tokio::test]
+async fn local_search_reuses_only_complete_matching_directories() {
+    let (state, _, sessions, upstreams) = setup().await;
+    for (route, kind, filter) in [
+        (
+            "/Persons",
+            "Person",
+            "ExcludePersonTypes=Artist,AlbumArtist",
+        ),
+        ("/Studios", "Studio", ""),
+        ("/Artists", "MusicArtist", ""),
+    ] {
+        for (i, server) in upstreams.iter().enumerate() {
+            Mock::given(path(route))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "Items":[{"Id":"id","Type":kind,"Name":if i==0 {"Jane"} else {"John"}}],
+                    "TotalRecordCount":1,"StartIndex":0
+                })))
+                .expect(1)
+                .mount(server)
+                .await;
+        }
+        let url = format!("{route}?{filter}");
+        let all = get_catalog(&state, request(&url, &sessions)).await.unwrap();
+        let results = get_catalog(
+            &state,
+            request(
+                &format!("{url}&SearchTerm=jAn&EnableTotalRecordCount=false&Limit=100"),
+                &sessions,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(results["TotalRecordCount"], 1, "{route}");
+        assert_eq!(results["Items"][0]["Id"], all["Items"][0]["Id"]);
+    }
+}
+
+#[tokio::test]
+async fn local_search_falls_back_for_missing_coverage_or_changed_accounts() {
+    let (state, _, sessions, upstreams) = setup().await;
+    state.config.write().await.merge_libraries = true;
+    for server in &upstreams {
+        Mock::given(path("/Items")).respond_with(|r: &wiremock::Request| {
+            let name = if r.url.query_pairs().any(|(k,_)| k=="SearchTerm") {"Backend"} else {"Cached"};
+            ResponseTemplate::new(200).set_body_json(json!({"Items":[{"Id":"1","Name":name,"Type":"Movie"}],"TotalRecordCount":1,"StartIndex":0}))
+        }).mount(server).await;
+    }
+    let base = "/Items?Recursive=true&IncludeItemTypes=Movie";
+    get_catalog(&state, request(base, &sessions)).await.unwrap();
+    let mut changed = sessions.clone();
+    changed[0].0.original_user_id = "another-account".into();
+    for (query, targets) in [
+        ("&SearchTerm=Backend&Filters=IsFavorite", &sessions),
+        ("&SearchTerm=Backend&Fields=People", &sessions),
+        ("&SearchTerm=Backend", &changed),
+        ("&SearchTerm=Backend&ParentId=unknown", &sessions),
+    ] {
+        let result = get_catalog(&state, request(&format!("{base}{query}"), targets))
+            .await
+            .unwrap();
+        assert_eq!(result["TotalRecordCount"], 2, "{query}");
+    }
+    state.catalog_snapshots.age();
+    let stale = get_catalog(
+        &state,
+        request(&format!("{base}&SearchTerm=stale"), &sessions),
+    )
+    .await
+    .unwrap();
+    assert_eq!(stale["TotalRecordCount"], 2);
+    state.catalog_snapshots.expire();
+    get_catalog(&state, request(base, &sessions)).await.unwrap();
+    state.catalog_snapshots.invalidate_viewer("viewer");
+    let result = get_catalog(
+        &state,
+        request(&format!("{base}&SearchTerm=Backend"), &sessions),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["TotalRecordCount"], 2);
+}
+
+#[tokio::test]
+async fn local_search_never_uses_a_bounded_home_row_as_a_complete_inventory() {
+    let (state, _, sessions, upstreams) = setup().await;
+    state.config.write().await.merge_libraries = true;
+    for server in &upstreams {
+        Mock::given(path("/Items"))
+            .respond_with(|r: &wiremock::Request| {
+                let search = r.url.query_pairs().any(|(key, _)| key == "SearchTerm");
+                let name = if search { "Outside" } else { "Row" };
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "Items":[{"Id":name,"Name":name,"Type":"Movie"}],
+                    "TotalRecordCount":1,"StartIndex":0
+                }))
+            })
+            .expect(2)
+            .mount(server)
+            .await;
+    }
+    let base = "/Items?Recursive=true&IncludeItemTypes=Movie&EnableTotalRecordCount=false&Limit=1";
+    get_catalog(&state, request(base, &sessions)).await.unwrap();
+    let results = get_catalog(
+        &state,
+        request(&format!("{base}&SearchTerm=Outside"), &sessions),
+    )
+    .await
+    .unwrap();
+    assert!(results["Items"][0]["Name"]
+        .as_str()
+        .unwrap()
+        .starts_with("Outside"));
+}
+
+#[tokio::test]
+async fn local_sort_reorders_before_paging_and_filter_reads_follow_access_changes() {
+    let (state, _, sessions, upstreams) = setup().await;
+    state.config.write().await.merge_libraries = true;
+    for backend in &upstreams {
+        Mock::given(path("/Items")).respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "Items":[
+                {"Id":"1","Type":"Movie","Name":"Alpha","ProductionYear":2025,"ProviderIds":{"Tmdb":"1"}},
+                {"Id":"2","Type":"Movie","Name":"Beta","ProductionYear":2000,"ProviderIds":{"Tmdb":"2"}}
+            ],"TotalRecordCount":2,"StartIndex":0
+        }))).expect(1).mount(backend).await;
+        Mock::given(path("/Items/Filters2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"Years":[2000,2025]})))
+            .expect(2)
+            .mount(backend)
+            .await;
+    }
+    let base = "/Items?recursive=true&includeItemTypes=Movie&limit=1";
+    for (sort, page, expected) in [
+        ("SortName", 0, "Alpha"),
+        ("ProductionYear", 0, "Beta"),
+        ("ProductionYear", 1, "Alpha"),
+    ] {
+        let response = get_catalog(
+            &state,
+            request(
+                &format!("{base}&sortBy={sort}&startIndex={page}"),
+                &sessions,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response["Items"][0]["Name"], expected);
+        assert_eq!(response["TotalRecordCount"], 2);
+    }
+    for i in 0..3 {
+        if i == 2 {
+            state.catalog_snapshots.invalidate_viewer("viewer");
+        }
+        let mut input = request("/Items/Filters2?includeItemTypes=Movie", &sessions);
+        *input.original_request.body_mut() = Some(reqwest::Body::from(""));
+        let filters = super::filters::get_filters(&state, input).await.unwrap();
+        assert_eq!(filters["Years"], json!([2000, 2025]));
+    }
+}
+
+#[tokio::test]
+async fn warm_inventory_serves_batches_rows_and_filters_without_upstream_reads() {
+    let (state, _, sessions, servers) = setup().await;
+    state.config.write().await.merge_libraries = true;
+    for server in &servers {
+        Mock::given(path("/Items")).respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "Items": (1..=3).map(|id|json!({
+                "Id":format!("{id:032}"), "Type":"Movie","Name":format!("Movie {id}"),"ProviderIds":{"Tmdb":id.to_string()},
+                "ProductionYear": 2000+id, "Genres":["Drama"],"Tags":["Tag"],"OfficialRating":"PG",
+                "ImageTags":{"Primary":"cover","Thumb":"thumb"},
+                "UserData":{"PlaybackPositionTicks":if id==2 {42} else {0},"PlayCount":0,"Played":id==1,"IsFavorite":id==3,"Key":"key","ItemId":format!("{id:032}")}
+            })).collect::<Vec<_>>(), "TotalRecordCount":3,"StartIndex":0
+        }))).expect(1).mount(server).await;
+    }
+    let read = async |url: &str| get_catalog(&state, request(url, &sessions)).await.unwrap();
+    let all = read("/Items?Recursive=true&IncludeItemTypes=Movie,Series&Fields=Genres,Tags").await;
+    let ids = all["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["Id"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(ids.len(), 3);
+    for _ in 0..2 {
+        let batch = read(&format!(
+            "/Items?Ids={},{},{}&StartIndex=1&Limit=1",
+            ids[2], ids[0], ids[2]
+        ))
+        .await;
+        assert_eq!(batch["Items"][0]["Id"], ids[0]);
+        assert_eq!(batch["TotalRecordCount"], 2);
+    }
+    for (params, selected) in [
+        ("Filters=IsFavorite", 2),
+        ("IsPlayed=true", 0),
+        ("Filters=IsResumable", 1),
+        ("Years=2002&Genres=Drama&Tags=Tag&OfficialRatings=PG", 1),
+    ] {
+        let result = read(&format!(
+            "/Items?Recursive=true&IncludeItemTypes=Movie&{params}"
+        ))
+        .await;
+        assert_eq!(result["TotalRecordCount"], 1, "{params}");
+        assert_eq!(result["Items"][0]["Id"], ids[selected], "{params}");
+    }
+    let random = read("/Items?Recursive=true&IncludeItemTypes=Movie&SortBy=Random&EnableTotalRecordCount=false&Limit=2").await;
+    assert_eq!(random["Items"].as_array().unwrap().len(), 2);
+    assert_ne!(random["Items"][0]["Id"], random["Items"][1]["Id"]);
+    let row=read("/Items?Recursive=true&IncludeItemTypes=Movie&EnableTotalRecordCount=false&Limit=2&EnableImageTypes=Primary").await;
+    assert_eq!(row["Items"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        row["Items"][0]["ImageTags"],
+        json!({"Primary":all["Items"][0]["ImageTags"]["Primary"]})
+    );
+}
+
+#[tokio::test]
+async fn mixed_batch_fetches_only_missing_ids_and_keeps_request_order() {
+    let (state, _, mut sessions, servers) = setup().await;
+    sessions.truncate(1);
+    let backend = &servers[0];
+    let response = |id: &str| {
+        ResponseTemplate::new(200).set_body_json(json!({
+            "Items":[{"Id":id,"Type":"Movie","Name":id}],"TotalRecordCount":1,"StartIndex":0
+        }))
+    };
+    Mock::given(path("/Items"))
+        .and(query_param("Recursive", "true"))
+        .respond_with(response("indexed"))
+        .expect(1)
+        .mount(backend)
+        .await;
+    Mock::given(path("/Items"))
+        .and(query_param("Ids", "missing"))
+        .respond_with(response("missing"))
+        .expect(1)
+        .mount(backend)
+        .await;
+    let page = get_catalog(
+        &state,
+        request("/Items?Recursive=true&IncludeItemTypes=Movie", &sessions),
+    )
+    .await
+    .unwrap();
+    let indexed = page["Items"][0]["Id"].as_str().unwrap();
+    let missing = state
+        .media_storage
+        .get_or_create_media_mapping(&"missing".into(), &sessions[0].1)
+        .await
+        .unwrap()
+        .virtual_media_id;
+    let page = get_catalog(
+        &state,
+        request(
+            &format!("/Items?Ids={},{}", missing.as_str(), indexed),
+            &sessions,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(page["TotalRecordCount"], 2);
+    assert_eq!(page["Items"][0]["Id"], missing.as_str());
+    assert_eq!(page["Items"][1]["Id"], indexed);
+}
+
+#[tokio::test]
+async fn indexed_ids_require_current_account_fields_and_playback_revision() {
+    let (state, _, mut sessions, servers) = setup().await;
+    sessions.truncate(1);
+    let response = |name: &str| {
+        ResponseTemplate::new(200).set_body_json(json!({
+            "Items":[{"Id":"movie","Type":"Movie","Name":name}],"TotalRecordCount":1,"StartIndex":0
+        }))
+    };
+    Mock::given(path("/Items"))
+        .and(query_param("Recursive", "true"))
+        .respond_with(response("Inventory"))
+        .expect(1)
+        .mount(&servers[0])
+        .await;
+    Mock::given(path("/Items"))
+        .and(query_param("Ids", "movie"))
+        .respond_with(response("Upstream"))
+        .expect(3)
+        .mount(&servers[0])
+        .await;
+    let page = get_catalog(&state, request("/Items?Recursive=true", &sessions))
+        .await
+        .unwrap();
+    let url = format!("/Items?Ids={}", page["Items"][0]["Id"].as_str().unwrap());
+    let mut other = sessions.clone();
+    other[0].0.original_user_id = "another-account".into();
+    for (accounts, extra, expected) in [
+        (&sessions, "", page["Items"][0]["Name"].as_str().unwrap()),
+        (&other, "", "Upstream"),
+        (&sessions, "&Fields=People", "Upstream"),
+    ] {
+        let items = get_catalog(&state, request(&format!("{url}{extra}"), accounts))
+            .await
+            .unwrap();
+        assert_eq!(items["Items"][0]["Name"], expected);
+    }
+    state.catalog_snapshots.user_data_changed("viewer");
+    let items = get_catalog(&state, request(&url, &sessions)).await.unwrap();
+    assert_eq!(items["Items"][0]["Name"], "Upstream");
 }

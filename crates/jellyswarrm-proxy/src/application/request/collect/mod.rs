@@ -60,7 +60,8 @@ pub(crate) async fn operation(
     // 3. Which backends may this caller use, and which are usable right now?
     let (sessions, access_scope) = match (&auth, &user, credential) {
         (Some(_), Some(user), Some(credential)) => {
-            let (sessions, scope) = backend_sessions(state, user, credential).await?;
+            let (sessions, scope) =
+                backend_sessions(state, user, credential, request.url()).await?;
             (
                 Some(sessions).filter(|sessions| !sessions.is_empty()),
                 Some(scope),
@@ -124,24 +125,34 @@ async fn backend_sessions(
     state: &MediaServices,
     user: &LocalUser,
     credential: CallerCredential,
+    url: &url::Url,
 ) -> Result<(
     Vec<(AuthorizationSession, Server)>,
     VirtualLibraryAccessScope,
 )> {
-    if let CallerCredential::ApplicationKey(id) = credential {
-        state
-            .mapping_authenticator
-            .ensure_key_sessions(user, id, &state.server_storage)
-            .await?;
-    }
-    let sessions = state
-        .user_authorization
-        .sessions_for_credential(&user.id, credential)
-        .await?;
     let mapped_servers = state
         .user_authorization
         .get_mapped_servers(&user.id)
         .await?;
+    let mut sessions = state
+        .user_authorization
+        .sessions_for_credential(&user.id, credential)
+        .await?;
+    // The usual path uses only the existing cached session and mapping reads.
+    if sessions.len() < mapped_servers.len() {
+        let (login_id, library_request) = match credential {
+            CallerCredential::Login(id) => (id, crate::application::catalog::is_library_root(url)),
+            CallerCredential::ApplicationKey(id) => (id, false),
+        };
+        state
+            .mapping_authenticator
+            .ensure_sessions(user, login_id, &state.server_storage, library_request)
+            .await?;
+        sessions = state
+            .user_authorization
+            .sessions_for_credential(&user.id, credential)
+            .await?;
+    }
     let access_scope =
         VirtualLibraryAccessScope::new(&user.id, mapped_servers.iter().map(|server| server.id));
 

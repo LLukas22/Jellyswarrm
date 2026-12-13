@@ -42,6 +42,8 @@ pub(crate) struct StartupConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CatalogCacheSettings {
     pub(crate) max_bytes: u64,
+    /// Budget for listings kept on disk. 0 disables it.
+    pub(crate) disk_bytes: u64,
     pub(crate) fresh_for: std::time::Duration,
     /// Never shorter than `fresh_for`.
     pub(crate) max_age: std::time::Duration,
@@ -53,12 +55,13 @@ impl Default for CatalogCacheSettings {
             super::default_catalog_cache_size_mb(),
             super::default_catalog_cache_fresh_secs(),
             super::default_catalog_cache_max_age_secs(),
+            super::default_catalog_cache_disk_mb(),
         )
     }
 }
 
 impl CatalogCacheSettings {
-    fn from_config(size_mb: u64, fresh_secs: u64, max_age_secs: u64) -> Self {
+    fn from_config(size_mb: u64, fresh_secs: u64, max_age_secs: u64, disk_mb: u64) -> Self {
         // Deadlines are computed as `Instant::now() + duration`, which panics
         // on overflow. Fall back to the default for absurdly long periods.
         let duration = |seconds, fallback| {
@@ -71,6 +74,7 @@ impl CatalogCacheSettings {
         let fresh_for = duration(fresh_secs, super::default_catalog_cache_fresh_secs());
         Self {
             max_bytes: size_mb.saturating_mul(1024 * 1024),
+            disk_bytes: disk_mb.saturating_mul(1024 * 1024),
             fresh_for,
             max_age: duration(max_age_secs, super::default_catalog_cache_max_age_secs())
                 .max(fresh_for),
@@ -154,6 +158,7 @@ impl AppConfig {
             self.catalog_cache_size_mb,
             self.catalog_cache_fresh_secs,
             self.catalog_cache_max_age_secs,
+            self.catalog_cache_disk_mb,
         )
     }
 

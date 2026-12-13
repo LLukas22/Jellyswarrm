@@ -161,6 +161,14 @@ fn playback_data(position: i64, played: bool, date: Option<&str>) -> Value {
 }
 
 async fn mount_user_data(f: &Fixture, data: [Value; 2]) {
+    let priority = if data
+        .iter()
+        .all(|d| d["PlaybackPositionTicks"] == 0 && d["Played"] == false)
+    {
+        2
+    } else {
+        1
+    };
     for (index, (upstream, data)) in f.upstreams.iter().zip(data).enumerate() {
         let item = json!({
             "Id":MOVIE,"Type":"Movie","Name":"Movie","ProviderIds":{"Tmdb":"42"},
@@ -170,7 +178,7 @@ async fn mount_user_data(f: &Fixture, data: [Value; 2]) {
         Mock::given(method("GET"))
             .and(path(format!("/Items/{MOVIE}")))
             .respond_with(ResponseTemplate::new(200).set_body_json(item.clone()))
-            .with_priority(1)
+            .with_priority(priority)
             .mount(upstream)
             .await;
         Mock::given(method("GET"))
@@ -179,7 +187,7 @@ async fn mount_user_data(f: &Fixture, data: [Value; 2]) {
                 ResponseTemplate::new(200)
                     .set_body_json(json!({"Items":[item],"TotalRecordCount":1,"StartIndex":0})),
             )
-            .with_priority(1)
+            .with_priority(priority)
             .mount(upstream)
             .await;
     }
@@ -283,4 +291,74 @@ async fn web_explicit_member_retains_its_own_resume_state() {
     assert_eq!(merged["UserData"]["PlaybackPositionTicks"], 100);
     let selected = catalog(&f, &format!("/Items/{secondary_source}")).await;
     assert_eq!(selected["UserData"]["PlaybackPositionTicks"], 200);
+}
+
+#[tokio::test]
+async fn continue_watching_uses_the_copy_that_supplied_the_position() {
+    let (f, library_id, secondary) = web_fixture().await;
+    // Cache an earlier, complete detail before progress changes on the backend.
+    mount_user_data(
+        &f,
+        [playback_data(0, false, None), playback_data(0, false, None)],
+    )
+    .await;
+    let primary =
+        catalog(&f, &format!("/Items/{library_id}")).await["MediaSources"][0]["Id"].clone();
+    mount_user_data(
+        &f,
+        [
+            playback_data(999000000, false, Some("2026-10-10T12:00:00Z")),
+            playback_data(123000000, false, Some("2026-10-11T12:00:00Z")),
+        ],
+    )
+    .await;
+    let row = catalog(&f, "/UserItems/Resume?MediaTypes=Video&Limit=12").await;
+    let id = row["Items"][0]["Id"].as_str().unwrap();
+    assert_eq!(
+        row["Items"][0]["UserData"]["PlaybackPositionTicks"],
+        123000000
+    );
+    let play = async |query: &str, body: Value| {
+        let response = f
+            .request(
+                reqwest::Method::POST,
+                &format!("/Items/{id}/PlaybackInfo{query}"),
+                &f.user,
+                "tv",
+            )
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        response.json::<Value>().await.unwrap()
+    };
+    // A client may play the row without first opening the details page.
+    assert_eq!(
+        play("", json!({"StartTimeTicks":123000000,"DeviceProfile":{}})).await["PlaySessionId"],
+        "web-1"
+    );
+    f.state.config.write().await.prefer_best_version = true;
+    let detail = catalog(&f, &format!("/Items/{id}")).await;
+    assert_eq!(detail["MediaSources"][0]["Id"], secondary);
+    assert_eq!(
+        play(
+            "?startTimeTicks=123000000",
+            json!({"MediaSourceId":id,"DeviceProfile":{}})
+        )
+        .await["MediaSources"][0]["Id"],
+        secondary
+    );
+    assert_eq!(
+        play(
+            "",
+            json!({"StartTimeTicks":123000000,"MediaSourceId":primary,"DeviceProfile":{}})
+        )
+        .await["PlaySessionId"],
+        "web-0"
+    );
+    assert_eq!(
+        play("", json!({"StartTimeTicks":0,"DeviceProfile":{}})).await["PlaySessionId"],
+        "web-0"
+    );
 }

@@ -10,6 +10,7 @@ use uuid::Uuid;
 pub(crate) struct QueueAccessSnapshot {
     group_id: Uuid,
     participants: HashSet<String>,
+    pub(crate) users: HashSet<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -24,6 +25,11 @@ impl SyncPlayGroup {
         QueueAccessSnapshot {
             group_id: self.group_id,
             participants: self.participants.keys().cloned().collect(),
+            users: self
+                .participants
+                .values()
+                .map(|p| p.user_id.clone())
+                .collect(),
         }
     }
 
@@ -49,9 +55,8 @@ impl SyncPlayGroup {
             self.is_playing = false;
             self.set_position(0, now);
             self.pending_position_ticks = None;
-            self.waiting_resume_playing = false;
         } else {
-            self.transition_to_waiting(true);
+            self.transition_to_waiting();
         }
         self.last_updated_at = now;
     }
@@ -135,10 +140,11 @@ impl SyncPlayService {
             group.replace_queue(payload, now);
             state.broadcast_queue_update(group, PlayQueueUpdateReason::NewPlaylist);
             if group.playlist.is_empty() {
-                state.broadcast_command(group, SendCommandType::Stop, None, 0);
+                state.broadcast_command(group, SendCommandType::Stop, None);
                 state.broadcast_state_update(group, "Stop");
             } else {
                 state.broadcast_state_update(group, "Play");
+                state.resolve_waiting(group, "Ready");
             }
             outcome = QueueOutcome::Applied;
         })
@@ -150,7 +156,11 @@ impl SyncPlayService {
 impl QueueAccessSnapshot {
     fn matches(&self, group: &SyncPlayGroup) -> bool {
         self.group_id == group.group_id
-            && self.participants == group.participants.keys().cloned().collect()
+            && self.participants.len() == group.participants.len()
+            && group
+                .participants
+                .keys()
+                .all(|id| self.participants.contains(id))
     }
 }
 

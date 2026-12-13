@@ -44,19 +44,23 @@ pub(crate) fn build_router(
     let backend = Backend::new(management.credentials, management.user_authorization);
     let auth_layer = AuthManagerLayerBuilder::new(backend, session_layer).build();
 
+    // Only the management UI uses cookies, sessions and flash messages. Keeping
+    // their layers off the client API spares every media request their work
+    // (and a session-store read when a browser also holds a UI cookie).
+    let ui = crate::ui::ui_routes()
+        .layer(MessagesManagerLayer)
+        .layer(auth_layer);
     let app = routes()
-        .nest(&format!("/{}", startup.ui_route), crate::ui::ui_routes())
+        .nest(&format!("/{}", startup.ui_route), ui)
         .layer(
             ServiceBuilder::new()
                 .layer(TraceLayer::new_for_http())
                 .layer(CorsLayer::permissive()),
         )
-        .layer(MessagesManagerLayer)
         .layer(middleware::from_fn_with_state(
             std::sync::Arc::<crate::auth::UserAuthorizationService>::from_ref(&state),
             super::middleware::enforce_read_only_api_keys,
         ))
-        .layer(auth_layer)
         .with_state(state)
         .route("/GetUTCTime", get(syncplay::get_utc_time));
 

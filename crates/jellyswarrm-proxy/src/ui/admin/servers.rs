@@ -95,13 +95,7 @@ pub(crate) async fn servers_page(State(state): State<ManagementState>) -> impl I
         ui_route: state.paths.ui_route(),
     };
 
-    match template.render() {
-        Ok(html) => Html(html).into_response(),
-        Err(e) => {
-            error!("Failed to render servers template: {}", e);
-            (StatusCode::INTERNAL_SERVER_ERROR, "Template error").into_response()
-        }
-    }
+    crate::ui::render(template)
 }
 
 /// Get server list partial (for HTMX)

@@ -2,17 +2,27 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::{Map, Value};
-use std::boxed::Box;
+use std::{boxed::Box, sync::Arc};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-/// Context provided to the processor/analyzer for each JSON field
+/// Context provided to the processor/analyzer for each JSON field. Paths and
+/// the parent projection are shared between the fields of one object rather
+/// than copied for each, which dominated translating large listings.
 pub(crate) struct JsonProcessingContext {
-    pub(crate) path: String,
+    pub(crate) path: Arc<str>,
     pub(crate) key: String,
-    pub(crate) parent_path: String,
+    pub(crate) parent_path: Arc<str>,
     pub(crate) depth: usize,
     pub(crate) is_array_item: bool,
-    pub(crate) parent_object: Option<Map<String, Value>>, // Access to parent for conditional logic
+    pub(crate) parent_object: Option<Arc<Map<String, Value>>>, // Access to parent for conditional logic
+}
+
+fn field_path(parent_path: &str, key: &str) -> Arc<str> {
+    if parent_path.is_empty() {
+        Arc::from(key)
+    } else {
+        Arc::from(format!("{parent_path}.{key}"))
+    }
 }
 
 #[derive(Debug)]
@@ -132,100 +142,85 @@ pub(crate) trait JsonAnalyzer<C, A>: Send + Sync {
     ) -> Result<()>;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn _process_json<'a, P, C>(
-    value: &'a mut Value,
+    map: &'a mut Map<String, Value>,
     processor: &'a P,
     context: &'a C,
-    parent_path: &'a str,
+    parent_path: &'a Arc<str>,
     depth: usize,
-    parent_object: Option<&'a Map<String, Value>>,
+    parent_object: Option<&'a Arc<Map<String, Value>>>,
     errors: &'a mut Vec<anyhow::Error>,
-) -> Result<(Map<String, Value>, bool)>
+) -> Result<bool>
 where
     P: JsonProcessor<C> + Send + Sync,
     C: Send + Sync,
 {
-    let mut new_map = Map::new();
     let mut was_modified = false;
+    // Taken from the original fields, before any of them is processed.
+    let own_context = parent_context_object(map).map(Arc::new);
+    let parent_context_object = own_context.as_ref().or(parent_object);
+    let mut renames = Vec::new();
 
-    if let Value::Object(map) = value {
-        let original_map = std::mem::take(map);
-        let parent_context_object =
-            parent_context_object(&original_map).or_else(|| parent_object.cloned());
+    for (key, val) in map.iter_mut() {
+        let current_path = field_path(parent_path, key);
 
-        for (key, mut val) in original_map {
-            let current_path = if parent_path.is_empty() {
-                key.clone()
-            } else {
-                format!("{}.{}", parent_path, key)
-            };
-
-            let json_context = JsonProcessingContext {
-                path: current_path.clone(),
-                key: key.clone(),
-                parent_path: parent_path.to_string(),
-                depth,
-                is_array_item: false,
-                parent_object: parent_context_object.clone(),
-            };
-
-            // Process nested structures
-            match &mut val {
-                Value::Object(_) => {
-                    let (nested_result, nested_modified) = Box::pin(_process_json(
-                        &mut val,
-                        processor,
-                        context,
-                        &current_path,
-                        depth + 1,
-                        parent_context_object.as_ref(),
-                        errors,
-                    ))
-                    .await?;
-                    val = Value::Object(nested_result);
-                    if nested_modified {
-                        was_modified = true;
-                    }
-                }
-                Value::Array(_) => {
-                    was_modified |= Box::pin(_process_array_items(
-                        &mut val,
-                        processor,
-                        context,
-                        &current_path,
-                        depth + 1,
-                        parent_context_object.as_ref(),
-                        errors,
-                    ))
-                    .await?;
-                }
-                _ => {}
+        // Process nested structures
+        match val {
+            Value::Object(nested) => {
+                was_modified |= Box::pin(_process_json(
+                    nested,
+                    processor,
+                    context,
+                    &current_path,
+                    depth + 1,
+                    parent_context_object,
+                    errors,
+                ))
+                .await?;
             }
-
-            // Process current field
-            let result = processor.process(&json_context, &mut val, context).await;
-
-            // Handle any errors
-            for error in result.errors {
-                errors.push(error);
+            Value::Array(_) => {
+                was_modified |= Box::pin(_process_array_items(
+                    val,
+                    processor,
+                    context,
+                    &current_path,
+                    depth + 1,
+                    parent_context_object,
+                    errors,
+                ))
+                .await?;
             }
+            _ => {}
+        }
 
-            // Track modifications
-            if result.modified {
-                was_modified = true;
-            }
-
-            let final_key = if let Some(new_key) = result.new_key {
-                was_modified = true;
-                new_key
-            } else {
-                key
-            };
-            new_map.insert(final_key, val);
+        // Process current field
+        let json_context = JsonProcessingContext {
+            path: current_path,
+            key: key.clone(),
+            parent_path: Arc::clone(parent_path),
+            depth,
+            is_array_item: false,
+            parent_object: parent_context_object.cloned(),
+        };
+        let result = processor.process(&json_context, val, context).await;
+        errors.extend(result.errors);
+        was_modified |= result.modified;
+        if let Some(new_key) = result.new_key {
+            was_modified = true;
+            renames.push((json_context.key, new_key));
         }
     }
 
-    Ok((new_map, was_modified))
+    // Renaming is rare (maps keyed by media ID), so the map is changed in
+    // place rather than rebuilt for every object.
+    for (old_key, new_key) in renames {
+        if let Some(value) = map.remove(&old_key) {
+            map.insert(new_key, value);
+        }
+    }
+
+    Ok(was_modified)
 }
 
 fn parent_context_object(map: &Map<String, Value>) -> Option<Map<String, Value>> {
@@ -248,9 +243,9 @@ async fn _process_array_items<'a, P, C>(
     value: &'a mut Value,
     processor: &'a P,
     context: &'a C,
-    parent_path: &'a str,
+    parent_path: &'a Arc<str>,
     depth: usize,
-    parent_object: Option<&'a Map<String, Value>>,
+    parent_object: Option<&'a Arc<Map<String, Value>>>,
     errors: &'a mut Vec<anyhow::Error>,
 ) -> Result<bool>
 where
@@ -264,61 +259,50 @@ where
     };
 
     for (index, item) in arr.iter_mut().enumerate() {
-        let array_path = format!("{}[{}]", parent_path, index);
+        let array_path: Arc<str> = Arc::from(format!("{parent_path}[{index}]"));
 
-        if let Value::Object(_) = item {
-            let (nested_result, nested_modified) = Box::pin(_process_json(
-                item,
-                processor,
-                context,
-                &array_path,
-                depth,
-                parent_object,
-                errors,
-            ))
-            .await?;
-            *item = Value::Object(nested_result);
-            if nested_modified {
-                was_modified = true;
+        match item {
+            Value::Object(map) => {
+                was_modified |= Box::pin(_process_json(
+                    map,
+                    processor,
+                    context,
+                    &array_path,
+                    depth,
+                    parent_object,
+                    errors,
+                ))
+                .await?;
+                continue;
             }
-            continue;
-        }
-
-        if let Value::Array(_) = item {
-            if Box::pin(_process_array_items(
-                item,
-                processor,
-                context,
-                &array_path,
-                depth + 1,
-                parent_object,
-                errors,
-            ))
-            .await?
-            {
-                was_modified = true;
+            Value::Array(_) => {
+                was_modified |= Box::pin(_process_array_items(
+                    item,
+                    processor,
+                    context,
+                    &array_path,
+                    depth + 1,
+                    parent_object,
+                    errors,
+                ))
+                .await?;
+                continue;
             }
-            continue;
+            _ => {}
         }
 
         let json_context = JsonProcessingContext {
             path: array_path,
             key: index.to_string(),
-            parent_path: parent_path.to_string(),
+            parent_path: Arc::clone(parent_path),
             depth,
             is_array_item: true,
             parent_object: parent_object.cloned(),
         };
 
         let result = processor.process(&json_context, item, context).await;
-
-        for error in result.errors {
-            errors.push(error);
-        }
-
-        if result.modified {
-            was_modified = true;
-        }
+        errors.extend(result.errors);
+        was_modified |= result.modified;
     }
 
     Ok(was_modified)
@@ -343,15 +327,13 @@ where
 {
     let mut errors = Vec::new();
 
+    let root: Arc<str> = Arc::from("");
     let was_modified = match data {
-        Value::Object(_) => {
-            let (processed_map, modified) =
-                _process_json(data, processor, context, "", 0, None, &mut errors).await?;
-            *data = Value::Object(processed_map);
-            modified
+        Value::Object(map) => {
+            _process_json(map, processor, context, &root, 0, None, &mut errors).await?
         }
         Value::Array(_) => {
-            _process_array_items(data, processor, context, "", 0, None, &mut errors).await?
+            _process_array_items(data, processor, context, &root, 0, None, &mut errors).await?
         }
         _ => false,
     };
@@ -369,9 +351,9 @@ async fn _analyze_json<'a, A, C, Acc>(
     analyzer: &'a A,
     context: &'a C,
     accumulator: &'a mut Acc,
-    parent_path: &'a str,
+    parent_path: &'a Arc<str>,
     depth: usize,
-    parent_object: Option<&'a Map<String, Value>>,
+    parent_object: Option<&'a Arc<Map<String, Value>>>,
     errors: &'a mut Vec<anyhow::Error>,
 ) -> Result<()>
 where
@@ -380,22 +362,10 @@ where
     Acc: Send + Sync,
 {
     if let Value::Object(map) = value {
-        let parent_context = parent_context_object(map).or_else(|| parent_object.cloned());
+        let own_context = parent_context_object(map).map(Arc::new);
+        let parent_context = own_context.as_ref().or(parent_object);
         for (key, val) in map.iter() {
-            let current_path = if parent_path.is_empty() {
-                key.clone()
-            } else {
-                format!("{}.{}", parent_path, key)
-            };
-
-            let json_context = JsonProcessingContext {
-                path: current_path.clone(),
-                key: key.clone(),
-                parent_path: parent_path.to_string(),
-                depth,
-                is_array_item: false,
-                parent_object: parent_context.clone(),
-            };
+            let current_path = field_path(parent_path, key);
 
             // Recursively analyze nested structures
             match val {
@@ -407,7 +377,7 @@ where
                         accumulator,
                         &current_path,
                         depth + 1,
-                        parent_context.as_ref(),
+                        parent_context,
                         errors,
                     ))
                     .await?;
@@ -420,13 +390,21 @@ where
                         accumulator,
                         &current_path,
                         depth + 1,
-                        parent_context.as_ref(),
+                        parent_context,
                         errors,
                     ))
                     .await?;
                 }
                 _ => {}
             }
+            let json_context = JsonProcessingContext {
+                path: current_path,
+                key: key.clone(),
+                parent_path: Arc::clone(parent_path),
+                depth,
+                is_array_item: false,
+                parent_object: parent_context.cloned(),
+            };
             if let Err(error) = analyzer
                 .analyze(&json_context, val, context, accumulator)
                 .await
@@ -445,9 +423,9 @@ async fn _analyze_array<A, C, Acc>(
     analyzer: &A,
     context: &C,
     accumulator: &mut Acc,
-    parent_path: &str,
+    parent_path: &Arc<str>,
     depth: usize,
-    parent_object: Option<&Map<String, Value>>,
+    parent_object: Option<&Arc<Map<String, Value>>>,
     errors: &mut Vec<anyhow::Error>,
 ) -> Result<()>
 where
@@ -459,7 +437,7 @@ where
         return Ok(());
     };
     for (index, item) in items.iter().enumerate() {
-        let path = format!("{parent_path}[{index}]");
+        let path: Arc<str> = Arc::from(format!("{parent_path}[{index}]"));
         match item {
             Value::Object(_) => {
                 Box::pin(_analyze_json(
@@ -491,7 +469,7 @@ where
                 let field = JsonProcessingContext {
                     path,
                     key: index.to_string(),
-                    parent_path: parent_path.to_owned(),
+                    parent_path: Arc::clone(parent_path),
                     depth,
                     is_array_item: true,
                     parent_object: parent_object.cloned(),
@@ -518,6 +496,7 @@ where
     Acc: Send + Sync,
 {
     let mut errors = Vec::new();
+    let root: Arc<str> = Arc::from("");
 
     if let Value::Object(_) = data {
         _analyze_json(
@@ -525,7 +504,7 @@ where
             analyzer,
             context,
             &mut accumulator,
-            "",
+            &root,
             0,
             None,
             &mut errors,
@@ -537,7 +516,7 @@ where
             analyzer,
             context,
             &mut accumulator,
-            "",
+            &root,
             0,
             None,
             &mut errors,
@@ -604,7 +583,7 @@ mod tests {
             assert_eq!(transformed, payload);
             assert_eq!(*recorder.0.lock().unwrap(), analyzed);
             if payload.is_array() {
-                assert!(analyzed.iter().any(|field| field.path == "[1][1][0]"));
+                assert!(analyzed.iter().any(|field| &*field.path == "[1][1][0]"));
             }
         }
     }

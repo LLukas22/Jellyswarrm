@@ -16,6 +16,9 @@ pub(crate) enum PartialReason {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FetchOutcome {
+    /// A verified snapshot input is suitable for display only. It must not
+    /// overwrite observations or prune membership at a newer generation.
+    Reused,
     Complete,
     BoundedFeed,
     Partial(PartialReason),
@@ -58,12 +61,12 @@ impl CatalogReport {
     pub(crate) fn is_successful(&self) -> bool {
         self.failure_count() == 0
     }
-    pub(crate) fn is_complete_inventory(&self) -> bool {
+    pub(super) fn can_cache_listing(&self) -> bool {
         self.is_successful()
             && self
                 .outcomes
                 .iter()
-                .all(|source| source.outcome == FetchOutcome::Complete)
+                .all(|s| matches!(s.outcome, FetchOutcome::Complete | FetchOutcome::Reused))
     }
 }
 
@@ -81,6 +84,63 @@ pub(super) enum ScanStep {
     Complete,
 }
 
+/// What paging validation needs of an upstream page, taken before the page
+/// is translated.
+pub(crate) struct PageMeta {
+    /// `StartIndex` and `TotalRecordCount` of a counted page.
+    count: Option<(i64, i64)>,
+    /// The page is counted, but its `TotalRecordCount` does not count the
+    /// rows it pages through. Only an empty page then ends the scan.
+    unreliable_total: bool,
+    /// Backend item IDs, in order.
+    ids: Vec<String>,
+}
+
+impl PageMeta {
+    pub(crate) fn of(page: &ItemsResponseVariants) -> Self {
+        Self {
+            count: match page {
+                ItemsResponseVariants::WithCount(page) => {
+                    Some((page.start_index.into(), page.total_record_count.into()))
+                }
+                ItemsResponseVariants::Bare(_) => None,
+            },
+            unreliable_total: false,
+            ids: page.items().iter().map(|item| item.id.clone()).collect(),
+        }
+    }
+
+    /// Jellyfin's `/Years` reports the number of media items behind the
+    /// years as `TotalRecordCount`, not the number of years it lists. Such a
+    /// count proves nothing, so the scan must end on an empty page instead.
+    /// The page keeps its counted shape for the client response.
+    pub(crate) fn of_listing(page: &ItemsResponseVariants, url: &url::Url) -> Self {
+        let mut meta = Self::of(page);
+        meta.unreliable_total = url
+            .path()
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .is_some_and(|segment| segment.eq_ignore_ascii_case("Years"));
+        meta
+    }
+
+    pub(crate) fn is_counted(&self) -> bool {
+        self.count.is_some()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    /// A total the scan can rely on to bound paging.
+    pub(crate) fn total(&self) -> Option<usize> {
+        self.count
+            .filter(|_| !self.unreliable_total)
+            .map(|(_, total)| total.max(0) as usize)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ScanProgress {
     paging: jellyfin_api::library_pagination::LibraryPagination,
@@ -93,18 +153,23 @@ impl ScanProgress {
         self.paging.fetched_count()
     }
 
+    #[cfg(test)]
     pub(crate) fn accept(
         &mut self,
         page: &ItemsResponseVariants,
     ) -> Result<ScanStep, ApplicationError> {
-        let counted = matches!(page, ItemsResponseVariants::WithCount(_));
+        self.accept_meta(&PageMeta::of(page))
+    }
+
+    pub(crate) fn accept_meta(&mut self, page: &PageMeta) -> Result<ScanStep, ApplicationError> {
+        let counted = page.count.is_some();
         let shape = if counted {
             CountShape::Counted
         } else {
             CountShape::Uncounted
         };
         if self.count_shape.is_some_and(|previous| previous != shape)
-            || page.items().iter().any(|item| item.id.is_empty())
+            || page.ids.iter().any(String::is_empty)
         {
             return Err(incomplete(PartialReason::Changed));
         }
@@ -112,30 +177,30 @@ impl ScanProgress {
         self.pages += 1;
         // A stable counted response already bounds the scan. Only uncounted
         // sources need a fixed work budget to detect an endless inventory.
-        if !counted
+        if (!counted || page.unreliable_total)
             && (self.pages > MAX_SCAN_PAGES
-                || self.offset().saturating_add(page.len()) > MAX_SCAN_ITEMS)
+                || self.offset().saturating_add(page.ids.len()) > MAX_SCAN_ITEMS)
         {
             return Err(incomplete(PartialReason::Budget));
         }
-        let total = match page {
-            ItemsResponseVariants::WithCount(page) => {
-                if page.start_index < 0
-                    || page.start_index as usize != self.offset()
-                    || page.total_record_count < 0
+        let total = match page.count {
+            Some((start_index, total_record_count)) => {
+                if start_index < 0
+                    || start_index as usize != self.offset()
+                    || total_record_count < 0
                 {
                     return Err(incomplete(PartialReason::Changed));
                 }
-                Some(page.total_record_count as usize)
+                (!page.unreliable_total).then_some(total_record_count as usize)
             }
-            ItemsResponseVariants::Bare(_) => None,
+            None => None,
         };
         let old_offset = self.offset();
         let complete = self
             .paging
-            .accept_page(total, page.items().iter().map(|item| item.id.as_str()))
+            .accept_page(total, page.ids.iter().map(String::as_str))
             .map_err(|error| ApplicationError::IncompleteCatalog {
-                reason: if page.len() == 0 {
+                reason: if page.ids.is_empty() {
                     PartialReason::Stalled
                 } else {
                     PartialReason::Changed
@@ -177,16 +242,16 @@ mod tests {
         };
         let complete = CatalogReport::new(vec![source(FetchOutcome::Complete)], 0);
         assert!(complete.is_successful());
-        assert!(complete.is_complete_inventory());
+        assert!(complete.can_cache_listing());
         let bounded = CatalogReport::new(vec![source(FetchOutcome::BoundedFeed)], 0);
         assert!(bounded.is_successful());
-        assert!(!bounded.is_complete_inventory());
+        assert!(!bounded.can_cache_listing());
         let unavailable = CatalogReport::new(vec![source(FetchOutcome::Complete)], 2);
         assert_eq!(unavailable.failure_count(), 2);
         assert!(!unavailable.is_successful());
-        assert!(!unavailable.is_complete_inventory());
+        assert!(!unavailable.can_cache_listing());
         let empty = CatalogReport::new(Vec::new(), 1);
-        assert!(!empty.is_complete_inventory());
+        assert!(!empty.can_cache_listing());
         let partial = CatalogReport::new(
             vec![source(FetchOutcome::Partial(PartialReason::Deadline))],
             1,

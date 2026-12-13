@@ -29,24 +29,6 @@ impl Pagination {
         }
     }
 
-    pub(super) fn from_url(url: &url::Url) -> Self {
-        let mut pagination = Self::unbounded();
-
-        for (key, value) in url.query_pairs() {
-            if key.eq_ignore_ascii_case("StartIndex") {
-                if let Ok(start_index) = value.parse() {
-                    pagination.start_index = start_index;
-                }
-            } else if key.eq_ignore_ascii_case("Limit") {
-                if let Ok(limit) = value.parse() {
-                    pagination.limit = Some(limit);
-                }
-            }
-        }
-
-        pagination
-    }
-
     fn apply<T>(self, items: Vec<T>) -> Vec<T> {
         if self.start_index >= items.len() {
             return Vec::new();
@@ -174,7 +156,11 @@ impl FederatedItems {
         policy: &super::request_policy::CatalogRequestPolicy,
         shape: ResponseShape,
     ) -> ItemsResponseVariants {
-        let pagination = policy.pagination;
+        self.order(policy);
+        self.present(policy.pagination, shape)
+    }
+
+    pub(super) fn order(&mut self, policy: &super::request_policy::CatalogRequestPolicy) {
         self.items.retain(|item| policy.matches_playback(item));
         policy.sort.apply(&mut self.items);
         if let Some(start_id) = &policy.episode_start_id {
@@ -185,6 +171,13 @@ impl FederatedItems {
                 .unwrap_or(self.items.len());
             self.items.drain(..start);
         }
+    }
+
+    pub(super) fn present(
+        self,
+        pagination: Pagination,
+        shape: ResponseShape,
+    ) -> ItemsResponseVariants {
         let total_count = self.items.len();
         let items = pagination
             .apply(self.items)
@@ -201,7 +194,7 @@ pub(super) struct SortCriterion {
     order: SortOrder,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum SortPolicy {
     Random,
     PreserveUpstream,
@@ -211,6 +204,7 @@ pub(super) enum SortPolicy {
 }
 
 pub(super) struct SortKey {
+    pub(super) title: Option<super::search::Title>,
     values: Box<[MediaSortValue<'static>]>,
     id: String,
     pub(super) live_tv_view: bool,
@@ -328,6 +322,7 @@ impl SortPolicy {
     pub(super) fn key(&self, item: &MediaItem) -> SortKey {
         let criteria = self.criteria();
         SortKey {
+            title: None,
             values: criteria
                 .iter()
                 .map(|criterion| item.sort_value(criterion.field).into_owned())
@@ -533,7 +528,7 @@ mod tests {
         let url = url::Url::parse(
             "http://localhost/Items?sortBy=AlbumArtist&SortBy=DateCreated,%20SortName&sortOrder=Ascending&SortOrder=Descending,Ascending",
         ).unwrap();
-        let SortPolicy::Fields(criteria) = CatalogQuery::from_url(&url).policy(false).sort else {
+        let SortPolicy::Fields(criteria) = CatalogQuery::from_url(&url).policy().sort else {
             panic!("expected field sorting");
         };
         assert_eq!(
@@ -560,7 +555,7 @@ mod tests {
         let url = url::Url::parse("http://localhost/Items?Recursive=true").unwrap();
 
         assert_eq!(
-            Pagination::from_url(&url),
+            CatalogQuery::from_url(&url).pagination,
             Pagination {
                 start_index: 0,
                 limit: None,
@@ -573,7 +568,7 @@ mod tests {
         let url = url::Url::parse("http://localhost/Items?startindex=12&limit=24").unwrap();
 
         assert_eq!(
-            Pagination::from_url(&url),
+            CatalogQuery::from_url(&url).pagination,
             Pagination {
                 start_index: 12,
                 limit: Some(24),
@@ -586,7 +581,7 @@ mod tests {
         let url = url::Url::parse("http://localhost/Items?StartIndex=nope&Limit=nope").unwrap();
 
         assert_eq!(
-            Pagination::from_url(&url),
+            CatalogQuery::from_url(&url).pagination,
             Pagination {
                 start_index: 0,
                 limit: None,
@@ -706,7 +701,7 @@ mod tests {
         .into_response(&url, ResponseShape::Bare);
 
         assert!(matches!(
-            CatalogQuery::from_url(&url).policy(false).sort,
+            CatalogQuery::from_url(&url).policy().sort,
             SortPolicy::Random
         ));
         let items = response.into_items();
