@@ -1,16 +1,28 @@
 //! Request-independent library discovery. Complete administrator inventories may
 //! replace stored inventories; mapped-user sightings are additive, never pruning.
-use std::sync::Arc;
+use crate::{
+    application::library_views::{discovered, LibraryViews, ViewError, WINDOW},
+    domain::ids::ServerId,
+    persistence::epochs,
+    servers::storage::ServerAdmin,
+};
+use futures_util::{stream, StreamExt};
+use std::{sync::Arc, time::Instant};
+use tokio::sync::Mutex;
+
+#[derive(PartialEq, Eq)]
+struct DiscoveryKey {
+    url: String,
+    revision: u64,
+    admin: Option<(i64, chrono::DateTime<chrono::Utc>)>,
+    mappings: Option<epochs::Stamp>,
+}
+type LastDiscovery = Arc<Mutex<Option<(DiscoveryKey, Instant)>>>;
 
 use crate::{
-    auth::{
-        mapping_authentication::MappingAuthenticator, service::LocalUser, UserAuthorizationService,
-    },
+    auth::{service::LocalUser, UserAuthorizationService},
     domain::security::{decrypt_password, HashedPassword},
-    libraries::{
-        service::{normalize_library_id, DiscoveredLibrary},
-        VirtualLibraryService,
-    },
+    libraries::VirtualLibraryService,
     servers::{Server, ServerStorageService},
 };
 
@@ -37,9 +49,10 @@ pub(crate) struct LibraryAdministration {
     servers: Arc<ServerStorageService>,
     users: Arc<UserAuthorizationService>,
     libraries: Arc<VirtualLibraryService>,
-    authenticator: MappingAuthenticator,
+    views: LibraryViews,
     admin_key: HashedPassword,
     transport: reqwest::Client,
+    checks: moka::sync::Cache<ServerId, LastDiscovery>,
 }
 
 impl LibraryAdministration {
@@ -47,7 +60,7 @@ impl LibraryAdministration {
         servers: Arc<ServerStorageService>,
         users: Arc<UserAuthorizationService>,
         libraries: Arc<VirtualLibraryService>,
-        authenticator: MappingAuthenticator,
+        views: LibraryViews,
         admin_key: HashedPassword,
         transport: reqwest::Client,
     ) -> Self {
@@ -55,18 +68,26 @@ impl LibraryAdministration {
             servers,
             users,
             libraries,
-            authenticator,
+            views,
             admin_key,
             transport,
+            checks: moka::sync::Cache::new(1024),
         }
     }
 
     pub(crate) async fn refresh(&self) -> Vec<DiscoveryIssue> {
-        let mut issues = Vec::new();
+        self.discover(true).await
+    }
+
+    pub(crate) async fn refresh_if_due(&self) -> Vec<DiscoveryIssue> {
+        self.discover(false).await
+    }
+
+    async fn discover(&self, force: bool) -> Vec<DiscoveryIssue> {
         let servers = match self.servers.list_servers().await {
             Ok(servers) => servers,
             Err(error) => {
-                tracing::error!(%error, "Could not list servers for library discovery");
+                tracing::error!(%error,"Could not list servers for library discovery");
                 return vec![DiscoveryIssue {
                     server: None,
                     user: None,
@@ -74,129 +95,122 @@ impl LibraryAdministration {
                 }];
             }
         };
-        let users = match self.users.list_users().await {
-            Ok(users) => users,
-            Err(error) => {
-                tracing::error!(%error, "Could not list mapped users for library discovery");
-                issues.push(DiscoveryIssue {
-                    server: None,
-                    user: None,
-                    stage: DiscoveryStage::Users,
-                });
-                Vec::new()
-            }
+        stream::iter(servers)
+            .map(|server| async move {
+                let mut issues = Vec::new();
+                if let Err(stage) = self.refresh_server(&server, force, &mut issues).await {
+                    issue(&mut issues, &server, None, stage);
+                }
+                issues
+            })
+            .buffered(4)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    async fn refresh_server(
+        &self,
+        server: &Server,
+        force: bool,
+        issues: &mut Vec<DiscoveryIssue>,
+    ) -> Result<(), DiscoveryStage> {
+        // Serialize writes per backend. A slow inventory may never overwrite a
+        // newer explicit refresh, and concurrent page opens share its result.
+        let slot = self.checks.get_with(server.id, Default::default);
+        let mut last = slot.lock().await;
+        let admin = self
+            .servers
+            .get_server_admin(server.id)
+            .await
+            .map_err(|_| DiscoveryStage::AdminCredentials)?;
+        let key = DiscoveryKey {
+            url: server.url.as_str().to_owned(),
+            revision: self.views.revision(server.id),
+            admin: admin.as_ref().map(|a| (a.id, a.updated_at)),
+            mappings: admin.is_none().then(|| epochs::stamp(&[&epochs::AUTH])),
         };
-        for server in servers {
-            let admin = match self.servers.get_server_admin(server.id).await {
-                Ok(admin) => admin,
-                Err(error) => {
-                    tracing::error!(%error, server_id = %server.id, "Could not load administrator credentials");
-                    issue(&mut issues, &server, None, DiscoveryStage::AdminCredentials);
-                    None
-                }
-            };
-            let Some(admin) = admin else {
-                self.discover_mapped(&server, &users, &mut issues).await;
-                continue;
-            };
-            let password = match decrypt_password(&admin.password, &self.admin_key) {
-                Ok(password) => password,
-                Err(error) => {
-                    tracing::error!(%error, server_id = %server.id, "Could not decrypt administrator credentials");
-                    issue(&mut issues, &server, None, DiscoveryStage::AdminCredentials);
-                    continue;
-                }
-            };
-            let client = match jellyfin_api::JellyfinClient::new_with_client(
-                server.url.as_str(),
-                crate::config::CLIENT_INFO.clone(),
-                self.transport.clone(),
-            ) {
-                Ok(client) => client,
-                Err(_) => {
-                    issue(&mut issues, &server, None, DiscoveryStage::Authentication);
-                    continue;
-                }
-            };
-            if client
-                .authenticate_by_name(&admin.username, password.as_str())
-                .await
-                .is_err()
-            {
-                issue(&mut issues, &server, None, DiscoveryStage::Authentication);
-                continue;
-            }
-            let folders = client.get_media_folders(None).await;
-            // This operation owns its temporary password-authenticated session.
-            // Explicit logout never applies to durable mapped QC credentials.
-            let _ = client.logout().await;
-            let folders = match folders {
-                Ok(folders) => folders,
-                Err(_) => {
-                    issue(&mut issues, &server, None, DiscoveryStage::Inventory);
-                    continue;
-                }
-            };
-            let libraries = folders
-                .into_iter()
-                .filter_map(|folder| discovered(server.id, folder))
-                .collect::<Vec<_>>();
-            if let Err(error) = self
-                .libraries
-                .replace_discovered_libraries(server.id, &libraries)
-                .await
-            {
-                tracing::error!(%error, server_id = %server.id, "Could not store complete library inventory");
-                issue(&mut issues, &server, None, DiscoveryStage::Persistence);
-            }
+        if !force
+            && self.views.caching_enabled()
+            && last
+                .as_ref()
+                .is_some_and(|(previous, at)| *previous == key && at.elapsed() < WINDOW)
+        {
+            return Ok(());
         }
-        issues
+        *last = None;
+        if let Some(admin) = admin {
+            self.discover_admin(server, admin).await?;
+        } else {
+            let users = self
+                .users
+                .mapped_users(server.id)
+                .await
+                .map_err(|_| DiscoveryStage::Users)?;
+            self.discover_mapped(server, &users, force, issues).await;
+        }
+        if issues.is_empty() {
+            *last = Some((key, Instant::now()));
+        }
+        Ok(())
+    }
+
+    async fn discover_admin(
+        &self,
+        server: &Server,
+        admin: ServerAdmin,
+    ) -> Result<(), DiscoveryStage> {
+        let password = decrypt_password(&admin.password, &self.admin_key)
+            .map_err(|_| DiscoveryStage::AdminCredentials)?;
+        let client = jellyfin_api::JellyfinClient::new_with_client(
+            server.url.as_str(),
+            crate::config::CLIENT_INFO.clone(),
+            self.transport.clone(),
+        )
+        .map_err(|_| DiscoveryStage::Authentication)?;
+        client
+            .authenticate_by_name(&admin.username, password.as_str())
+            .await
+            .map_err(|_| DiscoveryStage::Authentication)?;
+        let folders = client.get_media_folders(None).await;
+        let _ = client.logout().await;
+        let libraries = folders
+            .map_err(|_| DiscoveryStage::Inventory)?
+            .into_iter()
+            .filter_map(|folder| discovered(server.id, folder))
+            .collect::<Vec<_>>();
+        self.libraries
+            .replace_discovered_libraries(server.id, &libraries)
+            .await
+            .map_err(|_| DiscoveryStage::Persistence)
     }
 
     async fn discover_mapped(
         &self,
         server: &Server,
         users: &[LocalUser],
+        force: bool,
         issues: &mut Vec<DiscoveryIssue>,
     ) {
-        let mut libraries = Vec::new();
         for user in users {
-            let mapping = match self.users.get_server_mapping(&user.id, server).await {
-                Ok(Some(mapping)) => mapping,
-                Ok(None) => continue,
-                Err(_) => {
-                    issue(issues, server, Some(user), DiscoveryStage::Mapping);
-                    continue;
-                }
-            };
-            let authenticated = match self
-                .authenticator
-                .authenticate(user, server, &mapping)
+            if let Err(error) = self
+                .views
+                .refresh_mapped_inventory(&user.id, server, force)
                 .await
             {
-                Ok(authenticated) => authenticated,
-                Err(_) => {
-                    issue(issues, server, Some(user), DiscoveryStage::Authentication);
-                    continue;
-                }
-            };
-            let folders = authenticated
-                .client
-                .get_media_folders(Some(&authenticated.user.id))
-                .await;
-            authenticated.close().await;
-            match folders {
-                Ok(folders) => libraries.extend(
-                    folders
-                        .into_iter()
-                        .filter_map(|folder| discovered(server.id, folder)),
-                ),
-                Err(_) => issue(issues, server, Some(user), DiscoveryStage::Inventory),
+                issue(
+                    issues,
+                    server,
+                    Some(user),
+                    match error {
+                        ViewError::Storage => DiscoveryStage::Mapping,
+                        ViewError::Access => DiscoveryStage::Authentication,
+                        ViewError::Upstream => DiscoveryStage::Inventory,
+                    },
+                );
             }
-        }
-        if let Err(error) = self.libraries.track_discovered_libraries(&libraries).await {
-            tracing::error!(%error, server_id = %server.id, "Could not store mapped library sightings");
-            issue(issues, server, None, DiscoveryStage::Persistence);
         }
     }
 }
@@ -214,28 +228,10 @@ fn issue(
     });
 }
 
-fn discovered(
-    server_id: crate::domain::ids::ServerId,
-    folder: jellyfin_api::models::MediaFolder,
-) -> Option<DiscoveredLibrary> {
-    if folder
-        .collection_type
-        .as_deref()
-        .is_some_and(|kind| kind.eq_ignore_ascii_case("livetv"))
-    {
-        return None;
-    }
-    Some(DiscoveredLibrary {
-        server_id,
-        original_library_id: normalize_library_id(&folder.id),
-        name: folder.name,
-        collection_type: folder.collection_type.unwrap_or_default(),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::libraries::service::DiscoveredLibrary;
     use crate::{
         config::MediaStreamingMode,
         domain::security::{encrypt_password, Password},
@@ -278,7 +274,16 @@ mod tests {
             Arc::new(registry.clone()),
             users.clone(),
             Arc::new(libraries.clone()),
-            MappingAuthenticator::new(users.clone(), reqwest::Client::new(), password),
+            LibraryViews::new(
+                Arc::default(),
+                Arc::new(libraries.clone()),
+                users.clone(),
+                crate::auth::mapping_authentication::MappingAuthenticator::new(
+                    users.clone(),
+                    reqwest::Client::new(),
+                    password,
+                ),
+            ),
             key.clone(),
             reqwest::Client::new(),
         );
@@ -313,6 +318,11 @@ mod tests {
             .mount(&upstream)
             .await;
         assert!(operation.refresh().await.is_empty());
+        let reads = upstream.received_requests().await.unwrap().len();
+        assert!(operation.refresh_if_due().await.is_empty());
+        assert_eq!(upstream.received_requests().await.unwrap().len(), reads);
+        assert!(operation.refresh().await.is_empty());
+        assert!(upstream.received_requests().await.unwrap().len() > reads);
         assert!(libraries
             .list_discovered_libraries()
             .await

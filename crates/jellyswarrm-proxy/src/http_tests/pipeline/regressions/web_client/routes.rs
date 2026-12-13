@@ -62,6 +62,11 @@ async fn filter_routes_union_options_and_translate_filter_ids() {
         .mount(&f.upstreams[1])
         .await;
     assert_eq!(
+        catalog(&f, &format!("/Items/Filters2?ParentId={library}")).await,
+        modern
+    );
+    f.state.catalog_snapshots.expire();
+    assert_eq!(
         catalog(&f, &format!("/Items/Filters2?ParentId={library}")).await["Genres"]
             .as_array()
             .unwrap()
@@ -73,6 +78,7 @@ async fn filter_routes_union_options_and_translate_filter_ids() {
         .with_priority(1)
         .mount(&f.upstreams[0])
         .await;
+    f.state.catalog_snapshots.expire();
     let response = f
         .request(
             reqwest::Method::GET,

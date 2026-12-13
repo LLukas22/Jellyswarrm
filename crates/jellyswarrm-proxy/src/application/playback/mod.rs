@@ -11,4 +11,5 @@ pub(crate) mod negotiation;
 pub(crate) mod reports;
 pub(crate) mod resources;
 pub(crate) mod response;
+mod resume;
 pub(crate) mod target;

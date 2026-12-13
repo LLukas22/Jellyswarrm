@@ -46,51 +46,53 @@ pub(crate) fn router() -> Router<AppState> {
                 .route("/Public", get(public_users))
                 .route("/Me", get(me))
                 .route("/{user_id}", get(user_by_id))
-                .route("/{user_id}/Views", get(all_servers))
-                .route("/{user_id}/Items", get(unless_restricted))
-                .route("/{user_id}/Items/Resume", get(all_servers))
-                .route("/{user_id}/Items/Latest", get(unless_restricted))
+                .route("/{user_id}/Views", get(catalog_read))
+                .route("/{user_id}/Items", get(catalog_read))
+                .route("/{user_id}/Items/Resume", get(catalog_read))
+                .route("/{user_id}/Items/Latest", get(catalog_read))
                 .route("/{user_id}/Items/{item_id}", get(item))
                 .route("/{user_id}/Items/{item_id}/SpecialFeatures", get(item_list)))
-            .route("/UserViews", get(all_servers))
+            .route("/UserViews", get(catalog_read))
             .route("/Library/MediaFolders", get(media_folders))
-            .route("/UserItems/Resume", get(all_servers))
+            .route("/UserItems/Resume", get(catalog_read))
             .nest("/System", Router::new()
                 .route("/Info", get(server_info))
                 .route("/Info/Public", get(public_server_info)))
             .nest("/Items", Router::new()
-                .route("/", get(unless_restricted))
-                .route("/Suggestions", get(unless_restricted))
-                .route("/Latest", get(unless_restricted))
+                .route("/", get(catalog_read))
+                .route("/Suggestions", get(catalog_read))
+                .route("/Latest", get(catalog_read))
                 .route("/{item_id}", item_detail_routes())
                 .route("/{item_id}/Download", get(download))
+                .route("/{item_id}/File", get(download))
                 .route("/Filters", get(filters))
                 .route("/Filters2", get(filters))
                 .route("/{item_id}/Similar", get(item_list))
                 .route("/{item_id}/LocalTrailers", get(item_list))
                 .route("/{item_id}/SpecialFeatures", get(item_list))
-                .route("/{item_id}/PlaybackInfo", post(playback_info)))
+                .route("/{item_id}/PlaybackInfo", get(playback_info).post(playback_info)))
             .route("/MediaSegments/{item_id}", get(item_list))
             .nest("/Shows", Router::new()
                 .route("/{item_id}/Seasons", get(show_children))
                 .route("/{item_id}/Episodes", get(show_children))
-                .route("/NextUp", get(unless_restricted)))
+                .route("/NextUp", get(catalog_read)))
             .nest("/LiveTv", Router::new()
-                .route("/Channels", get(all_servers))
+                .route("/Channels", get(catalog_read))
                 .route("/Channels/{item_id}", get(item))
                 .route("/Programs", get(live_tv_programs).post(post_live_tv_programs))
-                .route("/Programs/Recommended", get(all_servers))
+                .route("/Programs/Recommended", get(catalog_read))
                 .route("/Programs/{item_id}", get(item))
-                .route("/Recordings", get(all_servers))
-                .route("/Recordings/Folders", get(all_servers))
+                .route("/Recordings", get(catalog_read))
+                .route("/Recordings/Folders", get(catalog_read))
                 .route("/Recordings/{item_id}", get(item))
                 .route("/LiveRecordings/{recordingId}/stream", get(stream))
                 .route("/LiveStreamFiles/{streamId}/stream.{container}", get(stream)))
             .route("/LiveStreams/Open", post(live_stream_open))
             .route("/LiveStreams/Close", post(live_stream_action))
             .route("/LiveStreams/MediaInfo", post(live_stream_action))
-            .route("/Genres", get(all_servers))
-            .route("/Studios", get(all_servers))
+            .route("/Genres", get(catalog_read))
+            .route("/Years", get(catalog_read))
+            .route("/Studios", get(catalog_read))
             .nest("/Videos", Router::new()
                 .route("/{item_id}/AdditionalParts", get(item_list))
                 .route("/{stream_id}/Trickplay/{*path}", get(forwarding::forward))
@@ -107,8 +109,8 @@ pub(crate) fn router() -> Router<AppState> {
                 .route("/{item_id}/main.m3u8", get(video_resource))
                 .route("/{item_id}/live.m3u8", get(video_resource))
                 .route("/{item_id}/hls1/{*path}", get(video_resource)))
-            .nest("/Persons", Router::new().route("/", get(all_servers)))
-            .nest("/Artists", Router::new().route("/", get(all_servers)))
+            .nest("/Persons", Router::new().route("/", get(catalog_read)))
+            .nest("/Artists", Router::new().route("/", get(catalog_read)).route("/AlbumArtists", get(catalog_read)))
     }
 }
 
@@ -120,6 +122,24 @@ pub(crate) fn item_detail_routes() -> MethodRouter<AppState> {
 }
 
 type JsonResult<T = Value> = Result<Json<T>, ApplicationError>;
+type CatalogResult = Result<catalog::CatalogResponse, ApplicationError>;
+
+/// Cached listing pages are already JSON text and go out as they are.
+impl IntoResponse for catalog::CatalogResponse {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Json(value) => Json(value).into_response(),
+            Self::Encoded(json) => (
+                [(
+                    hyper::header::CONTENT_TYPE,
+                    hyper::header::HeaderValue::from_static("application/json"),
+                )],
+                json,
+            )
+                .into_response(),
+        }
+    }
+}
 
 // --- Users and system -------------------------------------------------------
 
@@ -177,34 +197,25 @@ async fn server_info(
 
 // --- Federated catalog ------------------------------------------------------
 
-async fn all_servers(
+pub(crate) async fn catalog_read(
     State(state): State<MediaServices>,
     CatalogInput(request): CatalogInput,
-) -> JsonResult {
-    catalog::get_catalog(&state, request).await.map(Json)
-}
-
-pub(crate) async fn unless_restricted(
-    State(state): State<MediaServices>,
-    CatalogInput(request): CatalogInput,
-) -> JsonResult {
-    catalog::get_items_from_all_servers_if_not_restricted(&state, request)
-        .await
-        .map(Json)
+) -> CatalogResult {
+    catalog::get_catalog(&state, request).await
 }
 
 async fn show_children(
     State(state): State<MediaServices>,
     CatalogInput(request): CatalogInput,
-) -> JsonResult {
-    catalog::get_show_children(&state, request).await.map(Json)
+) -> CatalogResult {
+    catalog::get_show_children(&state, request).await
 }
 
 async fn media_folders(
     State(state): State<MediaServices>,
     CatalogInput(request): CatalogInput,
-) -> JsonResult {
-    catalog::get_media_folders(&state, request).await.map(Json)
+) -> CatalogResult {
+    catalog::get_media_folders(&state, request).await
 }
 
 async fn filters(
@@ -217,10 +228,8 @@ async fn filters(
 async fn live_tv_programs(
     State(state): State<MediaServices>,
     CatalogInput(request): CatalogInput,
-) -> JsonResult {
-    catalog::get_live_tv_programs(&state, request)
-        .await
-        .map(Json)
+) -> CatalogResult {
+    catalog::get_live_tv_programs(&state, request).await
 }
 
 /// Treat the legacy guide DTO and modern query form as the same catalog policy,
@@ -305,9 +314,7 @@ async fn playback_info(
     State(state): State<MediaServices>,
     OperationInput(input): OperationInput,
 ) -> JsonResult<PlaybackResponse> {
-    negotiation::post_playback_info(&state, input)
-        .await
-        .map(Json)
+    negotiation::playback_info(&state, input).await.map(Json)
 }
 
 async fn download(

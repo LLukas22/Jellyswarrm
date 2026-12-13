@@ -71,6 +71,31 @@ async fn target_bound_translation_does_not_repeat_backend_availability_selection
     assert_eq!(url.path(), format!("/Items/{expected}"));
 }
 
+#[tokio::test]
+async fn posted_error_code_reaches_the_client_without_binding() {
+    let fixture = fixture().await;
+    Mock::given(method("POST"))
+        .and(path(format!("/Items/{:032x}/PlaybackInfo", 102)))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"MediaSources":[],"ErrorCode":"NoCompatibleStream"})),
+        )
+        .expect(1)
+        .mount(&fixture.upstreams[1])
+        .await;
+    let input = operation(&fixture, "", json!({"MediaSourceId":fixture.sources[2]}));
+    let response = playback_info(&fixture.state, input).await.unwrap();
+    assert!(response.media_sources.is_empty());
+    assert!(response.play_session_id.is_none());
+    assert_eq!(response.extra["ErrorCode"], "NoCompatibleStream");
+    assert!(fixture
+        .state
+        .playback_registry
+        .get_sessions_by_item_id(&fixture.aggregate.as_str().into())
+        .await
+        .is_empty());
+}
+
 async fn fixture() -> Fixture {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
@@ -96,7 +121,7 @@ async fn fixture() -> Fixture {
             .add_server(
                 &format!("Backend {index}"),
                 &upstream.uri(),
-                100 - index as i32,
+                100 - index,
                 MediaStreamingMode::Redirect,
             )
             .await
@@ -109,9 +134,7 @@ async fn fixture() -> Fixture {
             .unwrap();
         sessions.push((
             AuthorizationSession {
-                id: index,
                 user_id: "viewer".into(),
-                server_url: upstream.uri(),
                 device: Device {
                     client: "test".into(),
                     device: "test".into(),
@@ -286,7 +309,7 @@ async fn first_negotiation_selects_exact_member_before_binding() {
             .get_session_for_user(&"first-play".into(), &"viewer".into())
             .await
             .is_none());
-        let response = post_playback_info(&fixture.state, input).await.unwrap();
+        let response = playback_info(&fixture.state, input).await.unwrap();
         assert_eq!(response.media_sources[0].id, fixture.sources[selected]);
         assert_eq!(
             response.media_sources[0].name.as_deref(),
@@ -360,7 +383,7 @@ async fn query_source_selects_owner_instead_of_conflicting_body_source() {
         &format!("?MediaSourceId={}", fixture.sources[2]),
         json!({"MediaSourceId":fixture.sources[0], "AudioStreamIndex":3}),
     );
-    post_playback_info(&fixture.state, input).await.unwrap();
+    playback_info(&fixture.state, input).await.unwrap();
     let requests = fixture.upstreams[1].received_requests().await.unwrap();
     let request = requests
         .iter()
@@ -407,7 +430,7 @@ async fn aggregate_default_query_keeps_member_source_and_track_preferences() {
         &format!("?MediaSourceId={}", fixture.aggregate),
         json!({"MediaSourceId":fixture.aggregate, "AudioStreamIndex":3, "SubtitleStreamIndex":5}),
     );
-    let response = post_playback_info(&fixture.state, input).await.unwrap();
+    let response = playback_info(&fixture.state, input).await.unwrap();
     assert_eq!(response.media_sources.len(), 1);
     assert_eq!(
         response.media_sources[0].default_audio_stream_index,
@@ -463,7 +486,7 @@ async fn start_without_source_plays_the_best_version_unless_the_viewer_chose_one
     remember_best_on_backend_1(&fixture).await;
     mock_playback(&fixture, 1, 102, "best-play").await;
     let input = operation(&fixture, "?IsPlayback=true", json!({"UserId":"viewer"}));
-    let response = post_playback_info(&fixture.state, input).await.unwrap();
+    let response = playback_info(&fixture.state, input).await.unwrap();
     assert_eq!(response.media_sources[0].id, fixture.sources[2]);
 
     // Naming a version always plays it, and that choice is remembered ...
@@ -473,13 +496,13 @@ async fn start_without_source_plays_the_best_version_unless_the_viewer_chose_one
         "?IsPlayback=true",
         json!({"MediaSourceId":fixture.sources[0], "UserId":"viewer"}),
     );
-    let response = post_playback_info(&fixture.state, input).await.unwrap();
+    let response = playback_info(&fixture.state, input).await.unwrap();
     assert_eq!(response.media_sources[0].id, fixture.sources[0]);
 
     // ... so a later start without a version stays on the chosen server.
     mock_playback(&fixture, 0, 101, "resume-play").await;
     let input = operation(&fixture, "?IsPlayback=true", json!({"UserId":"viewer"}));
-    let response = post_playback_info(&fixture.state, input).await.unwrap();
+    let response = playback_info(&fixture.state, input).await.unwrap();
     assert_eq!(response.media_sources[0].id, fixture.sources[1]);
 }
 
@@ -489,7 +512,7 @@ async fn best_version_hint_is_ignored_when_the_option_is_off() {
     remember_best_on_backend_1(&fixture).await;
     mock_playback(&fixture, 0, 101, "priority-play").await;
     let input = operation(&fixture, "?IsPlayback=true", json!({"UserId":"viewer"}));
-    let response = post_playback_info(&fixture.state, input).await.unwrap();
+    let response = playback_info(&fixture.state, input).await.unwrap();
     assert_eq!(response.media_sources[0].id, fixture.sources[1]);
 }
 
@@ -505,7 +528,7 @@ async fn sessionless_passthrough_is_rejected_without_negotiation() {
         None,
     );
     assert!(matches!(
-        post_playback_info(&fixture.state, input).await.unwrap_err(),
+        playback_info(&fixture.state, input).await.unwrap_err(),
         crate::application::error::ApplicationError::At {
             stage: crate::application::error::FailureStage::CallerAuthentication,
             ..
@@ -618,7 +641,7 @@ async fn failed_negotiation_does_not_commit_playback_binding() {
         .await;
     let input = operation(&fixture, "", json!({"MediaSourceId":fixture.sources[2]}));
     assert!(matches!(
-        post_playback_info(&fixture.state, input).await.unwrap_err(),
+        playback_info(&fixture.state, input).await.unwrap_err(),
         crate::application::error::ApplicationError::UpstreamStatus(
             StatusCode::SERVICE_UNAVAILABLE
         )
@@ -1004,7 +1027,7 @@ async fn valid_live_sources_do_not_publish_when_translation_or_reconciliation_fa
                         .await
                         .unwrap_err()
                 } else {
-                    post_playback_info(
+                    playback_info(
                         &fixture.state,
                         operation(&fixture, "", json!({"MediaSourceId":fixture.sources[0]})),
                     )
@@ -1140,7 +1163,7 @@ async fn stale_reconciliation_drops_live_identity_with_its_unroutable_source() {
                 before
             );
         } else {
-            let response = post_playback_info(
+            let response = playback_info(
                 &fixture.state,
                 operation(&fixture, "", json!({"MediaSourceId":fixture.sources[0]})),
             )
@@ -1345,7 +1368,7 @@ async fn successful_live_workflows_publish_the_exact_advertised_identity_and_url
                 .clone()
         } else {
             serde_json::to_value(
-                post_playback_info(
+                playback_info(
                     &fixture.state,
                     operation(&fixture, "", json!({"MediaSourceId":fixture.sources[0]})),
                 )

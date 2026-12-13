@@ -28,6 +28,17 @@ pub(crate) use auth::Backend;
 #[folder = "src/ui/resources/"]
 struct Resources;
 
+/// Standard HTML response for management pages and fragments.
+fn render<T: askama::Template>(template: T) -> Response {
+    match template.render() {
+        Ok(html) => axum::response::Html(html).into_response(),
+        Err(error) => {
+            tracing::error!(template = std::any::type_name::<T>(), %error, "Failed to render template");
+            (StatusCode::INTERNAL_SERVER_ERROR, "Template error").into_response()
+        }
+    }
+}
+
 async fn require_admin(
     AuthenticatedUser(user): AuthenticatedUser,
     req: axum::extract::Request,
@@ -96,6 +107,7 @@ pub(crate) fn ui_routes() -> axum::Router<AppState> {
             axum::routing::delete(admin::servers::delete_server_admin),
         )
         .route("/libraries", get(admin::libraries::libraries_page))
+        .route("/libraries/check", get(admin::libraries::check_libraries))
         .route(
             "/libraries/list",
             get(admin::libraries::library_groups_list),

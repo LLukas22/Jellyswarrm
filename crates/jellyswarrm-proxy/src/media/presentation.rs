@@ -4,6 +4,7 @@ use crate::protocol::models::MediaItem;
 #[derive(Debug, Clone)]
 pub(crate) enum ItemPresentation {
     Original,
+    Merged(Vec<String>),
     Server(String),
     Duplicate(String),
 }
@@ -40,7 +41,7 @@ impl std::ops::DerefMut for CatalogItem {
 impl CatalogItem {
     pub(crate) fn present(mut self) -> MediaItem {
         match &self.presentation {
-            ItemPresentation::Original => {}
+            ItemPresentation::Original | ItemPresentation::Merged(_) => {}
             ItemPresentation::Server(name) => {
                 ItemNamePolicy::IncludeServerName.apply(&mut self.item, name)
             }
@@ -77,12 +78,7 @@ impl ItemNamePolicy {
         }
     }
     pub(crate) fn apply(self, item: &mut MediaItem, server_name: &str) {
-        if self == Self::IncludeServerName
-            && !item
-                .collection_type
-                .as_ref()
-                .is_some_and(|kind| kind.as_str().eq_ignore_ascii_case("livetv"))
-        {
+        if self.renames(item) {
             for name in [&mut item.name, &mut item.series_name]
                 .into_iter()
                 .flatten()
@@ -90,5 +86,32 @@ impl ItemNamePolicy {
                 append_server(name, server_name);
             }
         }
+    }
+
+    /// The fields [`Self::apply`] would change, with their new values.
+    pub(crate) fn renamed(
+        self,
+        item: &MediaItem,
+        server_name: &str,
+    ) -> serde_json::Map<String, serde_json::Value> {
+        let mut renamed = serde_json::Map::new();
+        if self.renames(item) {
+            for (field, name) in [("Name", &item.name), ("SeriesName", &item.series_name)] {
+                if let Some(name) = name {
+                    let mut name = name.clone();
+                    append_server(&mut name, server_name);
+                    renamed.insert(field.to_string(), name.into());
+                }
+            }
+        }
+        renamed
+    }
+
+    fn renames(self, item: &MediaItem) -> bool {
+        self == Self::IncludeServerName
+            && !item
+                .collection_type
+                .as_ref()
+                .is_some_and(|kind| kind.as_str().eq_ignore_ascii_case("livetv"))
     }
 }

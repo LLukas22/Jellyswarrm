@@ -21,7 +21,7 @@ pub(crate) enum StreamIndex {
 
 #[skip_serializing_none]
 #[multi_case_struct(pascal, camel)]
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Default, Serialize, Deserialize, Clone)]
 pub(crate) struct PlaybackRequest {
     pub(crate) always_burn_in_subtitle_when_transcoding: Option<bool>,
     pub(crate) audio_stream_index: Option<StreamIndex>,
@@ -43,7 +43,7 @@ pub(crate) struct PlaybackRequest {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub(crate) struct PlaybackResponse {
     pub(crate) media_sources: Vec<MediaSource>,
-    pub(crate) play_session_id: String,
+    pub(crate) play_session_id: Option<String>,
 
     #[serde(flatten)]
     pub(crate) extra: std::collections::HashMap<String, serde_json::Value>,
@@ -202,12 +202,38 @@ pub(crate) struct PlayState {
     pub(crate) playback_order: Option<String>,
 }
 
+/// Jellyfin accepts lists as a JSON array, a comma-separated string
+/// (jellyfin-kodi sends "Audio,Video") or null. Entries are trimmed and
+/// empty ones dropped, whichever form the list arrives in.
+fn list_or_comma_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum ListOrString {
+        List(Vec<String>),
+        Text(String),
+    }
+    let entries = match Option::<ListOrString>::deserialize(d)? {
+        None => Vec::new(),
+        Some(ListOrString::List(list)) => list,
+        Some(ListOrString::Text(text)) => text.split(',').map(str::to_owned).collect(),
+    };
+    Ok(entries
+        .into_iter()
+        .filter_map(|s| {
+            let s = s.trim();
+            (!s.is_empty()).then(|| s.to_owned())
+        })
+        .collect())
+}
+
 #[skip_serializing_none]
 #[multi_case_struct(pascal, camel)]
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub(crate) struct Capabilities {
+    #[serde(deserialize_with = "list_or_comma_string")]
     pub(crate) playable_media_types: Vec<String>,
+    #[serde(deserialize_with = "list_or_comma_string")]
     pub(crate) supported_commands: Vec<String>,
     pub(crate) supports_media_control: bool,
     pub(crate) supports_persistent_identifier: bool,
@@ -244,11 +270,43 @@ pub(crate) struct ItemsResponseWithCount {
 }
 
 /// Accept either the wrapped response with count or a bare array of `MediaItem`.
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Clone)]
 #[serde(untagged)]
 pub(crate) enum ItemsResponseVariants {
     WithCount(ItemsResponseWithCount),
     Bare(Vec<MediaItem>),
+}
+
+/// Chooses the variant from the document's shape. A derived untagged enum
+/// would first copy the whole page into an intermediate tree to try each
+/// variant in turn, which dominated decoding large listings.
+impl<'de> Deserialize<'de> for ItemsResponseVariants {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Variants;
+        impl<'de> serde::de::Visitor<'de> for Variants {
+            type Value = ItemsResponseVariants;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("an items response or an array of items")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                ItemsResponseWithCount::deserialize(serde::de::value::MapAccessDeserializer::new(
+                    map,
+                ))
+                .map(ItemsResponseVariants::WithCount)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                Vec::<MediaItem>::deserialize(serde::de::value::SeqAccessDeserializer::new(seq))
+                    .map(ItemsResponseVariants::Bare)
+            }
+        }
+        deserializer.deserialize_any(Variants)
+    }
 }
 
 impl ItemsResponseVariants {
@@ -593,6 +651,8 @@ pub(crate) struct ExternalUrl {
 #[multi_case_struct(pascal, camel)]
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub(crate) struct UserData {
+    pub(crate) rating: Option<f64>,
+    pub(crate) likes: Option<bool>,
     pub(crate) playback_position_ticks: i64,
     pub(crate) play_count: i32,
     pub(crate) is_favorite: bool,

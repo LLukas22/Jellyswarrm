@@ -42,6 +42,7 @@ mod editing;
 mod headers;
 mod hls;
 mod kodi;
+mod latency;
 mod live_tv;
 mod mutations;
 mod pipeline;

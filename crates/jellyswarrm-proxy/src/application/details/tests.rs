@@ -81,9 +81,7 @@ impl Fixture {
                 .unwrap();
             sessions.push((
                 AuthorizationSession {
-                    id: index as i64,
                     user_id: "viewer".into(),
-                    server_url: upstream.uri(),
                     device: Device {
                         client: "test".into(),
                         device: "test".into(),

@@ -6,8 +6,9 @@ use crate::{
     application::client_sessions::access::MediaAccess,
     client_sessions::SessionCaller,
     syncplay::{
-        models::{GroupInfoDto, PlayRequestDto, QueueRequestDto, SyncPlayGroup},
+        models::{GroupInfoDto, PlayRequestDto, QueueRequestDto},
         service::SyncPlayService,
+        QueueAccessSnapshot,
     },
 };
 
@@ -28,17 +29,23 @@ impl SyncPlayOperations {
         Self { groups, access }
     }
 
-    async fn group_allows(
+    async fn check_queue(
         &self,
-        group: &SyncPlayGroup,
+        session: &SessionCaller,
         items: &[String],
-    ) -> Result<bool, sqlx::Error> {
-        for user in group.participant_user_ids() {
-            if !self.access.allows(&user, items, None).await? {
-                return Ok(false);
+    ) -> Result<Option<QueueAccessSnapshot>, sqlx::Error> {
+        let Some(expected) = self.groups.queue_access(&session.session_id).await else {
+            return Ok(None);
+        };
+        for user in &expected.users {
+            if !self.access.allows(user, items, None).await? {
+                self.groups
+                    .send_library_access_denied_to_session(&session.session_id)
+                    .await;
+                return Ok(None);
             }
         }
-        Ok(true)
+        Ok(Some(expected))
     }
 
     pub(crate) async fn set_queue(
@@ -46,23 +53,11 @@ impl SyncPlayOperations {
         session: &SessionCaller,
         payload: PlayRequestDto,
     ) -> Result<(), sqlx::Error> {
-        let mut expected = None;
-        if let Some(group) = self
-            .groups
-            .get_group_snapshot_for_session(&session.session_id)
-            .await
-        {
-            if !self.group_allows(&group, &payload.playing_queue).await? {
-                self.groups
-                    .send_library_access_denied_to_session(&session.session_id)
-                    .await;
-                return Ok(());
-            }
-            expected = Some(group.queue_access_snapshot());
+        if let Some(expected) = self.check_queue(session, &payload.playing_queue).await? {
+            self.groups
+                .set_queue(session, payload, Some(expected), chrono::Utc::now())
+                .await;
         }
-        self.groups
-            .set_queue(session, payload, expected, chrono::Utc::now())
-            .await;
         Ok(())
     }
 
@@ -71,21 +66,11 @@ impl SyncPlayOperations {
         session: &SessionCaller,
         payload: QueueRequestDto,
     ) -> Result<(), sqlx::Error> {
-        let mut expected = None;
-        if let Some(group) = self
-            .groups
-            .get_group_snapshot_for_session(&session.session_id)
-            .await
-        {
-            if !self.group_allows(&group, &payload.item_ids).await? {
-                self.groups
-                    .send_library_access_denied_to_session(&session.session_id)
-                    .await;
-                return Ok(());
-            }
-            expected = Some(group.queue_access_snapshot());
+        if let Some(expected) = self.check_queue(session, &payload.item_ids).await? {
+            self.groups
+                .queue_items(session, payload, Some(expected))
+                .await;
         }
-        self.groups.queue_items(session, payload, expected).await;
         Ok(())
     }
 
@@ -95,8 +80,7 @@ impl SyncPlayOperations {
         id: uuid::Uuid,
     ) -> Result<JoinOutcome, sqlx::Error> {
         let mut expected = None;
-        if let Some(group) = self.groups.get_group_snapshot_by_id(id).await {
-            let items = group.queue_item_ids();
+        if let Some((_, items)) = self.groups.group_snapshot(id).await {
             if !self.access.allows(&session.user.id, &items, None).await? {
                 self.groups
                     .send_library_access_denied_to_session(&session.session_id)
@@ -117,13 +101,9 @@ impl SyncPlayOperations {
         session: &SessionCaller,
     ) -> Result<Vec<GroupInfoDto>, sqlx::Error> {
         let mut groups = Vec::new();
-        for group in self.groups.list_group_snapshots().await {
-            if self
-                .access
-                .allows(&session.user.id, &group.queue_item_ids(), None)
-                .await?
-            {
-                groups.push(group.to_group_info());
+        for (group, items) in self.groups.list_group_snapshots().await {
+            if self.access.allows(&session.user.id, &items, None).await? {
+                groups.push(group);
             }
         }
         Ok(groups)
@@ -134,16 +114,12 @@ impl SyncPlayOperations {
         session: &SessionCaller,
         id: uuid::Uuid,
     ) -> Result<Option<GroupInfoDto>, sqlx::Error> {
-        let Some(group) = self.groups.get_group_snapshot_by_id(id).await else {
+        let Some((group, items)) = self.groups.group_snapshot(id).await else {
             return Ok(None);
         };
-        if !self
-            .access
-            .allows(&session.user.id, &group.queue_item_ids(), None)
-            .await?
-        {
+        if !self.access.allows(&session.user.id, &items, None).await? {
             return Ok(None);
         }
-        Ok(Some(group.to_group_info()))
+        Ok(Some(group))
     }
 }

@@ -1,5 +1,4 @@
-//! Catch-all adapter: forward any client request without a dedicated route to
-//! one backend through `application::forwarding`.
+//! Catch-all adapter. Check local catalog reads before preparing an upstream request.
 use crate::{
     application::{
         self, error::ApplicationError, media_services::MediaServices, request::input::routing_error,
@@ -12,9 +11,10 @@ use axum::{
     extract::{Request, State},
     http::StatusCode,
     response::{IntoResponse, Response},
+    Json,
 };
 use percent_encoding::percent_decode_str;
-use tracing::{debug, error};
+use tracing::debug;
 
 #[axum::debug_handler]
 pub(crate) async fn forward(
@@ -51,22 +51,15 @@ pub(crate) async fn forward(
         }
     }
 
-    let prepared = prepare(&state, req, action).await.inspect_err(|error| {
-        error!("Failed to prepare forwarded request: {error}");
-    })?;
-    let response = application::forwarding::forward(&state, prepared, response_profile).await?;
-    Ok(response.map(Body::from).into_response())
-}
-
-async fn prepare(
-    state: &MediaServices,
-    req: Request,
-    action: Option<PlaybackSessionAction>,
-) -> Result<application::forwarding::PreparedForward, ApplicationError> {
-    let input = super::incoming::collect_operation(req, state, action)
+    let input = super::incoming::collect_operation(req, &state, action)
         .await
         .map_err(routing_error)?;
-    application::forwarding::prepare(state, input, action).await
+    if let Some(value) = application::catalog::derived::try_read(&state, &input).await? {
+        return Ok(Json(value).into_response());
+    }
+    let response =
+        application::forwarding::forward(&state, input, action, response_profile).await?;
+    Ok(response.map(Body::from).into_response())
 }
 
 /// `/Sessions/*` belongs to the proxy (client sessions, remote control); only

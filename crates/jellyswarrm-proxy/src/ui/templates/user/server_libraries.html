@@ -1,10 +1,10 @@
 <div class="libraries-grid">
     {% for library in libraries %}
     <details>
-        <summary><strong>{{ library.name }} ({{ library.count }})</strong></summary>
+        <summary><strong>{{ library.media.name }}{% if let Some(count) = library.count %} ({{ count }}){% endif %}</strong></summary>
         <div class="library-items-container horizontal-scroll-container"
-             id="library-{{ server_id }}-{{ library.id }}"
-             hx-get="/{{ ui_route }}/user/media/server/{{ server_id }}/library/{{ library.id }}/items"
+             id="library-{{ server_id }}-{{ library.media.id }}"
+             hx-get="/{{ ui_route }}/user/media/server/{{ server_id }}/library/{{ library.media.id }}/items"
              hx-trigger="intersect once"
              hx-swap="innerHTML">
             <div aria-busy="true">Loading items...</div>

@@ -37,13 +37,7 @@ pub(crate) async fn settings_page(State(state): State<SettingsState>) -> impl In
     let template = SettingsPageTemplate {
         ui_route: state.paths.ui_route(),
     };
-    match template.render() {
-        Ok(html) => Html(html).into_response(),
-        Err(e) => {
-            error!("Failed to render settings page: {}", e);
-            (StatusCode::INTERNAL_SERVER_ERROR, "Template error").into_response()
-        }
-    }
+    crate::ui::render(template)
 }
 
 pub(crate) async fn settings_form(State(state): State<SettingsState>) -> impl IntoResponse {
@@ -58,13 +52,7 @@ pub(crate) async fn settings_form(State(state): State<SettingsState>) -> impl In
         prefer_best_version: cfg.prefer_best_version,
         ui_route: state.paths.ui_route(),
     };
-    match form.render() {
-        Ok(html) => Html(html).into_response(),
-        Err(e) => {
-            error!("Failed to render settings form: {}", e);
-            (StatusCode::INTERNAL_SERVER_ERROR, "Template error").into_response()
-        }
-    }
+    crate::ui::render(form)
 }
 
 #[derive(Deserialize)]

@@ -12,7 +12,8 @@ RUN --mount=type=cache,target=/root/.npm npm ci
 
 COPY ui/ ./
 COPY .git/modules/ui/ /app/.git/modules/ui/
-RUN npm run build:production && test -s dist/index.html
+COPY web/ /app/web/
+RUN NODE_ENV=production ./node_modules/.bin/webpack --config ../web/webpack.config.cjs && test -s dist/index.html
 RUN UI_VERSION=$(node -p "require('./package.json').version.replace(/^v/, '')") && \
     UI_COMMIT=$(git rev-parse HEAD) && \
     printf 'UI_VERSION=%s\nUI_COMMIT=%s\n' "$UI_VERSION" "$UI_COMMIT" > dist/ui-version.env

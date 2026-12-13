@@ -176,11 +176,9 @@ mod tests {
         }
     }
 
-    fn authorization(server: &Server) -> AuthorizationSession {
+    fn authorization() -> AuthorizationSession {
         AuthorizationSession {
-            id: server.id.as_i64(),
             user_id: "viewer".into(),
-            server_url: server.url.to_string(),
             device: Device::from_useragent("Test"),
             upstream_device_id: None,
             jellyfin_token: "token".into(),
@@ -232,7 +230,7 @@ mod tests {
                 .to_string(),
             "playback item/source route is unavailable or ambiguous"
         );
-        let sessions = Some(vec![(authorization(&server), server.clone())]);
+        let sessions = Some(vec![(authorization(), server.clone())]);
         assert_eq!(
             resolve_server(&sessions, &analysis, &media)
                 .await

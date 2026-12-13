@@ -82,7 +82,7 @@ impl MediaFixture {
             server_storage.clone(),
             virtual_library_service.clone(),
         );
-        let services = MediaServices {
+        let services = MediaServices::from(application::media_services::MediaServiceHandles {
             mapping_authenticator,
             reqwest_client: reqwest::Client::new(),
             streaming_reqwest_client: reqwest::Client::new(),
@@ -100,7 +100,7 @@ impl MediaFixture {
             ),
             version_hints: Arc::new(crate::media::version_preference::VersionHints::new()),
             url_prefix,
-        };
+        });
         Self { services, config }
     }
     pub(crate) async fn authentication_service(
