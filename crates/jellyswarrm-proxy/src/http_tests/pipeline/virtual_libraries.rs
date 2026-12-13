@@ -1261,5 +1261,11 @@ async fn kodi_library_union_shows_only_virtual_libraries() {
             .collect::<Vec<_>>()
     };
     assert_eq!(ids(&views), vec![group.clone()], "Views");
-    assert_eq!(ids(&root), vec![group], "Items without ParentId: {root}");
+    assert_eq!(
+        ids(&root),
+        vec![group.clone()],
+        "Items without ParentId: {root}"
+    );
+    let modern = catalog(&f, &format!("/Items?userId={}", f.user.id)).await;
+    assert_eq!(ids(&modern), vec![group], "Items?userId: {modern}");
 }
