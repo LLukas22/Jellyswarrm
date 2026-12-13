@@ -71,6 +71,31 @@ async fn target_bound_translation_does_not_repeat_backend_availability_selection
     assert_eq!(url.path(), format!("/Items/{expected}"));
 }
 
+#[tokio::test]
+async fn posted_error_code_reaches_the_client_without_binding() {
+    let fixture = fixture().await;
+    Mock::given(method("POST"))
+        .and(path(format!("/Items/{:032x}/PlaybackInfo", 102)))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"MediaSources":[],"ErrorCode":"NoCompatibleStream"})),
+        )
+        .expect(1)
+        .mount(&fixture.upstreams[1])
+        .await;
+    let input = operation(&fixture, "", json!({"MediaSourceId":fixture.sources[2]}));
+    let response = playback_info(&fixture.state, input).await.unwrap();
+    assert!(response.media_sources.is_empty());
+    assert!(response.play_session_id.is_none());
+    assert_eq!(response.extra["ErrorCode"], "NoCompatibleStream");
+    assert!(fixture
+        .state
+        .playback_registry
+        .get_sessions_by_item_id(&fixture.aggregate.as_str().into())
+        .await
+        .is_empty());
+}
+
 async fn fixture() -> Fixture {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)

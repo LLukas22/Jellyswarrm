@@ -181,13 +181,22 @@ async fn listen(url: String, auth: String, signal: Arc<Signal>, last_used: Arc<M
     loop {
         tokio::select! {
             _ = heartbeat.tick() => {
+                // Jellyfin drops a connection without application KeepAlive
+                // messages, even while WebSocket pings succeed.
                 if last_used.lock().unwrap().elapsed() >= IDLE || pong.elapsed() > PING * 3 ||
-                    !matches!(timeout(PING, socket.send(Message::Ping(Default::default()))).await, Ok(Ok(()))) {
+                    !matches!(timeout(PING, socket.send(Message::Ping(Default::default()))).await, Ok(Ok(()))) ||
+                    !matches!(timeout(PING, socket.send(Message::text(KEEP_ALIVE))).await, Ok(Ok(()))) {
                     break;
                 }
             }
             message = socket.next() => match message {
-                Some(Ok(Message::Text(text))) => signal.event(&text),
+                Some(Ok(Message::Text(text))) => {
+                    if let Some(period) = keep_alive_period(&text) {
+                        // Answer at once, then at half the server's timeout.
+                        heartbeat = tokio::time::interval_at(tokio::time::Instant::now(), period);
+                    }
+                    signal.event(&text)
+                }
                 Some(Ok(Message::Pong(_))) => pong = Instant::now(),
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                 _ => {}
@@ -196,6 +205,29 @@ async fn listen(url: String, auth: String, signal: Arc<Signal>, last_used: Arc<M
     }
     signal.epoch.fetch_add(1, Ordering::Release);
     signal.library.store(next_revision(), Ordering::Release);
+}
+
+const KEEP_ALIVE: &str = r#"{"MessageType":"KeepAlive"}"#;
+
+/// `ForceKeepAlive` carries the server's inactivity timeout in seconds.
+/// Like Jellyfin Web, send KeepAlive at half that interval.
+fn keep_alive_period(text: &str) -> Option<Duration> {
+    #[derive(serde::Deserialize)]
+    struct ForceKeepAlive<'a> {
+        #[serde(rename = "MessageType")]
+        kind: &'a str,
+        #[serde(rename = "Data")]
+        timeout: Option<u64>,
+    }
+    let message = serde_json::from_str::<ForceKeepAlive>(text).ok()?;
+    (message.kind == "ForceKeepAlive").then(|| {
+        message
+            .timeout
+            .map_or(PING, |seconds| {
+                Duration::from_millis(seconds.saturating_mul(500))
+            })
+            .clamp(Duration::from_secs(1), PING)
+    })
 }
 
 #[cfg(test)]
@@ -287,6 +319,71 @@ mod tests {
         assert!(!racing.unchanged(&stored).await);
         signals[1].event(r#"{"MessageType":"LibraryChanged"}"#);
         assert!(racing.restore(1).await.is_none());
+    }
+
+    #[test]
+    fn keep_alive_follows_half_the_server_timeout() {
+        let period = |text| keep_alive_period(text);
+        assert_eq!(
+            period(r#"{"MessageType":"ForceKeepAlive","Data":60}"#),
+            Some(PING)
+        );
+        assert_eq!(
+            period(r#"{"MessageType":"ForceKeepAlive","Data":10}"#),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            period(r#"{"MessageType":"ForceKeepAlive","Data":0}"#),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            period(r#"{"MessageType":"ForceKeepAlive","Data":18446744073709551615}"#),
+            Some(PING)
+        );
+        assert_eq!(period(r#"{"MessageType":"KeepAlive"}"#), None);
+        assert_eq!(period("not json"), None);
+    }
+
+    #[tokio::test]
+    async fn listener_answers_force_keep_alive_so_jellyfin_keeps_the_stream() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("ws://{}/socket", listener.local_addr().unwrap());
+        let signal = Arc::new(Signal::default());
+        let task = tokio::spawn(listen(
+            base,
+            "test-secret".into(),
+            signal.clone(),
+            Arc::new(Mutex::new(Instant::now())),
+        ));
+        let (connection, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(connection).await.unwrap();
+        async fn next_keep_alive(
+            ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+        ) -> String {
+            timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Message::Text(text) = ws.next().await.unwrap().unwrap() {
+                        return text.to_string();
+                    }
+                }
+            })
+            .await
+            .unwrap()
+        }
+        // The first heartbeat announces the client before any request.
+        assert_eq!(next_keep_alive(&mut ws).await, KEEP_ALIVE);
+        ws.send(Message::text(
+            r#"{"MessageType":"ForceKeepAlive","Data":2}"#,
+        ))
+        .await
+        .unwrap();
+        // Answered immediately, then again within the shortened interval.
+        assert_eq!(next_keep_alive(&mut ws).await, KEEP_ALIVE);
+        let started = Instant::now();
+        assert_eq!(next_keep_alive(&mut ws).await, KEEP_ALIVE);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(signal.read(), 1);
+        task.abort();
     }
 
     #[tokio::test]

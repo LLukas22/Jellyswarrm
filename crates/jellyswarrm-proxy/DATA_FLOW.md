@@ -74,15 +74,13 @@ pagination. Only the requested page needs to be rendered.
 
 | Client request | How the proxy answers it locally |
 |---|---|
-| `/UserViews`, `/Library/MediaFolders` | Page through the viewer's grouped library roots. `/Items/Root` needs a single indexed user root. |
+| `/UserViews`, `/Library/MediaFolders` | Page through the viewer's grouped library roots. |
 | `/Items`, `/Items/Counts`, `/Trailers` | Search, filter or count visible rows. An `Ids` batch checks each ID, fetches missing items from their owners and restores request order. |
 | `/Shows/{id}/Seasons`, `/Shows/{id}/Episodes`, album tracks | Follow the [indexed parent links](src/application/catalog/search/relations.rs) and order children by season, episode, disc or track. |
-| `/Items/{id}/Ancestors` | Follow visible parents to a root. A missing link or cycle sends the whole request upstream. |
 | `/Items/Latest`, `/Shows/Upcoming` | Latest uses creation dates and can group by show or album. Upcoming uses episode premiere dates starting at midnight UTC yesterday. |
 | `/UserItems/{id}/UserData`, `/UserItems/Resume`, `/Shows/NextUp` | Use current viewer progress. Rewatching, ambiguous episode history and requests to exclude active sessions need Jellyfin. |
 | `/Search/Hints` and named directory lookups | Combine enabled directories and media before paging. A [named lookup](src/application/catalog/derived/lookup.rs) needs one exact match before server labels are added. |
 | `/Items/Filters`, `/Items/Filters2` | Derive options from covered rows. Filters2 needs translated genre IDs and stream languages. The default preload omits streams, so this often needs a backend response. |
-| `/Items/{id}` | Reuse an explicit field selection when covered. Full details and playable items needing version reconciliation use the [detail workflow](src/application/details/mod.rs). |
 
 ### When the index cannot answer
 
@@ -94,6 +92,10 @@ source of data. A missing index entry alone cannot establish that a library is e
   authorized servers and combine their results. A complete recursive
   listing can become a new index. A bounded home row, search result or
   partial scan cannot establish what else exists in the library.
+- **Item details and ancestors** always come from the owner. Jellyfin
+  returns its full DTO for `/Items/{id}` whatever `Fields` asks for, and
+  translates physical folders into library roots that a listing never contains.
+  The [detail workflow](src/application/details/mod.rs) reconciles versions.
 - **Backend-defined results** such as recommendations, playlist order,
   collection membership and grouping options come from Jellyfin. The
   [forwarding workflow](src/application/forwarding.rs) can reuse eligible

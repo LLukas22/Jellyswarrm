@@ -24,7 +24,6 @@ pub(crate) enum Projection {
     NextUp,
     Upcoming,
     Trailers,
-    Root,
 }
 
 pub(crate) async fn read(
@@ -84,7 +83,7 @@ pub(crate) async fn read(
             "includeitemtypes" if matches!(projection, Trailers | Upcoming) => return None,
             _ if projection == Trailers => {}
             "mediatypes" | "isplayed" if projection == Upcoming => return None,
-            _ if matches!(projection, Counts | Root) => return None,
+            _ if projection == Counts => return None,
             "parentid" if projection == Tracks && series.is_none() => {
                 series = Some(normalize_media_id(&value));
                 continue;
@@ -203,11 +202,6 @@ pub(crate) async fn read(
             .append_pair("Recursive", "true");
         match projection {
             Counts => {}
-            Root => {
-                query
-                    .append_pair("IncludeItemTypes", "UserRootFolder")
-                    .append_pair("Limit", "2");
-            }
             Filters2 => {
                 query.append_pair("Fields", "Genres,Tags,MediaStreams");
             }
@@ -294,12 +288,6 @@ pub(crate) async fn read(
         Counts | Filters | Filters2 | Resume | Seasons | Episodes | NextUp | Tracks | Trailers
         | Upcoming => Some(result),
         Latest => Some(result.get_mut("Items")?.take()),
-        Root => {
-            if result["TotalRecordCount"].as_u64()? != 1 {
-                return None;
-            }
-            result.get_mut("Items")?.as_array_mut()?.pop()
-        }
         Hints => render_hints(result, term?),
     }
 }
@@ -375,65 +363,4 @@ fn render_hints(mut result: Value, term: String) -> Option<Value> {
         }
     }
     Some(json!({"SearchHints":items,"TotalRecordCount":result["TotalRecordCount"]}))
-}
-
-/// Only explicit projections can be satisfied by a listing. A plain detail
-/// request expects the backend's full DTO, including fields absent on grids.
-async fn detail(
-    state: &MediaServices,
-    request: &OperationRequest,
-    id: &str,
-    viewer: &str,
-) -> Option<Value> {
-    let mut original_request = request.original_request.try_clone()?;
-    let url = original_request.url_mut();
-    let mut fields = Vec::new();
-    for (key, value) in url.query_pairs() {
-        match key.to_ascii_lowercase().as_str() {
-            "fields" => fields.extend(value.split(',').map(|s| s.trim().to_ascii_lowercase())),
-            "userid" | "api_key" | "apikey" | "imagetypelimit" | "enableimagetypes"
-            | "enableuserdata" | "enableimages" => {}
-            _ => return None,
-        }
-    }
-    if fields.is_empty() || fields.iter().any(String::is_empty) {
-        return None;
-    }
-    let snapshot = lookup::prepare(state, request, original_request, "Items").await?;
-    let id = normalize_media_id(id);
-    let mut indexed = snapshot
-        .indexed_items(state, std::slice::from_ref(&id))
-        .await;
-    let item = indexed.remove(&id)?;
-    match item["Type"].as_str()? {
-        "Series" | "Season" | "MusicAlbum" | "MusicArtist" => {}
-        // A playable aggregate must reconcile all reachable sources and
-        // preserve any dynamic sources already negotiated by this viewer.
-        "Movie" | "Audio" | "Episode" | "Video" | "MusicVideo"
-            if fields.iter().any(|f| f == "mediasources")
-                && state
-                    .media_storage
-                    .get_media_version_detail_route(&id.as_str().into(), viewer)
-                    .await
-                    .ok()?
-                    .is_none()
-                && state
-                    .media_storage
-                    .get_media_version_group(&id.as_str().into())
-                    .await
-                    .ok()?
-                    .is_none()
-                && item["MediaSources"]
-                    .as_array()
-                    .is_some_and(|s| !s.is_empty())
-                && item["UserData"].is_object() => {}
-        _ => return None,
-    }
-    if let Some(token) = request.context.authorization().and_then(|a| a.token_ref()) {
-        state
-            .client_sessions
-            .cache_media_response(token, &item)
-            .await;
-    }
-    Some(item)
 }

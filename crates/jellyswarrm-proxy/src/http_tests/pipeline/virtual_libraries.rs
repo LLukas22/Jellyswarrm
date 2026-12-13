@@ -791,7 +791,7 @@ async fn indexed_show_links_drive_seasons_episodes_next_up_and_grouped_latest() 
 }
 
 #[tokio::test]
-async fn album_tracks_and_explicit_container_details_use_the_index() {
+async fn album_tracks_use_the_index_and_details_stay_with_the_owner() {
     let f = Fixture::new().await;
     healthy(&f).await;
     f.state.config.write().await.deduplicate_media = false;
@@ -820,15 +820,26 @@ async fn album_tracks_and_explicit_container_details_use_the_index() {
         .unwrap()["Id"]
         .as_str()
         .unwrap();
+    // Jellyfin ignores Fields on a detail request and always returns its full
+    // DTO. A projected listing row would silently drop fields.
+    Mock::given(wiremock::matchers::path_regex(r"/Items/album$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "Id":"album","Type":"MusicAlbum","Name":"Record","Overview":"Notes",
+            "Path":"/music","ChildCount":2
+        })))
+        .expect(2)
+        .mount(&f.upstreams[0])
+        .await;
     let detail = catalog(&f, &format!("/Items/{album}?Fields=Overview")).await;
-    assert_eq!(detail["Overview"], "Notes");
+    assert_eq!(detail["Id"], album);
+    assert_eq!(detail["ChildCount"], 2);
     let legacy = catalog(
         &f,
         &format!("/Users/{}/Items/{album}?Fields=Overview", f.user.id),
     )
     .await;
-    assert_eq!(legacy, detail);
-    assert!(detail.get("Path").is_none());
+    assert_eq!(legacy["Id"], album);
+    assert_eq!(legacy["ChildCount"], 2);
     let tracks = catalog(
         &f,
         &format!("/Items?ParentId={album}&SortBy=ParentIndexNumber,IndexNumber,SortName&Limit=1"),
@@ -883,7 +894,7 @@ async fn indexed_filters2_and_facet_queries_use_translated_ids_and_stream_langua
 }
 
 #[tokio::test]
-async fn indexed_forwarded_reads_keep_user_data_parents_dates_and_trailers_local() {
+async fn indexed_reads_keep_user_data_dates_and_trailers_local_and_ancestors_with_the_owner() {
     let f = Fixture::new().await;
     f.healthy().await;
     f.state.config.write().await.deduplicate_media = false;
@@ -891,10 +902,11 @@ async fn indexed_forwarded_reads_keep_user_data_parents_dates_and_trailers_local
     let today = chrono::Utc::now().date_naive();
     let date = |days| format!("{}T00:00:00Z", today + chrono::Duration::days(days));
     let items = vec![
-        json!({"Id":"root","Name":"Home","Type":"UserRootFolder"}),
+        // A real recursive listing has no library roots. The series' parent
+        // is a physical folder that Jellyfin translates for Ancestors.
         json!({"Id":"rock","Name":"Rock","Type":"MusicGenre"}),
-        json!({"Id":"library","Name":"TV","Type":"CollectionFolder"}),
-        json!({"Id":"show","Name":"Series","Type":"Series","ParentId":"library"}),
+        json!({"Id":"folder","Name":"tv-shows","Type":"Folder","ParentId":"aggregate"}),
+        json!({"Id":"show","Name":"Series","Type":"Series","ParentId":"folder"}),
         json!({"Id":"episode","Name":"Future","Type":"Episode","ParentId":"show","PremiereDate":date(7),
             "UserData":{"PlaybackPositionTicks":45,"PlayCount":2,"IsFavorite":true,"Played":false,
             "ItemId":"episode","Key":"abc","Rating":7.5,"Likes":true}}),
@@ -927,11 +939,23 @@ async fn indexed_forwarded_reads_keep_user_data_parents_dates_and_trailers_local
     assert_eq!(data["Rating"], 7.5);
     assert_eq!(data["Likes"], true);
     assert_eq!(data["PlaybackPositionTicks"], 45);
+    Mock::given(path("/Items/episode/Ancestors"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"Id":"show","Name":"Series","Type":"Series","ParentId":"folder"},
+            {"Id":"library","Name":"TV","Type":"CollectionFolder","ParentId":"root"},
+            {"Id":"root","Name":"Media Folders","Type":"UserRootFolder"}
+        ])))
+        .expect(1)
+        .mount(&f.upstreams[0])
+        .await;
     let parents = catalog(&f, &format!("/Items/{id}/Ancestors")).await;
-    assert_eq!(parents[0]["Name"], "Series");
-    assert_eq!(parents[1]["Name"], "TV");
-    let root = catalog(&f, "/Items/Root").await;
-    assert_eq!(root["Name"], "Home");
+    let kinds = parents
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["Type"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(kinds, ["Series", "CollectionFolder", "UserRootFolder"]);
     let genre = catalog(&f, "/MusicGenres/Rock").await;
     assert_eq!(genre["Type"], "MusicGenre");
     let trailers = catalog(&f, "/Trailers?Limit=1").await;
@@ -939,8 +963,9 @@ async fn indexed_forwarded_reads_keep_user_data_parents_dates_and_trailers_local
     let upcoming = catalog(&f, "/Shows/Upcoming?StartIndex=1&Limit=1").await;
     assert_eq!(upcoming["Items"][0]["Id"], id);
     assert_eq!(upcoming["Items"].as_array().unwrap().len(), 1);
-    for server in &f.upstreams {
-        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    // Only the listing and the owner's Ancestors reached a backend.
+    for (server, expected) in f.upstreams.iter().zip([2, 1]) {
+        assert_eq!(server.received_requests().await.unwrap().len(), expected);
     }
 }
 

@@ -1,10 +1,7 @@
 //! Check catalog access before selecting any upstream. A miss leaves the
 //! original operation intact for the caller's normal fallback.
 use super::{MediaServices, OperationRequest, Projection, SnapshotRequest};
-use crate::{
-    application::error::ApplicationError, domain::ids::normalize_media_id,
-    protocol::url::is_id_like,
-};
+use crate::{application::error::ApplicationError, domain::ids::normalize_media_id};
 use serde_json::Value;
 
 pub(super) async fn prepare(
@@ -24,14 +21,15 @@ pub(super) async fn prepare(
     super::inventory_snapshot(state, request, original_request, Some("lookup")).await
 }
 
-enum Lookup<'a> {
-    Detail(&'a str),
+enum Lookup {
     Listing(Projection),
     Named(&'static str),
-    Ancestors,
     UserData,
 }
 
+/// Item details and ancestors stay with the owner: Jellyfin returns its full
+/// DTO for `/Items/{id}` regardless of `Fields`, and translates physical
+/// folders to library roots that a recursive listing never contains.
 pub(crate) async fn try_read(
     state: &MediaServices,
     request: &OperationRequest,
@@ -56,44 +54,26 @@ pub(crate) async fn try_read(
     let base = parts.next().unwrap_or_default();
     let tail = parts.next().unwrap_or_default();
     let action = parts.next();
-    let detail = |id: &str| {
-        is_id_like(id)
-            && url
-                .query_pairs()
-                .any(|(key, _)| key.eq_ignore_ascii_case("Fields"))
-    };
-    let route = match (base.to_ascii_lowercase().as_str(), action, parts.next()) {
-        ("users", Some(items), Some(id))
-            if items.eq_ignore_ascii_case("Items")
-                && parts.next().is_none()
-                && normalize_media_id(tail) == normalize_media_id(scope.user_id())
-                && detail(id) =>
-        {
-            Detail(id)
-        }
-        (_, _, Some(_)) => return Ok(None),
-        ("items", None, None) if detail(tail) => Detail(tail),
-        ("search", None, None) if tail.eq_ignore_ascii_case("Hints") => Listing(Projection::Hints),
-        ("shows", None, None) if tail.eq_ignore_ascii_case("Upcoming") => {
-            Listing(Projection::Upcoming)
-        }
-        ("trailers", None, None) if tail.is_empty() => Listing(Projection::Trailers),
-        ("items", None, None) if tail.eq_ignore_ascii_case("Counts") => Listing(Projection::Counts),
-        ("items", None, None) if tail.eq_ignore_ascii_case("Root") => Listing(Projection::Root),
-        ("items", Some(a), None) if a.eq_ignore_ascii_case("Ancestors") => Ancestors,
-        ("useritems", Some(a), None) if a.eq_ignore_ascii_case("UserData") => UserData,
-        ("genres", None, None) => Named("Genres"),
-        ("musicgenres", None, None) => Named("MusicGenres"),
-        ("artists", None, None) => Named("Artists"),
-        ("persons", None, None) => Named("Persons"),
-        ("studios", None, None) => Named("Studios"),
-        ("years", None, None) => Named("Years"),
+    if parts.next().is_some() {
+        return Ok(None);
+    }
+    let route = match (base.to_ascii_lowercase().as_str(), action) {
+        ("search", None) if tail.eq_ignore_ascii_case("Hints") => Listing(Projection::Hints),
+        ("shows", None) if tail.eq_ignore_ascii_case("Upcoming") => Listing(Projection::Upcoming),
+        ("trailers", None) if tail.is_empty() => Listing(Projection::Trailers),
+        ("items", None) if tail.eq_ignore_ascii_case("Counts") => Listing(Projection::Counts),
+        ("useritems", Some(a)) if a.eq_ignore_ascii_case("UserData") => UserData,
+        ("genres", None) => Named("Genres"),
+        ("musicgenres", None) => Named("MusicGenres"),
+        ("artists", None) => Named("Artists"),
+        ("persons", None) => Named("Persons"),
+        ("studios", None) => Named("Studios"),
+        ("years", None) => Named("Years"),
         _ => return Ok(None),
     };
     request.validate_access(url, &state.url_selection).await?;
     Ok(match route {
         Listing(projection) => super::read(state, request, projection).await,
-        Detail(id) => super::detail(state, request, id, scope.user_id()).await,
         _ => lookup(state, request, scope.user_id(), route, tail).await,
     })
 }
@@ -102,7 +82,7 @@ async fn lookup(
     state: &MediaServices,
     request: &OperationRequest,
     viewer: &str,
-    route: Lookup<'_>,
+    route: Lookup,
     tail: &str,
 ) -> Option<Value> {
     let mut original = request.original_request.try_clone()?;
@@ -143,47 +123,16 @@ async fn lookup(
             .named_item(state)
             .await;
     }
-    let ancestors = matches!(route, Lookup::Ancestors);
-    if ancestors {
-        original
-            .url_mut()
-            .query_pairs_mut()
-            .append_pair("Fields", "ParentId");
-    }
     let snapshot = prepare(state, request, original, "Items").await?;
     let id = normalize_media_id(tail);
     let mut item = snapshot
         .indexed_items(state, std::slice::from_ref(&id))
         .await
         .remove(&id)?;
-    if !ancestors {
-        let mut data = item.get_mut("UserData")?.take();
-        data.as_object_mut()?
-            .insert("ItemId".into(), Value::String(id));
-        return Some(data);
-    }
-    let mut seen = std::collections::HashSet::from([id]);
-    let mut parents = Vec::new();
-    let mut parent = normalize_media_id(item["ParentId"].as_str()?);
-    while parents.len() < 64 {
-        if !seen.insert(parent.clone()) {
-            return None;
-        }
-        item = snapshot
-            .indexed_items(state, std::slice::from_ref(&parent))
-            .await
-            .remove(&parent)?;
-        let root = matches!(
-            item["Type"].as_str()?,
-            "CollectionFolder" | "UserRootFolder"
-        ) && item["ParentId"].is_null();
-        parents.push(item);
-        if root {
-            return Some(Value::Array(parents));
-        }
-        parent = normalize_media_id(parents.last()?["ParentId"].as_str()?);
-    }
-    None
+    let mut data = item.get_mut("UserData")?.take();
+    data.as_object_mut()?
+        .insert("ItemId".into(), Value::String(id));
+    Some(data)
 }
 
 // Directory rows have independent identities. Combine only complete sources

@@ -225,10 +225,10 @@ pub(crate) async fn playback_info(
     .await
     {
         Ok(mut response) => {
-            // Jellyfin can report a failed GET without creating a play
-            // session. Do not reconcile or publish bindings for that result.
-            if is_get
-                && response.media_sources.is_empty()
+            // Jellyfin reports NotAllowed or NoCompatibleStream with status 200
+            // and no play session. Pass it to the client, which shows the
+            // reason, without reconciling or publishing any bindings.
+            if response.media_sources.is_empty()
                 && response
                     .extra
                     .get("ErrorCode")
