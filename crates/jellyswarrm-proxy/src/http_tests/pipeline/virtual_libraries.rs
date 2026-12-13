@@ -665,9 +665,15 @@ async fn global_inventory_answers_media_routes_without_requerying_the_backends()
         let page = catalog(&f, &route).await;
         assert_eq!(page["Items"][0]["Id"], id, "{route} {page}");
     }
+    let excluded = catalog(
+        &f,
+        "/UserItems/Resume?ExcludeItemTypes=Movie&ExcludeActiveSessions=false",
+    )
+    .await;
+    assert_eq!(excluded["TotalRecordCount"], 0);
     let latest = catalog(&f, "/Items/Latest?IncludeItemTypes=Movie&Limit=8").await;
     assert_eq!(latest[0]["Id"], id);
-    let hints = catalog(&f, "/Search/Hints?SearchTerm=sun").await;
+    let hints = catalog(&f, "/Search/Hints?SearchTerm=sun&IncludeItemTypes=Movie").await;
     assert_eq!(hints["SearchHints"][0]["ItemId"], id);
     let counts = catalog(&f, "/Items/Counts?IsFavorite=true").await;
     assert_eq!(counts["MovieCount"], 1);
@@ -816,6 +822,12 @@ async fn album_tracks_and_explicit_container_details_use_the_index() {
         .unwrap();
     let detail = catalog(&f, &format!("/Items/{album}?Fields=Overview")).await;
     assert_eq!(detail["Overview"], "Notes");
+    let legacy = catalog(
+        &f,
+        &format!("/Users/{}/Items/{album}?Fields=Overview", f.user.id),
+    )
+    .await;
+    assert_eq!(legacy, detail);
     assert!(detail.get("Path").is_none());
     let tracks = catalog(
         &f,
@@ -868,4 +880,269 @@ async fn indexed_filters2_and_facet_queries_use_translated_ids_and_stream_langua
     assert_eq!(results["TotalRecordCount"], 1);
     assert_eq!(results["Items"][0]["Id"], item["Id"]);
     assert!(results["Items"][0].get("MediaStreams").is_none());
+}
+
+#[tokio::test]
+async fn indexed_forwarded_reads_keep_user_data_parents_dates_and_trailers_local() {
+    let f = Fixture::new().await;
+    f.healthy().await;
+    f.state.config.write().await.deduplicate_media = false;
+    f.state.config.write().await.include_server_name_in_media = false;
+    let today = chrono::Utc::now().date_naive();
+    let date = |days| format!("{}T00:00:00Z", today + chrono::Duration::days(days));
+    let items = vec![
+        json!({"Id":"root","Name":"Home","Type":"UserRootFolder"}),
+        json!({"Id":"rock","Name":"Rock","Type":"MusicGenre"}),
+        json!({"Id":"library","Name":"TV","Type":"CollectionFolder"}),
+        json!({"Id":"show","Name":"Series","Type":"Series","ParentId":"library"}),
+        json!({"Id":"episode","Name":"Future","Type":"Episode","ParentId":"show","PremiereDate":date(7),
+            "UserData":{"PlaybackPositionTicks":45,"PlayCount":2,"IsFavorite":true,"Played":false,
+            "ItemId":"episode","Key":"abc","Rating":7.5,"Likes":true}}),
+        json!({"Id":"recent","Name":"Yesterday","Type":"Episode","PremiereDate":date(-1)}),
+        json!({"Id":"old","Name":"Old","Type":"Episode","PremiereDate":date(-2)}),
+        json!({"Id":"trailer","Name":"Preview","Type":"Trailer"}),
+    ];
+    for (i, server) in f.upstreams.iter().enumerate() {
+        Mock::given(path("/Items"))
+            .respond_with(list(if i == 0 { items.clone() } else { vec![] }))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+    let full = catalog(&f, "/Items?Recursive=true&Fields=ParentId").await;
+    let id = full["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["Name"] == "Future")
+        .unwrap()["Id"]
+        .as_str()
+        .unwrap();
+    let data = catalog(
+        &f,
+        &format!("/UserItems/{id}/UserData?userId={}", f.user.id),
+    )
+    .await;
+    assert_eq!(data["ItemId"], id);
+    assert_eq!(data["Rating"], 7.5);
+    assert_eq!(data["Likes"], true);
+    assert_eq!(data["PlaybackPositionTicks"], 45);
+    let parents = catalog(&f, &format!("/Items/{id}/Ancestors")).await;
+    assert_eq!(parents[0]["Name"], "Series");
+    assert_eq!(parents[1]["Name"], "TV");
+    let root = catalog(&f, "/Items/Root").await;
+    assert_eq!(root["Name"], "Home");
+    let genre = catalog(&f, "/MusicGenres/Rock").await;
+    assert_eq!(genre["Type"], "MusicGenre");
+    let trailers = catalog(&f, "/Trailers?Limit=1").await;
+    assert_eq!(trailers["Items"][0]["Name"], "Preview");
+    let upcoming = catalog(&f, "/Shows/Upcoming?StartIndex=1&Limit=1").await;
+    assert_eq!(upcoming["Items"][0]["Id"], id);
+    assert_eq!(upcoming["Items"].as_array().unwrap().len(), 1);
+    for server in &f.upstreams {
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn indexed_directory_details_use_exact_names_and_translated_ids() {
+    let f = Fixture::new().await;
+    f.healthy().await;
+    f.state.config.write().await.deduplicate_media = false;
+    for (dir, kind) in [
+        ("Genres", "Genre"),
+        ("Persons", "Person"),
+        ("Studios", "Studio"),
+        ("Artists", "MusicArtist"),
+        ("Years", "Year"),
+    ] {
+        let (name, encoded) = if dir == "Years" {
+            ("2025", "2025")
+        } else {
+            ("A & B", "A%20%26%20B")
+        };
+        for (i, server) in f.upstreams.iter().enumerate() {
+            let items = if i == 0 {
+                vec![json!({"Id":format!("id-{dir}"),"Type":kind,"Name":name})]
+            } else {
+                vec![]
+            };
+            Mock::given(path(format!("/{dir}")))
+                .respond_with(list(items))
+                .expect(1)
+                .mount(server)
+                .await;
+        }
+        let listing = catalog(&f, &format!("/{dir}")).await;
+        let item = catalog(&f, &format!("/{dir}/{encoded}")).await;
+        assert_eq!(item["Id"], listing["Items"][0]["Id"]);
+        assert_eq!(item["Name"], listing["Items"][0]["Name"]);
+    }
+}
+
+#[tokio::test]
+async fn global_hints_include_directories_and_page_once() {
+    let f = Fixture::new().await;
+    f.healthy().await;
+    f.state.config.write().await.deduplicate_media = false;
+    for (route, kind) in [
+        ("Items", "Movie"),
+        ("Artists", "MusicArtist"),
+        ("Persons", "Person"),
+        ("Genres", "Genre"),
+        ("Studios", "Studio"),
+    ] {
+        for (i, server) in f.upstreams.iter().enumerate() {
+            let items = if i == 0 {
+                vec![json!({"Id":format!("id-{route}"),"Type":kind,"Name":"Sun"})]
+            } else {
+                vec![]
+            };
+            Mock::given(path(format!("/{route}")))
+                .respond_with(list(items))
+                .expect(1)
+                .mount(server)
+                .await;
+        }
+        catalog(
+            &f,
+            &format!(
+                "/{route}{}",
+                if route == "Items" {
+                    "?Recursive=true"
+                } else {
+                    ""
+                }
+            ),
+        )
+        .await;
+    }
+    let all = catalog(&f, "/Search/Hints?SearchTerm=sun").await;
+    assert_eq!(all["TotalRecordCount"], 5);
+    assert_eq!(all["SearchHints"].as_array().unwrap().len(), 5);
+    let part = catalog(
+        &f,
+        "/Search/Hints?SearchTerm=sun&IncludeMedia=false&StartIndex=1&Limit=1",
+    )
+    .await;
+    assert_eq!(part["TotalRecordCount"], 4);
+    assert_eq!(part["SearchHints"], json!([all["SearchHints"][2]]));
+    for server in &f.upstreams {
+        assert_eq!(server.received_requests().await.unwrap().len(), 5);
+    }
+}
+
+#[tokio::test]
+async fn incomplete_ancestors_and_backend_collections_reuse_only_fresh_source_pages() {
+    let f = Fixture::new().await;
+    f.healthy().await;
+    f.state.config.write().await.deduplicate_media = false;
+    for (i, server) in f.upstreams.iter().enumerate() {
+        let items = if i == 0 {
+            vec![json!({"Id":"movie","Type":"Movie","Name":"Film","ParentId":"unknown"})]
+        } else {
+            vec![]
+        };
+        Mock::given(path("/Items"))
+            .respond_with(list(items))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+    let full = catalog(&f, "/Items?Recursive=true&Fields=ParentId").await;
+    let id = full["Items"][0]["Id"].as_str().unwrap();
+    for (route, original, body) in [
+        (
+            format!("/Items/{id}/Ancestors"),
+            "/Items/movie/Ancestors",
+            json!([{"Id":"parent","Type":"Folder","Name":"Library"}]),
+        ),
+        (
+            format!("/Items/{id}/Collections"),
+            "/Items/movie/Collections",
+            json!({"Items":[{"Id":"set","Type":"BoxSet","Name":"Films"}],"TotalRecordCount":1}),
+        ),
+        (
+            "/UserViews/GroupingOptions".to_owned(),
+            "/UserViews/GroupingOptions",
+            json!([{"Id":"library","Name":"Library"}]),
+        ),
+    ] {
+        Mock::given(path(original))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .expect(2)
+            .mount(&f.upstreams[0])
+            .await;
+        let first = catalog(&f, &route).await;
+        assert_eq!(catalog(&f, &route).await, first);
+        f.state.catalog_snapshots.invalidate_viewer(&f.user.id);
+        assert_eq!(catalog(&f, &route).await, first);
+    }
+}
+
+#[tokio::test]
+async fn indexed_read_preserves_owner_for_conditional_requests_and_writes() {
+    use wiremock::matchers::{header, query_param};
+    let f = Fixture::new().await;
+    f.healthy().await;
+    f.state.config.write().await.deduplicate_media = false;
+    let original = f.original(1).await;
+    let id = &f.items[1];
+    let route = format!("/UserItems/{id}/UserData");
+    let owner_route = format!("/UserItems/{original}/UserData");
+    let data = json!({"PlaybackPositionTicks":5,"PlayCount":1,"IsFavorite":false,
+        "Played":false,"Key":"key","ItemId":original});
+    for (i, server) in f.upstreams.iter().enumerate() {
+        let items = if i == 1 {
+            vec![json!({"Type":"Movie","Id":original,"Name":"Movie","UserData":data})]
+        } else {
+            vec![]
+        };
+        Mock::given(path("/Items"))
+            .respond_with(list(items))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+    catalog(&f, "/Items?Recursive=true").await;
+    assert_eq!(catalog(&f, &route).await["PlaybackPositionTicks"], 5);
+    Mock::given(method("GET"))
+        .and(path(&owner_route))
+        .and(header("if-none-match", "\"v1\""))
+        .respond_with(ResponseTemplate::new(304))
+        .expect(1)
+        .mount(&f.upstreams[1])
+        .await;
+    let response = f
+        .request(reqwest::Method::GET, &route, &f.user, "tv")
+        .header("If-None-Match", "\"v1\"")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+    Mock::given(method("POST"))
+        .and(path(&owner_route))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&f.upstreams[1])
+        .await;
+    let response = f
+        .request(reqwest::Method::POST, &route, &f.user, "tv")
+        .json(&json!({"PlaybackPositionTicks":10}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    Mock::given(method("GET"))
+        .and(path(&owner_route))
+        .and(query_param("UserId", "backend-user-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"PlaybackPositionTicks":10})))
+        .expect(1)
+        .mount(&f.upstreams[1])
+        .await;
+    assert_eq!(
+        catalog(&f, &format!("{route}?UserId={}", f.user.id)).await["PlaybackPositionTicks"],
+        10
+    );
+    assert_eq!(f.upstreams[0].received_requests().await.unwrap().len(), 1);
 }

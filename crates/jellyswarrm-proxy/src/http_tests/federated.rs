@@ -148,7 +148,7 @@ async fn http_catalog_input_validates_offline_ids_without_initial_backend_select
     let app = axum::Router::new()
         .route(
             "/Items",
-            axum::routing::get(crate::http::client_routes::unless_restricted),
+            axum::routing::get(crate::http::client_routes::catalog_read),
         )
         .with_state(state.services.clone());
     let send = |uri: String| {
@@ -521,7 +521,7 @@ async fn check_web_album_sorting(sort_by: &str, ascending_names: &[&str]) {
     let app = axum::Router::new()
         .route(
             "/Items",
-            axum::routing::get(crate::http::client_routes::unless_restricted),
+            axum::routing::get(crate::http::client_routes::catalog_read),
         )
         .with_state(state.services.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

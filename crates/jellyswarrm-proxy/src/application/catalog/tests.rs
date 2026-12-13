@@ -1,8 +1,8 @@
 //! Federated catalog regressions for merging, pagination, scoping, and backend failures.
 
 use super::as_json::{
-    get_aggregate_show_items, get_catalog, get_items_from_all_servers_if_not_restricted,
-    get_live_tv_programs, get_show_children, get_virtual_library_items,
+    get_aggregate_show_items, get_catalog, get_live_tv_programs, get_show_children,
+    get_virtual_library_items,
 };
 use super::*;
 use crate::application::catalog::library_resolution::ResolvedCatalogParent;
@@ -1707,10 +1707,7 @@ async fn latest_routes_collapse_before_sort_and_limit_and_retain_partial_identit
         "/Users/viewer/Items/Latest?Limit=2&Fields=Path",
         "/Items/Latest?UserId=viewer&Limit=2&Fields=Path",
     ] {
-        let response =
-            get_items_from_all_servers_if_not_restricted(&state, request(path, &sessions))
-                .await
-                .unwrap();
+        let response = get_catalog(&state, request(path, &sessions)).await.unwrap();
         let items = response
             .as_array()
             .expect("latest must remain a bare array");

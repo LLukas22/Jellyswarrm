@@ -111,6 +111,9 @@ impl Filters {
 
 pub(super) struct Request {
     pub selection: Option<Selection>,
+    pub exact_name: bool,
+    pub upcoming_since: Option<i64>,
+    pub excluded_kinds: Vec<String>,
     filters: Filters,
     pub scope: Scope,
     pub page: Pagination,
@@ -299,6 +302,9 @@ impl Request {
                 sort,
             },
             selection: None,
+            exact_name: false,
+            upcoming_since: None,
+            excluded_kinds: Vec::new(),
             filters,
             term,
             page: query.pagination,
@@ -348,7 +354,11 @@ impl Request {
     }
 
     pub fn is_inventory(&self) -> bool {
-        self.term.is_none() && !self.filters.active() && self.scope.sort != SortPolicy::Random
+        self.upcoming_since.is_none()
+            && self.excluded_kinds.is_empty()
+            && self.term.is_none()
+            && !self.filters.active()
+            && self.scope.sort != SortPolicy::Random
     }
 
     pub fn accepts_ids(&self, inventory: &Scope) -> bool {
@@ -373,6 +383,7 @@ impl Request {
                             | "genres"
                             | "tags"
                             | "itemcounts"
+                            | "parentid"
                             | "path"
                             | "overview"
                             | "mediastreams"
@@ -415,6 +426,7 @@ pub(super) struct Title {
     facets: Option<Box<facets::Facets>>,
     link: Option<Box<relations::Link>>,
     created: Option<i64>,
+    premiere: Option<i64>,
     id: Box<str>,
     state: Option<(bool, bool, bool)>,
     media_type: Option<Box<str>>,
@@ -447,6 +459,11 @@ impl Title {
         Self {
             facets: facets::Facets::new(item, aliases.is_some()),
             link: relations::Link::new(item),
+            premiere: item
+                .premiere_date
+                .as_deref()
+                .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
+                .map(|date| date.timestamp()),
             created: item
                 .date_created
                 .as_deref()
@@ -669,7 +686,22 @@ impl Index {
             {
                 continue;
             }
+            if request
+                .excluded_kinds
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(title.kind.as_str()))
+            {
+                continue;
+            }
+            if let Some(start) = request.upcoming_since {
+                if title.premiere? < start {
+                    continue;
+                }
+            }
             if !request.filters.matches(title)? {
+                continue;
+            }
+            if request.exact_name && title.names.split('\0').next() != Some(term) {
                 continue;
             }
             if term.is_empty() {

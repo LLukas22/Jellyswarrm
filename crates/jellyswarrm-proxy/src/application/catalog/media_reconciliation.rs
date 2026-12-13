@@ -57,6 +57,7 @@ fn show_catalog_aliases(
 
 pub(crate) async fn get_virtual_library_items(
     state: &MediaServices,
+    query: super::query::CatalogQuery,
     preprocessed: OperationRequest,
     catalog_scope_key: String,
     targets: Vec<CatalogFetchTarget>,
@@ -64,6 +65,7 @@ pub(crate) async fn get_virtual_library_items(
 ) -> Result<CatalogResponse, ApplicationError> {
     get_reconciled_catalog(
         state,
+        query,
         preprocessed,
         catalog_scope_key,
         targets,
@@ -75,20 +77,21 @@ pub(crate) async fn get_virtual_library_items(
 
 async fn get_reconciled_catalog(
     state: &MediaServices,
+    query: super::query::CatalogQuery,
     preprocessed: OperationRequest,
     catalog_scope_key: String,
     targets: Vec<CatalogFetchTarget>,
     skipped_targets: usize,
     series_group: Option<String>,
 ) -> Result<CatalogResponse, ApplicationError> {
-    let snapshot = super::snapshots::SnapshotRequest::prepare(
+    let (snapshot, policy) = super::snapshots::SnapshotRequest::prepare(
         state,
         &preprocessed,
+        query,
         &targets,
         &catalog_scope_key,
     )
     .await;
-    let policy = snapshot.materialization_policy(&preprocessed);
     let preprocessed = snapshot.build_request(preprocessed);
     let build_state = state.clone();
     snapshot
@@ -548,6 +551,7 @@ pub(crate) async fn get_aggregate_show_items(
     .to_string();
     get_reconciled_catalog(
         state,
+        preprocessed.catalog_query(),
         preprocessed,
         catalog_scope_key,
         targets,

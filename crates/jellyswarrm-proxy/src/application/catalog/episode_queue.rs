@@ -41,7 +41,10 @@ impl WebEpisodeQueue {
             return None;
         }
         let url = input.original_request.url();
-        let policy = input.catalog_query().policy(false);
+        if !super::has_query_key(url, &["StartItemId"]) {
+            return None;
+        }
+        let policy = input.catalog_query().policy();
         let anchor = policy.episode_start_id?;
         if policy.pagination.start_index != 0 || policy.pagination.limit != Some(QUEUE_LIMIT) {
             return None;
@@ -194,19 +197,11 @@ pub(super) async fn single_show_children(
     }
     let target = input.resolve_target(state).await?.target;
     let server = target.server().clone();
-    let session = input
-        .context
-        .backends()
-        .sessions
-        .as_ref()
-        .and_then(|sessions| {
-            sessions
-                .iter()
-                .find(|(_, candidate)| candidate.id == server.id)
-        })
-        .map(|(session, _)| session.clone())
+    let session = target
+        .session()
+        .cloned()
         .ok_or(ApplicationError::UnavailableOwner)?;
-    let policy = input.catalog_query().policy(false);
+    let policy = input.catalog_query().policy();
     let fetched = fetch_catalog(
         state,
         &input.original_request,

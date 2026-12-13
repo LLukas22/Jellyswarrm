@@ -9,7 +9,7 @@ use crate::application::error::{ApplicationError, FailureStage};
 use crate::domain::ids::{BackendItemId, VirtualItemId};
 use tracing::debug;
 
-use super::query::CatalogEndpoint;
+use super::query::{CatalogEndpoint, CatalogQuery};
 use crate::application::media_services::MediaServices;
 use crate::{
     application::request::input::OperationRequest,
@@ -96,7 +96,7 @@ pub(crate) async fn resolve_catalog_plan(
     state: &MediaServices,
     preprocessed: &OperationRequest,
 ) -> Result<CatalogPlan, ApplicationError> {
-    resolve_plan(state, preprocessed, false).await
+    resolve_plan(state, preprocessed, &preprocessed.catalog_query(), false).await
 }
 
 /// A global search inventory follows search deduplication even when the
@@ -104,6 +104,7 @@ pub(crate) async fn resolve_catalog_plan(
 pub(super) async fn resolve_plan(
     state: &MediaServices,
     preprocessed: &OperationRequest,
+    query: &CatalogQuery,
     search_inventory: bool,
 ) -> Result<CatalogPlan, ApplicationError> {
     let url = preprocessed.original_request.url();
@@ -139,7 +140,7 @@ pub(super) async fn resolve_plan(
                     .await
                     .map_err(ApplicationError::Storage)?
                 {
-                    return owner_plan(state, preprocessed, mapping).await;
+                    return owner_plan(state, preprocessed, query, mapping).await;
                 }
             }
         }
@@ -149,19 +150,8 @@ pub(super) async fn resolve_plan(
         }
     }
 
-    let query = preprocessed.catalog_query();
     let endpoint = query.endpoint();
-    let mut seen_servers = HashSet::new();
-    let targets: Vec<_> = available_sessions(preprocessed)?
-        .iter()
-        .filter(|(_, server)| seen_servers.insert(server.id))
-        .cloned()
-        .map(|(session, server)| CatalogFetchTarget {
-            session,
-            server,
-            parent: None,
-        })
-        .collect();
+    let targets = unique_targets(available_sessions(preprocessed)?).collect::<Vec<_>>();
 
     let kind = match endpoint {
         endpoint if endpoint.is_library_root() => None,
@@ -230,6 +220,22 @@ pub(super) async fn resolve_plan(
     }
 
     Ok(CatalogPlan::Interleaved(targets))
+}
+
+/// Keep session order stable for both index identity and backend fetches.
+pub(super) fn unique_targets(
+    sessions: &[(AuthorizationSession, Server)],
+) -> impl Iterator<Item = CatalogFetchTarget> + '_ {
+    let mut seen = HashSet::new();
+    sessions
+        .iter()
+        .filter(move |(_, server)| seen.insert(server.id))
+        .cloned()
+        .map(|(session, server)| CatalogFetchTarget {
+            session,
+            server,
+            parent: None,
+        })
 }
 
 fn available_sessions(
@@ -343,9 +349,9 @@ async fn resolve_aggregate_plan(
 async fn owner_plan(
     state: &MediaServices,
     request: &OperationRequest,
+    query: &CatalogQuery,
     mapping: crate::media::storage::MediaMapping,
 ) -> Result<CatalogPlan, ApplicationError> {
-    let query = request.catalog_query();
     let Some(scope) = request.context.access_scope() else {
         return Ok(CatalogPlan::SingleServer);
     };

@@ -413,7 +413,7 @@ impl CatalogSnapshots {
         // An incomplete playable detail cannot establish the resume position.
         let folder = matches!(
             payload["Type"].as_str(),
-            Some("CollectionFolder" | "UserView" | "Folder")
+            Some("CollectionFolder" | "UserView" | "UserRootFolder" | "Folder")
         );
         let stable = filters || folder;
         let complete = payload.is_array()
@@ -1231,9 +1231,35 @@ fn depends_on_user_data(query: &super::query::CatalogQuery) -> bool {
 }
 
 impl SnapshotRequest {
-    pub(crate) async fn prepare(
+    pub(super) async fn prepare(
         state: &MediaServices,
         request: &OperationRequest,
+        query: super::query::CatalogQuery,
+        targets: &[CatalogFetchTarget],
+        scope: &str,
+    ) -> (Self, super::CatalogRequestPolicy) {
+        // Derive fetch policy before viewer normalization changes the cache key.
+        let mut policy = query.policy();
+        let snapshot = Self::plan(state, request, query, &policy, targets, scope).await;
+        if snapshot.key.is_some() && !snapshot.windowed && snapshot.reuse.is_none() {
+            policy.materialize();
+        }
+        if snapshot.is_materialized() {
+            policy.search = snapshot
+                .search
+                .as_ref()
+                .filter(|s| s.is_inventory())
+                .map(|s| s.scope.clone());
+        }
+        policy.changes = snapshot.changes.clone();
+        (snapshot, policy)
+    }
+
+    async fn plan(
+        state: &MediaServices,
+        request: &OperationRequest,
+        query: super::query::CatalogQuery,
+        policy: &super::CatalogRequestPolicy,
         targets: &[CatalogFetchTarget],
         scope: &str,
     ) -> Self {
@@ -1249,7 +1275,6 @@ impl SnapshotRequest {
                 )
                 .and_then(|auth| auth.token())
             });
-        let query = request.catalog_query();
         let endpoint = query.endpoint();
         tracing::debug!(?endpoint, scope, "Planning catalog materialization");
         let pagination = query.pagination;
@@ -1262,7 +1287,6 @@ impl SnapshotRequest {
             .to_string();
         let patchable =
             endpoint == super::query::CatalogEndpoint::Items && !depends_on_user_data(&query);
-        let policy = query.policy(false);
         let changes = state.catalog_snapshots.monitors.as_ref().map(|monitors| {
             changes::Plan::new(
                 monitors,
@@ -1552,24 +1576,6 @@ impl SnapshotRequest {
         self.key.is_some() && self.reuse.is_none() && !self.freshness.bounded
     }
 
-    pub(crate) fn materialization_policy(
-        &self,
-        request: &OperationRequest,
-    ) -> super::request_policy::CatalogRequestPolicy {
-        let mut policy = request
-            .catalog_query()
-            .policy(self.key.is_some() && !self.windowed && self.reuse.is_none());
-        if self.is_materialized() {
-            policy.search = self
-                .search
-                .as_ref()
-                .filter(|s| s.is_inventory())
-                .map(|s| s.scope.clone());
-        }
-        policy.changes = self.changes.clone();
-        policy
-    }
-
     fn candidates(&self, state: &MediaServices, by_id: bool) -> Vec<Arc<Snapshot>> {
         let Some(search) = self.search.as_ref() else {
             return Vec::new();
@@ -1680,9 +1686,23 @@ impl SnapshotRequest {
         state: &MediaServices,
         projection: super::derived::Projection,
         selection: Option<super::search::Selection>,
+        excluded: Vec<String>,
     ) -> Option<serde_json::Value> {
-        self.search.as_mut()?.selection = selection;
         use super::derived::Projection;
+        let search = self.search.as_mut()?;
+        search.selection = selection;
+        search.excluded_kinds = excluded;
+        if projection == Projection::Upcoming {
+            // Jellyfin starts the window at midnight UTC yesterday.
+            search.upcoming_since = Some(
+                chrono::Utc::now()
+                    .date_naive()
+                    .pred_opt()?
+                    .and_hms_opt(0, 0, 0)?
+                    .and_utc()
+                    .timestamp(),
+            );
+        }
         self.key = None;
         self.hydration = None;
         if matches!(
@@ -1701,6 +1721,21 @@ impl SnapshotRequest {
             .await
             .ok()?;
         }
+        self.indexed_page(state).await
+    }
+
+    pub(super) async fn named_item(mut self, state: &MediaServices) -> Option<serde_json::Value> {
+        self.search.as_mut()?.exact_name = true;
+        let mut page = self.indexed_page(state).await?;
+        if page["TotalRecordCount"].as_u64()? != 1 {
+            return None;
+        }
+        page.get_mut("Items")?.as_array_mut()?.pop()
+    }
+
+    async fn indexed_page(mut self, state: &MediaServices) -> Option<serde_json::Value> {
+        self.key = None;
+        self.hydration = None;
         let page = self.local_page(state).await?;
         page.deliver(state, self.token.as_deref())
             .await

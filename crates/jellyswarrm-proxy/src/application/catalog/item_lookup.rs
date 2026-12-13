@@ -14,7 +14,7 @@ use crate::{
 use super::{
     fetch::{fetch_catalog, FetchMode},
     finalize_items_response,
-    library_resolution::CatalogFetchTarget,
+    library_resolution::unique_targets,
     postprocessing::{FederatedItems, ResponseShape, SortPolicy},
 };
 
@@ -116,8 +116,8 @@ impl RequestedItems {
         mut self,
         state: &MediaServices,
         mut request: OperationRequest,
+        query: super::query::CatalogQuery,
     ) -> Result<serde_json::Value, ApplicationError> {
-        let query = request.catalog_query();
         if !state.catalog_snapshots.caching_enabled()
             || request.context.access_scope().is_none()
             || query.parameters().iter().any(|(key, value)| {
@@ -158,22 +158,23 @@ impl RequestedItems {
             context: request.context.clone(),
             body_analysis: None,
         };
-        let mut seen = HashSet::new();
-        let targets = probe
-            .context
-            .backends()
-            .sessions
-            .iter()
-            .flatten()
-            .filter(|(_, server)| seen.insert(server.id))
-            .map(|(session, server)| CatalogFetchTarget {
-                session: session.clone(),
-                server: server.clone(),
-                parent: None,
-            })
-            .collect::<Vec<_>>();
-        let snapshot =
-            super::snapshots::SnapshotRequest::prepare(state, &probe, &targets, "lookup").await;
+        let targets = unique_targets(
+            probe
+                .context
+                .backends()
+                .sessions
+                .as_deref()
+                .unwrap_or_default(),
+        )
+        .collect::<Vec<_>>();
+        let (snapshot, _) = super::snapshots::SnapshotRequest::prepare(
+            state,
+            &probe,
+            probe.catalog_query(),
+            &targets,
+            "lookup",
+        )
+        .await;
         let ids = self
             .0
             .iter()
@@ -244,7 +245,7 @@ impl RequestedItems {
         state: &MediaServices,
         request: OperationRequest,
     ) -> Result<serde_json::Value, ApplicationError> {
-        let mut policy = request.catalog_query().policy(false);
+        let mut policy = request.catalog_query().policy();
         if !request
             .original_request
             .url()
@@ -267,17 +268,13 @@ impl RequestedItems {
             .begin_media_reconciliation()
             .await
             .map_err(ApplicationError::Storage)?;
-        let mut seen_servers = HashSet::new();
         let mut fetches = Vec::new();
-        for (session, server) in sessions
-            .iter()
-            .filter(|(_, server)| seen_servers.insert(server.id))
-        {
+        for target in unique_targets(sessions) {
             let ids = self
                 .0
                 .iter()
                 .flat_map(|entry| &entry.members)
-                .filter(|member| member.server_id == server.id)
+                .filter(|member| member.server_id == target.server.id)
                 .map(|member| member.virtual_media_id.as_str())
                 .collect::<HashSet<_>>();
             if ids.is_empty() {
@@ -301,11 +298,6 @@ impl RequestedItems {
                 .clear()
                 .extend_pairs(pairs)
                 .append_pair("Ids", &ids.join(","));
-            let target = CatalogFetchTarget {
-                session: session.clone(),
-                server: server.clone(),
-                parent: None,
-            };
             let policy = &policy;
             fetches.push(async move {
                 fetch_catalog(

@@ -28,6 +28,25 @@ pub(crate) struct ResolvedTarget {
 }
 
 impl OperationRequest {
+    /// A conditional, ranged or cache-controlled request needs the
+    /// upstream's status and headers, even when a JSON page is available.
+    pub(crate) fn can_reuse_read(&self) -> bool {
+        use reqwest::header;
+        let request = &self.original_request;
+        request.method() == reqwest::Method::GET
+            && request
+                .body()
+                .is_none_or(|body| body.as_bytes() == Some(&[]))
+            && ![
+                header::IF_NONE_MATCH,
+                header::IF_MODIFIED_SINCE,
+                header::RANGE,
+                header::CACHE_CONTROL,
+            ]
+            .iter()
+            .any(|key| request.headers().contains_key(key))
+    }
+
     pub(crate) async fn build_for(
         &self,
         state: &MediaServices,

@@ -21,7 +21,7 @@ pub(crate) enum StreamIndex {
 
 #[skip_serializing_none]
 #[multi_case_struct(pascal, camel)]
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Default, Serialize, Deserialize, Clone)]
 pub(crate) struct PlaybackRequest {
     pub(crate) always_burn_in_subtitle_when_transcoding: Option<bool>,
     pub(crate) audio_stream_index: Option<StreamIndex>,
@@ -43,7 +43,7 @@ pub(crate) struct PlaybackRequest {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub(crate) struct PlaybackResponse {
     pub(crate) media_sources: Vec<MediaSource>,
-    pub(crate) play_session_id: String,
+    pub(crate) play_session_id: Option<String>,
 
     #[serde(flatten)]
     pub(crate) extra: std::collections::HashMap<String, serde_json::Value>,
@@ -625,6 +625,8 @@ pub(crate) struct ExternalUrl {
 #[multi_case_struct(pascal, camel)]
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub(crate) struct UserData {
+    pub(crate) rating: Option<f64>,
+    pub(crate) likes: Option<bool>,
     pub(crate) playback_position_ticks: i64,
     pub(crate) play_count: i32,
     pub(crate) is_favorite: bool,

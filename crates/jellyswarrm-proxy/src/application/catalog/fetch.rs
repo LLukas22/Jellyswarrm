@@ -608,7 +608,7 @@ async fn scan_pages<P: Send + 'static>(
         .and_then(|auth| auth.token_ref().map(str::to_string));
     let request = prepare_backend_request(request, state, session, server).await?;
     let types = super::query::CatalogQuery::from_url(request.url())
-        .policy(false)
+        .policy()
         .inventory_types;
     let inventory = matches!(policy, ScanPolicy::Items) && !types.is_empty();
     let began = std::time::Instant::now();

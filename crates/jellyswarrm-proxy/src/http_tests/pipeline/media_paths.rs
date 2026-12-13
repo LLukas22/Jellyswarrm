@@ -472,3 +472,47 @@ async fn media_path_contract(scenario: Scenario, media: Media, mode: MediaStream
         }
     }
 }
+
+#[tokio::test]
+async fn get_playback_info_keeps_method_and_translates_owner_and_sources() {
+    let f = Fixture::new().await;
+    f.healthy().await;
+    let original = f.original(1).await;
+    Mock::given(method("GET"))
+        .and(path(format!("/Items/{original}/PlaybackInfo")))
+        .and(query_param("UserId","backend-user-1"))
+        .respond_with(|request: &wiremock::Request| {
+            assert!(request.body.is_empty());
+            ResponseTemplate::new(200).set_body_json(json!({
+                "PlaySessionId":"play-1","MediaSources":[{"Id":SOURCE,"Type":"Default","Protocol":"File"}]
+            }))
+        })
+        .expect(1).mount(&f.upstreams[1]).await;
+    let info = catalog(
+        &f,
+        &format!("/Items/{}/PlaybackInfo?UserId={}", f.items[1], f.user.id),
+    )
+    .await;
+    let id = info["MediaSources"][0]["Id"].as_str().unwrap();
+    assert_ne!(id, SOURCE);
+    assert!(!id.is_empty());
+    assert!(f.upstreams[0].received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn get_playback_info_can_report_no_compatible_stream_without_a_session() {
+    let f = Fixture::new().await;
+    f.healthy().await;
+    let original = f.original(0).await;
+    let error = json!({"MediaSources":[],"ErrorCode":"NoCompatibleStream"});
+    Mock::given(method("GET"))
+        .and(path(format!("/Items/{original}/PlaybackInfo")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&error))
+        .expect(1)
+        .mount(&f.upstreams[0])
+        .await;
+    assert_eq!(
+        catalog(&f, &format!("/Items/{}/PlaybackInfo", f.items[0])).await,
+        error
+    );
+}

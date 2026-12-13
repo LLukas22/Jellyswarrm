@@ -1,11 +1,13 @@
 //! Read Jellyfin projections from the same authorized inventory as /Items.
 //! Only rewrite a clone. On a coverage miss the original route remains intact.
+mod lookup;
 use super::search::Selection;
 use super::{
     library_resolution::resolve_plan, snapshots::SnapshotRequest, CatalogPlan, MediaServices,
     OperationRequest,
 };
 use crate::domain::ids::normalize_media_id;
+pub(crate) use lookup::try_read;
 use serde_json::{json, Value};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -20,6 +22,9 @@ pub(crate) enum Projection {
     Seasons,
     Episodes,
     NextUp,
+    Upcoming,
+    Trailers,
+    Root,
 }
 
 pub(crate) async fn read(
@@ -45,6 +50,7 @@ pub(crate) async fn read(
     let url = original_request.url_mut();
     let mut pairs = Vec::new();
     let mut term = None;
+    let mut hints = lookup::HintSources::default();
     let mut grouped = true;
     let mut selection = None;
     let mut series = None;
@@ -53,6 +59,7 @@ pub(crate) async fn read(
     let mut anchor = None;
     let mut cutoff = None;
     let mut resumable = true;
+    let mut excluded = Vec::new();
     let mut has_limit = false;
     let mut has_sort = false;
     for (key, value) in url.query_pairs() {
@@ -60,7 +67,24 @@ pub(crate) async fn read(
             "recursive" if value.eq_ignore_ascii_case("true") => continue,
             "userid" | "api_key" | "apikey" => {}
             "isfavorite" if projection == Counts => {}
-            _ if projection == Counts => return None,
+            "excludeactivesessions"
+                if projection == Resume && value.eq_ignore_ascii_case("false") =>
+            {
+                continue
+            }
+            "excludeitemtypes" if projection == Resume => {
+                for kind in value.split(',').map(str::trim) {
+                    if kind.is_empty() {
+                        return None;
+                    }
+                    excluded.push(kind.to_owned());
+                }
+                continue;
+            }
+            "includeitemtypes" if matches!(projection, Trailers | Upcoming) => return None,
+            _ if projection == Trailers => {}
+            "mediatypes" | "isplayed" if projection == Upcoming => return None,
+            _ if matches!(projection, Counts | Root) => return None,
             "parentid" if projection == Tracks && series.is_none() => {
                 series = Some(normalize_media_id(&value));
                 continue;
@@ -123,8 +147,15 @@ pub(crate) async fn read(
                 return None
             }
             _ if matches!(projection, Filters | Filters2) => return None,
-            "searchterm" if projection == Hints && !value.trim().is_empty() => {
+            "searchterm" if projection == Hints && term.is_none() && !value.trim().is_empty() => {
                 term = Some(value.to_string())
+            }
+            "includepeople" | "includeartists" | "includegenres" | "includestudios"
+            | "includemedia"
+                if projection == Hints =>
+            {
+                hints.set(&key, &value)?;
+                continue;
             }
             "limit" => has_limit = true,
             "startindex" => {}
@@ -147,6 +178,19 @@ pub(crate) async fn read(
         }
         pairs.push((key.into_owned(), value.into_owned()));
     }
+    if projection == Hints {
+        let scoped = pairs.iter().any(|(key, _)| {
+            key.eq_ignore_ascii_case("ParentId") || key.eq_ignore_ascii_case("IncludeItemTypes")
+        });
+        if !scoped {
+            term.as_ref()?;
+            let result = hints.search(state, request, &pairs).await?;
+            return render_hints(result, term?);
+        }
+        if hints.explicit() {
+            return None;
+        }
+    }
     let base = state
         .url_prefix()
         .map_or_else(String::new, |p| format!("/{p}"));
@@ -159,6 +203,11 @@ pub(crate) async fn read(
             .append_pair("Recursive", "true");
         match projection {
             Counts => {}
+            Root => {
+                query
+                    .append_pair("IncludeItemTypes", "UserRootFolder")
+                    .append_pair("Limit", "2");
+            }
             Filters2 => {
                 query.append_pair("Fields", "Genres,Tags,MediaStreams");
             }
@@ -211,6 +260,14 @@ pub(crate) async fn read(
                     anchor,
                 });
             }
+            Trailers => {
+                query.append_pair("IncludeItemTypes", "Trailer");
+            }
+            Upcoming => {
+                query
+                    .append_pair("IncludeItemTypes", "Episode")
+                    .append_pair("SortBy", "PremiereDate,SortName");
+            }
             NextUp => {
                 query.append_pair("IncludeItemTypes", "Episode");
                 selection = Some(Selection::NextUp {
@@ -229,12 +286,38 @@ pub(crate) async fn read(
             }
         }
     }
+    let snapshot = inventory_snapshot(state, request, original_request, None).await?;
+    let mut result = snapshot
+        .project(state, projection, selection, excluded)
+        .await?;
+    match projection {
+        Counts | Filters | Filters2 | Resume | Seasons | Episodes | NextUp | Tracks | Trailers
+        | Upcoming => Some(result),
+        Latest => Some(result.get_mut("Items")?.take()),
+        Root => {
+            if result["TotalRecordCount"].as_u64()? != 1 {
+                return None;
+            }
+            result.get_mut("Items")?.as_array_mut()?.pop()
+        }
+        Hints => render_hints(result, term?),
+    }
+}
+
+/// A projection needs a complete inventory. Never treat missing sources as empty.
+async fn inventory_snapshot(
+    state: &MediaServices,
+    request: &OperationRequest,
+    original_request: reqwest::Request,
+    lookup_scope: Option<&str>,
+) -> Option<SnapshotRequest> {
     let probe = OperationRequest {
         original_request,
         context: request.context.clone(),
         body_analysis: None,
     };
-    let (targets, scope) = match resolve_plan(state, &probe, true).await.ok()? {
+    let query = probe.catalog_query();
+    let (targets, scope) = match resolve_plan(state, &probe, &query, true).await.ok()? {
         CatalogPlan::Virtual {
             targets,
             catalog_scope_key,
@@ -250,74 +333,58 @@ pub(crate) async fn read(
         }
         _ => return None,
     };
-    let snapshot = SnapshotRequest::prepare(state, &probe, &targets, &scope).await;
-    let mut result = snapshot.project(state, projection, selection).await?;
-    match projection {
-        Counts | Filters | Filters2 | Resume | Seasons | Episodes | NextUp | Tracks => Some(result),
-        Latest => Some(result.get_mut("Items")?.take()),
-        Hints => {
-            let mut items = result.get_mut("Items")?.take();
-            for hint in items.as_array_mut()? {
-                let item = hint.take();
-                *hint = json!({"Id":item["Id"],"ItemId":item["Id"],"MatchedTerm":term});
-                for key in [
-                    "Name",
-                    "Type",
-                    "MediaType",
-                    "ProductionYear",
-                    "IndexNumber",
-                    "ParentIndexNumber",
-                    "IsFolder",
-                    "RunTimeTicks",
-                    "StartDate",
-                    "EndDate",
-                    "Status",
-                    "Album",
-                    "AlbumId",
-                    "AlbumArtist",
-                    "Artists",
-                    "ChannelId",
-                    "ChannelName",
-                    "PrimaryImageAspectRatio",
-                ] {
-                    if let Some(value) = item.get(key) {
-                        hint[key] = value.clone();
-                    }
-                }
-                if let Some(series) = item.get("SeriesName") {
-                    hint["Series"] = series.clone();
-                }
-                if let Some(tag) = item["ImageTags"].get("Primary") {
-                    hint["PrimaryImageTag"] = tag.clone();
-                }
+    let scope = lookup_scope.unwrap_or(&scope);
+    let (snapshot, _) = SnapshotRequest::prepare(state, &probe, query, &targets, scope).await;
+    Some(snapshot)
+}
+
+fn render_hints(mut result: Value, term: String) -> Option<Value> {
+    let mut items = result.get_mut("Items")?.take();
+    for hint in items.as_array_mut()? {
+        let item = hint.take();
+        *hint = json!({"Id":item["Id"],"ItemId":item["Id"],"MatchedTerm":term});
+        for key in [
+            "Name",
+            "Type",
+            "MediaType",
+            "ProductionYear",
+            "IndexNumber",
+            "ParentIndexNumber",
+            "IsFolder",
+            "RunTimeTicks",
+            "StartDate",
+            "EndDate",
+            "Status",
+            "Album",
+            "AlbumId",
+            "AlbumArtist",
+            "Artists",
+            "ChannelId",
+            "ChannelName",
+            "PrimaryImageAspectRatio",
+        ] {
+            if let Some(value) = item.get(key) {
+                hint[key] = value.clone();
             }
-            Some(json!({"SearchHints":items,"TotalRecordCount":result["TotalRecordCount"]}))
+        }
+        if let Some(series) = item.get("SeriesName") {
+            hint["Series"] = series.clone();
+        }
+        if let Some(tag) = item["ImageTags"].get("Primary") {
+            hint["PrimaryImageTag"] = tag.clone();
         }
     }
+    Some(json!({"SearchHints":items,"TotalRecordCount":result["TotalRecordCount"]}))
 }
 
 /// Only explicit projections can be satisfied by a listing. A plain detail
 /// request expects the backend's full DTO, including fields absent on grids.
-pub(crate) async fn detail(
+async fn detail(
     state: &MediaServices,
     request: &OperationRequest,
     id: &str,
-    group: bool,
+    viewer: &str,
 ) -> Option<Value> {
-    let viewer = request.context.access_scope()?.user_id();
-    if !state.catalog_snapshots.caching_enabled() {
-        return None;
-    }
-    let path = state.remove_prefix(request.original_request.url().path());
-    let parts = path.trim_matches('/').split('/').collect::<Vec<_>>();
-    match parts.as_slice() {
-        [items, _] if items.eq_ignore_ascii_case("Items") => {}
-        [users, user, items, _]
-            if users.eq_ignore_ascii_case("Users")
-                && items.eq_ignore_ascii_case("Items")
-                && normalize_media_id(user) == normalize_media_id(viewer) => {}
-        _ => return None,
-    }
     let mut original_request = request.original_request.try_clone()?;
     let url = original_request.url_mut();
     let mut fields = Vec::new();
@@ -332,26 +399,7 @@ pub(crate) async fn detail(
     if fields.is_empty() || fields.iter().any(String::is_empty) {
         return None;
     }
-    let prefix = state
-        .url_prefix()
-        .map_or_else(String::new, |p| format!("/{p}"));
-    url.set_path(&format!("{prefix}/Items"));
-    url.query_pairs_mut().append_pair("Recursive", "true");
-    let probe = OperationRequest {
-        original_request,
-        context: request.context.clone(),
-        body_analysis: None,
-    };
-    let targets = match resolve_plan(state, &probe, true).await.ok()? {
-        CatalogPlan::Interleaved(targets)
-        | CatalogPlan::Virtual {
-            targets,
-            skipped_targets: 0,
-            ..
-        } => targets,
-        _ => return None,
-    };
-    let snapshot = SnapshotRequest::prepare(state, &probe, &targets, "lookup").await;
+    let snapshot = lookup::prepare(state, request, original_request, "Items").await?;
     let id = normalize_media_id(id);
     let mut indexed = snapshot
         .indexed_items(state, std::slice::from_ref(&id))
@@ -362,14 +410,19 @@ pub(crate) async fn detail(
         // A playable aggregate must reconcile all reachable sources and
         // preserve any dynamic sources already negotiated by this viewer.
         "Movie" | "Audio" | "Episode" | "Video" | "MusicVideo"
-            if !group
+            if fields.iter().any(|f| f == "mediasources")
+                && state
+                    .media_storage
+                    .get_media_version_detail_route(&id.as_str().into(), viewer)
+                    .await
+                    .ok()?
+                    .is_none()
                 && state
                     .media_storage
                     .get_media_version_group(&id.as_str().into())
                     .await
                     .ok()?
                     .is_none()
-                && fields.iter().any(|f| f == "mediasources")
                 && item["MediaSources"]
                     .as_array()
                     .is_some_and(|s| !s.is_empty())

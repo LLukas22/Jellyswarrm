@@ -78,15 +78,6 @@ pub(crate) mod as_json {
         super::get_catalog(state, preprocessed).await?.into_json()
     }
 
-    pub(crate) async fn get_items_from_all_servers_if_not_restricted(
-        state: &MediaServices,
-        preprocessed: OperationRequest,
-    ) -> Result<serde_json::Value, ApplicationError> {
-        super::get_items_from_all_servers_if_not_restricted(state, preprocessed)
-            .await?
-            .into_json()
-    }
-
     pub(crate) async fn get_show_children(
         state: &MediaServices,
         preprocessed: OperationRequest,
@@ -114,6 +105,7 @@ pub(crate) mod as_json {
     ) -> Result<serde_json::Value, ApplicationError> {
         media_reconciliation::get_virtual_library_items(
             state,
+            preprocessed.catalog_query(),
             preprocessed,
             catalog_scope_key,
             targets,
@@ -162,86 +154,43 @@ pub(crate) async fn get_live_tv_programs(
     }
 }
 
-async fn is_aggregate_id(state: &MediaServices, url: &url::Url) -> Result<bool, ApplicationError> {
-    let series_id = url.query_pairs().find_map(|(key, value)| {
-        (key.eq_ignore_ascii_case("SeriesId") || key.eq_ignore_ascii_case("SeasonId"))
-            .then(|| value.into_owned())
-    });
-    let Some(series_id) = series_id else {
-        return Ok(false);
-    };
-    Ok(state
-        .media_storage
-        .get_media_version_group(&series_id.into())
-        .await
-        .map_err(ApplicationError::Storage)?
-        .is_some())
-}
-
-pub(crate) async fn get_items_from_all_servers_if_not_restricted(
-    state: &MediaServices,
-    preprocessed: OperationRequest,
-) -> Result<CatalogResponse, ApplicationError> {
-    let original_request = &preprocessed.original_request;
-
-    if preprocessed.catalog_query().endpoint() == query::CatalogEndpoint::NextUp {
-        if let Some(value) = derived::read(state, &preprocessed, derived::Projection::NextUp).await
-        {
-            return Ok(value.into());
-        }
-    }
-    if has_query_key(original_request.url(), &["SeriesId"])
-        && !is_aggregate_id(state, original_request.url()).await?
-    {
-        return get_item_detail(state, preprocessed, false)
-            .await
-            .map(Into::into);
-    }
-
-    get_catalog(state, preprocessed).await
-}
-
-/// Federates `/Shows/{seriesId}/Seasons|Episodes` when `seriesId` is a
-/// collapsed show aggregate; otherwise falls back to single-server proxying.
+/// Read seasons and episodes locally when covered. Web playback queues
+/// require a complete ordered list before selecting the anchor window.
 pub(crate) async fn get_show_children(
     state: &MediaServices,
     mut preprocessed: OperationRequest,
 ) -> Result<CatalogResponse, ApplicationError> {
-    let queue = episode_queue::WebEpisodeQueue::from_request(&preprocessed);
-    if queue.is_none() {
-        let projection = match preprocessed.catalog_query().endpoint() {
+    let Some(queue) = episode_queue::WebEpisodeQueue::from_request(&preprocessed) else {
+        let projection = match query::CatalogEndpoint::from_url(preprocessed.original_request.url())
+        {
             query::CatalogEndpoint::ShowSeasons => derived::Projection::Seasons,
             _ => derived::Projection::Episodes,
         };
         if let Some(value) = derived::read(state, &preprocessed, projection).await {
             return Ok(value.into());
         }
-    }
-    if let Some(queue) = &queue {
-        // Validate the client's anchor before removing it from the upstream URL.
-        preprocessed
-            .validate_access(preprocessed.original_request.url(), &state.url_selection)
-            .await?;
-        queue.prepare(preprocessed.original_request.url_mut());
-    }
+        return get_show_children_catalog(state, preprocessed, false).await;
+    };
+
+    // Validate the client's anchor before removing it from the upstream URL.
+    preprocessed
+        .validate_access(preprocessed.original_request.url(), &state.url_selection)
+        .await?;
+    queue.prepare(preprocessed.original_request.url_mut());
     let token = preprocessed
         .context
         .authorization()
         .and_then(|auth| auth.token_ref())
         .map(str::to_string);
-    let response = get_show_children_catalog(state, preprocessed, queue.is_some()).await?;
-    if let Some(queue) = queue {
-        let response = queue.apply(state, response.into_json()?).await?;
-        if let Some(token) = token {
-            state
-                .client_sessions
-                .cache_media_response(&token, &response)
-                .await;
-        }
-        Ok(response.into())
-    } else {
-        Ok(response)
+    let response = get_show_children_catalog(state, preprocessed, true).await?;
+    let response = queue.apply(state, response.into_json()?).await?;
+    if let Some(token) = token {
+        state
+            .client_sessions
+            .cache_media_response(&token, &response)
+            .await;
     }
+    Ok(response.into())
 }
 
 async fn get_show_children_catalog(
@@ -310,9 +259,11 @@ pub(crate) async fn get_catalog(
     preprocessed: OperationRequest,
 ) -> Result<CatalogResponse, ApplicationError> {
     let query = preprocessed.catalog_query();
+    use query::CatalogEndpoint::*;
     let projection = match query.endpoint() {
-        query::CatalogEndpoint::Latest => Some(derived::Projection::Latest),
-        query::CatalogEndpoint::Resume => Some(derived::Projection::Resume),
+        NextUp => Some(derived::Projection::NextUp),
+        Latest => Some(derived::Projection::Latest),
+        Resume => Some(derived::Projection::Resume),
         _ => None,
     };
     if let Some(projection) = projection {
@@ -320,21 +271,40 @@ pub(crate) async fn get_catalog(
             return Ok(value.into());
         }
     }
-    if query.is_batch_lookup() {
-        if let Some(lookup) = item_lookup::RequestedItems::resolve(state, &preprocessed).await? {
-            return lookup.read(state, preprocessed).await.map(Into::into);
+    // A concrete series restricts these listings to its owner. A merged
+    // series uses the ordinary aggregate plan on an index miss.
+    if let Some(id) = query.restricted_series() {
+        if state
+            .media_storage
+            .get_media_version_group(&id.into())
+            .await
+            .map_err(ApplicationError::Storage)?
+            .is_none()
+        {
+            return get_item_detail(state, preprocessed, false)
+                .await
+                .map(Into::into);
         }
     }
-    get_listing(state, preprocessed, false).await
+    if query.is_batch_lookup() {
+        if let Some(lookup) = item_lookup::RequestedItems::resolve(state, &preprocessed).await? {
+            return lookup
+                .read(state, preprocessed, query)
+                .await
+                .map(Into::into);
+        }
+    }
+    get_listing(state, preprocessed, query, false).await
 }
 
 async fn get_listing(
     state: &MediaServices,
     preprocessed: OperationRequest,
+    query: query::CatalogQuery,
     search_inventory: bool,
 ) -> Result<CatalogResponse, ApplicationError> {
-    let query = preprocessed.catalog_query();
-    let plan = library_resolution::resolve_plan(state, &preprocessed, search_inventory).await?;
+    let plan =
+        library_resolution::resolve_plan(state, &preprocessed, &query, search_inventory).await?;
     if query.endpoint() == query::CatalogEndpoint::Items
         && has_query_key(preprocessed.original_request.url(), &["ParentId"])
         && (matches!(plan, CatalogPlan::SingleServer)
@@ -356,7 +326,7 @@ async fn get_listing(
                 state,
                 &preprocessed.original_request,
                 FederatedItems::default(),
-                &query.policy(false),
+                &query.policy(),
                 response_shape,
             )
             .await
@@ -372,6 +342,7 @@ async fn get_listing(
         } => {
             media_reconciliation::get_virtual_library_items(
                 state,
+                query,
                 preprocessed,
                 catalog_scope_key,
                 targets,
@@ -380,7 +351,7 @@ async fn get_listing(
             .await
         }
         CatalogPlan::Interleaved(targets) => {
-            get_interleaved_root(state, preprocessed, targets, query.endpoint()).await
+            get_interleaved_root(state, preprocessed, targets, query).await
         }
     }
 }
@@ -389,9 +360,9 @@ async fn get_interleaved_root(
     state: &MediaServices,
     preprocessed: OperationRequest,
     targets: Vec<CatalogFetchTarget>,
-    endpoint: query::CatalogEndpoint,
+    query: query::CatalogQuery,
 ) -> Result<CatalogResponse, ApplicationError> {
-    let root = endpoint.is_library_root();
+    let root = query.endpoint().is_library_root();
     let automatic = root && state.merge_libraries_enabled().await;
     let singleton = matches!(targets.as_slice(), [target] if target.parent.is_some());
     let scope = match (root, automatic) {
@@ -400,8 +371,8 @@ async fn get_interleaved_root(
         (true, false) => "library-root",
         _ => "listing",
     };
-    let snapshot = snapshots::SnapshotRequest::prepare(state, &preprocessed, &targets, scope).await;
-    let policy = snapshot.materialization_policy(&preprocessed);
+    let (snapshot, policy) =
+        snapshots::SnapshotRequest::prepare(state, &preprocessed, query, &targets, scope).await;
     let preprocessed = snapshot.build_request(preprocessed);
     let compact = snapshot.is_materialized() && policy.episode_start_id.is_none();
     let build_state = state.clone();

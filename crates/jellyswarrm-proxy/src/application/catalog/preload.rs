@@ -205,10 +205,13 @@ impl Indexer {
             "Items?Recursive=true&MediaTypes=Video&ExcludeItemTypes=Movie,Episode,TvChannel",
             "Persons?ExcludePersonTypes=Artist,AlbumArtist",
             "Artists?",
+            "Artists/AlbumArtists?",
+            "Genres?",
+            "Years?",
             "Studios?",
         ] {
             let options = if path.starts_with("Items?") {
-                "DateCreated,Genres,Tags,PrimaryImageAspectRatio,CanDelete,MediaSourceCount,ItemCounts,Path"
+                "DateCreated,Genres,Tags,PrimaryImageAspectRatio,CanDelete,MediaSourceCount,ItemCounts,ParentId,Path"
             } else {
                 "PrimaryImageAspectRatio,CanDelete,MediaSourceCount"
             };
@@ -216,8 +219,9 @@ impl Indexer {
                 "{path}&userId={}&Fields={options}&Limit=1",
                 user.id
             ));
+            let query = inventory.catalog_query();
             if let Err(error) =
-                super::get_listing(state, inventory, path.starts_with("Items?")).await
+                super::get_listing(state, inventory, query, path.starts_with("Items?")).await
             {
                 tracing::warn!(%error, path, "Could not preload media inventory");
             }
@@ -253,7 +257,7 @@ impl Indexer {
             let extra = if kind == "Series" { ",Overview" } else { "" };
             let params = format!("userId={}&parentId={id}&includeItemTypes={kind}", user.id);
             for path in [
-                format!("Items?userId={}&parentId={id}&includeItemTypes={search_types}&recursive=true&fields=PrimaryImageAspectRatio,CanDelete,MediaSourceCount,Genres,Tags,DateCreated,ItemCounts,Path{extra}&limit=1",user.id),
+                format!("Items?userId={}&parentId={id}&includeItemTypes={search_types}&recursive=true&fields=PrimaryImageAspectRatio,CanDelete,MediaSourceCount,Genres,Tags,DateCreated,ItemCounts,ParentId,Path{extra}&limit=1",user.id),
                 format!("Studios?{params}&fields=DateCreated&fields=PrimaryImageAspectRatio&enableImageTypes=Thumb&enableTotalRecordCount=false"),
             ] {
                 if let Err(error) = get_catalog(state, request(&path)).await {
@@ -350,6 +354,9 @@ mod tests {
             }))).expect(1).mount(backend).await;
             for (route, kind) in [
                 ("/Artists", "MusicArtist"),
+                ("/Artists/AlbumArtists", "MusicArtist"),
+                ("/Genres", "Genre"),
+                ("/Years", "Year"),
                 ("/Persons", "Person"),
                 ("/Studios", "Studio"),
             ] {
@@ -403,6 +410,9 @@ mod tests {
             "Items?recursive=true&mediaTypes=Video&excludeItemTypes=Movie&excludeItemTypes=Episode&excludeItemTypes=TvChannel",
             "Persons?excludePersonTypes=Artist&excludePersonTypes=AlbumArtist",
             "Artists?",
+            "Artists/AlbumArtists?",
+            "Genres?",
+            "Years?",
             "Studios?",
         ] {
             let original_request = reqwest::Request::new(reqwest::Method::GET,

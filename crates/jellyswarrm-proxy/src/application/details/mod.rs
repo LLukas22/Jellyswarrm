@@ -1,4 +1,4 @@
-//! Item detail workflow: select owner, fetch, merge sources, and project the response.
+//! Serve covered detail fields locally. Otherwise select the owner and reconcile sources.
 //! Entry point: `get_item_detail`. Source-merging logic lives in `sources`.
 pub(crate) mod sources;
 
@@ -22,16 +22,12 @@ pub(crate) async fn get_item_detail(
     input: OperationRequest,
     merge_media_versions: bool,
 ) -> Result<serde_json::Value, ApplicationError> {
-    let mut target = input.resolve_target(state).await?.target;
-    if state
-        .remove_prefix(input.original_request.url().path())
-        .eq_ignore_ascii_case("/Items/Counts")
-    {
-        use crate::application::catalog::derived;
-        if let Some(counts) = derived::read(state, &input, derived::Projection::Counts).await {
-            return Ok(counts);
+    if merge_media_versions {
+        if let Some(result) = crate::application::catalog::derived::try_read(state, &input).await? {
+            return Ok(result);
         }
     }
+    let mut target = input.resolve_target(state).await?.target;
     let virtual_library = input
         .original_request
         .url()
@@ -62,18 +58,6 @@ pub(crate) async fn get_item_detail(
             // the virtual member ID so the builder translates exactly once.
             normalize_detail_member(&mut normalized_request, &owner)?;
             selected_group = Some(group);
-        }
-    }
-    if let (true, Some(id)) = (merge_media_versions, requested_item_id.as_deref()) {
-        if let Some(detail) = crate::application::catalog::derived::detail(
-            state,
-            &input,
-            id,
-            selected_group.is_some(),
-        )
-        .await
-        {
-            return Ok(detail);
         }
     }
     let source_generation = if merge_media_versions {

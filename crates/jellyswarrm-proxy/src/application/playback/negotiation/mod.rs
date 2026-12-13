@@ -1,5 +1,5 @@
 //! PlaybackInfo workflow: resolve owner → fetch sources → translate/reconcile → commit bindings.
-//! Start with `post_playback_info`; delivery is handled separately in `resources`.
+//! Start with `playback_info`; delivery is handled separately in `resources`.
 use crate::application::error::FailureStage;
 use crate::application::media_services::MediaServices;
 use crate::domain::ids::{BackendItemId, PlaybackSessionId, ViewerId, VirtualItemId};
@@ -24,7 +24,7 @@ use crate::{
     protocol::url::{contains_id, replace_path_id},
 };
 
-pub(crate) async fn post_playback_info(
+pub(crate) async fn playback_info(
     state: &MediaServices,
     mut input: OperationRequest,
 ) -> Result<PlaybackResponse, ApplicationError> {
@@ -79,7 +79,12 @@ pub(crate) async fn post_playback_info(
         .authorization()
         .and_then(|auth| auth.token_ref())
         .map(str::to_string);
-    let payload: PlaybackRequest = payload_from_request(&input.original_request)?;
+    let is_get = input.original_request.method() == reqwest::Method::GET;
+    let payload: PlaybackRequest = if is_get {
+        PlaybackRequest::default()
+    } else {
+        payload_from_request(&input.original_request)?
+    };
     let requested_item_id = VirtualItemId::from(
         contains_id(input.original_request.url(), "Items")
             .ok_or(ApplicationError::InvalidInput("missing playback item"))?,
@@ -90,7 +95,7 @@ pub(crate) async fn post_playback_info(
         .await
         .map_err(ApplicationError::Storage)?;
 
-    if payload.device_profile.is_none() {
+    if !is_get && payload.device_profile.is_none() {
         warn!("Got playback request from client without device profile. Transcoding will be enforced!")
     }
     let mut payload = payload;
@@ -199,7 +204,14 @@ pub(crate) async fn post_playback_info(
     })?;
     remap_playback_request(&mut payload, state, session, server).await?;
     debug!(server_id = %server.id, "Forwarding playback negotiation");
-    set_json_body(&mut request, &payload)?;
+    if is_get {
+        *request.body_mut() = None;
+        request
+            .headers_mut()
+            .remove(reqwest::header::CONTENT_LENGTH);
+    } else {
+        set_json_body(&mut request, &payload)?;
+    }
 
     let request = state.request_builder().build(&target, &request).await?;
 
@@ -213,6 +225,20 @@ pub(crate) async fn post_playback_info(
     .await
     {
         Ok(mut response) => {
+            // Jellyfin can report a failed GET without creating a play
+            // session. Do not reconcile or publish bindings for that result.
+            if is_get
+                && response.media_sources.is_empty()
+                && response
+                    .extra
+                    .get("ErrorCode")
+                    .is_some_and(|code| code.is_string())
+            {
+                return Ok(response);
+            }
+            let play_session = PlaybackSessionId::from(response.play_session_id.as_deref().ok_or(
+                ApplicationError::InvalidUpstreamPayload("missing playback session ID"),
+            )?);
             // Preserve the client's intent to use the member's own source.
             // Web otherwise may select a different version with other tracks.
             if default_aggregate_source && !response.media_sources.is_empty() {
@@ -271,7 +297,6 @@ pub(crate) async fn post_playback_info(
                 })?;
             // Register routable identities before publishing playback bindings.
             // A stale reconciliation may have removed unadvertisable sources.
-            let play_session = PlaybackSessionId::from(response.play_session_id.as_str());
             let viewer = ViewerId::from(session.user_id.as_str());
             for source in &response.media_sources {
                 track_play_session(source, &play_session, &viewer, server, state).await;

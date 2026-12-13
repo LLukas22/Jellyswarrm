@@ -122,20 +122,28 @@ pub(crate) struct CatalogQuery {
 
 impl CatalogQuery {
     pub(crate) fn from_url(url: &url::Url) -> Self {
-        let mut pairs = url
-            .query_pairs()
-            .filter(|(key, _)| {
-                !key.eq_ignore_ascii_case("StartIndex") && !key.eq_ignore_ascii_case("Limit")
-            })
-            .map(|(key, value)| (key.into_owned(), value.into_owned()))
-            .collect::<Vec<_>>();
+        let mut pagination = Pagination::unbounded();
+        let mut pairs = Vec::new();
+        for (key, value) in url.query_pairs() {
+            if key.eq_ignore_ascii_case("StartIndex") {
+                if let Ok(start) = value.parse() {
+                    pagination.start_index = start;
+                }
+            } else if key.eq_ignore_ascii_case("Limit") {
+                if let Ok(limit) = value.parse() {
+                    pagination.limit = Some(limit);
+                }
+            } else {
+                pairs.push((key.into_owned(), value.into_owned()));
+            }
+        }
         // Jellyfin keys are case-insensitive. Stable grouping must preserve the
         // relative order of mixed-case duplicates (notably SortBy/SortOrder),
         // because their value order determines primary and secondary criteria.
         pairs.sort_by_key(|(key, _)| key.to_ascii_lowercase());
         Self {
             endpoint: CatalogEndpoint::from_url(url),
-            pagination: Pagination::from_url(url),
+            pagination,
             path: url.path().to_string(),
             parameters: pairs,
         }
@@ -218,7 +226,7 @@ impl CatalogQuery {
                     last_segment(self.path.trim_end_matches('/'))
                         .to_ascii_lowercase()
                         .as_str(),
-                    "persons" | "studios" | "genres"
+                    "persons" | "studios" | "genres" | "years"
                 ))
     }
 
@@ -248,6 +256,19 @@ impl CatalogQuery {
             })
     }
 
+    /// On these listing routes, a concrete SeriesId restricts the fallback
+    /// to one server. Other endpoints keep their own targeting rules.
+    pub(super) fn restricted_series(&self) -> Option<&str> {
+        use CatalogEndpoint::*;
+        if !matches!(self.endpoint, Items | Latest | Suggestions | NextUp) {
+            return None;
+        }
+        self.parameters.iter().find_map(|(key, value)| {
+            key.eq_ignore_ascii_case("SeriesId")
+                .then_some(value.as_str())
+        })
+    }
+
     /// `Ids` selects individual items only on the item listing. Elsewhere it is
     /// an ordinary filter forwarded with the endpoint's own query.
     pub(super) fn is_batch_lookup(&self) -> bool {
@@ -272,15 +293,8 @@ impl CatalogQuery {
         self.endpoint == CatalogEndpoint::Items && count_declined && !self.is_batch_lookup()
     }
 
-    pub(crate) fn policy(&self, materialize: bool) -> CatalogRequestPolicy {
-        CatalogRequestPolicy::from_query(
-            self,
-            if materialize {
-                Pagination::unbounded()
-            } else {
-                self.pagination
-            },
-        )
+    pub(crate) fn policy(&self) -> CatalogRequestPolicy {
+        CatalogRequestPolicy::from_query(self)
     }
 }
 
@@ -296,18 +310,18 @@ impl OperationRequest {
         &self,
         state: &MediaServices,
     ) -> Result<(), ApplicationError> {
-        let mut access_url = self.original_request.url().clone();
-        if CatalogEndpoint::from_url(&access_url) == CatalogEndpoint::Items {
-            // Batch lookup authorizes/partitions each Id in RequestedItems.
-            // Its established contract returns authorized results and omits
-            // forbidden entries, rather than rejecting the entire batch.
-            let pairs = access_url
-                .query_pairs()
-                .filter(|(key, _)| !key.eq_ignore_ascii_case("Ids"))
-                .map(|(key, value)| (key.into_owned(), value.into_owned()))
-                .collect::<Vec<_>>();
-            access_url.query_pairs_mut().clear().extend_pairs(pairs);
+        let url = self.original_request.url();
+        if CatalogEndpoint::from_url(url) != CatalogEndpoint::Items
+            || !super::has_query_key(url, &["Ids"])
+        {
+            return self.validate_access(url, &state.url_selection).await;
         }
+        // RequestedItems authorizes each batch ID individually and omits forbidden entries.
+        let mut access_url = url.clone();
+        access_url.query_pairs_mut().clear().extend_pairs(
+            url.query_pairs()
+                .filter(|(key, _)| !key.eq_ignore_ascii_case("Ids")),
+        );
         self.validate_access(&access_url, &state.url_selection)
             .await
     }
@@ -316,6 +330,20 @@ impl OperationRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_valid_page_values_win_without_changing_listing_identity() {
+        let url = url::Url::parse("http://proxy/Items?Limit=1&limit=3&Limit=bad&STARTINDEX=4&StartIndex=-1&Recursive=true").unwrap();
+        let query = CatalogQuery::from_url(&url);
+        assert_eq!(
+            query.pagination,
+            Pagination {
+                start_index: 4,
+                limit: Some(3)
+            }
+        );
+        assert_eq!(query.identity(), "/Items?Recursive=true");
+    }
 
     #[test]
     fn only_equivalent_viewer_routes_share_identity() {
@@ -372,7 +400,9 @@ mod tests {
             2
         );
         assert_eq!(query.pagination.limit, Some(2));
-        assert!(query.policy(true).pagination.limit.is_none());
+        let mut policy = query.policy();
+        policy.materialize();
+        assert!(policy.pagination.limit.is_none());
         assert!(first.query().unwrap().contains("Limit=2"));
     }
 
@@ -382,12 +412,16 @@ mod tests {
         let original = url::Url::parse("http://proxy/Items?sortBy=AlbumArtist&SortBy=DateCreated,SortName&sortOrder=Ascending&SortOrder=Descending,Ascending").unwrap();
         let query = CatalogQuery::from_url(&original);
         let single_keys = url::Url::parse("http://proxy/Items?SortBy=AlbumArtist,DateCreated,SortName&SortOrder=Ascending,Descending,Ascending").unwrap();
-        let SortPolicy::Fields(expected) = CatalogQuery::from_url(&single_keys).policy(false).sort
+        let SortPolicy::Fields(expected) = CatalogQuery::from_url(&single_keys).policy().sort
         else {
             panic!("expected field sorting")
         };
         for materialize in [false, true] {
-            let SortPolicy::Fields(actual) = query.policy(materialize).sort else {
+            let mut policy = query.policy();
+            if materialize {
+                policy.materialize();
+            }
+            let SortPolicy::Fields(actual) = policy.sort else {
                 panic!("expected field sorting")
             };
             assert_eq!(actual, expected);

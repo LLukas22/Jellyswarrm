@@ -243,6 +243,9 @@ fn live_playback_request_fixture_retains_auto_open_and_user() {
 #[test]
 fn live_playback_response_fixture_retains_session_and_sources() {
     let response: PlaybackResponse = fixture("livetv_playback_response");
-    assert_eq!(response.play_session_id, "680d095d98b64cbe879924c4419eb014");
+    assert_eq!(
+        response.play_session_id.as_deref(),
+        Some("680d095d98b64cbe879924c4419eb014")
+    );
     assert!(!response.media_sources.is_empty());
 }

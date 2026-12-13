@@ -19,7 +19,7 @@ each tier so you can find all of them by name:
 
 | Feature | Adapter | Workflow | Feature state |
 |---|---|---|---|
-| Forwarding (every route without a dedicated workflow) | `http/forwarding.rs` | `application/forwarding.rs` | (none) |
+| Backend fallback and playback reports | `http/forwarding.rs` | `application/forwarding.rs` | (none) |
 | Quick Connect | `http/quick_connect.rs` | `application/quick_connect.rs` | `auth/quick_connect/` |
 | Client sessions, remote control | `http/client_sessions/` | `application/client_sessions/` | `client_sessions/` |
 | SyncPlay | `http/syncplay.rs` | `application/syncplay.rs` | `syncplay/` |
@@ -85,12 +85,13 @@ through `ConfigurationService`.
 
 ## Following a request
 
-Most client requests have no dedicated route: the catch-all
-`http/forwarding.rs` sends them through `application/forwarding.rs` to a single
-backend. Start there to see the proxy's core path.
+Start with the [data flow guide](DATA_FLOW.md) to see how background indexing
+and client requests share the same catalog. For a media read, check
+[`application/catalog/`](src/application/catalog/mod.rs) and the
+[index lookups shared by details and the HTTP catch-all](src/application/catalog/derived/lookup.rs).
+A local hit skips backend selection and request translation. The
+[forwarder](src/application/forwarding.rs) handles misses and operations
+that require a backend.
 
-A catalog request enters through `http/`, becomes an application operation, then
-uses feature services, translation and upstream transport to produce a response.
-A remote-control request instead uses application session checks, SyncPlay's
-group rules and session delivery before the WebSocket adapter sends the message.
-See [request and data flow](DATA_FLOW.md) for concrete paths.
+Playback and writes use authorized backend mappings. Remote control uses
+client sessions, SyncPlay rules and WebSocket delivery.

@@ -41,7 +41,7 @@ impl PlaybackFilter {
 }
 
 impl CatalogRequestPolicy {
-    pub(super) fn from_query(query: &CatalogQuery, pagination: Pagination) -> Self {
+    pub(super) fn from_query(query: &CatalogQuery) -> Self {
         let endpoint = query.endpoint();
         let episode_start_id = (endpoint == CatalogEndpoint::ShowEpisodes)
             .then(|| {
@@ -78,7 +78,7 @@ impl CatalogRequestPolicy {
             search: None,
             changes: None,
             endpoint,
-            pagination,
+            pagination: query.pagination,
             sort: super::postprocessing::SortPolicy::from_query(query),
             episode_start_id,
             // A row is a sample of a listing, never proof of what is missing.
@@ -93,13 +93,18 @@ impl CatalogRequestPolicy {
         }
     }
 
+    /// Build the complete listing once. The snapshot retains the requested page.
+    pub(super) fn materialize(&mut self) {
+        self.pagination = Pagination::unbounded();
+    }
+
     pub(super) fn is_bounded_row(&self) -> bool {
         self.bounded_row
     }
 
     #[cfg(test)]
     pub(crate) fn from_url(url: &url::Url) -> Self {
-        CatalogQuery::from_url(url).policy(false)
+        CatalogQuery::from_url(url).policy()
     }
 
     pub(crate) fn endpoint(&self) -> CatalogEndpoint {

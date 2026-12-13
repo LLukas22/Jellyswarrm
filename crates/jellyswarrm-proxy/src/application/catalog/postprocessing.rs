@@ -29,24 +29,6 @@ impl Pagination {
         }
     }
 
-    pub(super) fn from_url(url: &url::Url) -> Self {
-        let mut pagination = Self::unbounded();
-
-        for (key, value) in url.query_pairs() {
-            if key.eq_ignore_ascii_case("StartIndex") {
-                if let Ok(start_index) = value.parse() {
-                    pagination.start_index = start_index;
-                }
-            } else if key.eq_ignore_ascii_case("Limit") {
-                if let Ok(limit) = value.parse() {
-                    pagination.limit = Some(limit);
-                }
-            }
-        }
-
-        pagination
-    }
-
     fn apply<T>(self, items: Vec<T>) -> Vec<T> {
         if self.start_index >= items.len() {
             return Vec::new();
@@ -546,7 +528,7 @@ mod tests {
         let url = url::Url::parse(
             "http://localhost/Items?sortBy=AlbumArtist&SortBy=DateCreated,%20SortName&sortOrder=Ascending&SortOrder=Descending,Ascending",
         ).unwrap();
-        let SortPolicy::Fields(criteria) = CatalogQuery::from_url(&url).policy(false).sort else {
+        let SortPolicy::Fields(criteria) = CatalogQuery::from_url(&url).policy().sort else {
             panic!("expected field sorting");
         };
         assert_eq!(
@@ -573,7 +555,7 @@ mod tests {
         let url = url::Url::parse("http://localhost/Items?Recursive=true").unwrap();
 
         assert_eq!(
-            Pagination::from_url(&url),
+            CatalogQuery::from_url(&url).pagination,
             Pagination {
                 start_index: 0,
                 limit: None,
@@ -586,7 +568,7 @@ mod tests {
         let url = url::Url::parse("http://localhost/Items?startindex=12&limit=24").unwrap();
 
         assert_eq!(
-            Pagination::from_url(&url),
+            CatalogQuery::from_url(&url).pagination,
             Pagination {
                 start_index: 12,
                 limit: Some(24),
@@ -599,7 +581,7 @@ mod tests {
         let url = url::Url::parse("http://localhost/Items?StartIndex=nope&Limit=nope").unwrap();
 
         assert_eq!(
-            Pagination::from_url(&url),
+            CatalogQuery::from_url(&url).pagination,
             Pagination {
                 start_index: 0,
                 limit: None,
@@ -719,7 +701,7 @@ mod tests {
         .into_response(&url, ResponseShape::Bare);
 
         assert!(matches!(
-            CatalogQuery::from_url(&url).policy(false).sort,
+            CatalogQuery::from_url(&url).policy().sort,
             SortPolicy::Random
         ));
         let items = response.into_items();
