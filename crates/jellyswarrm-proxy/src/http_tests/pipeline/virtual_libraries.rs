@@ -1233,3 +1233,39 @@ async fn indexed_read_preserves_owner_for_conditional_requests_and_writes() {
     );
     assert_eq!(f.upstreams[0].received_requests().await.unwrap().len(), 1);
 }
+
+/// jellyfin-kodi builds its library list from `/Users/{id}/Items` (without
+/// ParentId) plus `/Users/{id}/Views`. Both must return the same virtual
+/// library, otherwise assigned originals show up as well.
+#[tokio::test]
+async fn kodi_library_union_shows_only_virtual_libraries() {
+    use wiremock::matchers::path_regex;
+    let f = Fixture::new().await;
+    let group = configured(&f).await;
+    for upstream in &f.upstreams {
+        for pattern in ["^/Users/[^/]+/Views$", "^/Users/[^/]+/Items$"] {
+            Mock::given(path_regex(pattern))
+                .respond_with(list(vec![library("movies")]))
+                .mount(upstream)
+                .await;
+        }
+    }
+    let views = catalog(&f, &format!("/Users/{}/Views", f.user.id)).await;
+    let root = catalog(&f, &format!("/Users/{}/Items", f.user.id)).await;
+    let ids = |value: &Value| {
+        value["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["Id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&views), vec![group.clone()], "Views");
+    assert_eq!(
+        ids(&root),
+        vec![group.clone()],
+        "Items without ParentId: {root}"
+    );
+    let modern = catalog(&f, &format!("/Items?userId={}", f.user.id)).await;
+    assert_eq!(ids(&modern), vec![group], "Items?userId: {modern}");
+}
