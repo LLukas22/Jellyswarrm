@@ -820,3 +820,79 @@ async fn syncplay_two_devices_share_queue_and_resume_clock_across_servers() {
     assert_eq!(play["Data"]["PositionTicks"], 12345);
     f.no_upstream_requests().await;
 }
+
+/// jellyfin-kodi (ws_client.py) sends lists as comma-separated strings, not JSON arrays.
+#[tokio::test]
+async fn kodi_comma_separated_capabilities_are_accepted() {
+    let f = Fixture::new().await;
+    let _tv = f.socket("tv").await;
+    let kodi = json!({
+        "PlayableMediaTypes": "Audio,Video",
+        "SupportsMediaControl": true,
+        "SupportedCommands": "MoveUp,MoveDown,Select,Back,DisplayMessage,SetVolume,Play,Playstate,PlayMediaSource",
+    });
+    let response = caps_full(&f, kodi).await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let caps = &f.list().await[0]["Capabilities"];
+    assert_eq!(caps["PlayableMediaTypes"], json!(["Audio", "Video"]));
+    assert_eq!(caps["SupportedCommands"][0], "MoveUp");
+    assert_eq!(caps["SupportedCommands"][8], "PlayMediaSource");
+    // Variant without remote control: space after the comma.
+    let response = caps_full(
+        &f,
+        json!({"PlayableMediaTypes": "Audio, Video", "SupportsMediaControl": false}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    // Without SupportsMediaControl the session is not controllable, so query without ControllableByUserId.
+    let sessions: Vec<Value> = f
+        .request(
+            reqwest::Method::GET,
+            "/Sessions?DeviceId=tv",
+            &f.user,
+            "web",
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        sessions[0]["Capabilities"]["PlayableMediaTypes"],
+        json!(["Audio", "Video"])
+    );
+}
+
+/// Generated SDK clients send null for unset lists; arrays may carry blank entries.
+#[tokio::test]
+async fn null_and_blank_capability_lists_are_accepted() {
+    let f = Fixture::new().await;
+    let _tv = f.socket("tv").await;
+    let response = caps_full(
+        &f,
+        json!({
+            "PlayableMediaTypes": ["Audio", " ", "Video"],
+            "SupportsMediaControl": true,
+            "SupportedCommands": null,
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let caps = &f.list().await[0]["Capabilities"];
+    assert_eq!(caps["PlayableMediaTypes"], json!(["Audio", "Video"]));
+    assert_eq!(caps["SupportedCommands"], json!([]));
+}
+
+async fn caps_full(f: &Fixture, body: Value) -> reqwest::Response {
+    f.request(
+        reqwest::Method::POST,
+        "/Sessions/Capabilities/Full",
+        &f.user,
+        "tv",
+    )
+    .json(&body)
+    .send()
+    .await
+    .unwrap()
+}
