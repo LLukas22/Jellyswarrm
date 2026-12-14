@@ -62,6 +62,7 @@ use std::{
 
 pub(crate) type DocumentIdentity = ([u8; 32], (u64, u64));
 
+type HomeWindow = (Vec<usize>, usize);
 type BuildOutcome = Result<Arc<Snapshot>, Arc<ApplicationError>>;
 type SharedBuild = Shared<BoxFuture<'static, BuildOutcome>>;
 type SharedRestore = Shared<BoxFuture<'static, Option<Arc<Snapshot>>>>;
@@ -77,6 +78,9 @@ struct SourceDocument {
 /// Bounded, token/viewer/target-scoped materialized query results. Failed or
 /// incomplete builds are returned to their waiters but never cached.
 pub(crate) struct CatalogSnapshots {
+    // At most 100 positions per query. Never hold item payloads, credentials
+    // or a reference to the source listing after it is evicted.
+    home_rows: moka::sync::Cache<(u64, [u8; 32]), Option<HomeWindow>>,
     monitors: Option<changes::Monitors>,
     metadata: moka::sync::Cache<[u8; 32], SourceDocument>,
     settings: CatalogCacheSettings,
@@ -278,6 +282,7 @@ impl CatalogSnapshots {
         Self {
             settings,
             monitors: None,
+            home_rows: moka::sync::Cache::new(512),
             metadata: moka::sync::Cache::builder()
                 .max_capacity((settings.max_bytes / 32).min(16 * 1024 * 1024))
                 .weigher(|_, value: &SourceDocument| {
@@ -1231,6 +1236,21 @@ fn depends_on_user_data(query: &super::query::CatalogQuery) -> bool {
 }
 
 impl SnapshotRequest {
+    /// Hash the original feed before projection loses options like GroupItems
+    /// and NextUpDateCutoff. The identity excludes tokens and includes paging.
+    pub(super) fn home_window(&mut self, query: &super::query::CatalogQuery) {
+        if let Some(search) = &mut self.search {
+            if search
+                .page
+                .limit
+                .is_some_and(|n| n <= super::request_policy::MAX_BOUNDED_ROW_LIMIT)
+                && search.scope.sort != super::postprocessing::SortPolicy::Random
+            {
+                search.home_key = Some(Sha256::digest(query.metadata_identity()).into());
+            }
+        }
+    }
+
     pub(super) async fn prepare(
         state: &MediaServices,
         request: &OperationRequest,
@@ -1765,9 +1785,20 @@ impl SnapshotRequest {
         let page = search.page;
         let search = self.search.take()?;
         let source = snapshot.clone();
-        let mut raw = tokio::task::spawn_blocking(move || source.listing.search_page(&search))
-            .await
-            .ok()??;
+        // Candidate selection above checks viewer, sources, playback and
+        // freshness on every hit. A rebuilt snapshot gets a new ID. Coalesce
+        // simultaneous loads, including known coverage misses, per window.
+        let rows = cache.home_rows.clone();
+        let mut raw = tokio::task::spawn_blocking(move || {
+            let select = || source.listing.search_positions(&search);
+            let (positions, total) = match search.home_key {
+                Some(key) => rows.get_with((source.id, key), select),
+                None => select(),
+            }?;
+            source.listing.render_search_page(&search, positions, total)
+        })
+        .await
+        .ok()??;
         if snapshot.user_data_revision < self.user_data_revision {
             refresh_user_data(
                 state,
@@ -2532,18 +2563,20 @@ mod materialization_tests {
         assert!(cache.cached_for_test("c").is_some());
 
         // A listing larger than the whole budget is served but flushes nothing.
+        // Leave enough rows to exceed it even after dictionary compression.
         let oversized = cache
-            .materialize("oversized".into(), 0, async { Ok(listing(300..600)) })
+            .materialize("oversized".into(), 0, async { Ok(listing(300..1_300)) })
             .await
             .unwrap();
-        assert_eq!(oversized.listing.len(), 300);
+        assert_eq!(oversized.listing.len(), 1_000);
+        assert!(oversized.listing.standalone_bytes() > one * 10 / 4);
         assert!(cache.cached_for_test("oversized").is_none());
         assert!(cache.cached_for_test("a").is_some());
         assert!(cache.cached_for_test("c").is_some());
         // Records held by an uncached reader or a scan in progress are not
         // charged, so admitting a small listing evicts nothing.
         assert!(cache.store_stats().bytes > (one * 10 / 4));
-        build(&cache, "d", listing(600..610)).await;
+        build(&cache, "d", listing(1_300..1_310)).await;
         assert!(cache.cached_for_test("a").is_some());
         assert!(cache.cached_for_test("c").is_some());
         assert!(cache.cached_for_test("d").is_some());
@@ -2553,7 +2586,7 @@ mod materialization_tests {
         // A rebuild that outgrew the budget retires the listing it replaces.
         cache.age();
         cache
-            .materialize("d".into(), 0, async { Ok(listing(1_000..1_300)) })
+            .materialize("d".into(), 0, async { Ok(listing(2_000..3_000)) })
             .await
             .unwrap();
         cache.settle().await;

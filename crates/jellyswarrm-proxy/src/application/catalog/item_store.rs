@@ -49,7 +49,9 @@ use crate::{domain::ids::ServerId, protocol::models::MediaItem};
 const CHUNK: usize = 1024;
 const USER_DATA: &str = "UserData";
 /// Records the dictionary is trained on, and its size.
-const TRAINING_RECORDS: usize = 2000;
+// Training holds a second copy of the samples and leaves those first
+// records uncompressed. Start packing even on smaller libraries.
+const TRAINING_RECORDS: usize = 512;
 const DICTIONARY_BYTES: usize = 16 * 1024;
 /// As small as higher levels with a dictionary, and faster.
 const COMPRESSION_LEVEL: i32 = 1;
@@ -901,7 +903,12 @@ impl StoredListing {
         }
     }
 
-    fn extend_values(
+    pub(super) fn media_item(&self, index: usize) -> Result<MediaItem, ApplicationError> {
+        let page = self.render(&self.entries[index..=index], Pagination::unbounded());
+        serde_json::from_slice(&page.items[0]).map_err(ApplicationError::Serialization)
+    }
+
+    pub(super) fn extend_values(
         &mut self,
         mut items: impl Iterator<Item = Result<Value, serde_json::Error>>,
     ) -> Result<(), ApplicationError> {
@@ -1064,7 +1071,10 @@ impl StoredListing {
         Some(self.render(&entries, Pagination::unbounded()))
     }
 
-    pub(super) fn search_page(&self, request: &super::search::Request) -> Option<RawPage> {
+    pub(super) fn search_positions(
+        &self,
+        request: &super::search::Request,
+    ) -> Option<(Vec<usize>, usize)> {
         let pagination = request.page;
         let index = self.search.as_ref()?;
         let sort = &request.scope.sort;
@@ -1076,6 +1086,33 @@ impl StoredListing {
         } else if request.selection.is_some() || sort == &index.scope.sort {
             index.page(request, None)?
         } else {
+            // Playback progress is already indexed. Sorting only the matching
+            // items avoids decoding the entire library for Continue Watching.
+            if request.is_resume() {
+                if sort.is_recently_played() {
+                    if let Some(order) = index.resume_order() {
+                        return index.page(request, Some(order));
+                    }
+                }
+                let (matches, total) = index.window(request, None, Pagination::unbounded())?;
+                let mut keys = Vec::with_capacity(total);
+                for chunk in matches.chunks(CHUNK) {
+                    let entries = chunk.iter().map(|&i| self.entries[i]).collect::<Vec<_>>();
+                    let page = self.render(&entries, Pagination::unbounded());
+                    for (&pos, json) in chunk.iter().zip(page.items) {
+                        let item = serde_json::from_slice(&json).ok()?;
+                        keys.push((pos, sort.key(&item)));
+                    }
+                }
+                sort.sort_compact(&mut keys);
+                let positions = keys
+                    .iter()
+                    .skip(pagination.start_index)
+                    .take(pagination.limit.unwrap_or(total))
+                    .map(|(i, _)| *i)
+                    .collect();
+                return Some((positions, total));
+            }
             // Keep only the last alternate order, never another copy of the media.
             let mut cached = index.order.lock().ok()?;
             if cached.as_ref().is_none_or(|(previous, _)| previous != sort) {
@@ -1087,10 +1124,21 @@ impl StoredListing {
                     }
                 }
                 sort.sort_compact(&mut keys);
-                *cached = Some((sort.clone(), keys.into_iter().map(|(i, _)| i).collect()));
+                *cached = Some((sort.clone(), keys.iter().map(|(i, _)| *i).collect()));
             }
             index.page(request, Some(&cached.as_ref()?.1))?
         };
+        Some((positions, total))
+    }
+
+    pub(super) fn render_search_page(
+        &self,
+        request: &super::search::Request,
+        positions: Vec<usize>,
+        total: usize,
+    ) -> Option<RawPage> {
+        let pagination = request.page;
+        let index = self.search.as_ref()?;
         let entries = positions
             .into_iter()
             .map(|i| self.entries[i])

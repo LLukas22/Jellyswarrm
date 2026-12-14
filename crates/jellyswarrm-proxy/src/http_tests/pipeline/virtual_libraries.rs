@@ -1234,6 +1234,43 @@ async fn indexed_read_preserves_owner_for_conditional_requests_and_writes() {
     assert_eq!(f.upstreams[0].received_requests().await.unwrap().len(), 1);
 }
 
+#[tokio::test]
+async fn web_latest_reads_the_right_library_window_from_the_merged_index() {
+    let f = Fixture::new().await;
+    f.state.config.write().await.deduplicate_media = true;
+    let group = configured(&f).await;
+    for (i, backend) in f.upstreams.iter().enumerate() {
+        Mock::given(path("/Items"))
+            .respond_with(list(vec![
+                json!({"Id":"movie", "Type":"Movie", "Name":"Shared",
+                    "ProviderIds":{"Tmdb":"123"}, "Path":"/shared",
+                    "DateCreated":"2026-01-03T00:00:00Z"}),
+                json!({"Id":"other", "Type":"Movie", "Name":format!("Movie {i}"),
+                    "Path":format!("/other/{i}"),
+                    "DateCreated":format!("2026-01-0{}T00:00:00Z",i+1)}),
+            ]))
+            .expect(1)
+            .mount(backend)
+            .await;
+    }
+    let full = catalog(&f, &format!("/Items?ParentId={group}&Recursive=true&Fields=DateCreated,Path,PrimaryImageAspectRatio&Limit=1")).await;
+    assert_eq!(full["TotalRecordCount"], 3);
+    let latest = format!("/Items/Latest?UserId={}&ParentId={group}&Fields=PrimaryImageAspectRatio,Path&ImageTypeLimit=1&EnableImageTypes=Primary,Backdrop,Thumb&Limit=1",f.user.id);
+    for (start, path) in [
+        (0, "/shared"),
+        (1, "/other/1"),
+        (2, "/other/0"),
+        (0, "/shared"),
+    ] {
+        let row = catalog(&f, &format!("{latest}&StartIndex={start}")).await;
+        assert_eq!(row.as_array().unwrap().len(), 1);
+        assert_eq!(row[0]["Path"], path);
+    }
+    for backend in &f.upstreams {
+        backend.verify().await;
+    }
+}
+
 /// jellyfin-kodi builds its library list from `/Users/{id}/Items` (without
 /// ParentId) plus `/Users/{id}/Views`. Both must return the same virtual
 /// library, otherwise assigned originals show up as well.

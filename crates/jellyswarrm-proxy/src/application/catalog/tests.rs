@@ -40,6 +40,18 @@ pub(crate) async fn setup_with_pool(
     Vec<(AuthorizationSession, Server)>,
     Vec<MockServer>,
 ) {
+    setup_servers(pool, 2).await
+}
+
+pub(super) async fn setup_servers(
+    pool: sqlx::SqlitePool,
+    count: usize,
+) -> (
+    MediaFixture,
+    sqlx::SqlitePool,
+    Vec<(AuthorizationSession, Server)>,
+    Vec<MockServer>,
+) {
     MIGRATOR.run(&pool).await.unwrap();
     let state = MediaFixture::new(
         pool.clone(),
@@ -51,7 +63,7 @@ pub(crate) async fn setup_with_pool(
     );
     let mut sessions = Vec::new();
     let mut upstreams = Vec::new();
-    for index in 0..2 {
+    for index in 0..count {
         let upstream = MockServer::start().await;
         let row = sqlx::query("INSERT INTO servers (name, url, priority, created_at, updated_at) VALUES (?, ?, 100, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) RETURNING *")
             .bind(format!("Server {index}"))
@@ -2371,4 +2383,159 @@ async fn indexed_ids_require_current_account_fields_and_playback_revision() {
     state.catalog_snapshots.user_data_changed("viewer");
     let items = get_catalog(&state, request(&url, &sessions)).await.unwrap();
     assert_eq!(items["Items"][0]["Name"], "Upstream");
+}
+
+#[tokio::test]
+async fn home_windows_follow_playback_and_keep_filters_and_offsets_separate() {
+    let (state, _, sessions, servers) = setup().await;
+    {
+        let mut config = state.config.write().await;
+        config.deduplicate_media = false;
+        config.include_server_name_in_media = false;
+    }
+    for (i, backend) in servers.iter().enumerate() {
+        let series = format!("show-{i}");
+        let mut items = vec![json!({"Id":series, "Type":"Series","Name":series,
+            "UserData":{"PlaybackPositionTicks":0,"PlayCount":0,"Played":false,
+                        "IsFavorite":false,"Key":series,"ItemId":series}})];
+        for n in 1..=3 {
+            let id = format!("episode-{i}-{n}");
+            items.push(json!({
+                "Id":id, "Name":id, "Type":"Episode", "MediaType":"Video",
+                "SeriesId":series, "IndexNumber":n, "ParentIndexNumber":1,
+                "DateCreated":format!("2026-02-0{}T00:00:00Z",i+1),
+                "UserData":{"PlaybackPositionTicks":if n==2 { 10 } else { 0 },
+                    "Played":n==1, "PlayCount":u32::from(n==1),
+                    "IsFavorite":false, "Key":id, "ItemId":id,
+                    "LastPlayedDate":format!("2026-01-0{}T00:00:00Z",i+1)}
+            }));
+        }
+        Mock::given(path("/Items"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "Items":items, "TotalRecordCount":4, "StartIndex":0
+            })))
+            .expect(1)
+            .mount(backend)
+            .await;
+    }
+    let read = |url: &str| get_catalog(&state, request(url, &sessions));
+    read("/Items?Recursive=true&Fields=DateCreated&Limit=1")
+        .await
+        .unwrap();
+    let resume = "/UserItems/Resume?MediaTypes=Video&Limit=1";
+    for _ in 0..2 {
+        assert_eq!(
+            read(resume).await.unwrap()["Items"][0]["Name"],
+            "episode-1-2"
+        );
+        assert_eq!(
+            read(&format!("{resume}&StartIndex=1")).await.unwrap()["Items"][0]["Name"],
+            "episode-0-2"
+        );
+        assert_eq!(
+            read("/Shows/NextUp?Limit=1&EnableResumable=false")
+                .await
+                .unwrap()["TotalRecordCount"],
+            0
+        );
+        assert_eq!(
+            read("/Shows/NextUp?Limit=1&NextUpDateCutoff=2026-01-02")
+                .await
+                .unwrap()["TotalRecordCount"],
+            1
+        );
+        assert_eq!(
+            read("/Shows/NextUp?Limit=1").await.unwrap()["TotalRecordCount"],
+            2
+        );
+        assert_eq!(
+            read("/Items/Latest?IncludeItemTypes=Episode&Limit=1")
+                .await
+                .unwrap()[0]["Name"],
+            "show-1"
+        );
+    }
+    state.catalog_snapshots.user_data_changed("viewer");
+    assert!(derived::read(
+        &state,
+        &request(resume, &sessions),
+        derived::Projection::Resume
+    )
+    .await
+    .is_none());
+}
+
+#[tokio::test]
+async fn indexed_merge_keeps_singletons_and_routes_only_matched_children_to_the_group() {
+    let (state, _, sessions, servers) = setup().await;
+    {
+        let mut config = state.config.write().await;
+        config.merge_libraries = true;
+        config.deduplicate_media = true;
+    }
+    for (i, backend) in servers.iter().enumerate() {
+        let items = json!([
+            {"Id":"shared","Type":"Series","Name":"Shared", "ProviderIds":{"Tvdb":"42"}},
+            {"Id":"episode","Type":"Episode","Name":"Pilot","SeriesId":"shared","ParentIndexNumber":1,"IndexNumber":1},
+            {"Id":"local","Type":"Series","Name":format!("Local {i}")},
+            {"Id":"child","Type":"Episode","Name":format!("Child {i}"),"SeriesId":"local","ParentIndexNumber":1,"IndexNumber":1}
+        ]);
+        Mock::given(path("/Items"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "Items":items, "TotalRecordCount":4, "StartIndex":0
+            })))
+            .expect(1)
+            .mount(backend)
+            .await;
+    }
+    let page = get_catalog(&state, request("/Items?Recursive=true&Limit=20", &sessions))
+        .await
+        .unwrap();
+    let items = page["Items"].as_array().unwrap();
+    assert_eq!(items.len(), 6);
+    let named = |name: &str| items.iter().find(|row| row["Name"] == name).unwrap();
+    assert_eq!(named("Pilot")["SeriesId"], named("Shared")["Id"]);
+    assert_eq!(named("Pilot")["MediaSourceCount"], 2);
+    for i in 0..2 {
+        assert_eq!(
+            named(&format!("Child {i}"))["SeriesId"],
+            named(&format!("Local {i}"))["Id"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn resume_video_window_keeps_mixed_media_and_filtered_totals_separate() {
+    let (state, _, sessions, servers) = setup().await;
+    state.config.write().await.merge_libraries = true;
+    for (i, backend) in servers.iter().enumerate() {
+        let items = ["Video", "Audio"].map(|media| {
+            let id = format!("{media}-{i}");
+            json!({"Id":id, "Name":id, "Type":if media=="Video" {"Movie"}else{"Audio"},
+                "MediaType":media, "UserData":{"PlaybackPositionTicks":1,"PlayCount":0,
+                "Played":i==0,"IsFavorite":false,"Key":id,"ItemId":id,
+                "LastPlayedDate":format!("2026-03-0{}T00:00:00Z",i+1)}})
+        });
+        Mock::given(path("/Items"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "Items":items, "TotalRecordCount":2, "StartIndex":0
+            })))
+            .expect(1)
+            .mount(backend)
+            .await;
+    }
+    let read = |url: &str| get_catalog(&state, request(url, &sessions));
+    read("/Items?Recursive=true&Limit=1").await.unwrap();
+    let video = read("/UserItems/Resume?MediaTypes=Video&Limit=1&StartIndex=1")
+        .await
+        .unwrap();
+    assert_eq!(video["TotalRecordCount"], 2);
+    assert_eq!(video["Items"][0]["Name"], "Video-0");
+    let all = read("/UserItems/Resume?Limit=1").await.unwrap();
+    assert_eq!(all["TotalRecordCount"], 4);
+    let played = read("/UserItems/Resume?MediaTypes=Video&IsPlayed=true&Limit=1")
+        .await
+        .unwrap();
+    assert_eq!(played["TotalRecordCount"], 1);
+    assert_eq!(played["Items"][0]["Name"], "Video-0");
 }

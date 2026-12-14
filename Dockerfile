@@ -53,6 +53,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM alpine:3.24 AS runtime
 WORKDIR /app
 ENV RUST_LOG=info
+# Return unused mimalloc pages promptly after parallel catalog scans.
+ENV MIMALLOC_PURGE_DELAY=0
 RUN apk add --no-cache ca-certificates curl sqlite-libs && update-ca-certificates
 COPY --from=rust-build /app/jellyswarrm-proxy /app/jellyswarrm-proxy
 EXPOSE 3000

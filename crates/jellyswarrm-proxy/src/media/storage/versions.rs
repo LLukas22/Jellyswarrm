@@ -211,7 +211,8 @@ impl MediaStorageService {
 
         let mut result = HashMap::new();
         let requested: Vec<_> = requested.into_iter().collect();
-        for chunk in requested.chunks(500) {
+        const BATCH_ROWS: usize = 500;
+        for chunk in requested.chunks(BATCH_ROWS) {
             let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
                 r#"SELECT mapping.virtual_media_id AS requested, mapping.id AS requested_mapping,
                           g.id, ids.virtual_media_id, scope.scope_key, vm.media_mapping_id
@@ -239,7 +240,12 @@ impl MediaStorageService {
                 ORDER BY g.id"#,
             );
             let mut groups = HashMap::<VirtualItemId, Vec<Candidate>>::new();
-            for row in query.build().fetch_all(&self.pool).await? {
+            for row in query
+                .build()
+                .persistent(chunk.len() == BATCH_ROWS)
+                .fetch_all(&self.pool)
+                .await?
+            {
                 let key: &str = row.try_get("scope_key")?;
                 if !MediaCatalogScope::belongs_to(key, viewer) {
                     continue;

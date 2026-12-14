@@ -37,6 +37,7 @@ struct ActiveMediaMember {
 #[derive(Debug, Clone)]
 pub(crate) struct MediaStorageService {
     pool: SqlitePool,
+    // Hot individual lookups only. Bulk scans keep their own page mappings.
     original_mapping_cache: Cache<String, MediaMapping>,
     /// ID-shaped strings translation does not map, such as server IDs, so a
     /// page that contains them is not taken for one with new items.
@@ -84,11 +85,11 @@ impl MediaStorageService {
             pool,
             original_mapping_cache: Cache::builder()
                 .time_to_live(Duration::from_secs(60 * 30))
-                .max_capacity(100_000)
+                .max_capacity(4096)
                 .build(),
             unmapped_ids: Cache::builder()
                 .time_to_live(Duration::from_secs(60 * 30))
-                .max_capacity(100_000)
+                .max_capacity(4096)
                 .build(),
             media_version_reconciliation: Arc::new(tokio::sync::Mutex::new(())),
             generations: Arc::default(),

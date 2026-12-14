@@ -280,7 +280,10 @@ pub(crate) async fn read(
             }
         }
     }
-    let snapshot = inventory_snapshot(state, request, original_request, None).await?;
+    let mut snapshot = inventory_snapshot(state, request, original_request, None).await?;
+    if matches!(projection, Latest | Resume | NextUp) {
+        snapshot.home_window(&request.catalog_query());
+    }
     let mut result = snapshot
         .project(state, projection, selection, excluded)
         .await?;

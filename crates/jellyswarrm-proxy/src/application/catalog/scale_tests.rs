@@ -5,11 +5,17 @@
 //! counts are process-wide:
 //!
 //! ```text
-//! cargo test -p jellyswarrm-proxy --lib scale_tests -- --ignored --nocapture --test-threads=1
+//! cargo test -p jellyswarrm-proxy --lib scale_listing_memory -- --ignored --nocapture --test-threads=1
 //! ```
 //!
 //! `SCALE_EPISODES_PER_SERVER` sets the size of each of the two catalogs
-//! (22,000 by default).
+//! (22,000 by default). Set `SCALE_SINGLE_SCAN=1` to measure a cold scan
+//! without retaining mock response bodies or priming the mapping caches.
+//!
+//! For 64 HTTP servers, run `cargo test -p jellyswarrm-proxy --lib scale_home_rows -- --ignored --nocapture`.
+//! `SCALE_SHOWS_PER_SERVER` defaults to 320 groups of 100 items per server.
+//! Set `SCALE_DEDUPLICATE=1` to reconcile the inventory. Add `SCALE_PAIRED=1`
+//! to give adjacent servers matched series and episodes.
 use super::as_json::get_catalog;
 use super::tests::request;
 use super::*;
@@ -204,6 +210,7 @@ async fn scale_listing_memory() {
             ..crate::config::CatalogCacheSettings::default()
         },
     ));
+    let single_scan = std::env::var("SCALE_SINGLE_SCAN").as_deref() == Ok("1");
     let sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for (server, upstream) in upstreams.iter().enumerate() {
         let sent = std::sync::Arc::clone(&sent);
@@ -253,7 +260,9 @@ async fn scale_listing_memory() {
                 }))
                 .unwrap();
                 sent.fetch_add(body.len(), std::sync::atomic::Ordering::Relaxed);
-                built.lock().unwrap().insert(key, body.clone());
+                if !single_scan {
+                    built.lock().unwrap().insert(key, body.clone());
+                }
                 ResponseTemplate::new(200).set_body_raw(body, "application/json")
             })
             .mount(upstream)
@@ -311,6 +320,7 @@ async fn scale_listing_memory() {
 
     // Warm up mapping storage so that the measured builds only add listings.
     let began = Instant::now();
+    let initial = alloc::live_bytes();
     let warmup = get_catalog(
         &state.services,
         request(&format!("{base}&SortBy=Name"), &sessions),
@@ -323,6 +333,34 @@ async fn scale_listing_memory() {
         began.elapsed()
     );
     drop(warmup);
+    if single_scan {
+        let retained = alloc::live_bytes() - initial;
+        let stats = state.catalog_snapshots.store_stats();
+        eprintln!(
+            "cold scan retained {}, including {} in records, peak above baseline {}",
+            mib(retained),
+            mib(stats.bytes as isize),
+            mib(alloc::peak_bytes() - initial)
+        );
+        let began = Instant::now();
+        let before = sent.load(std::sync::atomic::Ordering::Relaxed);
+        for start in [
+            0,
+            episodes_per_server(),
+            (2 * episodes_per_server()).saturating_sub(20),
+        ] {
+            let page = get_catalog(
+                &state.services,
+                request(&format!("{base}&SortBy=Name&StartIndex={start}"), &sessions),
+            )
+            .await
+            .unwrap();
+            assert_eq!(page["StartIndex"], start);
+        }
+        assert_eq!(sent.load(std::sync::atomic::Ordering::Relaxed), before);
+        eprintln!("3 warm pages: {:?}", began.elapsed());
+        return;
+    }
 
     // Prime the mock with every response the measured listings request, on
     // a cache of their own, then seed fresh shared item data as the warm-up
@@ -485,4 +523,170 @@ async fn scale_listing_memory() {
         "after dropping every listing: {} above baseline",
         mib(alloc::live_bytes() - start)
     );
+}
+
+fn home_item(server: usize, i: usize, paired: bool) -> serde_json::Value {
+    let show = i / 100;
+    let n = i % 100;
+    let series = hex_id(2, server, show);
+    let id = if n == 0 {
+        series.clone()
+    } else {
+        hex_id(1, server, i)
+    };
+    let date = format!("2026-01-{:02}T00:00:00Z", 1 + show % 28);
+    let watched = (1..=2).contains(&n);
+    let mut data = json!({
+        "Played": watched, "PlayCount": u32::from(watched),
+        "PlaybackPositionTicks": if n == 3 { 50_000_000 } else { 0 },
+        "IsFavorite": false, "Key": id, "ItemId": id
+    });
+    if n == 0 {
+        let mut series = json!({"Id":id, "Name":format!("Series {server}-{show}"),
+            "Type":"Series", "IsFolder":true, "UserData":data});
+        if paired {
+            series["ProviderIds"] = json!({"Tmdb":format!("{}-{show}",server/2)});
+        }
+        return series;
+    }
+    if n <= 3 {
+        data["LastPlayedDate"] = json!(date);
+    }
+    json!({
+        "Id": id, "Name": format!("Episode {server}-{i}"), "Type": "Episode",
+        "MediaType": "Video", "SeriesId": series, "IndexNumber": n,
+        "ParentIndexNumber": 1, "DateCreated": date, "UserData": data
+    })
+}
+
+/// Separate mock servers page the inventory over HTTP. One series and 99
+/// episodes per group, with contiguous history and a partially watched third
+/// episode. No prebuilt response bodies or materialized mock catalogs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 12)]
+#[ignore = "64 HTTP backends, 2,048,000 items, requires several GiB of RAM and disk"]
+async fn scale_home_rows() {
+    const SERVERS: usize = 64;
+    let groups =
+        std::env::var("SCALE_SHOWS_PER_SERVER").map_or(320, |v| v.parse::<usize>().unwrap());
+    let count = groups * 100;
+    let paired = std::env::var("SCALE_PAIRED").as_deref() == Ok("1");
+    let database = tempfile::tempdir().unwrap();
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(database.path().join("home.db"))
+                .create_if_missing(true)
+                .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+                .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
+                .busy_timeout(std::time::Duration::from_secs(120)),
+        )
+        .await
+        .unwrap();
+    let (mut state, _, sessions, servers) = super::tests::setup_servers(pool, SERVERS).await;
+    let reconcile = std::env::var("SCALE_DEDUPLICATE").as_deref() == Ok("1");
+    {
+        let mut config = state.config.write().await;
+        config.deduplicate_media = reconcile;
+        config.merge_libraries = reconcile;
+    }
+    state.services.catalog_snapshots = std::sync::Arc::new(snapshots::CatalogSnapshots::new(
+        crate::config::CatalogCacheSettings {
+            max_bytes: 4 << 30,
+            ..Default::default()
+        },
+    ));
+    for (server, upstream) in servers.iter().enumerate() {
+        Mock::given(method("GET"))
+            .and(path("/Items"))
+            .respond_with(move |req: &wiremock::Request| {
+                let start: usize = query_value(req, "StartIndex")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                let limit: usize = query_value(req, "Limit").unwrap().parse().unwrap();
+                let items = (start..count.min(start + limit))
+                    .map(|i| home_item(server, i, paired))
+                    .collect::<Vec<_>>();
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "Items": items, "TotalRecordCount": count, "StartIndex": start
+                }))
+            })
+            .mount(upstream)
+            .await;
+    }
+    let before = alloc::live_bytes();
+    let start = Instant::now();
+    let inventory = get_catalog(
+        &state.services,
+        request(
+            "/Items?Recursive=true&Fields=DateCreated&Limit=1",
+            &sessions,
+        ),
+    )
+    .await
+    .unwrap();
+    let distinct_servers = if paired && reconcile {
+        SERVERS / 2
+    } else {
+        SERVERS
+    };
+    assert_eq!(inventory["TotalRecordCount"], distinct_servers * count);
+    eprintln!(
+        "{SERVERS} servers, deduplication {reconcile}, paired {paired}, {} items, inventory {:?}, retained {}, peak {}",
+        SERVERS * count,
+        start.elapsed(),
+        mib(alloc::live_bytes() - before),
+        mib(alloc::peak_bytes() - before)
+    );
+    let requests =
+        futures_util::future::join_all(servers.iter().map(|s| s.received_requests())).await;
+    let counts: Vec<_> = requests.into_iter().map(|r| r.unwrap().len()).collect();
+    assert!(counts.iter().all(|n| *n > 0));
+    for pass in 0..=5 {
+        let start = Instant::now();
+        let read = |path: &'static str| {
+            let response = get_catalog(&state.services, request(path, &sessions));
+            async move {
+                let began = Instant::now();
+                let result = response.await;
+                (result, began.elapsed())
+            }
+        };
+        let ((latest, t_latest), (resume, t_resume), (next, t_next)) = tokio::join!(
+            read("/Items/Latest?IncludeItemTypes=Episode&Limit=16"),
+            read("/UserItems/Resume?MediaTypes=Video&Limit=12"),
+            read("/Shows/NextUp?Limit=12")
+        );
+        let elapsed = start.elapsed();
+        let (latest, resume, next) = (latest.unwrap(), resume.unwrap(), next.unwrap());
+        assert_eq!(latest.as_array().unwrap().len(), 16);
+        assert!(latest
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["Type"] == "Series"));
+        for row in [resume, next] {
+            assert_eq!(row["TotalRecordCount"], groups * distinct_servers);
+            assert_eq!(row["Items"].as_array().unwrap().len(), 12);
+            assert!(row["Items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|i| i["IndexNumber"] == 3));
+        }
+        eprintln!(
+            "home pass {pass}: {elapsed:?} latest {t_latest:?} resume {t_resume:?} next {t_next:?}"
+        );
+    }
+    for (s, n) in servers.iter().zip(counts) {
+        assert_eq!(
+            s.received_requests().await.unwrap().len(),
+            n,
+            "home rows must stay local"
+        );
+    }
+    // Wiremock verifies on Drop with a synchronous executor. Dropping
+    // all 64 in a single async poll can exhaust Tokio's cooperative budget.
+    tokio::task::spawn_blocking(move || drop(servers))
+        .await
+        .unwrap();
 }

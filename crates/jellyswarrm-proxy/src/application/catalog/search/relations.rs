@@ -2,7 +2,7 @@
 //! client-visible IDs of this viewer's actual copies and groups.
 use super::{BaseItemKind, Index, MediaItem, Request};
 use crate::domain::ids::normalize_media_id;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 pub(super) struct Link {
     pub(super) parent: Box<str>,
@@ -174,7 +174,9 @@ impl Selection {
                 Some(children.into_iter().skip(start).map(|(_, i)| i).collect())
             }
             Self::GroupedLatest => {
-                let mut dated = Vec::new();
+                // Keep one date per displayed parent before sorting. A
+                // series with thousands of episodes contributes one row.
+                let mut newest = HashMap::new();
                 for pos in rows {
                     use BaseItemKind::*;
                     let title = &index.titles[pos];
@@ -200,90 +202,97 @@ impl Selection {
                         Movie | MusicVideo | Video | Book | AudioBook | Photo | Trailer => pos,
                         _ => return None,
                     };
-                    dated.push((std::cmp::Reverse(title.created?), target));
+                    let date = title.created?;
+                    let latest = newest.entry(target).or_insert(date);
+                    *latest = (*latest).max(date);
                 }
+                let mut dated = newest
+                    .into_iter()
+                    .map(|(target, date)| (std::cmp::Reverse(date), target))
+                    .collect::<Vec<_>>();
                 dated.sort_unstable();
-                let mut seen = HashSet::new();
-                Some(
-                    dated
-                        .into_iter()
-                        .map(|(_, target)| target)
-                        .filter(|target| seen.insert(*target))
-                        .collect(),
-                )
+                Some(dated.into_iter().map(|(_, target)| target).collect())
             }
             Self::NextUp {
                 series,
                 cutoff,
                 resumable,
             } => {
-                let mut shows = HashMap::<&str, Vec<_>>::new();
-                for pos in rows {
-                    let title = &index.titles[pos];
-                    if title.missing {
-                        continue;
-                    }
-                    let link = title.link.as_ref()?;
-                    if series.as_ref().is_some_and(|s| s != &*link.parent) {
-                        continue;
-                    }
-                    let number = link.number?;
-                    if number.0 <= 0 || number.1 <= 0 {
-                        continue;
-                    }
-                    let (_, played, started) = title.state?;
-                    shows.entry(&link.parent).or_default().push((
-                        number,
-                        pos,
-                        played,
-                        started,
-                        link.played_at,
-                    ));
-                }
-                // An inventory without regular episodes cannot establish
-                // coverage of the server's Next Up feed.
-                if shows.is_empty() {
-                    return None;
-                }
-                let mut next = Vec::new();
-                for mut episodes in shows.into_values() {
-                    episodes.sort_unstable_by_key(|e| e.0);
-                    if episodes.windows(2).any(|pair| pair[0].0 == pair[1].0) {
-                        return None;
-                    }
-                    let Some(last) = episodes.iter().rposition(|e| e.2) else {
-                        if series.is_some() || episodes.iter().any(|e| e.3) {
-                            return None;
-                        }
-                        continue;
-                    };
-                    // Gaps in watched history and conflicting progress need
-                    // the owning server's episode advancement policy.
-                    if episodes[..last].iter().any(|e| !e.2)
-                        || episodes.iter().skip(last + 2).any(|e| e.3)
-                    {
-                        return None;
-                    }
-                    let Some(candidate) = episodes.get(last + 1) else {
-                        continue;
-                    };
-                    if !resumable && candidate.3 {
-                        continue;
-                    }
-                    let date = episodes[last].4;
-                    if let Some(minimum) = cutoff {
-                        if date? < *minimum {
-                            continue;
-                        }
-                    }
-                    if date.is_none() && series.is_none() {
-                        return None;
-                    }
-                    next.push((std::cmp::Reverse(date), candidate.1));
-                }
-                next.sort_unstable();
+                let next = next_episodes(index, rows, series.as_deref(), *cutoff, *resumable)?;
                 Some(next.into_iter().map(|(_, pos)| pos).collect())
             }
         }
     }
+}
+
+pub(super) type NextEpisode = (std::cmp::Reverse<Option<i64>>, usize);
+
+pub(super) fn next_episodes(
+    index: &Index,
+    rows: impl IntoIterator<Item = usize>,
+    series: Option<&str>,
+    cutoff: Option<i64>,
+    resumable: bool,
+) -> Option<Vec<NextEpisode>> {
+    let mut shows = HashMap::<&str, Vec<_>>::new();
+    for pos in rows {
+        let title = &index.titles[pos];
+        if title.missing {
+            continue;
+        }
+        let link = title.link.as_ref()?;
+        if series.is_some_and(|s| s != &*link.parent) {
+            continue;
+        }
+        let number = link.number?;
+        if number.0 <= 0 || number.1 <= 0 {
+            continue;
+        }
+        let (_, played, started) = title.state?;
+        shows
+            .entry(&link.parent)
+            .or_default()
+            .push((number, pos, played, started, link.played_at));
+    }
+    // An inventory without regular episodes cannot establish
+    // coverage of the server's Next Up feed.
+    if shows.is_empty() {
+        return None;
+    }
+    let mut next = Vec::new();
+    for mut episodes in shows.into_values() {
+        episodes.sort_unstable_by_key(|e| e.0);
+        if episodes.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            return None;
+        }
+        let Some(last) = episodes.iter().rposition(|e| e.2) else {
+            if series.is_some() || episodes.iter().any(|e| e.3) {
+                return None;
+            }
+            continue;
+        };
+        // Gaps in watched history and conflicting progress need
+        // the owning server's episode advancement policy.
+        if episodes[..last].iter().any(|e| !e.2) || episodes.iter().skip(last + 2).any(|e| e.3) {
+            return None;
+        }
+        let Some(candidate) = episodes.get(last + 1) else {
+            continue;
+        };
+        if !resumable && candidate.3 {
+            continue;
+        }
+        let date = episodes[last].4;
+        if let Some(minimum) = cutoff {
+            if date? < minimum {
+                continue;
+            }
+        }
+        if date.is_none() && series.is_none() {
+            return None;
+        }
+        next.push((std::cmp::Reverse(date), candidate.1));
+    }
+    next.sort_unstable();
+    Some(next)
 }

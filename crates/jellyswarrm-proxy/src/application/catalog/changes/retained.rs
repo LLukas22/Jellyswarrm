@@ -14,6 +14,31 @@ pub(super) struct Source {
 
 impl Source {
     pub(super) fn encode(response: &ItemsResponseVariants, limit: usize) -> Option<Self> {
+        Self::write(limit, |writer| Ok(serde_json::to_writer(writer, response)?))
+    }
+
+    pub(super) fn encode_listing(
+        listing: &super::super::item_store::StoredListing,
+        limit: usize,
+        counted: bool,
+    ) -> Option<Self> {
+        Self::write(limit, |writer| {
+            if counted {
+                writer.write_all(b"{\"Items\":")?;
+            }
+            listing.write_items(&mut *writer)?;
+            if counted {
+                write!(
+                    writer,
+                    ",\"TotalRecordCount\":{},\"StartIndex\":0}}",
+                    listing.len()
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    fn write(limit: usize, write: impl FnOnce(&mut dyn Write) -> io::Result<()>) -> Option<Self> {
         if limit == 0 {
             return None;
         }
@@ -26,7 +51,7 @@ impl Source {
         )
         .ok()?;
         let mut writer = io::BufWriter::new(encoder);
-        serde_json::to_writer(&mut writer, response).ok()?;
+        write(&mut writer).ok()?;
         Some(Self {
             data: writer.into_inner().ok()?.finish().ok()?.bytes.into(),
         })

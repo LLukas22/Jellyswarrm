@@ -523,7 +523,7 @@ impl MediaSortValue<'_> {
     }
 }
 
-fn compare_dates(left: Option<&str>, right: Option<&str>) -> std::cmp::Ordering {
+pub(crate) fn compare_dates(left: Option<&str>, right: Option<&str>) -> std::cmp::Ordering {
     match (left, right) {
         (Some(left), Some(right)) => match (
             chrono::DateTime::parse_from_rfc3339(left),

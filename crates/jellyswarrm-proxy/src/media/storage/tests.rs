@@ -1731,6 +1731,9 @@ async fn batched_mappings_match_single_mappings_and_skip_existing_ones() {
         .await
         .unwrap()
         .is_empty());
+    // Reading and creating scan pages must not populate the full-row cache.
+    service.original_mapping_cache.run_pending_tasks().await;
+    assert_eq!(service.original_mapping_cache.entry_count(), 1);
     // Created again concurrently: the first mapping stays.
     service
         .create_media_mappings(&missing, &server)

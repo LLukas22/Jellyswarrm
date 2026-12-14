@@ -156,6 +156,25 @@ impl Plan {
         });
     }
 
+    pub(super) fn capture_listing(
+        &self,
+        index: usize,
+        listing: &super::item_store::StoredListing,
+        counted: bool,
+    ) {
+        let input = &self.inputs[index];
+        if matches!(input.check, Check::AlwaysFetch)
+            || (!counted && matches!(input.check, Check::Inventory(_)))
+        {
+            return;
+        }
+        let _ = input.scanned.set(Scan {
+            started: self.started,
+            count: listing.len(),
+            source: Source::encode_listing(listing, self.per_source, counted),
+        });
+    }
+
     pub(super) async fn capture(
         &self,
         index: usize,

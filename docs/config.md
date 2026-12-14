@@ -47,6 +47,16 @@ The table below lists all available configuration options:
 
 ---
 
+### Catalog memory
+
+For a smaller cache, try `JELLYSWARRM_CATALOG_CACHE_SIZE_MB=64` and restart the proxy. This budget covers retained listings and their search indexes. Total process memory also includes SQLite, active scans and other caches. If the logs show `Catalog listing exceeds the cache budget and is not retained`, raise the budget to avoid rescanning that listing on repeated requests.
+
+Home uses the viewer’s complete, current inventories for Recently Added, Continue Watching and Next Up. Jellyswarrm prepares common row orders during indexing. It can reuse up to 512 small result windows of at most 100 positions each. Missing metadata, ambiguous viewing history or changes to playback or library access can require a backend request.
+
+For very large libraries, size the cache for the active inventories. With deduplication enabled, a simulated inventory of 2,048,000 unique items from 64 servers retained about 1.4 GiB of Rust heap for one viewer. The debug test process, including its mock servers, peaked at 3.8 GiB during indexing. The benchmark used a 4 GiB catalog budget. The default 256 MiB budget cannot hold that inventory. The cache budget limits retained catalog data. Allow additional memory for indexing, database work, and concurrent requests. Metadata, provider matches, distinct library views and additional users affect the space needed.
+
+The Docker image sets `MIMALLOC_PURGE_DELAY=0` to return unused memory to the operating system promptly. For a standalone binary, set the same environment variable before starting the process.
+
 ### Notes
 - The `session_key` is generated as a secure 64-byte key if not specified, and is stored in the config file for reuse.  
 - Each server now has its own streaming mode (`Redirect` or `Proxy`). For preconfigured servers, omit `media_streaming_mode` to use the default `Redirect`.
