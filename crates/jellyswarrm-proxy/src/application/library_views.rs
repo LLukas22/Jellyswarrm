@@ -394,6 +394,8 @@ pub(super) fn discovered(server_id: ServerId, folder: MediaFolder) -> Option<Dis
         server_id,
         original_library_id: normalize_library_id(&folder.id),
         name: folder.name,
-        collection_type: folder.collection_type.unwrap_or_default(),
+        collection_type: crate::libraries::service::normalize_discovered_collection_type(
+            folder.collection_type.as_deref(),
+        ),
     })
 }

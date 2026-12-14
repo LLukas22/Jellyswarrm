@@ -820,3 +820,152 @@ async fn upgrading_automatic_routes_respects_complete_and_missing_inventories() 
         .unwrap();
     assert_eq!(restored, 3);
 }
+
+#[tokio::test]
+async fn mixed_virtual_library_combines_movies_tvshows_and_mixed_but_rejects_music() {
+    let f = Fixture::new(&[(1, 100), (2, 50)]).await;
+    f.service
+        .track_discovered_libraries(&[
+            DiscoveredLibrary {
+                server_id: ServerId::new(1),
+                original_library_id: "anime-mixed".into(),
+                name: "Anime".into(),
+                collection_type: MIXED_COLLECTION_TYPE.into(),
+            },
+            DiscoveredLibrary {
+                server_id: ServerId::new(2),
+                original_library_id: "anime-movies".into(),
+                name: "Anime Movies".into(),
+                collection_type: "movies".into(),
+            },
+            DiscoveredLibrary {
+                server_id: ServerId::new(2),
+                original_library_id: "anime-shows".into(),
+                name: "Anime Shows".into(),
+                collection_type: "tvshows".into(),
+            },
+            DiscoveredLibrary {
+                server_id: ServerId::new(1),
+                original_library_id: "music-lib".into(),
+                name: "Music".into(),
+                collection_type: "music".into(),
+            },
+        ])
+        .await
+        .unwrap();
+
+    let anime = f.service.create_group("Anime").await.unwrap();
+    f.service
+        .add_member(
+            &anime.virtual_id,
+            ServerId::new(1),
+            "anime-mixed",
+            "Anime",
+            MIXED_COLLECTION_TYPE,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        f.service
+            .get_group(&anime.virtual_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .collection_type
+            .as_deref(),
+        Some(MIXED_COLLECTION_TYPE)
+    );
+
+    f.service
+        .add_member(
+            &anime.virtual_id,
+            ServerId::new(2),
+            "anime-movies",
+            "Anime Movies",
+            "movies",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        f.service
+            .get_group(&anime.virtual_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .collection_type
+            .as_deref(),
+        Some(MIXED_COLLECTION_TYPE)
+    );
+
+    f.service
+        .add_member(
+            &anime.virtual_id,
+            ServerId::new(2),
+            "anime-shows",
+            "Anime Shows",
+            "tvshows",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        f.service
+            .get_group(&anime.virtual_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .collection_type
+            .as_deref(),
+        Some(MIXED_COLLECTION_TYPE)
+    );
+
+    let music_err = f
+        .service
+        .add_member(
+            &anime.virtual_id,
+            ServerId::new(1),
+            "music-lib",
+            "Music",
+            "music",
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        music_err,
+        AssignLibraryError::CollectionTypeMismatch { .. }
+    ));
+
+    let viewer = scope("alice", &[1, 2]);
+    let resolved = f
+        .service
+        .resolve(&anime.virtual_id, Some(&viewer))
+        .await
+        .unwrap();
+    match resolved {
+        VirtualLibraryResolution::Resolved(resolved) => {
+            assert_eq!(resolved.members.len(), 3);
+        }
+        other => panic!("expected resolved mixed library, got {other:?}"),
+    }
+
+    // Removing the mixed and movies members restores tvshows on the group.
+    assert!(f
+        .service
+        .remove_member(&anime.virtual_id, ServerId::new(1), "anime-mixed")
+        .await
+        .unwrap());
+    assert!(f
+        .service
+        .remove_member(&anime.virtual_id, ServerId::new(2), "anime-movies")
+        .await
+        .unwrap());
+    assert_eq!(
+        f.service
+            .get_group(&anime.virtual_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .collection_type
+            .as_deref(),
+        Some("tvshows")
+    );
+}

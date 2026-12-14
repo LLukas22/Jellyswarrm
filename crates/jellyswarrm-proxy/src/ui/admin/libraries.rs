@@ -12,7 +12,11 @@ use serde::Deserialize;
 use tracing::{error, info};
 
 use crate::{
-    domain::ids::ServerId, http::state::ManagementState, libraries::service::AssignLibraryError,
+    domain::ids::ServerId,
+    http::state::ManagementState,
+    libraries::service::{
+        collection_types_compatible, normalize_discovered_collection_type, AssignLibraryError,
+    },
     persistence::epochs::LIBRARIES,
 };
 
@@ -81,7 +85,7 @@ impl DiscoveredLibraryView {
         } else if self.collection_type.trim().is_empty() {
             Some("Library type unavailable. Refresh libraries; if it remains missing, check the content type on the Jellyfin server.")
         } else {
-            Some("No compatible virtual library. Create an empty virtual library or one with the same library type.")
+            Some("No compatible virtual library. Create an empty virtual library or one with the same library type (movies and TV shows can share a mixed virtual library).")
         }
     }
 }
@@ -269,7 +273,8 @@ async fn render_library_groups_list_with_errors(
         .into_iter()
         .filter_map(|library| {
             let server_name = server_names.get(&library.server_id)?.clone();
-            let collection_type = library.collection_type.trim().to_ascii_lowercase();
+            let collection_type =
+                normalize_discovered_collection_type(Some(&library.collection_type));
             let assigned_group = configured
                 .assignment(library.server_id, &library.original_library_id)
                 .map(|g| g.name.clone());
@@ -314,8 +319,7 @@ async fn render_library_groups_list_with_errors(
 }
 
 fn accepts_collection_type(group_type: Option<&str>, library_type: &str) -> bool {
-    !library_type.trim().is_empty()
-        && group_type.is_none_or(|group_type| group_type.eq_ignore_ascii_case(library_type))
+    collection_types_compatible(group_type, library_type)
 }
 
 fn discovery_message(issue: crate::application::admin::libraries::DiscoveryIssue) -> String {
@@ -425,6 +429,7 @@ pub(crate) async fn assign_library(
         }
     };
 
+    let collection_type = normalize_discovered_collection_type(Some(&library.collection_type));
     match state
         .virtual_library_service
         .add_member(
@@ -432,7 +437,7 @@ pub(crate) async fn assign_library(
             server_id,
             &form.library_id,
             &library.name,
-            &library.collection_type,
+            &collection_type,
         )
         .await
     {

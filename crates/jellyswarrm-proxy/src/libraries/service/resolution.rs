@@ -42,32 +42,55 @@ impl VirtualLibraryService {
         // Both kinds use the latest complete viewer inventory, including an
         // empty one. Until that exists only configured groups use global
         // type sightings. Automatic membership is already viewer-specific.
-        let records: Vec<(i64, String)> = sqlx::query_as(
-            "SELECT m.server_id, m.original_library_id, m.library_name AS ordering
-             FROM library_group_members m
-             LEFT JOIN library_viewer_inventories i ON i.user_id = ?3 AND i.server_id = m.server_id
-             LEFT JOIN library_viewer_members v ON v.user_id = i.user_id AND v.server_id = i.server_id
-                AND v.original_library_id = m.original_library_id
-             LEFT JOIN discovered_libraries d ON d.server_id = m.server_id AND d.original_library_id = m.original_library_id
-             WHERE NOT ?1 AND m.group_virtual_id = ?2
-               AND CASE WHEN i.generation > 0 THEN v.collection_type = ?4 COLLATE NOCASE
-                        ELSE d.server_id IS NULL OR trim(d.collection_type) = ?4 COLLATE NOCASE END
-             UNION ALL
-             SELECT v.server_id, v.original_library_id, ''
-             FROM library_viewer_members v
-             JOIN automatic_library_snapshots s ON s.user_id = v.user_id AND s.automatic_virtual_id = ?2
-             JOIN merged_libraries g ON g.virtual_id = s.automatic_virtual_id AND g.collection_type = v.merge_key
-             WHERE ?1 AND v.user_id = ?3 AND v.collection_type = ?4 COLLATE NOCASE
-             ORDER BY ordering, 1, 2",
-        )
-        .bind(automatic)
-        .bind(&id)
-        .bind(viewer)
-        .bind(collection)
-        .fetch_all(&self.pool)
-        .await?;
+        type ResolutionRow = (i64, String, Option<i64>, Option<String>, Option<String>);
+        let records: Vec<ResolutionRow> = sqlx::query_as(
+                "SELECT m.server_id, m.original_library_id, i.generation, v.collection_type, d.collection_type
+                 FROM library_group_members m
+                 LEFT JOIN library_viewer_inventories i ON i.user_id = ?3 AND i.server_id = m.server_id
+                 LEFT JOIN library_viewer_members v ON v.user_id = i.user_id AND v.server_id = i.server_id
+                    AND v.original_library_id = m.original_library_id
+                 LEFT JOIN discovered_libraries d ON d.server_id = m.server_id AND d.original_library_id = m.original_library_id
+                 WHERE NOT ?1 AND m.group_virtual_id = ?2
+                 UNION ALL
+                 SELECT v.server_id, v.original_library_id, NULL, v.collection_type, NULL
+                 FROM library_viewer_members v
+                 JOIN automatic_library_snapshots s ON s.user_id = v.user_id AND s.automatic_virtual_id = ?2
+                 JOIN merged_libraries g ON g.virtual_id = s.automatic_virtual_id AND g.collection_type = v.merge_key
+                 WHERE ?1 AND v.user_id = ?3 AND v.collection_type = ?4 COLLATE NOCASE
+                 ORDER BY 1, 2",
+            )
+            .bind(automatic)
+            .bind(&id)
+            .bind(viewer)
+            .bind(collection)
+            .fetch_all(&self.pool)
+            .await?;
         let mut members = Vec::with_capacity(records.len());
-        for (server_id, original) in records {
+        for (server_id, original, generation, viewer_type, discovered_type) in records {
+            let compatible = if automatic {
+                true
+            } else if generation.is_some_and(|gen| gen > 0) {
+                viewer_type.as_deref().is_some_and(|ty| {
+                    collection_types_compatible(
+                        Some(collection),
+                        &normalize_discovered_collection_type(Some(ty)),
+                    )
+                }) || (collection.eq_ignore_ascii_case(MIXED_COLLECTION_TYPE)
+                    && discovered_type.as_deref().is_some_and(|ty| {
+                        let norm = normalize_discovered_collection_type(Some(ty));
+                        norm == MIXED_COLLECTION_TYPE
+                    }))
+            } else {
+                discovered_type.as_deref().is_none_or(|ty| {
+                    collection_types_compatible(
+                        Some(collection),
+                        &normalize_discovered_collection_type(Some(ty)),
+                    )
+                })
+            };
+            if !compatible {
+                continue;
+            }
             let server_id = ServerId::new(server_id);
             if !VirtualLibraryAccessScope::permits(server_id, access_scope, None)
                 || (automatic

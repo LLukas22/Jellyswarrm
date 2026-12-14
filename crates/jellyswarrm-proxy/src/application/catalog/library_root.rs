@@ -124,16 +124,30 @@ pub(super) async fn build(
                 if !grouped {
                     return None;
                 }
-                let (kind, name) = library_metadata(item)?;
-                if let Some(position) = index.compatible_position(server.id, &item.id, kind) {
-                    return Some(FolderGroup::Configured(position));
+                if let Some((kind, name)) = library_metadata(item) {
+                    if let Some(position) = index.compatible_position(server.id, &item.id, kind) {
+                        return Some(FolderGroup::Configured(position));
+                    }
+                    let key = if automatic {
+                        automatic_library_key(kind, name)
+                    } else {
+                        format!("{}:{}", server.id, normalize_library_id(&item.id))
+                    };
+                    return Some(FolderGroup::Unassigned(key));
                 }
-                let key = if automatic {
-                    automatic_library_key(kind, name)
-                } else {
-                    format!("{}:{}", server.id, normalize_library_id(&item.id))
-                };
-                Some(FolderGroup::Unassigned(key))
+                if item.collection_type.is_none()
+                    && super::library_resolution::is_library_folder(item)
+                    && !item.id.trim().is_empty()
+                {
+                    if let Some(position) = index.compatible_position(
+                        server.id,
+                        &item.id,
+                        crate::libraries::service::MIXED_COLLECTION_TYPE,
+                    ) {
+                        return Some(FolderGroup::Configured(position));
+                    }
+                }
+                None
             })
             .collect();
         process_items_response_json(&mut response, state, &server, token).await?;
@@ -156,11 +170,17 @@ pub(super) async fn build(
         match (key, viewer) {
             (FolderGroup::Configured(position), _) => {
                 let library = &index.groups[position].0;
-                library_items.push(merge_virtual_library_items(
+                let mut merged = merge_virtual_library_items(
                     group,
                     library.name.clone(),
                     library.virtual_id.clone(),
-                )?);
+                )?;
+                if library.collection_type.as_deref().is_some_and(|ty| {
+                    ty.eq_ignore_ascii_case(crate::libraries::service::MIXED_COLLECTION_TYPE)
+                }) {
+                    merged.collection_type = None;
+                }
+                library_items.push(merged);
             }
             (FolderGroup::Unassigned(key), Some(scope)) => {
                 if let Some(library) = automatic_group(state, &index, &key, &group, scope).await? {

@@ -33,7 +33,7 @@ impl LibraryIndex {
             .0
             .collection_type
             .as_deref()
-            .is_some_and(|ty| ty.eq_ignore_ascii_case(kind))
+            .is_some_and(|ty| collection_types_compatible(Some(ty), kind))
             .then_some(position)
     }
 
@@ -179,32 +179,31 @@ impl VirtualLibraryService {
         .fetch_optional(&mut *tx)
         .await?;
 
-        let type_update = sqlx::query(
-            "UPDATE library_groups SET collection_type = COALESCE(collection_type, ?) \
-             WHERE virtual_id = ? \
-               AND (collection_type IS NULL OR LOWER(collection_type) = ?)",
-        )
-        .bind(&collection_type)
-        .bind(&group_virtual_id)
-        .bind(&collection_type)
-        .execute(&mut *tx)
-        .await?;
+        let existing: Option<(Option<String>,)> =
+            sqlx::query_as("SELECT collection_type FROM library_groups WHERE virtual_id = ?")
+                .bind(&group_virtual_id)
+                .fetch_optional(&mut *tx)
+                .await?;
 
-        if type_update.rows_affected() == 0 {
-            let existing: Option<(Option<String>,)> =
-                sqlx::query_as("SELECT collection_type FROM library_groups WHERE virtual_id = ?")
-                    .bind(&group_virtual_id)
-                    .fetch_optional(&mut *tx)
-                    .await?;
-            return match existing {
-                Some((Some(group_type),)) => Err(AssignLibraryError::CollectionTypeMismatch {
-                    group_type,
-                    library_type: collection_type,
-                }),
-                Some((None,)) => Err(AssignLibraryError::Database(sqlx::Error::RowNotFound)),
-                None => Err(AssignLibraryError::GroupNotFound),
-            };
+        let Some((current_group_type,)) = existing else {
+            return Err(AssignLibraryError::GroupNotFound);
+        };
+
+        if !collection_types_compatible(current_group_type.as_deref(), &collection_type) {
+            return Err(AssignLibraryError::CollectionTypeMismatch {
+                group_type: current_group_type.unwrap_or_default(),
+                library_type: collection_type,
+            });
         }
+
+        let updated_group_type =
+            merged_group_collection_type(current_group_type.as_deref(), &collection_type);
+
+        sqlx::query("UPDATE library_groups SET collection_type = ? WHERE virtual_id = ?")
+            .bind(&updated_group_type)
+            .bind(&group_virtual_id)
+            .execute(&mut *tx)
+            .await?;
 
         sqlx::query(
             "INSERT INTO library_group_members \
@@ -223,7 +222,7 @@ impl VirtualLibraryService {
 
         if let Some((previous_group,)) = previous_group {
             if previous_group != group_virtual_id {
-                reset_empty_group_type(&mut tx, &previous_group).await?;
+                recompute_group_collection_type(&mut tx, &previous_group).await?;
             }
         }
 
@@ -256,7 +255,7 @@ impl VirtualLibraryService {
         .execute(&mut *tx)
         .await?;
         if result.rows_affected() > 0 {
-            reset_empty_group_type(&mut tx, &group_virtual_id).await?;
+            recompute_group_collection_type(&mut tx, &group_virtual_id).await?;
         }
         tx.commit().await?;
         self.assignments_changed();
