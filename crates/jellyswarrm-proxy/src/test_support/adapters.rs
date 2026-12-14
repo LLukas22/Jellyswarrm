@@ -105,6 +105,12 @@ impl AdapterFixture {
                 (&credentials.password()).into(),
                 client.clone(),
             ),
+            user_administration: crate::application::admin::users::UserAdministration::new(
+                media.server_storage.clone(),
+                media.user_authorization.clone(),
+                (&credentials.password()).into(),
+                client.clone(),
+            ),
             mapping_authenticator,
             credentials,
         };

@@ -1,0 +1,81 @@
+<div class="discovered-server-statuses" style="display:flex; flex-wrap:wrap; gap:0.5rem; margin-bottom:0.75rem;">
+    {% for status in server_statuses %}
+        {% if let Some(err) = status.error %}
+        <span class="badge secondary" title="{{ err }}">{{ status.server_name }}: {{ err }}</span>
+        {% else %}
+        <span class="badge success">{{ status.server_name }}: {{ status.user_count }} users</span>
+        {% endif %}
+    {% endfor %}
+</div>
+
+{% for status in server_statuses %}
+<datalist id="discovered-users-server-{{ status.server_id }}">
+    {% for user in discovered_users %}
+        {% if user.server_id == status.server_id %}
+        <option value="{{ user.username }}"></option>
+        {% endif %}
+    {% endfor %}
+</datalist>
+{% endfor %}
+
+{% if discovered_users.is_empty() %}
+<p><small>No backend users discovered yet. Configure server admin credentials under <strong>Servers</strong> and click Refresh.</small></p>
+{% else %}
+<div class="grid" style="--pico-grid-gap:0.75rem; margin-bottom:0.75rem;">
+    <input id="discovered-user-search" type="search" placeholder="Filter backend users..." oninput="filterDiscoveredUsers()" style="margin-bottom:0;">
+    <select id="discovered-server-filter" onchange="filterDiscoveredUsers()" style="margin-bottom:0;">
+        <option value="">All servers</option>
+        {% for status in server_statuses %}
+        <option value="{{ status.server_id }}">{{ status.server_name }}</option>
+        {% endfor %}
+    </select>
+</div>
+
+<div style="overflow-x:auto;">
+    <table id="discovered-users-table" aria-label="Backend server users">
+        <thead>
+            <tr>
+                <th>Backend Username</th>
+                <th>Server</th>
+                <th>Role</th>
+                <th>Jellyswarrm Link</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for user in discovered_users %}
+            <tr data-backend-user="{{ user.username }}" data-server-id="{{ user.server_id }}">
+                <td><strong>{{ user.username }}</strong></td>
+                <td>{{ user.server_name }}</td>
+                <td>
+                    {% if user.is_administrator %}<span class="badge warning">Admin</span>{% else %}<span class="badge secondary">User</span>{% endif %}
+                </td>
+                <td>
+                    {% if user.linked_local_users.is_empty() %}
+                    <small style="opacity:0.75;">Unlinked</small>
+                    {% else %}
+                        {% for local_name in user.linked_local_users %}
+                        <span class="badge success">{{ local_name }}</span>
+                        {% endfor %}
+                    {% endif %}
+                </td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</div>
+
+<script>
+function filterDiscoveredUsers() {
+    const query = (document.getElementById('discovered-user-search')?.value || '').toLowerCase().trim();
+    const serverFilter = document.getElementById('discovered-server-filter')?.value || '';
+    const rows = document.querySelectorAll('#discovered-users-table tbody tr');
+    for (const row of rows) {
+        const name = (row.dataset.backendUser || '').toLowerCase();
+        const serverId = row.dataset.serverId || '';
+        const matchesName = !query || name.includes(query);
+        const matchesServer = !serverFilter || serverId === serverFilter;
+        row.hidden = !(matchesName && matchesServer);
+    }
+}
+</script>
+{% endif %}

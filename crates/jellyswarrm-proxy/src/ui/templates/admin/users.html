@@ -32,6 +32,28 @@
 
 <hr />
 
+<section id="discovered-users-section" aria-labelledby="discovered-users-heading">
+    <div style="display:flex; align-items:center; justify-content:space-between; gap:1rem; margin-bottom:0.5rem;">
+        <div>
+            <h2 id="discovered-users-heading" style="margin-bottom:0.15rem;">Backend Server Users</h2>
+            <small>Users pulled from connected servers using stored server admin credentials.</small>
+        </div>
+        <button
+            type="button"
+            class="outline"
+            style="margin-bottom:0;"
+            hx-get="/{{ ui_route }}/users/discovered"
+            hx-target="#discovered-users-list"
+            hx-swap="innerHTML"
+        >Refresh</button>
+    </div>
+    <div id="discovered-users-list" hx-get="/{{ ui_route }}/users/discovered" hx-trigger="load">
+        <p>Discovering backend users...</p>
+    </div>
+</section>
+
+<hr />
+
 <h2 id="users-heading" style="margin-bottom:.5rem;">Users</h2>
 <section id="user-list" hx-get="/{{ ui_route }}/users/list" hx-trigger="load">
     <p>Loading users...</p>

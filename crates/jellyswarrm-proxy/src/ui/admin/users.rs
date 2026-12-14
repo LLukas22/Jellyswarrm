@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use tracing::{error, info};
 
 use crate::{
+    application::admin::users::{DiscoveredBackendUser, ServerUserDiscoveryStatus},
     auth::federation::ServerSyncResult,
     auth::service::{LocalUser, LoginScreenError, ServerMapping},
     domain::ids::ServerId,
@@ -47,6 +48,13 @@ pub(crate) struct UserListTemplate {
 pub(crate) struct UserItemTemplate {
     pub(crate) uwm: UserWithMappings,
     pub(crate) ui_route: String,
+}
+
+#[derive(Template)]
+#[template(path = "admin/discovered_users.html")]
+pub(crate) struct DiscoveredUsersTemplate {
+    pub(crate) discovered_users: Vec<DiscoveredBackendUser>,
+    pub(crate) server_statuses: Vec<ServerUserDiscoveryStatus>,
 }
 
 #[derive(Deserialize)]
@@ -229,6 +237,18 @@ async fn get_user_list_impl(
 /// List users with mappings
 pub(crate) async fn get_user_list(State(state): State<ManagementState>) -> impl IntoResponse {
     get_user_list_impl(&state, None).await
+}
+
+/// Discover users across all configured backend servers with admin credentials.
+pub(crate) async fn get_discovered_users(
+    State(state): State<ManagementState>,
+) -> impl IntoResponse {
+    let report = state.user_administration.discover_backend_users().await;
+    let template = DiscoveredUsersTemplate {
+        discovered_users: report.users,
+        server_statuses: report.server_statuses,
+    };
+    crate::ui::render(template)
 }
 
 /// Add user
