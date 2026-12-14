@@ -26,7 +26,7 @@ use super::{
     CatalogResponse,
 };
 
-fn series_parent(item: &crate::protocol::models::MediaItem) -> Option<&str> {
+pub(super) fn series_parent(item: &crate::protocol::models::MediaItem) -> Option<&str> {
     match item.item_type {
         BaseItemKind::Season => item.series_id.as_deref().or(item.parent_id.as_deref()),
         BaseItemKind::Episode => item.series_id.as_deref(),
@@ -34,7 +34,7 @@ fn series_parent(item: &crate::protocol::models::MediaItem) -> Option<&str> {
     }
 }
 
-fn show_catalog_aliases(
+pub(super) fn show_catalog_aliases(
     item: &crate::protocol::models::MediaItem,
     series_group: Option<&str>,
     parents: &HashMap<VirtualItemId, VirtualItemId>,
@@ -131,6 +131,23 @@ async fn get_reconciled_catalog_uncached(
     } else {
         None
     };
+    if let Some(generation) = generation {
+        if series_group.is_none()
+            && policy.endpoint() == CatalogEndpoint::Items
+            && policy.search.is_some()
+        {
+            return super::streaming::build(
+                state,
+                preprocessed,
+                catalog_scope_key,
+                targets,
+                skipped_targets,
+                policy,
+                generation,
+            )
+            .await;
+        }
+    }
     let original_request = preprocessed.original_request;
     let mode = if series_group.is_some() {
         FetchMode::Show
@@ -232,6 +249,50 @@ struct ReconciliationContext<'a> {
     catalog_scope_key: &'a str,
     series_group: Option<&'a str>,
     generation: Option<ReconciliationGeneration>,
+}
+
+pub(super) fn inventory_update(
+    authoritative_inventory: bool,
+    report: &super::scan::CatalogReport,
+    snapshots: Vec<MediaCatalogSnapshot>,
+    policy: &CatalogRequestPolicy,
+) -> Result<InventoryUpdate, ApplicationError> {
+    let update = if authoritative_inventory && !report.outcomes().is_empty() {
+        let evidence = report
+            .outcomes()
+            .iter()
+            .map(|source| InventorySourceEvidence {
+                source_key: format!(
+                    "{}:{}",
+                    source.server_id,
+                    source
+                        .parent_id
+                        .as_ref()
+                        .map(|id| id.as_str())
+                        .unwrap_or_default()
+                ),
+                server_id: source.server_id,
+                status: match source.outcome {
+                    super::scan::FetchOutcome::Complete => InventorySourceStatus::Complete,
+                    super::scan::FetchOutcome::BoundedFeed => InventorySourceStatus::Bounded,
+                    super::scan::FetchOutcome::Reused | super::scan::FetchOutcome::Partial(_) => {
+                        InventorySourceStatus::Incomplete
+                    }
+                },
+            })
+            .collect::<Vec<_>>();
+
+        InventoryUpdate::validated_inventory(
+            snapshots,
+            policy.inventory_types.clone(),
+            &evidence,
+            report.failure_count(),
+        )
+        .map_err(|error| ApplicationError::Internal(error.into()))?
+    } else {
+        InventoryUpdate::Observations(snapshots)
+    };
+    Ok(update)
 }
 
 async fn reconcile_fetched_catalog(
@@ -399,42 +460,7 @@ async fn reconcile_fetched_catalog(
     let mut items = if let Some(generation) = generation {
         let plan =
             MediaDedupPlan::with_aliases(tagged_items, catalog_aliases, policy.search.is_some());
-        let update = if authoritative_inventory && !report.outcomes().is_empty() {
-            let evidence = report
-                .outcomes()
-                .iter()
-                .map(|source| InventorySourceEvidence {
-                    source_key: format!(
-                        "{}:{}",
-                        source.server_id,
-                        source
-                            .parent_id
-                            .as_ref()
-                            .map(|id| id.as_str())
-                            .unwrap_or_default()
-                    ),
-                    server_id: source.server_id,
-                    status: match source.outcome {
-                        super::scan::FetchOutcome::Complete => InventorySourceStatus::Complete,
-                        super::scan::FetchOutcome::BoundedFeed => InventorySourceStatus::Bounded,
-                        super::scan::FetchOutcome::Reused
-                        | super::scan::FetchOutcome::Partial(_) => {
-                            InventorySourceStatus::Incomplete
-                        }
-                    },
-                })
-                .collect::<Vec<_>>();
-
-            InventoryUpdate::validated_inventory(
-                snapshots,
-                policy.inventory_types.clone(),
-                &evidence,
-                report.failure_count(),
-            )
-            .map_err(|error| ApplicationError::Internal(error.into()))?
-        } else {
-            InventoryUpdate::Observations(snapshots)
-        };
+        let update = inventory_update(authoritative_inventory, report, snapshots, policy)?;
         let stable_group_ids = state
             .media_storage
             .apply_inventory_update(catalog_scope_key, generation, update)

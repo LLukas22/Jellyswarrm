@@ -231,14 +231,9 @@ pub(crate) async fn merge_media_detail(
     Ok(())
 }
 
-pub(crate) async fn preserve_media_parent_groups<'a>(
-    state: &MediaServices,
+pub(crate) fn navigation_links<'a>(
     items: impl IntoIterator<Item = &'a mut MediaItem>,
-    viewer: &str,
-    catalog_scope: Option<&str>,
-) -> Result<(), ApplicationError> {
-    use crate::domain::ids::VirtualItemId;
-
+) -> Vec<&'a mut String> {
     // Collect only navigation IDs. Image and playback IDs must stay source-owned.
     let mut links = Vec::new();
     for item in items {
@@ -281,6 +276,18 @@ pub(crate) async fn preserve_media_parent_groups<'a>(
             _ => {}
         }
     }
+    links
+}
+
+pub(crate) async fn preserve_media_parent_groups<'a>(
+    state: &MediaServices,
+    items: impl IntoIterator<Item = &'a mut MediaItem>,
+    viewer: &str,
+    catalog_scope: Option<&str>,
+) -> Result<(), ApplicationError> {
+    use crate::domain::ids::VirtualItemId;
+
+    let links = navigation_links(items);
     let ids = links
         .iter()
         .map(|id| VirtualItemId::from(id.as_str()).normalized())

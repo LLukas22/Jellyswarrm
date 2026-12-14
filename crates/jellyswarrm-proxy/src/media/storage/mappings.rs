@@ -104,9 +104,7 @@ impl MediaStorageService {
             .await
     }
 
-    /// [`Self::prefetch_media_mappings`], also adding every mapping found to
-    /// `known`. A large scan's IDs do not all fit the shared cache, so the
-    /// page that asked keeps its own.
+    /// Resolve page IDs in batches, adding every mapping found to `known`.
     pub(crate) async fn lookup_media_mappings<'a>(
         &self,
         ids: impl IntoIterator<Item = &'a str>,
@@ -129,8 +127,7 @@ impl MediaStorageService {
         let wanted = missing.iter().cloned().collect::<Vec<_>>();
         for chunk in wanted.chunks(MAPPING_BATCH) {
             let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-                "SELECT id, virtual_media_id, original_media_id, server_id, server_url, created_at \
-                 FROM media_mappings WHERE server_id = ",
+                "SELECT original_media_id, virtual_media_id FROM media_mappings WHERE server_id = ",
             );
             query.push_bind(server.id.as_i64());
             query.push(" AND original_media_id IN (");
@@ -139,22 +136,16 @@ impl MediaStorageService {
                 values.push_bind(id);
             }
             query.push(")");
+            // Keep scan results local to the page. Caching full rows here
+            // duplicates the catalog and displaces individual request lookups.
             let rows = query
-                .build_query_as::<MediaMapping>()
+                .build_query_as::<(String, String)>()
+                .persistent(chunk.len() == MAPPING_BATCH)
                 .fetch_all(&self.pool)
                 .await?;
-            for row in rows {
-                missing.remove(row.original_media_id.as_str());
-                known.insert(
-                    row.original_media_id.as_str().to_owned(),
-                    row.virtual_media_id.as_str().to_owned(),
-                );
-                self.original_mapping_cache
-                    .insert(
-                        mapping_cache_key(row.original_media_id.as_str(), server.id),
-                        row,
-                    )
-                    .await;
+            for (original, virtual_id) in rows {
+                missing.remove(&original);
+                known.insert(original, virtual_id);
             }
         }
         Ok(missing)
@@ -174,9 +165,9 @@ impl MediaStorageService {
         }
     }
 
-    /// Create mappings for `ids` on `server` in one transaction and cache
-    /// them. IDs mapped concurrently keep their existing mapping. Callers pass
-    /// only IDs that translation maps anyway.
+    /// Create mappings for `ids` on `server` in one transaction. IDs mapped
+    /// concurrently keep their existing mapping. Callers pass only IDs that
+    /// translation maps anyway.
     #[cfg(test)]
     pub(crate) async fn create_media_mappings(
         &self,
@@ -223,6 +214,7 @@ impl MediaStorageService {
             inserted.extend(
                 query
                     .build_query_scalar::<String>()
+                    .persistent(chunk.len() == MAPPING_BATCH)
                     .fetch_all(&mut *transaction)
                     .await?,
             );

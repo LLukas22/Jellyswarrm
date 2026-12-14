@@ -225,6 +225,90 @@ async fn fetch_server_items(
     .await
 }
 
+pub(super) async fn fetch_indexed(
+    state: &MediaServices,
+    request: &reqwest::Request,
+    policy: &CatalogRequestPolicy,
+    targets: Vec<CatalogFetchTarget>,
+    failures: usize,
+) -> Result<FetchedCatalog<super::streaming::Source>, ApplicationError> {
+    let sort = Arc::new(policy.sort.clone());
+    fetch_catalog_operation(
+        state,
+        request,
+        policy,
+        targets,
+        FetchMode::VirtualLibrary,
+        failures,
+        move |source| {
+            let sort = sort.clone();
+            async move {
+                let SourceRequest {
+                    changes,
+                    index,
+                    state,
+                    request,
+                    target,
+                    ..
+                } = source;
+                let store = state.catalog_snapshots.item_store();
+                let mut source =
+                    super::streaming::Source::new(target.server, StoredListing::new(store.clone()));
+                let prepare = move |page: ItemsResponseVariants, _: Option<PageRecords>| {
+                    let mut items = page.into_items();
+                    let metadata = super::streaming::Metadata::from_page(&mut items, &sort);
+                    let records = store.prepare(items, None, |_| Default::default())?;
+                    Ok((metadata, records))
+                };
+                let cached = match &changes {
+                    Some(plan) => plan.restore(index).await,
+                    None => None,
+                };
+                let (shape, outcome) = if let Some(response) = cached {
+                    let shape = ResponseShape::from_responses([&response]);
+                    source.extend(prepare(response, None)?);
+                    (shape, FetchOutcome::Reused)
+                } else {
+                    let server = source.server.clone();
+                    let shape = scan_pages(
+                        index,
+                        &state,
+                        request,
+                        &target.session,
+                        &server,
+                        ScanPolicy::Items,
+                        Box::new(prepare),
+                        |page| {
+                            source.extend(page);
+                            Ok(())
+                        },
+                    )
+                    .await?;
+                    if let Some(plan) = changes {
+                        let counted = shape == ResponseShape::Counted;
+                        source = tokio::task::spawn_blocking(move || {
+                            plan.capture_listing(index, &source.listing, counted);
+                            source
+                        })
+                        .await
+                        .map_err(|e| ApplicationError::Internal(e.into()))?;
+                    }
+                    (shape, FetchOutcome::Complete)
+                };
+                Ok((
+                    FetchedServerItems {
+                        server_items: source,
+                        outcome,
+                        source_parent_id: None,
+                    },
+                    shape,
+                ))
+            }
+        },
+    )
+    .await
+}
+
 pub(super) struct CompactSource {
     pub(super) listing: StoredListing,
     pub(super) keys: Vec<SortKey>,
@@ -279,7 +363,7 @@ async fn fetch_compact_source(
             .iter()
             .map(|item| {
                 let mut key = sort.key(item);
-                key.title = searchable.then(|| super::search::Title::new(item, None));
+                key.title = searchable.then(|| super::search::PendingTitle::new(item, None));
                 key
             })
             .collect::<Vec<_>>();
@@ -1292,21 +1376,23 @@ async fn translate_page(
     proxy_api_key: Option<&str>,
 ) -> Result<ItemsResponseVariants, ApplicationError> {
     let mut page_json = serde_json::to_value(&page).map_err(ApplicationError::Serialization)?;
+    // Keep only the IDs needed for discovery logging while translation
+    // holds the JSON page and waits for database batches.
+    let mut media_ids = Vec::with_capacity(page.len());
+    for item in page.into_items() {
+        if crate::media::identity::MediaKind::from_item_kind(&item.item_type).is_some() {
+            media_ids.push(item.id);
+        }
+    }
     // Resolve the page's media IDs in batches. If that fails, translation
     // still maps each ID on its own.
     let known = match state.prepare_media_mappings(&page_json, server).await {
         Ok((known, mut inserted)) => {
             // Exclude nested IDs, folders and mappings committed by a concurrent scan.
             if !inserted.is_empty() {
-                let count = page
-                    .items()
+                let count = media_ids
                     .iter()
-                    .filter(|item| {
-                        crate::media::identity::MediaKind::from_item_kind(&item.item_type).is_some()
-                    })
-                    .filter(|item| {
-                        inserted.remove(&crate::domain::ids::normalize_media_id(&item.id))
-                    })
+                    .filter(|id| inserted.remove(&crate::domain::ids::normalize_media_id(id)))
                     .count();
                 if count > 0 {
                     tracing::info!(server = %server.name, server_id = %server.id, count, "Discovered new media in catalog page");
@@ -1319,7 +1405,6 @@ async fn translate_page(
             None
         }
     };
-    drop(page);
     state
         .process_response_json_with(
             &mut page_json,
