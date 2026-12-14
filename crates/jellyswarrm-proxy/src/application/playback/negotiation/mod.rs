@@ -31,39 +31,30 @@ pub(crate) async fn playback_info(
     // An aggregate ID means "use the member's default source", not a recorded
     // source route. Normalize this query sentinel before the initial policy
     // checks, which otherwise reject it as an unknown explicit source.
-    let default_aggregate_query = match (
+    let query_sources = input
+        .original_request
+        .url()
+        .query_pairs()
+        .filter(|(key, _)| key.eq_ignore_ascii_case("MediaSourceId"))
+        .map(|(_, value)| VirtualItemId::from(value.as_ref()))
+        .collect::<Vec<_>>();
+    let mut default_aggregate_query = false;
+    if let (Some(item), false) = (
         contains_id(input.original_request.url(), "Items"),
-        input
-            .original_request
-            .url()
-            .query_pairs()
-            .find_map(|(key, value)| {
-                key.eq_ignore_ascii_case("MediaSourceId")
-                    .then(|| value.into_owned())
-            }),
+        query_sources.is_empty(),
     ) {
-        (Some(item), Some(source))
-            if MediaStorageService::normalize_uuid(&source)
-                == MediaStorageService::normalize_uuid(&item)
-                && input
-                    .original_request
-                    .url()
-                    .query_pairs()
-                    .filter(|(key, _)| key.eq_ignore_ascii_case("MediaSourceId"))
-                    .all(|(_, value)| {
-                        MediaStorageService::normalize_uuid(&value)
-                            == MediaStorageService::normalize_uuid(&item)
-                    }) =>
-        {
-            state
-                .media_storage
-                .get_media_version_group(&item.into())
+        let item = VirtualItemId::from(item);
+        default_aggregate_query = true;
+        for source in &query_sources {
+            if !names_aggregate_default(&state.media_storage, &item, source)
                 .await
                 .map_err(ApplicationError::Storage)?
-                .is_some()
+            {
+                default_aggregate_query = false;
+                break;
+            }
         }
-        _ => false,
-    };
+    }
     if default_aggregate_query {
         remove_source_query(&mut input.original_request);
     }
@@ -105,15 +96,14 @@ pub(crate) async fn playback_info(
     // preferences into the next queued item. An aggregate has no source of
     // its own: let the already selected member negotiate its default sources.
     let default_aggregate_source = default_aggregate_query
-        || selected_source
-            .as_ref()
-            .is_some_and(|source| source.normalized() == requested_item_id.normalized())
-            && state
-                .media_storage
-                .get_media_version_group(&requested_item_id)
-                .await
-                .map_err(ApplicationError::Storage)?
-                .is_some();
+        || match &selected_source {
+            Some(source) => {
+                names_aggregate_default(&state.media_storage, &requested_item_id, source)
+                    .await
+                    .map_err(ApplicationError::Storage)?
+            }
+            None => false,
+        };
     if default_aggregate_source {
         payload.media_source_id = None;
         selected_source = None;
@@ -358,6 +348,40 @@ pub(crate) async fn playback_info(
 }
 
 // Jellyfin binds the query parameter before the corresponding request DTO field.
+/// Whether `source` names no particular version of the aggregate `item`.
+/// That is the case for the aggregate's own ID, and for an aggregate ID that
+/// another catalog scope published for the same copies: starting an episode
+/// from Continue Watching, Jellyfin Web plays it from the series' episode list
+/// but keeps the ID of the item it started as the source.
+async fn names_aggregate_default(
+    media: &MediaStorageService,
+    item: &VirtualItemId,
+    source: &VirtualItemId,
+) -> Result<bool, sqlx::Error> {
+    let Some(group) = media.get_media_version_group(item).await? else {
+        return Ok(false);
+    };
+    if source.normalized() == item.normalized() {
+        return Ok(true);
+    }
+    let Some(source_group) = media.get_media_version_group(source).await? else {
+        return Ok(false);
+    };
+    if source_group.id == group.id {
+        return Ok(true);
+    }
+    let members = media.get_media_version_members(group.id).await?;
+    Ok(media
+        .get_media_version_members(source_group.id)
+        .await?
+        .iter()
+        .any(|source_member| {
+            members
+                .iter()
+                .any(|member| member.mapping.id == source_member.mapping.id)
+        }))
+}
+
 fn selected_source(request: &reqwest::Request, payload: &PlaybackRequest) -> Option<VirtualItemId> {
     request
         .url()

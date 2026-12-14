@@ -29,6 +29,7 @@ struct Fixture {
     upstreams: Vec<MockServer>,
     sessions: Vec<(AuthorizationSession, Server)>,
     aggregate: String,
+    owners: Vec<String>,
     sources: Vec<String>,
 }
 
@@ -242,6 +243,7 @@ async fn fixture() -> Fixture {
         upstreams,
         sessions,
         aggregate: aggregate.into_string(),
+        owners,
         sources,
     }
 }
@@ -449,6 +451,120 @@ async fn aggregate_default_query_keeps_member_source_and_track_preferences() {
     assert!(body["MediaSourceId"].is_null());
     assert_eq!(body["AudioStreamIndex"], 3);
     assert_eq!(body["SubtitleStreamIndex"], 5);
+}
+
+#[tokio::test]
+async fn aggregate_from_another_scope_names_no_version() {
+    let fixture = fixture().await;
+    // Another catalog scope (e.g. Continue Watching) publishes its own
+    // aggregate ID for the same copies, next to an unrelated aggregate.
+    let mut snapshots = Vec::new();
+    for (index, (upstream, (_, server))) in
+        fixture.upstreams.iter().zip(&fixture.sessions).enumerate()
+    {
+        let other = fixture
+            .state
+            .media_storage
+            .get_or_create_media_mapping(&format!("{:032x}", 200 + index).into(), server)
+            .await
+            .unwrap();
+        let owners = if index == 0 {
+            &fixture.owners[..2]
+        } else {
+            &fixture.owners[2..]
+        };
+        let observations = owners
+            .iter()
+            .map(|owner| (owner.as_str(), 1))
+            .chain([(other.virtual_media_id.as_str(), 2)])
+            .map(|(id, episode)| MediaObservation {
+                virtual_media_id: id.into(),
+                kind: MediaKind::Episode,
+                aliases: BTreeSet::from([MediaAlias {
+                    provider: MediaProvider::SeriesGroup,
+                    kind: MediaKind::Episode,
+                    provider_id: format!("matched-series:season:1:episode:{episode}"),
+                }]),
+            })
+            .collect();
+        snapshots.push(MediaCatalogSnapshot {
+            source_key: upstream.uri(),
+            server_id: server.id,
+            complete: true,
+            observations,
+        });
+    }
+    let generation = fixture
+        .state
+        .media_storage
+        .begin_media_reconciliation()
+        .await
+        .unwrap();
+    let assignments = fixture
+        .state
+        .media_storage
+        .reconcile_media_catalog("resume:viewer:", generation, &snapshots, true)
+        .await
+        .unwrap();
+    let same_copies = assignments[&fixture.owners[0].as_str().into()]
+        .virtual_media_id
+        .clone()
+        .into_string();
+    let unrelated = assignments[&snapshots[0].observations[2].virtual_media_id]
+        .virtual_media_id
+        .clone()
+        .into_string();
+    assert_ne!(same_copies, fixture.aggregate);
+
+    // Equal-priority copies on one backend use the greatest original item ID.
+    Mock::given(method("POST"))
+        .and(path(format!("/Items/{:032x}/PlaybackInfo", 101)))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "PlaySessionId":"default-play", "MediaSources":[
+                {"Id":format!("{:032x}", 101), "Type":"Default"}
+            ]
+        })))
+        .expect(2)
+        .mount(&fixture.upstreams[0])
+        .await;
+    for (query, payload) in [
+        (
+            String::new(),
+            json!({"MediaSourceId":same_copies, "AudioStreamIndex":3}),
+        ),
+        (
+            format!("?MediaSourceId={same_copies}"),
+            json!({"AudioStreamIndex":3}),
+        ),
+    ] {
+        let input = operation(&fixture, &query, payload);
+        playback_info(&fixture.state, input).await.unwrap();
+    }
+    for request in fixture.upstreams[0]
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|request| request.method == "POST")
+    {
+        assert!(!request
+            .url
+            .query_pairs()
+            .any(|(key, _)| key.eq_ignore_ascii_case("MediaSourceId")));
+        let body: serde_json::Value = request.body_json().unwrap();
+        assert!(body["MediaSourceId"].is_null());
+        assert_eq!(body["AudioStreamIndex"], 3);
+    }
+
+    // An aggregate of other copies still names no source of this item.
+    let input = operation(&fixture, "", json!({"MediaSourceId":unrelated}));
+    assert!(matches!(
+        playback_info(&fixture.state, input).await.unwrap_err(),
+        crate::application::error::ApplicationError::At {
+            stage: crate::application::error::FailureStage::NegotiationSelection,
+            ..
+        }
+    ));
 }
 
 async fn mock_playback(fixture: &Fixture, backend: usize, owner: u32, play_session: &str) {
