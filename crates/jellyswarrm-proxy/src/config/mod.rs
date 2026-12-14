@@ -404,7 +404,8 @@ pub(crate) struct AppConfig {
     pub(crate) catalog_cache_disk_mb: u64,
 
     /// Order the versions of a merged item by quality (resolution, then HDR
-    /// format, then bitrate) for the initial version selector.
+    /// format, then bitrate) for the initial version selector, and start that
+    /// version when a client names none, unless the viewer chose another.
     #[serde(
         default = "default_prefer_best_version",
         deserialize_with = "deserialize_prefer_best_version"

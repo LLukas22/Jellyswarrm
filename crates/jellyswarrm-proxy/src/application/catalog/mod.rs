@@ -14,6 +14,7 @@ mod search;
 
 pub(super) fn is_library_root(url: &url::Url) -> bool {
     query::CatalogEndpoint::from_url(url).is_library_root()
+        || query::CatalogEndpoint::lists_viewer_root(url)
 }
 
 mod changes;
@@ -257,8 +258,13 @@ pub(crate) async fn get_media_folders(
 /// to the endpoint's established status contract.
 pub(crate) async fn get_catalog(
     state: &MediaServices,
-    preprocessed: OperationRequest,
+    mut preprocessed: OperationRequest,
 ) -> Result<CatalogResponse, ApplicationError> {
+    if let Some(path) = preprocessed.context.user().and_then(|user| {
+        query::CatalogEndpoint::root_items_views_path(preprocessed.original_request.url(), &user.id)
+    }) {
+        preprocessed.original_request.url_mut().set_path(&path);
+    }
     let query = preprocessed.catalog_query();
     use query::CatalogEndpoint::*;
     let projection = match query.endpoint() {

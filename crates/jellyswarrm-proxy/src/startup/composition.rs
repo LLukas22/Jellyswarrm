@@ -174,6 +174,7 @@ pub(super) fn adapter_state(
             translation,
             client_sessions,
             catalog_snapshots,
+            version_hints: Arc::new(crate::media::version_preference::VersionHints::new()),
             url_prefix,
         }
         .into();

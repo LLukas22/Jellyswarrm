@@ -1183,21 +1183,7 @@ async fn fetch_library_inventory(
     } else {
         None
     };
-    let unfiltered = request.url().query_pairs().all(|(key, _)| {
-        matches!(
-            key.to_ascii_lowercase().as_str(),
-            "userid"
-                | "fields"
-                | "startindex"
-                | "limit"
-                | "enableimages"
-                | "enableuserdata"
-                | "enableimagetypes"
-                | "imagetypelimit"
-                | "api_key"
-                | "apikey"
-        )
-    });
+    let unfiltered = super::query::has_only_presentation_parameters(request.url());
     normalize_upstream_pagination(request.url_mut(), Pagination::unbounded());
     let response = scan_items(
         index,

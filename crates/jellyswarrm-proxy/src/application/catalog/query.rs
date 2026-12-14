@@ -99,6 +99,54 @@ impl CatalogEndpoint {
     pub(super) fn media_folders_views_path(path: &str, user_id: &str) -> String {
         format!("{}/Users/{user_id}/Views", parent_path(parent_path(path)))
     }
+
+    /// An item listing with no parent and no filters lists the viewer's root,
+    /// i.e. their libraries (jellyfin-kodi reads its library list this way and
+    /// unions it with Views).
+    pub(super) fn lists_viewer_root(url: &url::Url) -> bool {
+        Self::from_path(url.path()) == Self::Items
+            && has_only_presentation_parameters(url)
+            && (is_user_scoped(url.path())
+                || url
+                    .query_pairs()
+                    .any(|(key, _)| key.eq_ignore_ascii_case("UserId")))
+    }
+
+    /// The viewer's root listing as the same viewer's Views under the prefix
+    /// of `url`, so assigned originals never appear beside their virtual
+    /// library. `None` for any other request.
+    pub(super) fn root_items_views_path(url: &url::Url, user_id: &str) -> Option<String> {
+        Self::lists_viewer_root(url).then(|| {
+            let mut base = parent_path(url.path());
+            if is_user_scoped(url.path()) {
+                base = parent_path(parent_path(base));
+            }
+            format!("{base}/Users/{user_id}/Views")
+        })
+    }
+}
+
+fn is_user_scoped(path: &str) -> bool {
+    last_segment(parent_path(parent_path(path))).eq_ignore_ascii_case("Users")
+}
+
+/// Only display and paging parameters: no ParentId, Recursive or filters.
+pub(super) fn has_only_presentation_parameters(url: &url::Url) -> bool {
+    url.query_pairs().all(|(key, _)| {
+        matches!(
+            key.to_ascii_lowercase().as_str(),
+            "userid"
+                | "fields"
+                | "startindex"
+                | "limit"
+                | "enableimages"
+                | "enableuserdata"
+                | "enableimagetypes"
+                | "imagetypelimit"
+                | "api_key"
+                | "apikey"
+        )
+    })
 }
 
 fn parent_path(path: &str) -> &str {
@@ -578,6 +626,33 @@ mod tests {
             let rewritten = CatalogEndpoint::media_folders_views_path(path, "u");
             assert_eq!(rewritten, expected, "{path}");
             assert_eq!(endpoint(&rewritten), CatalogEndpoint::UserViews);
+        }
+    }
+
+    #[test]
+    fn unfiltered_item_listings_become_the_same_viewers_views() {
+        for (path, expected) in [
+            ("/Users/x/Items", Some("/Users/u/Views")),
+            (
+                "/jellyfin/users/x/items/?Fields=Path&Limit=50",
+                Some("/jellyfin/Users/u/Views"),
+            ),
+            ("/Items?userId=u", Some("/Users/u/Views")),
+            ("/Items", None),
+            (
+                "/jellyfin/Items?UserId=u&EnableImages=true",
+                Some("/jellyfin/Users/u/Views"),
+            ),
+            ("/Users/x/Items?ParentId=p", None),
+            ("/Users/x/Items?Recursive=true", None),
+            ("/Items?IncludeItemTypes=Movie", None),
+            ("/Items?Ids=a,b", None),
+            ("/Users/x/Items/Latest", None),
+            ("/Users/x/Views", None),
+        ] {
+            let url = url::Url::parse(&format!("http://proxy{path}")).unwrap();
+            let rewritten = CatalogEndpoint::root_items_views_path(&url, "u");
+            assert_eq!(rewritten.as_deref(), expected, "{path}");
         }
     }
 }
