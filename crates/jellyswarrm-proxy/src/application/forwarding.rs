@@ -279,35 +279,43 @@ pub(crate) fn forward_report_in_background(
             }
         }),
     };
-    PENDING_REPORTS.fetch_add(1, Ordering::SeqCst);
     let mut queues = report_queues().lock().expect("report queues poisoned");
     let queue = queues.entry(viewer).or_insert_with(ReportQueue::start);
+    // A queue whose worker stopped (its runtime ended) cannot send anymore.
+    if queue.sender.is_closed() {
+        *queue = ReportQueue::start();
+    }
+    queue.pending.fetch_add(1, Ordering::SeqCst);
     if progress {
         queue.queued_progress.fetch_add(1, Ordering::SeqCst);
     }
     if let Err(tokio::sync::mpsc::error::SendError(job)) = queue.sender.send(job) {
         // The worker is gone (runtime shutting down): run it directly.
+        let pending = queue.pending.clone();
         drop(queues);
         tokio::spawn(async move {
             job.run.await;
-            PENDING_REPORTS.fetch_sub(1, Ordering::SeqCst);
+            pending.fetch_sub(1, Ordering::SeqCst);
         });
     }
 }
 
-/// Wait until every queued playback report has been sent (tests).
+/// Wait until every queued playback report of `viewer` has been sent (tests).
 #[cfg(test)]
-pub(crate) async fn wait_for_playback_reports() {
+pub(crate) async fn wait_for_playback_reports(viewer: &str) {
     for _ in 0..3_000 {
-        if PENDING_REPORTS.load(Ordering::SeqCst) == 0 {
+        let pending = report_queues()
+            .lock()
+            .expect("report queues poisoned")
+            .get(viewer)
+            .map_or(0, |queue| queue.pending.load(Ordering::SeqCst));
+        if pending == 0 {
             return;
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     panic!("playback reports still pending");
 }
-
-static PENDING_REPORTS: AtomicUsize = AtomicUsize::new(0);
 
 struct ReportJob {
     progress: bool,
@@ -318,6 +326,8 @@ struct ReportQueue {
     sender: tokio::sync::mpsc::UnboundedSender<ReportJob>,
     /// Progress reports queued but not yet taken by the worker.
     queued_progress: Arc<AtomicUsize>,
+    /// Reports queued or being sent.
+    pending: Arc<AtomicUsize>,
 }
 
 impl ReportQueue {
@@ -325,6 +335,8 @@ impl ReportQueue {
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<ReportJob>();
         let queued_progress = Arc::new(AtomicUsize::new(0));
         let progress = queued_progress.clone();
+        let pending = Arc::new(AtomicUsize::new(0));
+        let sent = pending.clone();
         tokio::spawn(async move {
             while let Some(job) = receiver.recv().await {
                 let superseded = job.progress && progress.fetch_sub(1, Ordering::SeqCst) > 1;
@@ -333,12 +345,13 @@ impl ReportQueue {
                 } else {
                     job.run.await;
                 }
-                PENDING_REPORTS.fetch_sub(1, Ordering::SeqCst);
+                sent.fetch_sub(1, Ordering::SeqCst);
             }
         });
         Self {
             sender,
             queued_progress,
+            pending,
         }
     }
 }

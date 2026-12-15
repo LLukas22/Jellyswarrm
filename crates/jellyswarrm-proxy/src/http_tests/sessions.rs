@@ -554,7 +554,7 @@ async fn telemetry_still_reaches_its_media_backend_and_updates_local_state() {
     let playback_id = uuid::Uuid::new_v4().simple().to_string();
     let response = f.request(reqwest::Method::POST, "/Sessions/Playing", &f.user, "tv").json(&json!({"ItemId":item, "PlaySessionId":playback_id, "PositionTicks":12, "CanSeek":true})).send().await.unwrap();
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
-    crate::application::forwarding::wait_for_playback_reports().await;
+    crate::application::forwarding::wait_for_playback_reports(f.user.id.as_str()).await;
     let snapshot = f.state.client_sessions.get(&id).await.unwrap();
     assert_eq!(snapshot.now_playing["Id"], item.as_str());
     assert_eq!(snapshot.play_state["PositionTicks"], 12);
@@ -580,7 +580,7 @@ async fn telemetry_still_reaches_its_media_backend_and_updates_local_state() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
-    crate::application::forwarding::wait_for_playback_reports().await;
+    crate::application::forwarding::wait_for_playback_reports(f.user.id.as_str()).await;
     assert!(f
         .state
         .client_sessions
@@ -841,6 +841,7 @@ async fn slow_backends_do_not_delay_playback_reports_and_keep_their_order() {
         Mock, ResponseTemplate,
     };
     let f = Fixture::new().await;
+    f.state.config.write().await.background_playback_reports = true;
     for server in &f.upstreams {
         Mock::given(method("GET"))
             .and(path("/System/Info/Public"))
@@ -875,7 +876,7 @@ async fn slow_backends_do_not_delay_playback_reports_and_keep_their_order() {
         "clients waited {:?} for a slow backend",
         started.elapsed()
     );
-    crate::application::forwarding::wait_for_playback_reports().await;
+    crate::application::forwarding::wait_for_playback_reports(f.user.id.as_str()).await;
     let reports = f.upstreams[0]
         .received_requests()
         .await
