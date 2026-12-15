@@ -13,7 +13,7 @@ use std::{
 };
 
 use serde_json::{Map, Value};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::{
     application::{
@@ -32,7 +32,13 @@ pub(crate) struct WatchStateSync {
     /// `GET /UserItems/{id}/UserData` on the backend that was played.
     read: reqwest::Request,
     /// `POST /UserItems/{id}/UserData` on each other copy, body set on run.
-    writes: Vec<(reqwest::Request, String)>,
+    writes: Vec<CopyWrite>,
+}
+
+struct CopyWrite {
+    request: reqwest::Request,
+    server: String,
+    copy: MissingCopy,
 }
 
 /// Plan a sync after the backend accepted a playback report. Returns `None`
@@ -81,6 +87,17 @@ pub(crate) async fn plan(
         if copy.mapping.id == member.id || !scope.allows(copy.server.id) {
             continue;
         }
+        let missing = MissingCopy {
+            viewer: viewer.clone(),
+            mapping: copy.mapping.id,
+        };
+        if is_missing(&missing, Instant::now()) {
+            debug!(
+                "Watch state sync skips {}: its copy was not found recently",
+                copy.server.name
+            );
+            continue;
+        }
         let Ok(target) = input.context.target(copy.server.id) else {
             debug!(
                 "Watch state sync skips {}: no session for this viewer",
@@ -95,7 +112,11 @@ pub(crate) async fn plan(
             reqwest::Method::POST,
         )?;
         match state.request_builder().build(&target, &request).await {
-            Ok(request) => writes.push((request, copy.server.name.clone())),
+            Ok(request) => writes.push(CopyWrite {
+                request,
+                server: copy.server.name.clone(),
+                copy: missing,
+            }),
             Err(error) => warn!("Watch state sync skips {}: {:?}", copy.server.name, error.0),
         }
     }
@@ -147,7 +168,12 @@ impl WatchStateSync {
                 return;
             }
         };
-        for (mut request, server) in self.writes {
+        for CopyWrite {
+            mut request,
+            server,
+            copy,
+        } in self.writes
+        {
             // A later report for this item supersedes this one; never let a
             // slow progress sync overwrite the state written on stop.
             if !is_current(&self.key, self.generation) {
@@ -165,6 +191,19 @@ impl WatchStateSync {
             match client.execute(request).await {
                 Ok(response) if response.status().is_success() => {
                     debug!("Synced watch state to {server}")
+                }
+                // The backend no longer has this copy (rescanned under a new
+                // ID, removed, or hidden from this user). Retrying on every
+                // progress report only repeats the failure; skip it for a
+                // while instead, so a re-added copy is picked up again later.
+                Ok(response) if response.status() == reqwest::StatusCode::NOT_FOUND => {
+                    if mark_missing(copy, Instant::now()) {
+                        info!(
+                            "Watch state sync to {server}: its copy of this item was not found; \
+                             skipping that copy for {} hours",
+                            MISSING_COPY_RETRY.as_secs() / 3600
+                        );
+                    }
                 }
                 Ok(response) => warn!(
                     "Watch state sync to {server} failed: HTTP {}",
@@ -304,6 +343,46 @@ fn admit(
     Some(generation)
 }
 
+/// A copy whose backend answered 404 for this viewer.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct MissingCopy {
+    viewer: String,
+    /// Mapping ID of the copy that was not found.
+    mapping: i64,
+}
+
+const MISSING_COPY_RETRY: Duration = Duration::from_secs(6 * 60 * 60);
+
+fn missing_copies() -> &'static Mutex<HashMap<MissingCopy, Instant>> {
+    static MISSING: OnceLock<Mutex<HashMap<MissingCopy, Instant>>> = OnceLock::new();
+    MISSING.get_or_init(Default::default)
+}
+
+/// Remember a copy that was not found. Returns whether it is newly missing,
+/// so the failure is logged once per retry period rather than per report.
+fn mark_missing(copy: MissingCopy, now: Instant) -> bool {
+    let mut missing = missing_copies()
+        .lock()
+        .expect("watch sync missing copies poisoned");
+    missing.retain(|_, since| now.saturating_duration_since(*since) < MISSING_COPY_RETRY);
+    // Keep the first failure's time, so the copy is retried on schedule.
+    match missing.entry(copy) {
+        std::collections::hash_map::Entry::Occupied(_) => false,
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            entry.insert(now);
+            true
+        }
+    }
+}
+
+fn is_missing(copy: &MissingCopy, now: Instant) -> bool {
+    missing_copies()
+        .lock()
+        .expect("watch sync missing copies poisoned")
+        .get(copy)
+        .is_some_and(|since| now.saturating_duration_since(*since) < MISSING_COPY_RETRY)
+}
+
 fn is_current(key: &SyncKey, generation: u64) -> bool {
     slots()
         .lock()
@@ -322,6 +401,30 @@ mod tests {
             viewer: format!("watch-sync-test-{}", uuid::Uuid::new_v4()),
             member,
         }
+    }
+
+    #[test]
+    fn a_missing_copy_is_skipped_and_reported_once_until_the_retry_period() {
+        let copy = MissingCopy {
+            viewer: format!("watch-sync-test-{}", uuid::Uuid::new_v4()),
+            mapping: 42,
+        };
+        let start = Instant::now();
+        assert!(!is_missing(&copy, start));
+        assert!(mark_missing(copy.clone(), start));
+        assert!(is_missing(&copy, start + Duration::from_secs(60)));
+        // Still missing a minute later: not reported again.
+        assert!(!mark_missing(copy.clone(), start + Duration::from_secs(60)));
+        // Other viewers and copies are unaffected.
+        assert!(!is_missing(
+            &MissingCopy {
+                viewer: copy.viewer.clone(),
+                mapping: 43
+            },
+            start
+        ));
+        // After the retry period the copy is tried again.
+        assert!(!is_missing(&copy, start + MISSING_COPY_RETRY));
     }
 
     #[test]
