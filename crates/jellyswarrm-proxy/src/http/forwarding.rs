@@ -54,6 +54,11 @@ pub(crate) async fn forward(
     let prepared = prepare(&state, req, action).await.inspect_err(|error| {
         error!("Failed to prepare forwarded request: {error}");
     })?;
+    if application::forwarding::is_backgroundable_report(&prepared) {
+        // Jellyfin answers playback reports with 204 and no body.
+        application::forwarding::forward_report_in_background(state, prepared, response_profile);
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
     let response = application::forwarding::forward(&state, prepared, response_profile).await?;
     Ok(response.map(Body::from).into_response())
 }

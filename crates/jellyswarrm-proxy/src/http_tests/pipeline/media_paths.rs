@@ -430,6 +430,7 @@ async fn media_path_contract(scenario: Scenario, media: Media, mode: MediaStream
                     .send().await.unwrap();
                 assert_eq!(response.status(), StatusCode::NO_CONTENT, "{endpoint}");
             }
+            crate::application::forwarding::wait_for_playback_reports().await;
             let after = request_counts(&f).await;
             assert_eq!(
                 after[1 - owner],
