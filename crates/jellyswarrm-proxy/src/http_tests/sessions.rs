@@ -554,6 +554,7 @@ async fn telemetry_still_reaches_its_media_backend_and_updates_local_state() {
     let playback_id = uuid::Uuid::new_v4().simple().to_string();
     let response = f.request(reqwest::Method::POST, "/Sessions/Playing", &f.user, "tv").json(&json!({"ItemId":item, "PlaySessionId":playback_id, "PositionTicks":12, "CanSeek":true})).send().await.unwrap();
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    crate::application::forwarding::wait_for_playback_reports(f.user.id.as_str()).await;
     let snapshot = f.state.client_sessions.get(&id).await.unwrap();
     assert_eq!(snapshot.now_playing["Id"], item.as_str());
     assert_eq!(snapshot.play_state["PositionTicks"], 12);
@@ -579,6 +580,7 @@ async fn telemetry_still_reaches_its_media_backend_and_updates_local_state() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    crate::application::forwarding::wait_for_playback_reports(f.user.id.as_str()).await;
     assert!(f
         .state
         .client_sessions
@@ -830,4 +832,65 @@ async fn caps_full(f: &Fixture, body: Value) -> reqwest::Response {
     .send()
     .await
     .unwrap()
+}
+
+#[tokio::test]
+async fn slow_backends_do_not_delay_playback_reports_and_keep_their_order() {
+    use wiremock::{
+        matchers::{method, path},
+        Mock, ResponseTemplate,
+    };
+    let f = Fixture::new().await;
+    f.state.config.write().await.background_playback_reports = true;
+    for server in &f.upstreams {
+        Mock::given(method("GET"))
+            .and(path("/System/Info/Public"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ServerName":"Test"})))
+            .mount(server)
+            .await;
+        // A backend whose playback hooks make every report take seconds.
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(204).set_delay(std::time::Duration::from_secs(2)))
+            .mount(server)
+            .await;
+    }
+    f.state.server_storage.check_servers_health().await;
+    let item = &f.items[0];
+    let playback_id = uuid::Uuid::new_v4().simple().to_string();
+    let started = std::time::Instant::now();
+    for endpoint in [
+        "/Sessions/Playing",
+        "/Sessions/Playing/Progress",
+        "/Sessions/Playing/Stopped",
+    ] {
+        let response = f
+            .request(reqwest::Method::POST, endpoint, &f.user, "tv")
+            .json(&json!({"ItemId":item, "PlaySessionId":playback_id, "PositionTicks":12}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT, "{endpoint}");
+    }
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "clients waited {:?} for a slow backend",
+        started.elapsed()
+    );
+    crate::application::forwarding::wait_for_playback_reports(f.user.id.as_str()).await;
+    let reports = f.upstreams[0]
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|request| request.method == "POST")
+        .map(|request| request.url.path().to_ascii_lowercase())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        reports,
+        [
+            "/sessions/playing",
+            "/sessions/playing/progress",
+            "/sessions/playing/stopped"
+        ]
+    );
 }

@@ -149,6 +149,12 @@ fn default_prefer_best_version() -> bool {
     false
 }
 
+/// On in production. Off by default in unit tests, which inspect what a
+/// backend received right after the client's report returns.
+fn default_background_playback_reports() -> bool {
+    !cfg!(test)
+}
+
 fn default_merge_by_title_year() -> bool {
     false
 }
@@ -276,6 +282,11 @@ define_fallback_deserializer!(
     deserialize_prefer_best_version,
     bool,
     default_prefer_best_version
+);
+define_fallback_deserializer!(
+    deserialize_background_playback_reports,
+    bool,
+    default_background_playback_reports
 );
 define_fallback_deserializer!(
     deserialize_merge_by_title_year,
@@ -430,6 +441,15 @@ pub(crate) struct AppConfig {
     )]
     pub(crate) prefer_best_version: bool,
 
+    /// Answer playback start, progress and stop reports at once and forward
+    /// them to the backend in the background, instead of waiting for a
+    /// backend that may be slower than `timeout` to accept them.
+    #[serde(
+        default = "default_background_playback_reports",
+        deserialize_with = "deserialize_background_playback_reports"
+    )]
+    pub(crate) background_playback_reports: bool,
+
     /// Emergency fallback for `deduplicate_media`: also merge movies and
     /// shows whose title and year match, when they share no provider ID.
     #[serde(
@@ -469,6 +489,7 @@ impl Default for AppConfig {
             catalog_cache_fresh_secs: default_catalog_cache_fresh_secs(),
             catalog_cache_max_age_secs: default_catalog_cache_max_age_secs(),
             prefer_best_version: default_prefer_best_version(),
+            background_playback_reports: default_background_playback_reports(),
             merge_by_title_year: default_merge_by_title_year(),
         }
     }
@@ -517,6 +538,10 @@ impl fmt::Debug for AppConfig {
                 &self.catalog_cache_max_age_secs,
             )
             .field("prefer_best_version", &self.prefer_best_version)
+            .field(
+                "background_playback_reports",
+                &self.background_playback_reports,
+            )
             .field("merge_by_title_year", &self.merge_by_title_year)
             .finish()
     }
