@@ -20,68 +20,55 @@ async fn wait_for(f: &Fixture, signal: &str, samples: i64) -> crate::bandwidth::
     .unwrap()
 }
 
+/// Answer speed tests like Jellyfin, after `delay`.
+async fn speed_tests(f: &Fixture, delay: Duration) {
+    for upstream in &f.upstreams {
+        Mock::given(path("/Playback/BitrateTest"))
+            .respond_with(move |request: &wiremock::Request| {
+                let (_, size) = request.url.query_pairs().next().unwrap();
+                match size.parse() {
+                    Ok(size) => ResponseTemplate::new(200)
+                        .set_body_bytes(vec![7; size])
+                        .set_delay(delay),
+                    Err(_) => ResponseTemplate::new(400),
+                }
+            })
+            .mount(upstream)
+            .await;
+    }
+}
+
 #[tokio::test]
-async fn local_test_is_bounded_authenticated_and_never_uses_a_backend() {
+async fn client_speed_test_includes_the_backend_but_the_estimate_does_not() {
     let f = Fixture::new().await;
     f.healthy().await;
+    let delay = Duration::from_secs(2);
+    speed_tests(&f, delay).await;
     let route = "/Playback/BitrateTest";
     let response = reqwest::get(format!("{}{route}", f.url)).await.unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    for invalid in ["0", "-1", "100000001", "abc", "100&size=100"] {
-        let response = f
-            .request(
-                Method::GET,
-                &format!("{route}?Size={invalid}"),
-                &f.user,
-                "tv",
-            )
+    f.no_upstream_requests().await;
+    let get = |query: &str| {
+        f.request(Method::GET, &format!("{route}?{query}"), &f.user, "tv")
             .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    }
-    for (url, size) in [
-        (route, 102_400),
-        ("/playback/bitratetest?sIzE=123456", 123456),
-    ] {
-        let response = f
-            .request(Method::GET, url, &f.user, "tv")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response.headers()["cache-control"],
-            "no-store, no-transform"
-        );
-        assert_eq!(response.bytes().await.unwrap().len(), size);
-    }
-    assert!(f
-        .state
-        .bandwidth
-        .recent(f.user.id.as_str())
-        .await
-        .unwrap()
-        .is_empty());
-    let response = f
-        .request(
-            Method::GET,
-            "/Playback/BitrateTest?Size=16000000",
-            &f.user,
-            "tv",
-        )
-        .send()
-        .await
-        .unwrap();
+    };
+    let response = get("Size=abc").await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    // Clients pick their automatic quality from this, so it has to be as slow
+    // as the backend.
+    let start = std::time::Instant::now();
+    let response = get("sIzE=16000000").await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(start.elapsed() >= delay);
+    assert_eq!(response.headers()["content-length"], "16000000");
     tokio::time::sleep(Duration::from_millis(350)).await;
     assert_eq!(response.bytes().await.unwrap().len(), 16_000_000);
     let sample = wait_for(&f, "Test send", 1).await;
     assert_eq!(sample.destination, "Jellyswarrm");
     assert!(sample.mode.is_empty());
-    assert!(sample.bps > 0);
-    for upstream in &f.upstreams {
-        assert!(upstream.received_requests().await.unwrap().is_empty());
-    }
+    // Counting the backend's two seconds would cap this at 64 Mbps.
+    assert!(sample.bps > 64_000_000, "{}", sample.bps);
 }
 
 #[tokio::test]
@@ -227,6 +214,7 @@ async fn redirect_limits_and_reported_rates_stay_separate() {
 async fn bandwidth_intervals_require_a_matching_sequence() {
     let f = Fixture::new().await;
     f.healthy().await;
+    speed_tests(&f, Duration::from_secs(1)).await;
     for size in [500_000, 3_000_000, 500_000, 1_000_000] {
         let body = f
             .request(
@@ -246,7 +234,8 @@ async fn bandwidth_intervals_require_a_matching_sequence() {
     }
     let row = wait_for(&f, "Test interval", 1).await;
     assert_eq!(row.destination, "Jellyswarrm");
-    assert!(row.bps > 0 && row.bps <= 80_000_000);
+    // At least the 50 ms pause, but not the backend's second.
+    assert!((4_000_000..=80_000_000).contains(&row.bps), "{}", row.bps);
 }
 
 /// Diagnostic for platform-dependent socket buffering. Run with
@@ -256,6 +245,7 @@ async fn bandwidth_intervals_require_a_matching_sequence() {
 async fn bandwidth_paced_reader() {
     let f = Fixture::new().await;
     f.healthy().await;
+    speed_tests(&f, Duration::ZERO).await;
     // Jellyfin Web's three probe sizes, then a larger control transfer.
     for size in [500_000, 1_000_000, 3_000_000, 16_000_000] {
         let mut response = f
@@ -595,15 +585,7 @@ async fn watch_redirected(method: &str, signal: &str) -> (i64, String) {
 async fn opening_the_graph_tests_idle_backends_once() {
     let f = Fixture::new().await;
     f.healthy().await;
-    for upstream in &f.upstreams {
-        Mock::given(path("/Playback/BitrateTest"))
-            .respond_with(|request: &wiremock::Request| {
-                let (_, size) = request.url.query_pairs().next().unwrap();
-                ResponseTemplate::new(200).set_body_bytes(vec![7; size.parse().unwrap()])
-            })
-            .mount(upstream)
-            .await;
-    }
+    speed_tests(&f, Duration::ZERO).await;
     sqlx::query("INSERT INTO backend_bandwidth(server_id, bps) VALUES (1, 96000000)")
         .execute(&f.pool)
         .await

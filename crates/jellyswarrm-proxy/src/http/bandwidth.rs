@@ -1,71 +1,77 @@
-//! Standard Jellyfin speed test and optional client-timed backend observations.
+//! Jellyfin speed test and optional client-timed backend observations.
 use super::extractors::OperationInput;
 use crate::{
-    application::{media_services::MediaServices, request::context::Principal},
+    application::{
+        error::ApplicationError, forwarding, media_services::MediaServices,
+        request::context::Principal,
+    },
     domain::ids::ServerId,
     protocol::body::payload_from_request,
+    translation::response_processor::ResponseProcessingProfile,
 };
 use axum::{
-    body::{Body, Bytes},
+    body::Body,
     extract::State,
-    http::{header, StatusCode},
-    response::Response,
+    http::{header, Method, StatusCode},
+    response::{IntoResponse, Response},
 };
 use futures_util::stream;
-use rand::Rng;
 use std::convert::Infallible;
 
-pub(crate) async fn test_bytes(
+/// Clients derive their automatic quality from this test. The backend has to
+/// answer it, or a slow backend behind a fast proxy would get requests for
+/// bitrates it cannot deliver. Only the reply to the client is timed here.
+pub(crate) async fn bitrate_test(
     State(state): State<MediaServices>,
     OperationInput(input): OperationInput,
-) -> Result<Response, StatusCode> {
+) -> Result<Response, ApplicationError> {
     if input.context.principal() != Principal::ProxyUser {
-        return Err(StatusCode::UNAUTHORIZED);
+        return Ok(StatusCode::UNAUTHORIZED.into_response());
     }
-    let mut size = None;
-    for (key, value) in input.original_request.url().query_pairs() {
-        if key.eq_ignore_ascii_case("size") {
-            if size.is_some() {
-                return Err(StatusCode::BAD_REQUEST);
-            }
-            size = Some(
-                value
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|n| (1..=100_000_000).contains(n))
-                    .ok_or(StatusCode::BAD_REQUEST)?,
-            );
-        }
-    }
-    let size = size.unwrap_or(102_400);
-    let mut meter = input
+    let request = &input.original_request;
+    let get = request.method() == Method::GET;
+    let size = request
+        .url()
+        .query_pairs()
+        .find(|(key, _)| key.eq_ignore_ascii_case("size"))
+        .and_then(|(_, value)| value.parse().ok());
+    let session = input
         .context
         .backends()
         .sessions
         .as_ref()
         .and_then(|sessions| sessions.first())
-        .map(|(session, _)| state.bandwidth.probe(session, size));
-    // Reuse a random block larger than the gzip window, independent of requested size.
-    let mut block = vec![0u8; size.min(65536)];
-    rand::rng().fill(block.as_mut_slice());
-    let block = Bytes::from(block);
-    let mut remaining = size;
+        .map(|(session, _)| session.clone());
+    // The previous reply ended when this request arrived, not when the backend
+    // has answered it.
+    if let Some(session) = &session {
+        state.bandwidth.probe(session, size);
+    }
+    let response = forwarding::forward(
+        &state,
+        input,
+        None,
+        ResponseProcessingProfile::BestEffortMedia,
+    )
+    .await?;
+    let Some(session) = session.filter(|_| get && response.status().is_success()) else {
+        return Ok(response.map(Body::from).into_response());
+    };
+
+    let mut meter = state.bandwidth.meter(&session, None);
+    let (mut parts, mut body) = response.into_parts();
+    parts
+        .headers
+        .insert(header::CONTENT_LENGTH, body.len().into());
+    // Small slices make the timing follow the client's reads.
     let stream = stream::poll_fn(move |_| {
-        let n = remaining.min(block.len());
-        std::task::Poll::Ready((n > 0).then(|| {
-            remaining -= n;
-            if let Some(meter) = &mut meter {
-                meter.observe(n, remaining == 0);
-            }
-            Ok::<_, Infallible>(block.slice(..n))
+        let chunk = body.split_to(body.len().min(65536));
+        std::task::Poll::Ready((!chunk.is_empty()).then(|| {
+            meter.observe(chunk.len(), body.is_empty());
+            Ok::<_, Infallible>(chunk)
         }))
     });
-    Response::builder()
-        .header(header::CONTENT_TYPE, "application/octet-stream")
-        .header(header::CONTENT_LENGTH, size)
-        .header(header::CACHE_CONTROL, "no-store, no-transform")
-        .body(Body::from_stream(stream))
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    Ok(Response::from_parts(parts, Body::from_stream(stream)))
 }
 
 #[derive(serde::Deserialize)]

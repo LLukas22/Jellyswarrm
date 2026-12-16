@@ -50,14 +50,14 @@ Expand **Connection speeds** below the server list to see how fast Jellyswarrm c
 
 | Connection | How to read it |
 |---|---|
-| Device to Jellyswarrm | A local speed test takes precedence. Jellyswarrm estimates the rate from the gap between consecutive test requests, then falls back to test response timing or a proxied media transfer. The latter can be limited by the backend. |
+| Device to Jellyswarrm | The client's own speed test takes precedence. Jellyswarrm estimates the rate from the gap between consecutive test requests, then falls back to test response timing or a proxied media transfer. The latter can be limited by the backend. A backend still answers the client's speed test, so automatic quality accounts for both connections. Only Jellyswarrm's reply is timed here. |
 | Jellyswarrm to backend | Jellyswarrm times incoming media and eligible uncached API response bodies. It skips media intervals where more than 20% of the time went to waiting for the downstream reader. Opening the graph also runs a short speed test against backends without a rate from the last 15 minutes, including redirect-only ones. It downloads 1 MB, then 10 MB if the connection is fast. At least one user must be signed in on that backend. |
 | Dashed line from device to backend | An estimate for a device streaming straight from this backend in Redirect mode. Jellyswarrm never sees that traffic and works it out from playback reports. See below. Changing the server to Proxy mode hides the line. |
 | Faint line without a number | No qualifying estimate is available. This says nothing about whether the server is online. |
 
 Signed-in users get the same graph below the connected servers on their own **Servers** page. It shows only their own devices and the servers they are connected to.
 
-Hover over a rate to see the source and age. Rates describe recent transfers. Network latency, socket buffers, transcoding and player pacing can affect them. Jellyswarrm never substitutes a playback limit or local speed test for the speed of a direct connection. Backend speed tests run only while someone views the graph, one backend at a time, using the most recent user login for that server. The graph does not change quality or routing.
+Hover over a rate to see the source and age. Rates describe recent transfers. Network latency, socket buffers, transcoding and player pacing can affect them. Jellyswarrm never substitutes a playback limit or the client's speed test for the speed of a direct connection. Backend speed tests run only while someone views the graph, one backend at a time, using the most recent user login for that server. The graph does not change quality or routing.
 
 SQLite stores the latest backend rate per server and keeps device profiles separately by user, device ID, destination, delivery mode and source. These include client bitrate limits for diagnostics. Rates older than 24 hours disappear from the graph. Deleting the corresponding server or user removes its profiles. Writes are best effort so a busy database cannot stall playback.
 

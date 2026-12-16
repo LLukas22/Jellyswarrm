@@ -1,5 +1,6 @@
 //! Passive, best-effort observations. A playback limit is a client preference,
-//! never a throughput sample. A local probe has no backend even in redirect mode.
+//! never a throughput sample. A client's speed test is answered by a backend,
+//! but only its reply from Jellyswarrm is timed, so it names no backend.
 use crate::{auth::service::AuthorizationSession, protocol::device::Device, servers::Server};
 use sqlx::SqlitePool;
 use std::time::{Duration, Instant};
@@ -178,25 +179,31 @@ impl Bandwidth {
         }));
     }
 
-    /// Jellyfin Web waits for each response before requesting the next larger
-    /// size. The interval includes RTT and client processing, but unlike socket
-    /// write timing it includes the time spent draining the previous response.
-    pub(crate) fn probe(&self, session: &AuthorizationSession, size: usize) -> Meter {
-        let meter = self.meter(session, None);
-        if let Some((bytes, start)) = self.probes.remove(&meter.key()) {
-            let elapsed = start.elapsed().as_millis();
-            if matches!((bytes, size), (500_000, 1_000_000) | (1_000_000, 3_000_000))
-                && (20..=5000).contains(&elapsed)
-            {
-                self.record(
-                    session,
-                    None,
-                    "Test interval",
-                    (bytes * 8000 / elapsed as u64) as i64,
-                );
-            }
+    /// Call when a speed test request arrives. Jellyfin Web waits for each
+    /// response before requesting the next larger size. The interval includes
+    /// RTT and client processing, but unlike socket write timing it includes
+    /// the time spent draining the previous response.
+    pub(crate) fn probe(&self, session: &AuthorizationSession, size: Option<u64>) {
+        let key = (
+            session.user_id.as_str().to_owned(),
+            session.device.device_id.clone(),
+        );
+        let Some((bytes, start)) = self.probes.remove(&key) else {
+            return;
+        };
+        let elapsed = start.elapsed().as_millis();
+        if matches!(
+            (bytes, size),
+            (500_000, Some(1_000_000)) | (1_000_000, Some(3_000_000))
+        ) && (20..=5000).contains(&elapsed)
+        {
+            self.record(
+                session,
+                None,
+                "Test interval",
+                (bytes * 8000 / elapsed as u64) as i64,
+            );
         }
-        meter
     }
 
     pub(crate) fn meter(&self, session: &AuthorizationSession, server: Option<&Server>) -> Meter {
