@@ -34,6 +34,7 @@ mod request_policy;
 pub(crate) mod scan;
 mod shared_items;
 pub(crate) mod snapshots;
+mod streaming;
 
 use fetch::{fetch_catalog, FetchMode, FetchedCatalog};
 #[cfg(test)]
@@ -439,38 +440,43 @@ async fn build_compact_listing(
     )
     .await?;
     let mut listing = item_store::StoredListing::new(state.catalog_snapshots.item_store());
-    let keys = server_items
-        .into_iter()
-        .map(|source| {
-            let fetch::CompactSource {
-                listing: source,
-                keys,
-            } = source.server_items;
-            let start = listing.len();
-            listing.append(source);
-            (start..).zip(keys).collect()
-        })
-        .collect();
-    let mut order = postprocessing::interleave_sources(keys, |(_, key)| key.live_tv_view);
-    policy.sort.sort_compact(&mut order);
-    if let Some(scope) = policy.search {
-        listing.search = Some(Box::new(search::Index::new(
-            scope,
-            order
-                .iter_mut()
-                .map(|(_, key)| key.title.take().expect("searchable sort key"))
-                .collect(),
-            Some(store_revision),
-        )));
-    }
-    listing.finish(
-        order.into_iter().map(|(index, _)| index).collect(),
-        response_shape,
-    );
-    Ok(snapshots::SnapshotResponse {
-        response: snapshots::SnapshotBody::Stored(listing),
-        report,
+    // Sorting and building viewer indexes can take seconds on large
+    // inventories. Keep that CPU work off the async request workers.
+    tokio::task::spawn_blocking(move || {
+        let keys = server_items
+            .into_iter()
+            .map(|source| {
+                let fetch::CompactSource {
+                    listing: source,
+                    keys,
+                } = source.server_items;
+                let start = listing.len();
+                listing.append(source);
+                (start..).zip(keys).collect()
+            })
+            .collect();
+        let mut order = postprocessing::interleave_sources(keys, |(_, key)| key.live_tv_view);
+        policy.sort.sort_compact(&mut order);
+        // Consume sort keys as we index. A second vector of pending titles
+        // would keep hundreds of MiB live on a multi-million-item inventory.
+        let positions = order.iter().map(|(index, _)| *index).collect();
+        if let Some(scope) = policy.search {
+            listing.search = Some(Box::new(search::Index::new(
+                scope,
+                order
+                    .into_iter()
+                    .map(|(_, key)| key.title.expect("searchable sort key")),
+                Some(store_revision),
+            )));
+        }
+        listing.finish(positions, response_shape);
+        snapshots::SnapshotResponse {
+            response: snapshots::SnapshotBody::Stored(listing),
+            report,
+        }
     })
+    .await
+    .map_err(|error| ApplicationError::Internal(error.into()))
 }
 
 async fn catalog_name_policy(state: &MediaServices) -> crate::media::presentation::ItemNamePolicy {
@@ -547,24 +553,21 @@ pub(super) async fn finalize_snapshot_response(
         use crate::media::presentation::ItemPresentation;
         let mut items = items;
         items.order(policy);
-        let titles = items
-            .items_mut()
-            .iter()
-            .map(|item| {
-                let aliases = match &item.presentation {
-                    ItemPresentation::Merged(names) => Some(names.as_slice()),
-                    _ => None,
-                };
-                search::Title::new(item, aliases)
-            })
-            .collect();
+        let titles = items.items_mut().iter().map(|item| {
+            let aliases = match &item.presentation {
+                ItemPresentation::Merged(names) => Some(names.as_slice()),
+                _ => None,
+            };
+            search::PendingTitle::new(item, aliases)
+        });
+        let index = search::Index::new(scope.clone(), titles, None);
         let response =
             snapshots::SnapshotBody::Items(items.present(policy.pagination, response_shape));
         let mut listing = state
             .catalog_snapshots
             .item_store()
             .store_listing(response)?;
-        listing.search = Some(Box::new(search::Index::new(scope.clone(), titles, None)));
+        listing.search = Some(Box::new(index));
         return Ok(snapshots::SnapshotBody::Stored(listing));
     }
     Ok(snapshots::SnapshotBody::Items(

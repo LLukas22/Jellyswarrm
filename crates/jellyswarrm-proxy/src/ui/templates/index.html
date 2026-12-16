@@ -68,13 +68,12 @@
                     </span>
                 {% when None %}{% endmatch %}
             </p>
-            <p style="margin: 0.5rem 0 0 0; color: var(--pico-muted-color); font-size: 0.75rem;">
-                <i class="fas fa-film" style="margin-right: 0.5rem;"></i>
-                {% match jellyfin_ui_version %}{% when Some with (ui) %}<a href="https://github.com/jellyfin/jellyfin-web/releases/tag/v{{ ui.version }}" target="_blank" rel="noopener noreferrer">Jellyfin Web UI {{ ui.version }}</a>{% when None %}Jellyfin Web UI: UNKNOWN{% endmatch %}
-            </p>
-            <p style="margin: 0.5rem 0 0 0; color: var(--pico-muted-color); font-size: 0.75rem;">
-                <i class="fas fa-heart" style="margin-right: 0.25rem; color: var(--pico-del-color);"></i>
-                Built with Rust &amp; HTMX
+            <p class="footer-details">
+                {% if let Some(hash) = build_hash %}
+                <span><i class="fas fa-code-branch" aria-hidden="true"></i> <a href="https://github.com/LLukas22/Jellyswarrm/commit/{{ hash }}" target="_blank" rel="noopener noreferrer">Build {{ hash }}</a></span>
+                {% endif %}
+                <span><i class="fas fa-film" aria-hidden="true"></i> {% match jellyfin_ui_version %}{% when Some with (ui) %}<a href="https://github.com/jellyfin/jellyfin-web/releases/tag/v{{ ui.version }}" target="_blank" rel="noopener noreferrer">Jellyfin Web UI {{ ui.version }}</a>{% when None %}Jellyfin Web UI: UNKNOWN{% endmatch %}</span>
+                <span><i class="fas fa-heart" style="color: var(--pico-del-color);" aria-hidden="true"></i> Built with Rust &amp; HTMX</span>
             </p>
         </div>
     </footer>

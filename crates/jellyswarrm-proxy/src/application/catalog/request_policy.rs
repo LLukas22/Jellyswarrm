@@ -6,7 +6,7 @@ use crate::media::storage::MediaStorageService;
 use std::collections::BTreeSet;
 
 /// Largest `Limit` treated as a bounded row. Home-screen rows ask for 12–24.
-const MAX_BOUNDED_ROW_LIMIT: usize = 100;
+pub(super) const MAX_BOUNDED_ROW_LIMIT: usize = 100;
 
 /// One interpretation of the client query, shared by fetching and finalization.
 pub(crate) struct CatalogRequestPolicy {

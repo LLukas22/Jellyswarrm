@@ -1,6 +1,7 @@
 //! Search only complete, compatible listings. The index follows the final
 //! item order and contains no credentials, item payloads or independent cache.
 mod facets;
+mod home;
 mod relations;
 use super::{
     postprocessing::{Pagination, SortPolicy},
@@ -26,7 +27,7 @@ pub(super) struct Scope {
     pub sort: SortPolicy,
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 struct Filters {
     favorite: Option<bool>,
     played: Option<bool>,
@@ -110,6 +111,7 @@ impl Filters {
 }
 
 pub(super) struct Request {
+    pub home_key: Option<[u8; 32]>,
     pub selection: Option<Selection>,
     pub exact_name: bool,
     pub upcoming_since: Option<i64>,
@@ -301,6 +303,7 @@ impl Request {
                 missing,
                 sort,
             },
+            home_key: None,
             selection: None,
             exact_name: false,
             upcoming_since: None,
@@ -351,6 +354,10 @@ impl Request {
                 && !self.scope.fields.contains(f)
         }) || !self.scope.image_types.is_empty()
             || self.scope.image_limit.is_some()
+    }
+
+    pub fn is_resume(&self) -> bool {
+        self.filters.resumable && self.selection.is_none() && self.term.is_none()
     }
 
     pub fn is_inventory(&self) -> bool {
@@ -427,7 +434,6 @@ pub(super) struct Title {
     link: Option<Box<relations::Link>>,
     created: Option<i64>,
     premiere: Option<i64>,
-    id: Box<str>,
     state: Option<(bool, bool, bool)>,
     media_type: Option<Box<str>>,
     year: Option<i32>,
@@ -439,7 +445,15 @@ pub(super) struct Title {
     missing: bool,
 }
 
-impl Title {
+/// Build-only fields. Once the index is published, the ID belongs to
+/// positions and the order of in-progress items encodes their play dates.
+pub(super) struct PendingTitle {
+    id: Box<str>,
+    played: Option<Box<str>>,
+    title: Title,
+}
+
+impl PendingTitle {
     pub fn new(item: &MediaItem, aliases: Option<&[String]>) -> Self {
         let mut names = String::new();
         for name in item
@@ -457,49 +471,57 @@ impl Title {
             }
         }
         Self {
-            facets: facets::Facets::new(item, aliases.is_some()),
-            link: relations::Link::new(item),
-            premiere: item
-                .premiere_date
-                .as_deref()
-                .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
-                .map(|date| date.timestamp()),
-            created: item
-                .date_created
-                .as_deref()
-                .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
-                .map(|date| date.timestamp_millis()),
             id: item.id.as_str().into(),
-            state: item
+            played: item
                 .user_data
                 .as_ref()
-                .map(|d| (d.is_favorite, d.played, d.playback_position_ticks > 0)),
-            media_type: item
-                .extra
-                .get("MediaType")
-                .and_then(|v| v.as_str())
+                .filter(|data| data.playback_position_ticks > 0)
+                .and_then(|data| data.last_played_date.as_deref())
                 .map(Into::into),
-            year: item.production_year,
-            rating: item.official_rating.as_deref().map(Into::into),
-            genres: item
-                .extra
-                .get("Genres")
-                .and_then(|v| v.as_array())
-                .into_iter()
-                .flatten()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect(),
-            tags: item.tags.clone().unwrap_or_default().into(),
-            kind: item.item_type.clone(),
-            missing: item
-                .extra
-                .get("IsMissing")
-                .and_then(|v| v.as_bool())
-                .unwrap_or_else(|| {
-                    item.extra.get("LocationType").and_then(|v| v.as_str()) == Some("Virtual")
-                        && item.item_type.as_str() == "Episode"
-                }),
-            names: names.into(),
+            title: Title {
+                facets: facets::Facets::new(item, aliases.is_some()),
+                link: relations::Link::new(item),
+                premiere: item
+                    .premiere_date
+                    .as_deref()
+                    .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
+                    .map(|date| date.timestamp()),
+                created: item
+                    .date_created
+                    .as_deref()
+                    .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
+                    .map(|date| date.timestamp_millis()),
+                state: item
+                    .user_data
+                    .as_ref()
+                    .map(|d| (d.is_favorite, d.played, d.playback_position_ticks > 0)),
+                media_type: item
+                    .extra
+                    .get("MediaType")
+                    .and_then(|v| v.as_str())
+                    .map(Into::into),
+                year: item.production_year,
+                rating: item.official_rating.as_deref().map(Into::into),
+                genres: item
+                    .extra
+                    .get("Genres")
+                    .and_then(|v| v.as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect(),
+                tags: item.tags.clone().unwrap_or_default().into(),
+                kind: item.item_type.clone(),
+                missing: item
+                    .extra
+                    .get("IsMissing")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or_else(|| {
+                        item.extra.get("LocationType").and_then(|v| v.as_str()) == Some("Virtual")
+                            && item.item_type.as_str() == "Episode"
+                    }),
+                names: names.into(),
+            },
         }
     }
 }
@@ -507,20 +529,50 @@ impl Title {
 pub(super) struct Index {
     pub scope: Scope,
     pub titles: Vec<Title>,
+    resume: Option<Box<[usize]>>,
+    video_resume: Option<Box<[usize]>>,
+    next_up: Option<Box<[relations::NextEpisode]>>,
+    latest: Option<(Box<[usize]>, usize)>,
     positions: HashMap<Box<str>, usize>,
     children: HashMap<usize, Vec<usize>>,
     unlinked: std::collections::HashSet<String>,
     pub store_revision: Option<u64>,
-    pub order: std::sync::Mutex<Option<(SortPolicy, Vec<usize>)>>,
+    // A Vec collected from sort keys can reuse their much larger buffer.
+    // Charge and retain exactly one position per item.
+    pub order: std::sync::Mutex<Option<(SortPolicy, Box<[usize]>)>>,
 }
 
 impl Index {
-    pub fn new(scope: Scope, mut titles: Vec<Title>, store_revision: Option<u64>) -> Self {
-        let positions: HashMap<Box<str>, usize> = titles
-            .iter_mut()
-            .enumerate()
-            .map(|(i, t)| (std::mem::take(&mut t.id), i))
-            .collect();
+    pub fn new(
+        scope: Scope,
+        pending: impl ExactSizeIterator<Item = PendingTitle>,
+        store_revision: Option<u64>,
+    ) -> Self {
+        let mut positions = HashMap::with_capacity(pending.len());
+        let mut titles = Vec::with_capacity(pending.len());
+        let mut resume = Some(Vec::new());
+        for (i, row) in pending.enumerate() {
+            match row.title.state {
+                Some((_, _, true)) => {
+                    if let Some(resume) = &mut resume {
+                        resume.push((i, row.played, row.id.clone()));
+                    }
+                }
+                // A narrower request may still be answerable. Let normal
+                // filtering decide whether the unknown row is relevant.
+                None => resume = None,
+                _ => {}
+            }
+            positions.insert(row.id, i);
+            titles.push(row.title);
+        }
+        let resume = resume.map(|mut rows| {
+            rows.sort_by(|(_, a, aid), (_, b, bid)| {
+                crate::protocol::models::compare_dates(b.as_deref(), a.as_deref())
+                    .then_with(|| aid.cmp(bid))
+            });
+            rows.iter().map(|(pos, _, _)| *pos).collect()
+        });
         // Retain positions, never another copy of a series or album DTO.
         let mut children = HashMap::<usize, Vec<usize>>::new();
         let mut unlinked = std::collections::HashSet::new();
@@ -536,7 +588,11 @@ impl Index {
                 unlinked.insert(title.kind.as_str().to_ascii_lowercase());
             }
         }
-        Self {
+        let mut index = Self {
+            resume,
+            video_resume: None,
+            next_up: None,
+            latest: None,
             children,
             unlinked,
             scope,
@@ -544,7 +600,13 @@ impl Index {
             positions,
             store_revision,
             order: Default::default(),
-        }
+        };
+        index.build_home_rows();
+        index
+    }
+
+    pub fn resume_order(&self) -> Option<&[usize]> {
+        self.resume.as_deref()
     }
 
     pub fn position(&self, id: &str) -> Option<usize> {
@@ -553,6 +615,16 @@ impl Index {
 
     pub fn bytes(&self) -> usize {
         std::mem::size_of::<Self>()
+            + self
+                .video_resume
+                .as_deref()
+                .map_or(0, std::mem::size_of_val)
+            + self.resume.as_deref().map_or(0, std::mem::size_of_val)
+            + self.next_up.as_deref().map_or(0, std::mem::size_of_val)
+            + self
+                .latest
+                .as_ref()
+                .map_or(0, |(rows, _)| std::mem::size_of_val(&**rows))
             + self.titles.len() * std::mem::size_of::<usize>()
             + self.titles.capacity() * std::mem::size_of::<Title>()
             + self.scope.image_types.capacity() * std::mem::size_of::<String>()
@@ -649,8 +721,19 @@ impl Index {
     }
 
     pub fn page(&self, request: &Request, order: Option<&[usize]>) -> Option<(Vec<usize>, usize)> {
+        self.window(request, order, request.page)
+    }
+
+    pub fn window(
+        &self,
+        request: &Request,
+        order: Option<&[usize]>,
+        page: Pagination,
+    ) -> Option<(Vec<usize>, usize)> {
+        if let Some(window) = self.home_window(request, page) {
+            return Some(window);
+        }
         let term = request.term.as_deref().unwrap_or_default();
-        let page = request.page;
         if request.selection.is_none()
             && request.is_inventory()
             && request.scope.kinds == self.scope.kinds

@@ -22,6 +22,30 @@ pub(crate) enum FailureStage {
     HlsDeadline,
 }
 
+/// Where and why a payload did not fit its typed model.
+pub(crate) struct PayloadError {
+    pub(crate) path: String,
+    pub(crate) cause: serde_json::Error,
+}
+
+impl fmt::Display for PayloadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.path, redacted_json_error(&self.cause))
+    }
+}
+
+/// Serde quotes the offending string ("invalid type: string \"…\""). Field names
+/// and expected types are enough to diagnose a mismatch, so drop the value.
+fn redacted_json_error(error: &serde_json::Error) -> String {
+    let message = error.to_string();
+    match (message.find('"'), message.rfind('"')) {
+        (Some(start), Some(end)) if start < end => {
+            format!("{}…{}", &message[..=start], &message[end..])
+        }
+        _ => message,
+    }
+}
+
 pub(crate) enum ApplicationError {
     InvalidInput(&'static str),
     InvalidRequestJson(serde_json::Error),
@@ -41,7 +65,7 @@ pub(crate) enum ApplicationError {
     UpstreamStatus(StatusCode),
     InvalidUpstreamJson(serde_json::Error),
     InvalidUpstreamPayload(&'static str),
-    InvalidProcessedJson(serde_json::Error),
+    InvalidProcessedJson(PayloadError),
     Storage(sqlx::Error),
     Serialization(serde_json::Error),
     Internal(anyhow::Error),
@@ -77,6 +101,43 @@ impl ApplicationError {
             _ => false,
         }
     }
+}
+
+/// The cause chain for logs. `Display` hides causes because they may contain
+/// credentials or private data, so only kinds known to be safe are spelled out.
+pub(crate) fn diagnostic(error: &(dyn Error + 'static)) -> String {
+    use crate::translation::ProcessingErrors;
+
+    if let Some(error) = error.downcast_ref::<ApplicationError>() {
+        return match error.source() {
+            // Already describes its cause.
+            Some(_) if matches!(error, ApplicationError::InvalidProcessedJson(_)) => {
+                error.to_string()
+            }
+            Some(cause) => format!("{error}: {}", diagnostic(cause)),
+            None => error.to_string(),
+        };
+    }
+    if let Some(errors) = error.downcast_ref::<ProcessingErrors>() {
+        let first = errors
+            .causes
+            .first()
+            .map(|cause| diagnostic(cause.as_ref()));
+        return format!(
+            "{} field error(s), first: {}",
+            errors.causes.len(),
+            first.unwrap_or_default()
+        );
+    }
+    if let Some(error) = error.downcast_ref::<serde_json::Error>() {
+        return redacted_json_error(error);
+    }
+    if let Some(error) = error.downcast_ref::<sqlx::Error>() {
+        return error.to_string();
+    }
+    error
+        .source()
+        .map_or_else(|| "cause withheld".to_owned(), diagnostic)
 }
 
 impl From<crate::protocol::body::JsonBodyError> for ApplicationError {
@@ -159,6 +220,10 @@ impl fmt::Display for ApplicationError {
             Self::MissingIdentity(identity) => {
                 return write!(f, "missing operation identity: {identity}")
             }
+            // Field path and reason, without the payload's value.
+            Self::InvalidProcessedJson(error) => {
+                return write!(f, "invalid processed JSON at {error}")
+            }
             _ => {}
         }
         f.write_str(match self {
@@ -202,8 +267,8 @@ impl Error for ApplicationError {
             Self::TargetSelection(error) => Some(error),
             Self::InvalidRequestJson(error)
             | Self::InvalidUpstreamJson(error)
-            | Self::InvalidProcessedJson(error)
             | Self::Serialization(error) => Some(error),
+            Self::InvalidProcessedJson(error) => Some(&error.cause),
             Self::Storage(error) => Some(error),
             Self::Internal(error) | Self::InvalidRouting(error) => Some(error.as_ref()),
             Self::RequestBody(error) => Some(error.as_ref()),
@@ -322,6 +387,48 @@ mod tests {
         )));
         assert!(preparation.source().unwrap().is::<std::io::Error>());
         assert!(!format!("{preparation:?}").contains("private"));
+    }
+
+    #[test]
+    fn diagnostics_spell_out_safe_causes_and_withhold_the_rest() {
+        use crate::translation::ProcessingErrors;
+        let storage = || anyhow::Error::new(sqlx::Error::PoolClosed).context("private context");
+        let json = serde_json::from_value::<i32>("private".into()).unwrap_err();
+        for (error, expected) in [
+            (
+                ApplicationError::Storage(sqlx::Error::PoolClosed).at(FailureStage::PlaybackCommit),
+                format!(
+                    "workflow stage failed: workflow storage failure: {}",
+                    sqlx::Error::PoolClosed
+                ),
+            ),
+            (
+                ApplicationError::Internal(
+                    ProcessingErrors {
+                        causes: vec![storage(), storage()],
+                    }
+                    .into(),
+                ),
+                format!(
+                    "workflow preparation failure: 2 field error(s), first: {}",
+                    sqlx::Error::PoolClosed
+                ),
+            ),
+            (
+                ApplicationError::Serialization(json),
+                "workflow serialization failure: invalid type: string \"…\", expected i32".into(),
+            ),
+            (
+                ApplicationError::Internal(anyhow::anyhow!("private detail")),
+                "workflow preparation failure: cause withheld".into(),
+            ),
+            (
+                ApplicationError::MissingIdentity("base media mapping"),
+                "missing operation identity: base media mapping".into(),
+            ),
+        ] {
+            assert_eq!(diagnostic(&error), expected);
+        }
     }
 
     #[test]

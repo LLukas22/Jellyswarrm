@@ -1018,6 +1018,243 @@
   }
 }
 
+/* Admin server account browser */
+.account-heading {
+  justify-content: space-between;
+  margin-bottom: 0.5rem;
+}
+
+.account-heading :is(h2, h4),
+#account-browser h3 {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+#account-browser article {
+  --directory-tint: color-mix(in srgb, var(--pico-primary) 7%, var(--pico-card-background-color));
+  width: min(38rem, calc(100% - 1.5rem));
+  max-width: none;
+  margin: 0.75rem;
+  padding: 1rem;
+  border-radius: 0.75rem;
+  overflow-wrap: anywhere;
+}
+
+#account-browser header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 0 0 0.85rem;
+  padding: 0;
+  background: none;
+  border: 0;
+}
+
+#account-browser h3 {
+  font-size: 1.15rem;
+}
+
+#account-browser [rel=prev] {
+  order: 1;
+  flex: none;
+  width: 2rem;
+  height: 2rem;
+  margin: 0;
+  background-size: 0.85rem;
+}
+
+/* Keep controls in view while scrolling long directories. */
+#account-browser article:has(.account-results) {
+  display: flex;
+  flex-direction: column;
+  height: min(39rem, calc(100dvh - 1.5rem));
+  max-height: calc(100dvh - 1.5rem);
+}
+
+.account-results {
+  overflow-y: auto;
+  min-height: 5rem;
+  overscroll-behavior: contain;
+  margin: 0 -0.25rem;
+  padding: 0 0.25rem;
+}
+
+#account-browser [hidden],
+#account-browser:not(.is-picking) .account-row button {
+  display: none;
+}
+
+.account-filters {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  gap: 0.6rem;
+}
+
+.account-filters :is(input, select) {
+  margin: 0;
+  height: 2.45rem;
+  padding-block: 0;
+  border-radius: 0.45rem;
+  font-size: max(16px, 0.85rem);
+}
+
+.account-filters:has(select[hidden]) {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.account-options {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem 1rem;
+  margin: 0.75rem 0 0.9rem;
+}
+
+.account-options small {
+  color: var(--pico-muted-color);
+  font-size: 0.78rem;
+}
+
+#account-browser label {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0;
+  font-size: 0.85rem;
+  cursor: pointer;
+}
+
+#account-browser input[type=checkbox] {
+  margin: 0;
+}
+
+.account-results section {
+  margin: 0 0 0.85rem;
+}
+
+.account-results .account-heading {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  margin: 0;
+  padding: 0.3rem 0.6rem;
+  background: var(--directory-tint);
+  border-radius: 0.45rem;
+}
+
+.account-results h4 {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.9rem;
+}
+
+.account-results h4::before,
+.account-results .account-heading button::before,
+.account-row::before {
+  font: 900 0.8rem "Font Awesome 6 Free";
+}
+
+.account-results h4::before {
+  content: "\f233" / "";
+  color: var(--pico-primary);
+}
+
+.account-results h4 small:not(:empty) {
+  flex: none;
+  padding: 0.1rem 0.45rem;
+  border-radius: 1rem;
+  background: var(--pico-card-background-color);
+  font-size: 0.72rem;
+}
+
+.account-results .account-heading button {
+  border-color: transparent;
+  background: transparent;
+  color: var(--pico-primary);
+  padding-inline: 0.25rem;
+}
+
+.account-results .account-heading button::before {
+  content: "\f2f1" / "";
+  font-size: 0.7rem;
+}
+
+.account-results .account-heading button:hover {
+  text-decoration: underline;
+}
+
+.account-results small {
+  color: var(--pico-muted-color);
+  font-weight: normal;
+}
+
+.account-results [role=status] > small {
+  display: block;
+  padding: 0.65rem;
+}
+
+.account-row {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  padding: 0.55rem 0.6rem;
+  font-size: 0.9rem;
+}
+
+.account-row + .account-row {
+  border-top: 1px solid var(--pico-muted-border-color);
+}
+
+.account-row::before {
+  content: "\f007" / "";
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 1.9rem;
+  height: 1.9rem;
+  background: var(--directory-tint);
+  border-radius: 50%;
+  color: var(--pico-primary);
+}
+
+.account-row small {
+  display: block;
+}
+
+.account-row[data-linked=true] small {
+  color: var(--pico-ins-color);
+}
+
+.account-row button {
+  flex: none;
+  width: auto;
+  margin: 0 0 0 auto;
+  padding: 0.35rem 0.7rem;
+  font-size: 0.8rem;
+  border-radius: 0.4rem;
+}
+
+@media (max-width: 540px) {
+  .account-filters {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  #account-browser article:has(.account-results) {
+    height: calc(100dvh - 1.5rem);
+  }
+
+  .account-row {
+    padding-inline: 0.25rem;
+  }
+
+  .account-row button,
+  .account-filters :is(input, select) {
+    min-height: 44px;
+  }
+}
+
 /* Filter Bar */
 .filter-bar {
   margin-bottom: 1rem;
@@ -1129,4 +1366,22 @@ i.danger {
   margin: -0.25rem 0 var(--pico-spacing);
   color: var(--pico-muted-color);
   font-size: 0.85rem;
+}
+
+.footer-details {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.25rem 1.25rem;
+  margin: 0.5rem 0 0;
+  color: var(--pico-muted-color);
+  font-size: 0.75rem;
+}
+
+.footer-details > span {
+  white-space: nowrap;
+}
+
+.footer-details i {
+  margin-right: 0.25rem;
 }

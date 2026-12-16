@@ -3,6 +3,8 @@ use super::*;
 
 /// Rows per batched statement: at most five bound values each, well under
 /// SQLite's variable limit.
+/// Only cache full batches. Each tail length otherwise leaves a distinct
+/// prepared statement with potentially thousands of bindings per connection.
 const BATCH_ROWS: usize = 500;
 
 impl MediaStorageService {
@@ -182,7 +184,9 @@ impl MediaStorageService {
         // Members whose aliases this generation replaces: new members and
         // members last written by an older generation.
         let observed_at = chrono::Utc::now();
-        let members = aliases_by_mapping.into_iter().collect::<Vec<_>>();
+        // Keep adjacent SQLite writes on the same B-tree pages.
+        let mut members = aliases_by_mapping.into_iter().collect::<Vec<_>>();
+        members.sort_unstable_by_key(|(id, _)| *id);
         let mut replaced = HashSet::new();
         for chunk in members.chunks(BATCH_ROWS) {
             let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
@@ -207,6 +211,7 @@ impl MediaStorageService {
             replaced.extend(
                 query
                     .build_query_scalar::<i64>()
+                    .persistent(chunk.len() == BATCH_ROWS)
                     .fetch_all(&mut *transaction)
                     .await?,
             );
@@ -215,6 +220,7 @@ impl MediaStorageService {
             .into_iter()
             .filter(|(mapping_id, _)| replaced.contains(mapping_id))
             .collect::<Vec<_>>();
+        drop(replaced);
         for chunk in members.chunks(BATCH_ROWS) {
             let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
                 "DELETE FROM movie_version_aliases WHERE scope_id = ",
@@ -224,7 +230,12 @@ impl MediaStorageService {
             for (mapping_id, _) in chunk {
                 ids.push_bind(*mapping_id);
             }
-            query.push(")").build().execute(&mut *transaction).await?;
+            query
+                .push(")")
+                .build()
+                .persistent(chunk.len() == BATCH_ROWS)
+                .execute(&mut *transaction)
+                .await?;
         }
         let aliases = members
             .iter()
@@ -242,11 +253,18 @@ impl MediaStorageService {
                     .push_bind(alias.storage_provider())
                     .push_bind(alias.provider_id.clone());
             });
-            query.build().execute(&mut *transaction).await?;
+            query
+                .build()
+                .persistent(chunk.len() == BATCH_ROWS)
+                .execute(&mut *transaction)
+                .await?;
         }
 
+        drop(aliases);
+        drop(members);
         for (source_id, snapshot, observed_mapping_ids, type_generations) in resolved_snapshots {
-            let sighted = observed_mapping_ids.iter().copied().collect::<Vec<_>>();
+            let mut sighted = observed_mapping_ids.iter().copied().collect::<Vec<_>>();
+            sighted.sort_unstable();
             for chunk in sighted.chunks(BATCH_ROWS) {
                 let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
                     "INSERT INTO movie_catalog_sightings \
@@ -262,7 +280,11 @@ impl MediaStorageService {
                     " ON CONFLICT (source_id, media_mapping_id) DO UPDATE SET \
                      generation = MAX(movie_catalog_sightings.generation, excluded.generation)",
                 );
-                query.build().execute(&mut *transaction).await?;
+                query
+                    .build()
+                    .persistent(chunk.len() == BATCH_ROWS)
+                    .execute(&mut *transaction)
+                    .await?;
             }
 
             if snapshot.complete {
@@ -307,7 +329,12 @@ impl MediaStorageService {
                     for mapping_id in chunk {
                         ids.push_bind(*mapping_id);
                     }
-                    query.push(")").build().execute(&mut *transaction).await?;
+                    query
+                        .push(")")
+                        .build()
+                        .persistent(chunk.len() == BATCH_ROWS)
+                        .execute(&mut *transaction)
+                        .await?;
                 }
                 for kind in complete_types {
                     sqlx::query("INSERT INTO movie_catalog_type_generations (source_id, media_kind, committed_generation) VALUES (?, ?, ?) ON CONFLICT(source_id, media_kind) DO UPDATE SET committed_generation = MAX(committed_generation, excluded.committed_generation)")
@@ -400,6 +427,7 @@ impl MediaStorageService {
             found.extend(
                 query
                     .build_query_as::<(String, i64)>()
+                    .persistent(chunk.len() == BATCH_ROWS)
                     .fetch_all(&mut **transaction)
                     .await?,
             );
@@ -516,6 +544,7 @@ impl MediaStorageService {
             members[position].aliases.insert(alias);
         }
 
+        drop(member_positions);
         // Source routes reference the member's group through a composite FK.
         sqlx::query(
             r#"
@@ -541,7 +570,7 @@ impl MediaStorageService {
             r#"
             UPDATE movie_version_members
             SET group_id = NULL
-            WHERE scope_id = ?
+            WHERE scope_id = ? AND group_id IS NOT NULL
               AND EXISTS (
                   SELECT 1 FROM movie_catalog_sightings sighting
                   WHERE sighting.scope_id = movie_version_members.scope_id
@@ -567,6 +596,7 @@ impl MediaStorageService {
                 }
             }
         }
+        drop(alias_owners);
         let mut components = HashMap::<usize, Vec<usize>>::new();
         for index in 0..members.len() {
             let root = find_index(&mut parents, index);
@@ -617,6 +647,7 @@ impl MediaStorageService {
             })
             .collect::<Vec<_>>();
 
+        drop(historical_groups);
         let mut group_components = HashMap::<i64, Vec<usize>>::new();
         for (component_index, group_ids) in component_groups.iter().enumerate() {
             for group_id in group_ids {

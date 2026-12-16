@@ -375,8 +375,10 @@ pub(crate) struct MediaItem {
     pub(crate) display_preferences_id: Option<String>,
     pub(crate) tags: Option<Vec<String>>,
     pub(crate) series_primary_image_tag: Option<String>,
+    #[serde(default, deserialize_with = "image_tags")]
     pub(crate) image_tags: Option<ImageTags>,
     pub(crate) backdrop_image_tags: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "image_blur_hashes")]
     pub(crate) image_blur_hashes: Option<ImageBlurHashes>,
     pub(crate) original_title: Option<String>,
     pub(crate) media_sources: Option<Vec<MediaSource>>,
@@ -523,7 +525,7 @@ impl MediaSortValue<'_> {
     }
 }
 
-fn compare_dates(left: Option<&str>, right: Option<&str>) -> std::cmp::Ordering {
+pub(crate) fn compare_dates(left: Option<&str>, right: Option<&str>) -> std::cmp::Ordering {
     match (left, right) {
         (Some(left), Some(right)) => match (
             chrono::DateTime::parse_from_rfc3339(left),
@@ -619,12 +621,13 @@ pub(crate) struct Chapter {
 #[multi_case_struct(pascal, camel)]
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub(crate) struct Person {
-    pub(crate) name: String,
-    pub(crate) id: String,
+    pub(crate) name: Option<String>,
+    pub(crate) id: Option<String>,
     pub(crate) role: Option<String>,
     #[serde(rename = "Type")]
-    pub(crate) person_type: String,
+    pub(crate) person_type: Option<String>,
     pub(crate) primary_image_tag: Option<String>,
+    #[serde(default, deserialize_with = "image_blur_hashes")]
     pub(crate) image_blur_hashes: Option<ImageBlurHashes>,
 }
 
@@ -640,11 +643,13 @@ pub(crate) struct GenreItem {
     pub(crate) name: String,
     pub(crate) id: String,
 }
+/// Metadata plugins supply these, and Jellyfin omits whatever they leave null.
+#[skip_serializing_none]
 #[multi_case_struct(pascal, camel)]
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub(crate) struct ExternalUrl {
-    pub(crate) name: String,
-    pub(crate) url: String,
+    pub(crate) name: Option<String>,
+    pub(crate) url: Option<String>,
 }
 
 #[skip_serializing_none]
@@ -657,8 +662,8 @@ pub(crate) struct UserData {
     pub(crate) play_count: i32,
     pub(crate) is_favorite: bool,
     pub(crate) played: bool,
-    pub(crate) key: String,
-    pub(crate) item_id: String,
+    pub(crate) key: Option<String>,
+    pub(crate) item_id: Option<String>,
     pub(crate) played_percentage: Option<f64>,
     pub(crate) last_played_date: Option<String>,
     pub(crate) unplayed_item_count: Option<i32>,
@@ -668,3 +673,29 @@ pub(crate) type ImageTags = std::collections::HashMap<String, String>;
 
 pub(crate) type ImageBlurHashes =
     std::collections::HashMap<String, std::collections::HashMap<String, String>>;
+
+/// Jellyfin's schema allows null tags and hashes. They name no image, so they
+/// are dropped instead of failing the whole item.
+fn image_tags<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<ImageTags>, D::Error> {
+    let tags = Option::<HashMap<String, Option<String>>>::deserialize(d)?;
+    Ok(tags.map(without_nulls))
+}
+
+fn image_blur_hashes<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<ImageBlurHashes>, D::Error> {
+    let hashes =
+        Option::<HashMap<String, Option<HashMap<String, Option<String>>>>>::deserialize(d)?;
+    Ok(hashes.map(|kinds| {
+        without_nulls(kinds)
+            .into_iter()
+            .map(|(kind, hashes)| (kind, without_nulls(hashes)))
+            .collect()
+    }))
+}
+
+fn without_nulls<T>(map: HashMap<String, Option<T>>) -> HashMap<String, T> {
+    map.into_iter()
+        .filter_map(|(key, value)| Some((key, value?)))
+        .collect()
+}

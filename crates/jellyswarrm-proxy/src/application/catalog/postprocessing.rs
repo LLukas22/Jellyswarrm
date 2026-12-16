@@ -204,7 +204,7 @@ pub(super) enum SortPolicy {
 }
 
 pub(super) struct SortKey {
-    pub(super) title: Option<super::search::Title>,
+    pub(super) title: Option<super::search::PendingTitle>,
     values: Box<[MediaSortValue<'static>]>,
     id: String,
     pub(super) live_tv_view: bool,
@@ -334,6 +334,11 @@ impl SortPolicy {
             },
             live_tv_view: is_live_tv_user_view(item),
         }
+    }
+
+    pub(super) fn is_recently_played(&self) -> bool {
+        matches!(self, Self::Fields(fields) if matches!(fields.as_slice(),
+            [SortCriterion {field: ItemSortBy::DatePlayed, order: SortOrder::Descending}]))
     }
 
     pub(super) fn sort_compact(&self, items: &mut [(usize, SortKey)]) {

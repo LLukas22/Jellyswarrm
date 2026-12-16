@@ -151,8 +151,11 @@ fn media_item_fixture_preserves_fields_and_round_trips() {
     // Test external URLs
     let external_urls = media_item.external_urls.unwrap();
     assert_eq!(external_urls.len(), 3);
-    assert_eq!(external_urls[0].name, "IMDb");
-    assert_eq!(external_urls[0].url, "https://www.imdb.com/title/tt1877830");
+    assert_eq!(external_urls[0].name.as_deref(), Some("IMDb"));
+    assert_eq!(
+        external_urls[0].url.as_deref(),
+        Some("https://www.imdb.com/title/tt1877830")
+    );
 
     // Test media sources
     let media_sources = media_item.media_sources.unwrap();
@@ -214,6 +217,35 @@ fn partial_media_item_leaves_optional_fields_absent() {
     assert!(media_item.etag.is_none());
     assert!(media_item.can_delete.is_none());
     assert!(media_item.external_urls.is_none());
+}
+
+#[test]
+fn incomplete_metadata_does_not_reject_an_item() {
+    let item: MediaItem = serde_json::from_value(json!({
+        "Id": "series", "Type": "Series",
+        "ExternalUrls": [{"Name": "Plugin"}, {"Name": null, "Url": "https://example.com"}],
+        "People": [{"Id": "person", "ImageBlurHashes": {"Primary": {"a": null, "b": "hash"}}}],
+        "ImageTags": {"Primary": "tag", "Logo": null},
+        "ImageBlurHashes": {"Primary": {"tag": "hash", "old": null}, "Logo": null},
+        "UserData": {
+            "PlaybackPositionTicks": 0, "PlayCount": 0, "IsFavorite": false, "Played": false
+        }
+    }))
+    .unwrap();
+    // Missing values stay missing: the proxy must not invent empty ones.
+    assert_eq!(
+        serde_json::to_value(item).unwrap(),
+        json!({
+            "Id": "series", "Type": "Series",
+            "ExternalUrls": [{"Name": "Plugin"}, {"Url": "https://example.com"}],
+            "People": [{"Id": "person", "ImageBlurHashes": {"Primary": {"b": "hash"}}}],
+            "ImageTags": {"Primary": "tag"},
+            "ImageBlurHashes": {"Primary": {"tag": "hash"}},
+            "UserData": {
+                "PlaybackPositionTicks": 0, "PlayCount": 0, "IsFavorite": false, "Played": false
+            }
+        })
+    );
 }
 
 #[test]

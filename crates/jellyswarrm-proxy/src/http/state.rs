@@ -5,6 +5,7 @@ use crate::{
         admin::{
             libraries::LibraryAdministration,
             servers::{ServerAdministration, ServerCredentials},
+            users::UserAdministration,
         },
         client_sessions::SessionOperations,
         media_services::MediaServices,
@@ -147,6 +148,7 @@ pub(crate) struct ManagementState {
     pub(crate) server_administration: ServerAdministration,
     pub(crate) library_views: crate::application::library_views::LibraryViews,
     pub(crate) library_administration: LibraryAdministration,
+    pub(crate) user_administration: UserAdministration,
 }
 
 #[cfg(test)]

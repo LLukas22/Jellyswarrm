@@ -53,8 +53,13 @@
 
     {% if !uwm.available_servers.is_empty() %}
     <section>
-        <h4 style="margin-bottom:.5rem;">Add server mapping</h4>
         <form hx-post="/{{ ui_route }}/users/mappings" hx-target="#user-{{ uwm.user.id }}" hx-swap="outerHTML settle:300ms" hx-disabled-elt="this">
+            <div class="account-heading server-actions">
+                <h4>Add server mapping</h4>
+                {% if uwm.can_choose_account %}
+                <button type="button" class="server-action outline" onclick="document.getElementById('account-browser').browseAccounts(this.form)">Choose server account</button>
+                {% endif %}
+            </div>
             <input type="hidden" name="user_id" value="{{ uwm.user.id }}">
             <div class="grid" style="--pico-grid-gap:1rem; align-items:end;">
                 <label>Server

@@ -86,13 +86,14 @@ To manually create a user in Jellyswarrm without federation:
   <img src="./images/add_mapping.png" alt="Add Mapping" width="90%">
 </p>
 
-To manually link a user to additional server accounts (e.g. if they have different passwords or usernames on different servers):
+Once at least one server has saved admin credentials, go to **Users** and choose **Browse server accounts** to see which Jellyfin accounts are linked to local users. Search by either username, filter by server, or select **Unlinked only**. Each server loads independently using its saved admin credentials. Use **Refresh** beside a server to retry it.
 
-1. In the **Users** section, find the user you want to extend with server mappings.
-2. If the user does not yet have a mapping for a server, a dropdown menu will appear under their entry.
-3. Select the target server from the dropdown.
-4. Enter the **username** and **password** for the Jellyfin account on that server.
-5. Click **Add** to save the mapping.
+To link an existing Jellyfin account to a local user:
+
+1. Under that user’s **Add server mapping**, select **Choose server account**. The button appears when at least one server with saved admin credentials is still unmapped for this user.
+2. Choose an account to fill in the server and username. You can also enter them manually, even without server admin credentials.
+3. Review the selection and enter the Jellyfin password. Leave it blank for a passwordless account.
+4. Select **Add** to validate and save the mapping. Browsing and choosing accounts alone make no changes.
 
 Users can also link their own accounts from **Connected Servers** in the Jellyswarrm UI. For an available server, choose **Connect**, then select **Password** or **Quick Connect** in the dialog. Quick Connect displays a code to approve in an already signed-in Jellyfin client on that *backend* server, where Quick Connect must be enabled. The code is temporary; Jellyswarrm saves the resulting backend access token for future logins. If the token is revoked, choose **Reconnect** on the connected server and select either sign-in method. Expired codes or connection errors can be retried from the dialog. Jellyfin does not provide a refresh token for this flow. Existing Jellyfin app sessions may need to sign in to Jellyswarrm again to pick up a newly linked server.
 
