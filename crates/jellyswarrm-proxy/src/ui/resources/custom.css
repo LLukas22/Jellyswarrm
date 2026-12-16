@@ -1130,3 +1130,21 @@ i.danger {
   color: var(--pico-muted-color);
   font-size: 0.85rem;
 }
+
+.footer-details {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.25rem 1.25rem;
+  margin: 0.5rem 0 0;
+  color: var(--pico-muted-color);
+  font-size: 0.75rem;
+}
+
+.footer-details > span {
+  white-space: nowrap;
+}
+
+.footer-details i {
+  margin-right: 0.25rem;
+}

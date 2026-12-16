@@ -134,6 +134,10 @@ embedded assets in `crates/jellyswarrm-proxy/static/`, including UI version and
 commit metadata. Run it again after updating the UI submodule or editing the UI.
 Cargo only builds Rust; it never invokes npm or git.
 
+The management UI shows the short commit hash of the build below the version. It
+is read from the `.git` directory; when building without one, set
+`JELLYSWARRM_BUILD_COMMIT` to the commit hash, or the line is left out.
+
 For Rust-only development, `cargo check`, `cargo clippy`, and `cargo test` work
 without Node.js or a UI build. A missing UI gets a development placeholder.
 Release builds reject this placeholder: build the real UI with `just ui` first.
