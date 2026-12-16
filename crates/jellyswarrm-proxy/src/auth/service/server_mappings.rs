@@ -12,6 +12,21 @@ pub(crate) enum MappingCredentialError {
 }
 
 impl UserAuthorizationService {
+    /// Directory lookups only need names, never mapping credentials.
+    pub(crate) async fn mapped_usernames(
+        &self,
+        server_id: ServerId,
+    ) -> Result<Vec<(String, String)>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT m.mapped_username, u.original_username FROM server_mappings m
+             JOIN users u ON u.id = m.user_id WHERE m.server_id = ?
+             ORDER BY u.original_username COLLATE NOCASE",
+        )
+        .bind(server_id.as_i64())
+        .fetch_all(&self.pool)
+        .await
+    }
+
     pub(super) fn mapping_credentials_changed(
         &self,
         existing_mapping: &ServerMapping,

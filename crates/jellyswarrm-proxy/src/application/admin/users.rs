@@ -2,7 +2,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use crate::{
-    auth::{service::MappingAuth, UserAuthorizationService},
+    auth::UserAuthorizationService,
     domain::{
         ids::ServerId,
         security::{decrypt_password, HashedPassword},
@@ -12,27 +12,9 @@ use crate::{
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DiscoveredBackendUser {
-    pub(crate) server_id: i64,
-    pub(crate) server_name: String,
-    pub(crate) remote_user_id: String,
     pub(crate) username: String,
     pub(crate) is_administrator: bool,
     pub(crate) linked_local_users: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ServerUserDiscoveryStatus {
-    pub(crate) server_id: i64,
-    pub(crate) server_name: String,
-    pub(crate) has_admin: bool,
-    pub(crate) user_count: usize,
-    pub(crate) error: Option<String>,
-}
-
-#[derive(Debug, Default, Clone)]
-pub(crate) struct BackendUserDiscoveryReport {
-    pub(crate) users: Vec<DiscoveredBackendUser>,
-    pub(crate) server_statuses: Vec<ServerUserDiscoveryStatus>,
 }
 
 #[derive(Clone)]
@@ -58,147 +40,89 @@ impl UserAdministration {
         }
     }
 
-    /// Queries every configured backend server with stored admin credentials
-    /// and annotates each remote user with any linked local Jellyswarrm users.
-    pub(crate) async fn discover_backend_users(&self) -> BackendUserDiscoveryReport {
-        let mut report = BackendUserDiscoveryReport::default();
-
-        let servers = match self.servers.list_servers().await {
-            Ok(servers) => servers,
-            Err(error) => {
-                tracing::error!(%error, "Failed to list servers for backend user discovery");
-                return report;
-            }
-        };
-
-        let local_links = self.load_local_links_by_server_user().await;
-
-        for server in servers {
-            let admin = match self.servers.get_server_admin(server.id).await {
-                Ok(admin) => admin,
-                Err(error) => {
-                    tracing::error!(%error, server_id = %server.id, "Failed to load server admin credentials");
-                    report.server_statuses.push(ServerUserDiscoveryStatus {
-                        server_id: server.id.as_i64(),
-                        server_name: server.name.clone(),
-                        has_admin: false,
-                        user_count: 0,
-                        error: Some("Could not load admin credentials".to_string()),
-                    });
-                    continue;
-                }
-            };
-
-            let Some(admin) = admin else {
-                report.server_statuses.push(ServerUserDiscoveryStatus {
-                    server_id: server.id.as_i64(),
-                    server_name: server.name.clone(),
-                    has_admin: false,
-                    user_count: 0,
-                    error: Some("No server admin configured (configure in Servers)".to_string()),
-                });
-                continue;
-            };
-
-            match self.fetch_server_users(&server, &admin).await {
-                Ok(remote_users) => {
-                    let count = remote_users.len();
-                    for remote in remote_users {
-                        let key = (server.id, remote.name.trim().to_ascii_lowercase());
-                        let linked_local_users = local_links.get(&key).cloned().unwrap_or_default();
-                        let policy = remote.policy.as_ref();
-                        report.users.push(DiscoveredBackendUser {
-                            server_id: server.id.as_i64(),
-                            server_name: server.name.clone(),
-                            remote_user_id: remote.id,
-                            username: remote.name,
-                            is_administrator: policy.is_some_and(|p| p.is_administrator),
-                            linked_local_users,
-                        });
-                    }
-                    report.server_statuses.push(ServerUserDiscoveryStatus {
-                        server_id: server.id.as_i64(),
-                        server_name: server.name,
-                        has_admin: true,
-                        user_count: count,
-                        error: None,
-                    });
-                }
-                Err(message) => {
-                    report.server_statuses.push(ServerUserDiscoveryStatus {
-                        server_id: server.id.as_i64(),
-                        server_name: server.name,
-                        has_admin: true,
-                        user_count: 0,
-                        error: Some(message),
-                    });
-                }
-            }
+    /// Each server is requested independently so an offline server cannot block the others.
+    pub(crate) async fn discover_backend_users(
+        &self,
+        id: ServerId,
+    ) -> Result<Vec<DiscoveredBackendUser>, &'static str> {
+        let server = self
+            .servers
+            .get_server_by_id(id)
+            .await
+            .map_err(|_| "Could not load server settings.")?
+            .ok_or("Server removed. Reload the Users page.")?;
+        let admin = self
+            .servers
+            .get_server_admin(id)
+            .await
+            .map_err(|_| "Could not load admin credentials.")?
+            .ok_or("Set up admin credentials in Servers to browse these accounts.")?;
+        let remote = self.fetch_server_users(&server, &admin).await?;
+        let mut links = HashMap::<String, Vec<String>>::new();
+        for (mapped, local) in self
+            .users
+            .mapped_usernames(id)
+            .await
+            .map_err(|_| "Could not check local mappings.")?
+        {
+            links
+                .entry(mapped.trim().to_ascii_lowercase())
+                .or_default()
+                .push(local);
         }
 
-        report.users.sort_by(|a, b| {
-            a.username
-                .to_ascii_lowercase()
-                .cmp(&b.username.to_ascii_lowercase())
-                .then_with(|| a.server_name.cmp(&b.server_name))
-        });
-
-        report
-    }
-
-    async fn load_local_links_by_server_user(&self) -> HashMap<(ServerId, String), Vec<String>> {
-        let mut links: HashMap<(ServerId, String), Vec<String>> = HashMap::new();
-        let Ok(local_users) = self.users.list_users().await else {
-            return links;
-        };
-        for local in local_users {
-            let Ok(mappings) = self.users.list_server_mappings(&local.id).await else {
-                continue;
-            };
-            for mapping in mappings {
-                let mapped_name = match &mapping.auth {
-                    MappingAuth::Password { username, .. }
-                    | MappingAuth::QuickConnect { username, .. } => {
-                        username.trim().to_ascii_lowercase()
-                    }
-                };
-                if mapped_name.is_empty() {
-                    continue;
-                }
-                let entry = links.entry((mapping.server_id, mapped_name)).or_default();
-                if !entry.contains(&local.original_username) {
-                    entry.push(local.original_username.clone());
-                }
-            }
-        }
-        links
+        let mut users: Vec<_> = remote
+            .into_iter()
+            .map(|user| DiscoveredBackendUser {
+                linked_local_users: links
+                    .get(&user.name.trim().to_ascii_lowercase())
+                    .cloned()
+                    .unwrap_or_default(),
+                username: user.name,
+                is_administrator: user.policy.is_some_and(|p| p.is_administrator),
+            })
+            .collect();
+        users.sort_by_cached_key(|user| user.username.to_lowercase());
+        Ok(users)
     }
 
     async fn fetch_server_users(
         &self,
         server: &Server,
         admin: &ServerAdmin,
-    ) -> Result<Vec<jellyfin_api::models::User>, String> {
+    ) -> Result<Vec<jellyfin_api::models::User>, &'static str> {
         let password = decrypt_password(&admin.password, &self.admin_key)
-            .map_err(|_| "Could not decrypt server admin credentials".to_string())?;
+            .map_err(|_| "Could not decrypt server admin credentials.")?;
         let client = jellyfin_api::JellyfinClient::new_with_client(
             server.url.as_str(),
-            crate::config::CLIENT_INFO.clone(),
+            jellyfin_api::ClientInfo {
+                device_id: format!("jellyswarrm-discovery-{}", uuid::Uuid::new_v4()),
+                ..crate::config::CLIENT_INFO.clone()
+            },
             self.transport.clone(),
         )
-        .map_err(|e| format!("Invalid server client: {e}"))?;
+        .map_err(|_| "Check the server URL in Servers.")?;
 
-        client
+        let signed_in = client
             .authenticate_by_name(&admin.username, password.as_str())
             .await
-            .map_err(|e| format!("Admin authentication failed: {e}"))?;
+            .map_err(|_| "Could not sign in. Check server availability and admin credentials.")?;
 
-        let users = client
-            .get_users()
-            .await
-            .map_err(|e| format!("Failed to fetch users: {e}"));
+        let users = if signed_in
+            .policy
+            .is_some_and(|policy| policy.is_administrator)
+        {
+            client
+                .get_users()
+                .await
+                .map_err(|_| "Could not load accounts. Check admin permissions.")
+        } else {
+            Err("The saved account needs administrator access.")
+        };
 
-        let _ = client.logout().await;
+        if let Err(error) = client.logout().await {
+            tracing::debug!(%error, "Could not close account discovery session");
+        }
         users
     }
 }
@@ -245,7 +169,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let _s3_id = servers
+        let s3_id = servers
             .add_server(
                 "NoAdmin",
                 "http://127.0.0.1:9999",
@@ -255,6 +179,7 @@ mod tests {
             .await
             .unwrap();
 
+        assert!(servers.server_ids_with_admin().await.unwrap().is_empty());
         servers
             .add_server_admin(
                 s1_id,
@@ -272,6 +197,9 @@ mod tests {
             .await
             .unwrap();
 
+        let configured = servers.server_ids_with_admin().await.unwrap();
+        assert_eq!(configured.len(), 2);
+        assert!(configured.contains(&s1_id) && configured.contains(&s2_id));
         let s1 = servers.get_server_by_id(s1_id).await.unwrap().unwrap();
         let s2 = servers.get_server_by_id(s2_id).await.unwrap().unwrap();
 
@@ -289,14 +217,14 @@ mod tests {
             .and(path("/Users/AuthenticateByName"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "AccessToken": "tok-a",
-                "User": {"Id": "adm-a", "Name": "admin"}
+                "User": {"Id": "adm-a", "Name": "admin", "Policy": {"IsAdministrator": true, "IsDisabled": false}}
             })))
             .mount(&upstream_a)
             .await;
         Mock::given(method("GET"))
             .and(path("/Users"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
-                {"Id": "u1", "Name": "dave", "Policy": {"IsAdministrator": false, "IsDisabled": false}},
+                {"Id": "u1", "Name": "Dave", "Policy": {"IsAdministrator": false, "IsDisabled": false}},
                 {"Id": "u2", "Name": "alice", "Policy": {"IsAdministrator": true, "IsDisabled": false}}
             ])))
             .mount(&upstream_a)
@@ -306,41 +234,44 @@ mod tests {
             .and(path("/Users/AuthenticateByName"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "AccessToken": "tok-b",
-                "User": {"Id": "adm-b", "Name": "admin"}
+                "User": {"Id": "adm-b", "Name": "admin", "Policy": {"IsAdministrator": true, "IsDisabled": false}}
             })))
             .mount(&upstream_b)
             .await;
         Mock::given(method("GET"))
             .and(path("/Users"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
-                {"Id": "u3", "Name": "Dav", "Policy": {"IsAdministrator": false, "IsDisabled": false}}
+                {"Id": "u3", "Name": "Dav"},
+                {"Id": "u4", "Name": "Dave"}
             ])))
             .mount(&upstream_b)
             .await;
 
+        for server in [&upstream_a, &upstream_b] {
+            Mock::given(method("POST"))
+                .and(path("/Sessions/Logout"))
+                .respond_with(ResponseTemplate::new(204))
+                .expect(1)
+                .mount(server)
+                .await;
+        }
         let admin = UserAdministration::new(servers, users, admin_key, reqwest::Client::new());
-        let report = admin.discover_backend_users().await;
-
-        assert_eq!(report.server_statuses.len(), 3);
-        assert_eq!(report.users.len(), 3);
-        let dave_a = report
-            .users
-            .iter()
-            .find(|u| u.server_name == "CasaVault" && u.username == "dave")
-            .unwrap();
-        assert_eq!(dave_a.linked_local_users, vec!["David".to_string()]);
-        let dave_b = report
-            .users
-            .iter()
-            .find(|u| u.server_name == "Apollo" && u.username == "Dav")
-            .unwrap();
-        assert_eq!(dave_b.linked_local_users, vec!["David".to_string()]);
-        let alice_a = report
-            .users
-            .iter()
-            .find(|u| u.server_name == "CasaVault" && u.username == "alice")
-            .unwrap();
-        assert!(alice_a.linked_local_users.is_empty());
-        assert!(alice_a.is_administrator);
+        let a = admin.discover_backend_users(s1_id).await.unwrap();
+        let b = admin.discover_backend_users(s2_id).await.unwrap();
+        assert_eq!(a.len(), 2);
+        assert_eq!(a[0].username, "alice");
+        assert!(a[0].linked_local_users.is_empty());
+        assert!(a[0].is_administrator);
+        assert_eq!(a[1].username, "Dave");
+        assert_eq!(a[1].linked_local_users, ["David"]);
+        assert_eq!(b.len(), 2);
+        assert!(b[1].linked_local_users.is_empty());
+        assert_eq!(b[0].username, "Dav");
+        assert_eq!(b[0].linked_local_users, ["David"]);
+        assert!(admin
+            .discover_backend_users(s3_id)
+            .await
+            .unwrap_err()
+            .contains("admin credentials"));
     }
 }
