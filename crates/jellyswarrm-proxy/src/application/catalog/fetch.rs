@@ -252,11 +252,13 @@ pub(super) async fn fetch_indexed(
                     ..
                 } = source;
                 let store = state.catalog_snapshots.item_store();
+                let title_year = state.merge_by_title_year_enabled().await;
                 let mut source =
                     super::streaming::Source::new(target.server, StoredListing::new(store.clone()));
                 let prepare = move |page: ItemsResponseVariants, _: Option<PageRecords>| {
                     let mut items = page.into_items();
-                    let metadata = super::streaming::Metadata::from_page(&mut items, &sort);
+                    let metadata =
+                        super::streaming::Metadata::from_page(&mut items, &sort, title_year);
                     let records = store.prepare(items, None, |_| Default::default())?;
                     Ok((metadata, records))
                 };

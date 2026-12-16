@@ -46,7 +46,7 @@ pub(super) struct Metadata {
 }
 
 impl Metadata {
-    pub(super) fn from_page(items: &mut [MediaItem], sort: &SortPolicy) -> Self {
+    pub(super) fn from_page(items: &mut [MediaItem], sort: &SortPolicy, title_year: bool) -> Self {
         let mut page = Self::default();
         for (position, item) in items.iter_mut().enumerate() {
             let id = VirtualItemId::from(item.id.as_str());
@@ -57,7 +57,7 @@ impl Metadata {
             {
                 page.resumes.push((id.clone(), data.clone()));
             }
-            let aliases = MediaAlias::from_item(item);
+            let aliases = MediaAlias::from_item_with(item, title_year);
             let fallback = if aliases.is_empty() {
                 duplicate_key(item)
             } else {
@@ -188,6 +188,7 @@ pub(super) async fn build(
         }
     }
     let storage = &state.media_storage;
+    let title_year = state.merge_by_title_year_enabled().await;
     let series = server_items
         .iter()
         .flat_map(|f| &f.server_items.meta.rows)
@@ -222,6 +223,7 @@ pub(super) async fn build(
                                 &source.listing.media_item(i)?,
                                 None,
                                 &parents,
+                                title_year,
                             );
                         }
                     }
