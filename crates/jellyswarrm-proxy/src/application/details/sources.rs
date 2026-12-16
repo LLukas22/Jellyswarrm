@@ -171,7 +171,7 @@ pub(crate) async fn merge_media_detail(
             }
         }
         if let Some(data) = &mut item.user_data {
-            data.item_id = item.id.clone();
+            data.item_id = Some(item.id.clone());
         }
     }
 
