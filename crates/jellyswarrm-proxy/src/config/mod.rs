@@ -148,6 +148,24 @@ fn default_prefer_best_version() -> bool {
     false
 }
 
+fn default_sync_watch_state() -> bool {
+    false
+}
+
+fn default_watch_state_progress_sync_secs() -> u64 {
+    60
+}
+
+/// On in production. Off by default in unit tests, which inspect what a
+/// backend received right after the client's report returns.
+fn default_background_playback_reports() -> bool {
+    !cfg!(test)
+}
+
+fn default_merge_by_title_year() -> bool {
+    false
+}
+
 mod base64_serde {
     use super::*;
     use serde::de::Error as DeError;
@@ -270,6 +288,22 @@ define_fallback_deserializer!(
     deserialize_prefer_best_version,
     bool,
     default_prefer_best_version
+);
+define_fallback_deserializer!(deserialize_sync_watch_state, bool, default_sync_watch_state);
+define_fallback_deserializer!(
+    deserialize_watch_state_progress_sync_secs,
+    u64,
+    default_watch_state_progress_sync_secs
+);
+define_fallback_deserializer!(
+    deserialize_background_playback_reports,
+    bool,
+    default_background_playback_reports
+);
+define_fallback_deserializer!(
+    deserialize_merge_by_title_year,
+    bool,
+    default_merge_by_title_year
 );
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -411,6 +445,40 @@ pub(crate) struct AppConfig {
         deserialize_with = "deserialize_prefer_best_version"
     )]
     pub(crate) prefer_best_version: bool,
+
+    /// Copy watch state from the played copy of a merged item to its other
+    /// copies when playback stops (requires `deduplicate_media`). Opt-in:
+    /// it writes to every backend that holds a copy.
+    #[serde(
+        default = "default_sync_watch_state",
+        deserialize_with = "deserialize_sync_watch_state"
+    )]
+    pub(crate) sync_watch_state: bool,
+
+    /// Also copy the position during playback, at most this often per item
+    /// (seconds). `0` syncs only when playback stops.
+    #[serde(
+        default = "default_watch_state_progress_sync_secs",
+        deserialize_with = "deserialize_watch_state_progress_sync_secs"
+    )]
+    pub(crate) watch_state_progress_sync_secs: u64,
+
+    /// Answer playback start, progress and stop reports at once and forward
+    /// them to the backend in the background, instead of waiting for a
+    /// backend that may be slower than `timeout` to accept them.
+    #[serde(
+        default = "default_background_playback_reports",
+        deserialize_with = "deserialize_background_playback_reports"
+    )]
+    pub(crate) background_playback_reports: bool,
+
+    /// Emergency fallback for `deduplicate_media`: also merge movies and
+    /// shows whose title and year match, when they share no provider ID.
+    #[serde(
+        default = "default_merge_by_title_year",
+        deserialize_with = "deserialize_merge_by_title_year"
+    )]
+    pub(crate) merge_by_title_year: bool,
 }
 
 impl Default for AppConfig {
@@ -442,6 +510,10 @@ impl Default for AppConfig {
             catalog_cache_max_age_secs: default_catalog_cache_max_age_secs(),
             catalog_cache_disk_mb: default_catalog_cache_disk_mb(),
             prefer_best_version: default_prefer_best_version(),
+            sync_watch_state: default_sync_watch_state(),
+            watch_state_progress_sync_secs: default_watch_state_progress_sync_secs(),
+            background_playback_reports: default_background_playback_reports(),
+            merge_by_title_year: default_merge_by_title_year(),
         }
     }
 }
@@ -485,6 +557,16 @@ impl fmt::Debug for AppConfig {
             )
             .field("catalog_cache_disk_mb", &self.catalog_cache_disk_mb)
             .field("prefer_best_version", &self.prefer_best_version)
+            .field("sync_watch_state", &self.sync_watch_state)
+            .field(
+                "watch_state_progress_sync_secs",
+                &self.watch_state_progress_sync_secs,
+            )
+            .field(
+                "background_playback_reports",
+                &self.background_playback_reports,
+            )
+            .field("merge_by_title_year", &self.merge_by_title_year)
             .finish()
     }
 }

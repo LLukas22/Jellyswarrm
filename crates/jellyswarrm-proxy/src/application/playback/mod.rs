@@ -13,3 +13,4 @@ pub(crate) mod resources;
 pub(crate) mod response;
 mod resume;
 pub(crate) mod target;
+pub(crate) mod watch_sync;

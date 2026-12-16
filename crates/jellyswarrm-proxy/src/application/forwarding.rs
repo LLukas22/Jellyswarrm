@@ -15,6 +15,7 @@ use crate::{
         media_services::MediaServices,
         playback::{
             continuity::EpisodeContinuity, lifecycle::PendingPlaybackSessionUpdate, reports,
+            watch_sync,
         },
         request::{
             context::AuthorizedTarget,
@@ -229,6 +230,9 @@ async fn send(
     *response.headers_mut() = headers;
 
     if status.is_success() {
+        if let Some(report) = prepared.report.as_ref() {
+            start_watch_sync(state, &prepared, report).await;
+        }
         if let Some(report) = prepared.report {
             if let (Some(session), Some(ticks)) = (prepared.target.session(), report.resume_ticks())
             {
@@ -247,6 +251,42 @@ async fn send(
         }
     }
     Ok(response)
+}
+
+/// Copy the accepted report's watch state to the item's other copies
+/// (`sync_watch_state`). Runs after the response, never delaying it.
+async fn start_watch_sync(
+    state: &MediaServices,
+    prepared: &PreparedForward,
+    report: &PlaybackReport,
+) {
+    let member = match state
+        .media_storage
+        .get_media_mapping_by_virtual(&report.member)
+        .await
+    {
+        Ok(Some(member)) => member,
+        Ok(None) => return,
+        Err(error) => {
+            warn!("Watch state sync could not load the played copy: {error}");
+            return;
+        }
+    };
+    if let Some(sync) = watch_sync::plan(
+        state,
+        &prepared.input,
+        &prepared.path,
+        report.action,
+        &member,
+        &prepared.target,
+    )
+    .await
+    {
+        tokio::spawn(sync.run(
+            state.reqwest_client.clone(),
+            state.catalog_snapshots.clone(),
+        ));
+    }
 }
 
 fn cacheable_page(path: &str) -> bool {
