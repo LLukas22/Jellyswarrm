@@ -181,6 +181,7 @@ impl super::Bandwidth {
                 let transcoded = point.transcoded;
                 if let Some(reading) = play.window.push(point) {
                     let (signal, bps) = match reading {
+                        Reading::Buffered(bps) => ("Buffered playback", bps),
                         Reading::Speed(bps) => ("Buffer growth", bps),
                         Reading::AtLeast(bps) if transcoded => ("Transcode floor", bps),
                         Reading::AtLeast(bps) => ("Playback floor", bps),
@@ -268,12 +269,14 @@ impl Point {
 enum Reading {
     Speed(i64),
     AtLeast(i64),
+    Buffered(i64),
 }
 
 struct Interval {
     at: Instant,
     wall: f64,
     bits: f64,
+    played_bits: f64,
     /// The connection, not a full buffer or an encoder, set the pace.
     limited: bool,
 }
@@ -330,6 +333,7 @@ impl Window {
         self.intervals.push(Interval {
             at: now,
             wall,
+            played_bits: current.bitrate as f64 * watched.clamp(0.0, wall),
             bits: current.bitrate as f64 * buffered.unwrap_or(watched).max(0.0),
             limited,
         });
@@ -352,7 +356,18 @@ impl Window {
                 bits / run.iter().map(|interval| interval.wall).sum::<f64>()
             })
             .fold(0.0, f64::max);
-        (best >= 1.0).then_some(Reading::AtLeast(best as i64))
+        if best >= 1.0 {
+            return Some(Reading::AtLeast(best as i64));
+        }
+        // A short file may already be buffered to the end at the first
+        // report. Playback from cache cannot establish a network speed.
+        if recent.iter().all(|i| i.bits == 0.0 && i.played_bits > 0.0) {
+            let played = recent.iter().map(|i| i.played_bits).sum::<f64>();
+            let wall = recent.iter().map(|i| i.wall).sum::<f64>();
+            let rate = (played / wall) as i64;
+            return (rate > 0).then_some(Reading::Buffered(rate));
+        }
+        None
     }
 }
 
@@ -429,6 +444,17 @@ mod tests {
                 "{reports:?}"
             );
         }
+    }
+
+    #[test]
+    fn already_buffered_file_reports_only_playback_while_advancing() {
+        let buffered = [0, 10, 20, 30].map(|t| (t, t as f64 + 40.0, Some(120.0)));
+        assert_eq!(
+            run(false, &buffered),
+            [None, None, None, Some(Reading::Buffered(8_000_000))]
+        );
+        let frozen = [0, 10, 20, 30].map(|t| (t, 40.0, Some(120.0)));
+        assert_eq!(run(false, &frozen), [None; 4]);
     }
 
     #[test]

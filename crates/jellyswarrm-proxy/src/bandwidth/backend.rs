@@ -10,43 +10,58 @@ use std::time::{Duration, Instant};
 /// Reuse any estimate younger than this.
 const FRESH: i64 = 15 * 60;
 /// The small download settles slow links. Only fast ones need the larger.
-const SIZES: [u64; 2] = [1_000_000, 10_000_000];
+const SIZES: [u64; 2] = [500_000, 4_000_000];
 const LONG_ENOUGH: Duration = Duration::from_millis(250);
-const TIMEOUT: Duration = Duration::from_secs(10);
+const TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Test backends without a fresh estimate. Returns whether any test finished
-/// within `wait`. Slower ones keep running and show up on a later refresh.
-pub(crate) async fn refresh(state: &MediaServices, backends: &[Backend], wait: Duration) -> bool {
-    let due: Vec<_> = backends
-        .iter()
-        .filter(|b| b.age.is_none_or(|age| age >= FRESH))
-        // Claims the backend, so concurrent page views share one test.
-        .filter(|b| {
-            let claim = state.bandwidth.attempts.entry(b.id).or_insert(());
-            claim.is_fresh()
-        })
-        .map(|b| b.id)
-        .collect();
-    if due.is_empty() {
-        return false;
-    }
-    let state = state.clone();
-    let tests = tokio::spawn(async move {
-        // One at a time, or they would compete for Jellyswarrm's own connection.
-        for id in due {
-            if let Err(error) = test(&state, id).await {
-                tracing::debug!(server_id = id, %error, "Backend speed test failed");
-            }
-        }
-    });
-    let _ = tokio::time::timeout(wait, tests).await;
-    true
+#[derive(Clone, Copy)]
+pub(crate) enum Probe {
+    Running,
+    NoSession,
+    Failed,
+    Complete,
 }
 
-async fn test(state: &MediaServices, id: i64) -> anyhow::Result<()> {
+/// Snapshot the state before starting downloads so the first render always
+/// requests a follow-up, even if a download finishes during rendering.
+pub(crate) fn refresh(state: &MediaServices, backends: &[Backend]) -> Vec<Probe> {
+    let mut due = Vec::new();
+    let mut probes = Vec::with_capacity(backends.len());
+    for backend in backends {
+        if backend.age.is_some_and(|age| age < FRESH) {
+            probes.push(Probe::Complete);
+            continue;
+        }
+        let claim = state
+            .bandwidth
+            .attempts
+            .entry(backend.id)
+            .or_insert(Probe::Running);
+        if claim.is_fresh() {
+            due.push(backend.id);
+        }
+        probes.push(*claim.value());
+    }
+    if !due.is_empty() {
+        let state = state.clone();
+        tokio::spawn(async move {
+            // Avoid competing for Jellyswarrm's own connection.
+            for id in due {
+                let result = test(&state, id).await.unwrap_or_else(|error| {
+                    tracing::debug!(server_id = id, %error, "Backend speed test failed");
+                    Probe::Failed
+                });
+                state.bandwidth.attempts.insert(id, result);
+            }
+        });
+    }
+    probes
+}
+
+async fn test(state: &MediaServices, id: i64) -> anyhow::Result<Probe> {
     // Jellyfin requires a login here. Borrow the most recent one for the server.
     let Some((session, server)) = state.user_authorization.latest_session(id).await? else {
-        anyhow::bail!("no signed-in user on this server");
+        return Ok(Probe::NoSession);
     };
     let auth = session.to_authorization().to_header_value();
     let mut bps = None;
@@ -64,8 +79,10 @@ async fn test(state: &MediaServices, id: i64) -> anyhow::Result<()> {
     if let Some(bps) = bps {
         let observation = Observation::Backend { server: id, bps };
         observation.save(&state.bandwidth.pool).await?;
+        Ok(Probe::Complete)
+    } else {
+        Ok(Probe::Failed)
     }
-    Ok(())
 }
 
 async fn download(
@@ -94,9 +111,16 @@ async fn download(
         .map_err(reqwest::Error::without_url)?
     {
         bytes += chunk.len() as u64;
-        anyhow::ensure!(bytes <= size, "unexpected response size");
+        // Jellyfin can round up to a full buffer. Stop at the first chunk
+        // crossing the target and time the bytes actually delivered.
+        if bytes >= size || (bytes >= 128_000 && start.elapsed() >= LONG_ENOUGH) {
+            break;
+        }
     }
-    anyhow::ensure!(bytes == size, "unexpected response size");
+    anyhow::ensure!(
+        bytes >= size || (bytes >= 128_000 && start.elapsed() >= LONG_ENOUGH),
+        "expected {size} bytes, received {bytes}"
+    );
     let elapsed = start.elapsed();
     let seconds = elapsed.as_secs_f64().max(0.001);
     Ok(((bytes as f64 * 8.0 / seconds) as i64, elapsed))

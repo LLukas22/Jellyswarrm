@@ -1,7 +1,5 @@
-{# Place inside a <details> and set `bandwidth_path`. Any inputs in there become filters. #}
-<!-- Loading runs short speed tests, so wait until someone looks. -->
 <div class="bandwidth-results" hx-get="/{{ ui_route }}/{{ bandwidth_path }}"
-     hx-trigger="toggle[this.closest('details').open] from:closest details, change from:closest details, every 30s [this.closest('details').open]"
+     hx-trigger="measure, change from:closest details"
      hx-include="closest details" hx-sync="this:replace">
-    <small>Measuring connections…</small>
+    <small>Loading connections…</small>
 </div>

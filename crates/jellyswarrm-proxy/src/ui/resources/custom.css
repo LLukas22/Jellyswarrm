@@ -1389,8 +1389,32 @@ i.danger {
 
 /* Connection speeds, collapsed under the server table */
 .bandwidth-panel > summary {
-  padding-inline: var(--pico-spacing);
+  padding: 1rem;
   font-weight: 600;
+  margin: 0;
+}
+
+.bandwidth-panel {
+  margin-block: 1rem;
+  border: 1px solid var(--pico-muted-border-color);
+  border-radius: var(--pico-border-radius);
+  background: var(--pico-card-background-color);
+}
+
+.bandwidth-panel i.fas {
+  color: var(--pico-primary);
+  margin-right: 0.4rem;
+}
+
+.bandwidth-user, .bandwidth-results {
+  padding: 0.75rem 1rem;
+  border-top: 1px solid var(--pico-muted-border-color);
+}
+
+.bw-map .bw-missing {
+  fill: var(--pico-muted-color);
+  font-size: 13px;
+  cursor: default;
 }
 
 .bandwidth-user {
@@ -1398,7 +1422,8 @@ i.danger {
   align-items: center;
   justify-content: flex-end;
   gap: 0.6rem;
-  margin-bottom: 0.5rem;
+  flex-wrap: wrap;
+  margin-bottom: 0;
   font-size: 0.85rem;
 }
 
@@ -1519,4 +1544,43 @@ i.danger {
 
 .bw-legend .bw-muted {
   border-color: var(--bw-unknown);
+}
+
+.bw-compact {
+  display: none;
+}
+
+.bandwidth-results {
+  container-type: inline-size;
+}
+
+@container (width < 696px) {
+  .bw-scroll, .bw-legend span:has(i) {
+    display: none;
+  }
+
+  .bw-compact {
+    display: block;
+    font-size: 0.9rem;
+    overflow-wrap: anywhere;
+  }
+
+  .bw-compact dl {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 0.75rem;
+    margin-block: 0.5rem 1rem;
+  }
+
+  .bw-compact dd {
+    margin: 0;
+    text-align: right;
+    color: var(--bw-route);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .bw-compact small {
+    display: block;
+    color: var(--pico-muted-color);
+  }
 }

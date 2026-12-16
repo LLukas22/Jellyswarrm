@@ -20,7 +20,14 @@ async fn wait_for(f: &Fixture, signal: &str, samples: i64) -> crate::bandwidth::
     .unwrap()
 }
 
-/// Answer speed tests like Jellyfin, after `delay`.
+// Real Jellyfin servers may pad the last block of a bitrate test.
+fn padded_size(size: usize) -> usize {
+    match size {
+        500_000 | 1_000_000 | 4_000_000 => size.next_multiple_of(65_536),
+        _ => size,
+    }
+}
+
 async fn speed_tests(f: &Fixture, delay: Duration) {
     for upstream in &f.upstreams {
         Mock::given(path("/Playback/BitrateTest"))
@@ -28,7 +35,7 @@ async fn speed_tests(f: &Fixture, delay: Duration) {
                 let (_, size) = request.url.query_pairs().next().unwrap();
                 match size.parse() {
                     Ok(size) => ResponseTemplate::new(200)
-                        .set_body_bytes(vec![7; size])
+                        .set_body_bytes(vec![7; padded_size(size)])
                         .set_delay(delay),
                     Err(_) => ResponseTemplate::new(400),
                 }
@@ -211,7 +218,7 @@ async fn redirect_limits_and_reported_rates_stay_separate() {
 }
 
 #[tokio::test]
-async fn bandwidth_intervals_require_a_matching_sequence() {
+async fn bandwidth_intervals_match_requested_sizes_with_padded_responses() {
     let f = Fixture::new().await;
     f.healthy().await;
     speed_tests(&f, Duration::from_secs(1)).await;
@@ -229,7 +236,7 @@ async fn bandwidth_intervals_require_a_matching_sequence() {
             .bytes()
             .await
             .unwrap();
-        assert_eq!(body.len(), size);
+        assert_eq!(body.len(), padded_size(size));
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let row = wait_for(&f, "Test interval", 1).await;
@@ -475,9 +482,17 @@ async fn bandwidth_graph_times_backend_reads_independently() {
 #[tokio::test]
 async fn redirected_playback_is_estimated_from_client_reports() {
     // 2.5 s of media arrives per second.
-    let (direct, transcode) = tokio::join!(
+    let (direct, transcode, buffered) = tokio::join!(
         watch_redirected("DirectPlay", "Buffer growth"),
         watch_redirected("Transcode", "Transcode floor"),
+        watch_redirected("DirectPlay", "Buffered playback"),
+    );
+    let (bps, html) = buffered;
+    assert!((7_500_000..=8_000_000).contains(&bps), "{bps}");
+    assert!(
+        html.contains("Mbps played")
+            && html.contains("Network speed unknown")
+            && !html.contains("≥")
     );
     let (bps, html) = direct;
     assert!((18_000_000..22_000_000).contains(&bps), "{bps}");
@@ -531,13 +546,18 @@ async fn watch_redirected(method: &str, signal: &str) -> (i64, String) {
         .unwrap();
     let source = &info["MediaSources"][0];
     let report = |wall: f64| {
+        let end = if signal == "Buffered playback" {
+            120.0 * 1e7
+        } else {
+            wall * 2.5 * 1e7 + 10_000_000.5
+        };
         let request = f
             .request(Method::POST, "/Sessions/Playing/Progress", &f.user, "tv")
             .json(&json!({
                 "ItemId": f.items[1], "MediaSourceId": source["Id"],
                 "PlaySessionId": info["PlaySessionId"], "PlayMethod": method,
                 "IsPaused": false, "PlaybackRate": 1, "PositionTicks": (wall * 1e7) as i64,
-                "BufferedRanges": [{"start": 0, "end": wall * 2.5 * 1e7 + 10_000_000.5}],
+                "BufferedRanges": [{"start": 0, "end": end}],
             }));
         async move {
             let status = request.send().await.unwrap().status();
@@ -582,7 +602,7 @@ async fn watch_redirected(method: &str, signal: &str) -> (i64, String) {
 }
 
 #[tokio::test]
-async fn opening_the_graph_tests_idle_backends_once() {
+async fn opening_the_graph_accepts_padded_backend_tests_and_reuses_rates() {
     let f = Fixture::new().await;
     f.healthy().await;
     speed_tests(&f, Duration::ZERO).await;
@@ -593,6 +613,18 @@ async fn opening_the_graph_tests_idle_backends_once() {
     let client = admin_client(&f).await;
     let html = panel_html(&f, &client, "").await;
     assert!(html.contains("96.0 Mbps"));
+    assert!(html.contains("data-pending") && html.contains("Testing…"));
+    let html = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let html = panel_html(&f, &client, "").await;
+            if !html.contains("data-pending") {
+                break html;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(html.matches("class=\"bw-rate\"").count(), 2, "{html}");
     panel_html(&f, &client, f.user.id.as_str()).await;
     // A recent rate is reused, and a tested backend is not tested again.

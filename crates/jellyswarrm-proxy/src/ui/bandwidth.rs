@@ -11,9 +11,6 @@ use axum::{
 };
 use serde::Deserialize;
 
-/// Hold the first view briefly so it can show fresh backend rates.
-const PROBE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
-
 #[derive(Deserialize)]
 pub(crate) struct Filter {
     #[serde(default)]
@@ -29,6 +26,7 @@ struct Graph {
     servers: Vec<Node>,
     redirects: Vec<Direct>,
     selected: bool,
+    pending: bool,
 }
 
 struct Node {
@@ -36,6 +34,7 @@ struct Node {
     detail: String,
     y: usize,
     rate: Option<Rate>,
+    missing: &'static str,
 }
 
 struct Direct {
@@ -53,7 +52,9 @@ struct Rate {
 
 impl Rate {
     fn new(bps: i64, age: i64, source: &str) -> Self {
-        let value = if bps < 100_000 {
+        let value = if bps >= 1_000_000_000 {
+            format!("{:.2} Gbps", bps as f64 / 1_000_000_000.0)
+        } else if bps < 100_000 {
             format!("{:.1} kbps", bps as f64 / 1000.0)
         } else {
             format!("{:.1} Mbps", bps as f64 / 1_000_000.0)
@@ -122,12 +123,30 @@ fn direct_rate(rows: &[Recent], server: &Backend) -> Option<Rate> {
         }
         (Some((speed, source)), _) => Some(Rate::new(speed.bps, speed.age, source)),
         (None, Some((floor, source))) => Some(Rate::at_least(floor, source)),
-        (None, None) => None,
+        (None, None) => rows
+            .iter()
+            .filter(|row| {
+                row.mode == "Redirect"
+                    && row.server_id == Some(server.id)
+                    && row.signal == "Buffered playback"
+            })
+            .min_by_key(|row| row.age)
+            .map(|row| {
+                let mut rate =
+                    Rate::new(row.bps, row.age, "Already buffered · Network speed unknown");
+                rate.value.push_str(" played");
+                rate
+            }),
     }
 }
 
 impl Graph {
-    fn build(rows: &[Recent], servers: &[Backend], selected: bool) -> Self {
+    fn build(
+        rows: &[Recent],
+        servers: &[Backend],
+        probes: &[backend::Probe],
+        selected: bool,
+    ) -> Self {
         let mut devices = Vec::new();
         let mut direct = Vec::new();
         for group in rows.chunk_by(Recent::same_device) {
@@ -143,11 +162,19 @@ impl Graph {
                 detail: client.username.clone(),
                 y: 0,
                 rate: client_rate(group),
+                missing: "No sample",
             });
         }
         let mut servers: Vec<_> = servers
             .iter()
-            .map(|s| Node {
+            .zip(probes)
+            .map(|(s, probe)| Node {
+                missing: match probe {
+                    backend::Probe::Running => "Testing…",
+                    backend::Probe::NoSession => "No login",
+                    backend::Probe::Failed => "Test failed",
+                    backend::Probe::Complete => "No sample",
+                },
                 name: s.name.clone(),
                 detail: s.mode.clone(),
                 y: 0,
@@ -205,6 +232,7 @@ impl Graph {
             servers,
             redirects,
             selected,
+            pending: probes.iter().any(|p| matches!(p, backend::Probe::Running)),
         }
     }
 }
@@ -241,16 +269,13 @@ async fn respond(
     servers: Result<Vec<Backend>, sqlx::Error>,
 ) -> Response {
     let load = async {
-        let mut servers = servers?;
-        if backend::refresh(state, &servers, PROBE_WAIT).await {
-            let mut latest = state.bandwidth.backends().await?;
-            latest.retain(|server| servers.iter().any(|shown| shown.id == server.id));
-            servers = latest;
-        }
-        Ok::<_, sqlx::Error>((state.bandwidth.recent(user).await?, servers))
+        let servers = servers?;
+        let probes = backend::refresh(state, &servers);
+        let rows = state.bandwidth.recent(user).await?;
+        Ok::<_, sqlx::Error>(Graph::build(&rows, &servers, &probes, !user.is_empty()))
     };
     match load.await {
-        Ok((rows, servers)) => crate::ui::render(Graph::build(&rows, &servers, !user.is_empty())),
+        Ok(graph) => crate::ui::render(graph),
         Err(error) => {
             tracing::error!(%error, "Could not load bandwidth observations");
             Html("<small>Bandwidth stats are temporarily unavailable.</small>").into_response()

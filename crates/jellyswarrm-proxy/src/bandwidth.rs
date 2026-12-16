@@ -13,10 +13,17 @@ mod redirect;
 pub(crate) struct Bandwidth {
     pool: SqlitePool,
     queue: mpsc::Sender<Observation>,
-    probes: moka::sync::Cache<(String, String), (u64, Instant)>,
+    probes: moka::sync::Cache<(String, String), ClientProbe>,
     redirects: redirect::Redirects,
     /// Backends tested recently, successfully or not.
-    attempts: moka::sync::Cache<i64, ()>,
+    attempts: moka::sync::Cache<i64, backend::Probe>,
+}
+
+#[derive(Clone)]
+struct ClientProbe {
+    next_size: u64,
+    bytes: u64,
+    start: Instant,
 }
 
 enum Observation {
@@ -188,27 +195,34 @@ impl Bandwidth {
             session.user_id.as_str().to_owned(),
             session.device.device_id.clone(),
         );
-        let Some((bytes, start)) = self.probes.remove(&key) else {
+        let Some(previous) = self.probes.remove(&key) else {
             return;
         };
-        let elapsed = start.elapsed().as_millis();
-        if matches!(
-            (bytes, size),
-            (500_000, Some(1_000_000)) | (1_000_000, Some(3_000_000))
-        ) && (20..=5000).contains(&elapsed)
-        {
+        let elapsed = previous.start.elapsed().as_secs_f64();
+        if size == Some(previous.next_size) && (0.001..=5.0).contains(&elapsed) {
             self.record(
                 session,
                 None,
                 "Test interval",
-                (bytes * 8000 / elapsed as u64) as i64,
+                (previous.bytes as f64 * 8.0 / elapsed) as i64,
             );
         }
+    }
+
+    pub(crate) fn test_meter(
+        &self,
+        session: &AuthorizationSession,
+        requested: Option<u64>,
+    ) -> Meter {
+        let mut meter = self.meter(session, None);
+        meter.requested = requested;
+        meter
     }
 
     pub(crate) fn meter(&self, session: &AuthorizationSession, server: Option<&Server>) -> Meter {
         Meter {
             bandwidth: self.clone(),
+            requested: None,
             user: session.user_id.as_str().to_owned(),
             device: session.device.clone(),
             server: server.map(|s| s.id.as_i64()),
@@ -289,6 +303,7 @@ impl Sample {
 /// Timing reads from the response body includes upstream pacing and socket
 /// buffers. This is the server's send rate, not an acknowledgement from a client.
 pub(crate) struct Meter {
+    requested: Option<u64>,
     bandwidth: Bandwidth,
     user: String,
     device: Device,
@@ -304,14 +319,24 @@ impl Meter {
 
     pub(crate) fn observe(&mut self, length: usize, last: bool) {
         self.bytes += length as u64;
-        if last
-            && self.server.is_none()
-            && matches!(self.bytes, 500_000 | 1_000_000)
-            && Device::has_known_device_id(&self.device.device_id)
-        {
-            self.bandwidth
-                .probes
-                .insert(self.key(), (self.bytes, self.start));
+        // Match the request sequence by requested size. Jellyfin can send
+        // padded responses, so use the actual byte count for the rate.
+        if last && Device::has_known_device_id(&self.device.device_id) {
+            let next_size = match self.requested {
+                Some(500_000) if self.bytes >= 500_000 => Some(1_000_000),
+                Some(1_000_000) if self.bytes >= 1_000_000 => Some(3_000_000),
+                _ => None,
+            };
+            if let Some(next_size) = next_size {
+                self.bandwidth.probes.insert(
+                    self.key(),
+                    ClientProbe {
+                        next_size,
+                        bytes: self.bytes,
+                        start: self.start,
+                    },
+                );
+            }
         }
         if self.bytes < 1_000_000 || (!last && self.server.is_none()) {
             return;

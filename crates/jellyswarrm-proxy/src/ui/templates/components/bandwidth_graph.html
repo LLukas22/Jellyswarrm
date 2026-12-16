@@ -1,4 +1,4 @@
-<div class="bw-scroll{% if !selected %} bw-overview{% endif %}">
+<div{% if pending %} data-pending{% endif %} class="bw-scroll{% if !selected %} bw-overview{% endif %}">
 <svg class="bw-map" viewBox="{% if selected %}0 0 960{% else %}194 0 766{% endif %} {{ height }}" role="group" aria-label="Estimated bandwidth over the last 24 hours">
     <g class="bw-heading">
         {% if selected %}<text x="86" y="21">Devices</text>{% endif %}
@@ -28,6 +28,8 @@
         <text class="bw-secondary" y="12">{{ node.detail|truncate(22) }}</text>
         {% if let Some(rate) = node.rate %}
         <text class="bw-rate" x="156" y="0"><title>{{ rate.hint }}</title>{{ rate.value }}</text>
+        {% else %}
+        <text class="bw-rate bw-missing" x="156" y="0">{{ node.missing }}</text>
         {% endif %}
     </g>
     {% endfor %}
@@ -43,6 +45,8 @@
         <text class="bw-secondary" y="12">{{ node.detail }}</text>
         {% if let Some(rate) = node.rate %}
         <text class="bw-rate" x="-156" y="0"><title>{{ rate.hint }}</title>{{ rate.value }}</text>
+        {% else %}
+        <text class="bw-rate bw-missing" x="-156" y="0">{{ node.missing }}</text>
         {% endif %}
     </g>
     {% endfor %}
@@ -53,8 +57,38 @@
 </svg>
 </div>
 <div class="bw-legend">
+    {% if pending %}<span aria-busy="true">Testing servers…</span>{% endif %}
     <span>Last 24 hours</span>
     <span><i class="bw-solid"></i>Proxy link</span>
     {% if !redirects.is_empty() %}<span><i class="bw-dashed"></i>Direct stream</span>{% endif %}
     <span><i class="bw-muted"></i>No estimate</span>
+</div>
+<div class="bw-compact">
+    {% if selected %}
+    <strong>Devices ↔ Jellyswarrm</strong>
+    {% if devices.is_empty() %}<p>No recent devices</p>{% endif %}
+    <dl>
+        {% for node in devices %}
+        <dt>{{ node.name }}</dt>
+        <dd>{% if let Some(rate) = node.rate %}{{ rate.value }}<small>{{ rate.hint }}</small>{% else %}{{ node.missing }}{% endif %}</dd>
+        {% endfor %}
+    </dl>
+    {% endif %}
+    <strong>Jellyswarrm ↔ Backends</strong>
+    {% if servers.is_empty() %}<p>No servers configured</p>{% endif %}
+    <dl>
+        {% for node in servers %}
+        <dt>{{ node.name }}<small>{{ node.detail }}</small></dt>
+        <dd>{% if let Some(rate) = node.rate %}{{ rate.value }}<small>{{ rate.hint }}</small>{% else %}{{ node.missing }}{% endif %}</dd>
+        {% endfor %}
+    </dl>
+    {% if !redirects.is_empty() %}
+    <strong>Direct streams</strong>
+    <dl>
+        {% for link in redirects %}
+        <dt>{{ link.description }}</dt>
+        <dd>{{ link.rate.value }}<small>{{ link.rate.hint }}</small></dd>
+        {% endfor %}
+    </dl>
+    {% endif %}
 </div>

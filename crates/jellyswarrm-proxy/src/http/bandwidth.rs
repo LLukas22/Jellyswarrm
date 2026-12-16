@@ -58,7 +58,7 @@ pub(crate) async fn bitrate_test(
         return Ok(response.map(Body::from).into_response());
     };
 
-    let mut meter = state.bandwidth.meter(&session, None);
+    let mut meter = state.bandwidth.test_meter(&session, size);
     let (mut parts, mut body) = response.into_parts();
     parts
         .headers
