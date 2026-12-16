@@ -38,22 +38,9 @@ pub(crate) async fn playback_info(
         .filter(|(key, _)| key.eq_ignore_ascii_case("MediaSourceId"))
         .map(|(_, value)| VirtualItemId::from(value.as_ref()))
         .collect::<Vec<_>>();
-    let mut default_aggregate_query = false;
-    if let (Some(item), false) = (
-        contains_id(input.original_request.url(), "Items"),
-        query_sources.is_empty(),
-    ) {
-        let item = VirtualItemId::from(item);
-        default_aggregate_query = true;
-        for source in &query_sources {
-            if !names_aggregate_default(&state.media_storage, &item, source)
-                .await
-                .map_err(ApplicationError::Storage)?
-            {
-                default_aggregate_query = false;
-                break;
-            }
-        }
+    let mut default_aggregate_query = !query_sources.is_empty();
+    for source in &query_sources {
+        default_aggregate_query &= is_aggregate(&state.media_storage, source).await?;
     }
     if default_aggregate_query {
         remove_source_query(&mut input.original_request);
@@ -93,15 +80,13 @@ pub(crate) async fn playback_info(
     let mut selected_source = selected_source(&input.original_request, &payload);
 
     // Jellyfin Web uses item.Id as the default source when carrying track
-    // preferences into the next queued item. An aggregate has no source of
-    // its own: let the already selected member negotiate its default sources.
+    // preferences into the next queued item, and the started card's ID when it
+    // plays a Continue Watching episode from the series' episode list. An
+    // aggregate has no source of its own: let the already selected member
+    // negotiate its default sources.
     let default_aggregate_source = default_aggregate_query
         || match &selected_source {
-            Some(source) => {
-                names_aggregate_default(&state.media_storage, &requested_item_id, source)
-                    .await
-                    .map_err(ApplicationError::Storage)?
-            }
+            Some(source) => is_aggregate(&state.media_storage, source).await?,
             None => false,
         };
     if default_aggregate_source {
@@ -347,41 +332,19 @@ pub(crate) async fn playback_info(
     }
 }
 
-// Jellyfin binds the query parameter before the corresponding request DTO field.
-/// Whether `source` names no particular version of the aggregate `item`.
-/// That is the case for the aggregate's own ID, and for an aggregate ID that
-/// another catalog scope published for the same copies: starting an episode
-/// from Continue Watching, Jellyfin Web plays it from the series' episode list
-/// but keeps the ID of the item it started as the source.
-async fn names_aggregate_default(
+/// An aggregate ID (from any catalog scope) names no particular version.
+async fn is_aggregate(
     media: &MediaStorageService,
-    item: &VirtualItemId,
-    source: &VirtualItemId,
-) -> Result<bool, sqlx::Error> {
-    let Some(group) = media.get_media_version_group(item).await? else {
-        return Ok(false);
-    };
-    if source.normalized() == item.normalized() {
-        return Ok(true);
-    }
-    let Some(source_group) = media.get_media_version_group(source).await? else {
-        return Ok(false);
-    };
-    if source_group.id == group.id {
-        return Ok(true);
-    }
-    let members = media.get_media_version_members(group.id).await?;
+    id: &VirtualItemId,
+) -> Result<bool, ApplicationError> {
     Ok(media
-        .get_media_version_members(source_group.id)
-        .await?
-        .iter()
-        .any(|source_member| {
-            members
-                .iter()
-                .any(|member| member.mapping.id == source_member.mapping.id)
-        }))
+        .get_media_version_group(id)
+        .await
+        .map_err(ApplicationError::Storage)?
+        .is_some())
 }
 
+// Jellyfin binds the query parameter before the corresponding request DTO field.
 fn selected_source(request: &reqwest::Request, payload: &PlaybackRequest) -> Option<VirtualItemId> {
     request
         .url()

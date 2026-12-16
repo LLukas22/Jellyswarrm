@@ -249,11 +249,17 @@ async fn fixture() -> Fixture {
 }
 
 fn operation(fixture: &Fixture, query: &str, payload: serde_json::Value) -> OperationRequest {
+    item_operation(fixture, &fixture.aggregate, query, payload)
+}
+
+fn item_operation(
+    fixture: &Fixture,
+    item: &str,
+    query: &str,
+    payload: serde_json::Value,
+) -> OperationRequest {
     let original_request = reqwest::Client::new()
-        .post(format!(
-            "http://proxy/Items/{}/PlaybackInfo{query}",
-            fixture.aggregate,
-        ))
+        .post(format!("http://proxy/Items/{item}/PlaybackInfo{query}"))
         .json(&payload)
         .build()
         .unwrap();
@@ -454,7 +460,7 @@ async fn aggregate_default_query_keeps_member_source_and_track_preferences() {
 }
 
 #[tokio::test]
-async fn aggregate_from_another_scope_names_no_version() {
+async fn aggregate_source_from_any_scope_names_no_version() {
     let fixture = fixture().await;
     // Another catalog scope (e.g. Continue Watching) publishes its own
     // aggregate ID for the same copies, next to an unrelated aggregate.
@@ -516,55 +522,62 @@ async fn aggregate_from_another_scope_names_no_version() {
         .into_string();
     assert_ne!(same_copies, fixture.aggregate);
 
-    // Equal-priority copies on one backend use the greatest original item ID.
-    Mock::given(method("POST"))
-        .and(path(format!("/Items/{:032x}/PlaybackInfo", 101)))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "PlaySessionId":"default-play", "MediaSources":[
-                {"Id":format!("{:032x}", 101), "Type":"Default"}
-            ]
-        })))
-        .expect(2)
-        .mount(&fixture.upstreams[0])
-        .await;
-    for (query, payload) in [
+    // Equal-priority copies on one backend use the greatest original item ID;
+    // a member requested by its own ID stays on that member.
+    for (backend, owner, expected) in [(0, 101, 3), (1, 102, 1)] {
+        Mock::given(method("POST"))
+            .and(path(format!("/Items/{owner:032x}/PlaybackInfo")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "PlaySessionId":format!("play-{owner}"), "MediaSources":[
+                    {"Id":format!("{owner:032x}"), "Type":"Default"}
+                ]
+            })))
+            .expect(expected)
+            .mount(&fixture.upstreams[backend])
+            .await;
+    }
+    for (item, query, payload) in [
         (
+            &fixture.aggregate,
             String::new(),
             json!({"MediaSourceId":same_copies, "AudioStreamIndex":3}),
         ),
         (
+            &fixture.aggregate,
             format!("?MediaSourceId={same_copies}"),
             json!({"AudioStreamIndex":3}),
         ),
+        (
+            &fixture.aggregate,
+            String::new(),
+            json!({"MediaSourceId":unrelated, "AudioStreamIndex":3}),
+        ),
+        (
+            &fixture.owners[2],
+            String::new(),
+            json!({"MediaSourceId":same_copies, "AudioStreamIndex":3}),
+        ),
     ] {
-        let input = operation(&fixture, &query, payload);
+        let input = item_operation(&fixture, item, &query, payload);
         playback_info(&fixture.state, input).await.unwrap();
     }
-    for request in fixture.upstreams[0]
-        .received_requests()
-        .await
-        .unwrap()
-        .into_iter()
-        .filter(|request| request.method == "POST")
-    {
-        assert!(!request
-            .url
-            .query_pairs()
-            .any(|(key, _)| key.eq_ignore_ascii_case("MediaSourceId")));
-        let body: serde_json::Value = request.body_json().unwrap();
-        assert!(body["MediaSourceId"].is_null());
-        assert_eq!(body["AudioStreamIndex"], 3);
-    }
-
-    // An aggregate of other copies still names no source of this item.
-    let input = operation(&fixture, "", json!({"MediaSourceId":unrelated}));
-    assert!(matches!(
-        playback_info(&fixture.state, input).await.unwrap_err(),
-        crate::application::error::ApplicationError::At {
-            stage: crate::application::error::FailureStage::NegotiationSelection,
-            ..
+    for upstream in &fixture.upstreams {
+        for request in upstream
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|request| request.method == "POST")
+        {
+            assert!(!request
+                .url
+                .query_pairs()
+                .any(|(key, _)| key.eq_ignore_ascii_case("MediaSourceId")));
+            let body: serde_json::Value = request.body_json().unwrap();
+            assert!(body["MediaSourceId"].is_null());
+            assert_eq!(body["AudioStreamIndex"], 3);
         }
-    ));
+    }
 }
 
 async fn mock_playback(fixture: &Fixture, backend: usize, owner: u32, play_session: &str) {
