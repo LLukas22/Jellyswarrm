@@ -237,7 +237,8 @@
   cursor: pointer;
   border-radius: 0.25rem;
   transition: all 0.2s;
-  color: var(--pico-color);
+  /* Pico redefines --pico-color as the inverse color on buttons. */
+  color: inherit;
 }
 
 .icon-btn:hover {
