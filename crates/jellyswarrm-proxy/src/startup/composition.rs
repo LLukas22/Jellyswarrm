@@ -5,6 +5,7 @@ use crate::{
         admin::{
             libraries::LibraryAdministration,
             servers::{ServerAdministration, ServerCredentials},
+            users::UserAdministration,
         },
         client_sessions::{access::MediaAccess, SessionOperations},
         syncplay::SyncPlayOperations,
@@ -148,6 +149,12 @@ pub(super) fn adapter_state(
             user_authorization.clone(),
             virtual_library_service.clone(),
             library_views,
+            (&credentials.password()).into(),
+            clients.api.clone(),
+        ),
+        user_administration: UserAdministration::new(
+            server_storage.clone(),
+            user_authorization.clone(),
             (&credentials.password()).into(),
             clients.api.clone(),
         ),
