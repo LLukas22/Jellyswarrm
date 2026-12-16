@@ -78,6 +78,15 @@ pub(crate) async fn get_filters(
     state: &MediaServices,
     preprocessed: OperationRequest,
 ) -> Result<Value, ApplicationError> {
+    let context = preprocessed.context.clone();
+    let result = read_filters(state, preprocessed).await;
+    super::report_rejected_login(state, &context, result).await
+}
+
+async fn read_filters(
+    state: &MediaServices,
+    preprocessed: OperationRequest,
+) -> Result<Value, ApplicationError> {
     let modern = preprocessed
         .original_request
         .url()
