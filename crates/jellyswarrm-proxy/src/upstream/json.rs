@@ -9,7 +9,7 @@ use serde_json::Value;
 pub(crate) enum JsonTransportError {
     #[error("upstream transport failure")]
     Transport(#[source] reqwest::Error),
-    #[error("upstream response failure")]
+    #[error("upstream response failure: {0}")]
     Status(hyper::StatusCode),
     #[error("outgoing JSON body preparation failed")]
     RequestBody(#[from] JsonBodyError),
