@@ -10,7 +10,7 @@ use crate::{
     application::request::response::response_json_to_payload,
     auth::service::AuthorizationSession,
     domain::ids::{ServerId, VirtualItemId},
-    libraries::service::DiscoveredLibrary,
+    libraries::service::{normalize_library_id, DiscoveredLibrary},
     protocol::caller::JellyfinAuthorization,
     protocol::models::{ItemsResponseVariants, ItemsResponseWithCount},
     servers::storage::Server,
@@ -1187,7 +1187,7 @@ async fn fetch_library_inventory(
     };
     let unfiltered = super::query::has_only_presentation_parameters(request.url());
     normalize_upstream_pagination(request.url_mut(), Pagination::unbounded());
-    let response = scan_items(
+    let mut response = scan_items(
         index,
         &state,
         request,
@@ -1196,6 +1196,7 @@ async fn fetch_library_inventory(
         ScanPolicy::LibraryInventory,
     )
     .await?;
+    apply_library_type_overrides(&state, server.id, page_items(&mut response)).await?;
     // Commit discoveries only after all pages succeeded. A failed continuation
     // must not make a partial inventory look authoritative.
     let libraries = discovered_libraries_from_response(server.id, &response);
@@ -1271,6 +1272,37 @@ async fn execute_raw_items_request(
     );
 
     Ok(items_response)
+}
+
+/// Give libraries the type an administrator chose for them. Everything after
+/// this point (virtual library membership, merging libraries by name, viewer
+/// access and what clients are shown) then sees the chosen type.
+async fn apply_library_type_overrides(
+    state: &MediaServices,
+    server_id: ServerId,
+    items: &mut [crate::protocol::models::MediaItem],
+) -> Result<(), ApplicationError> {
+    let overrides = state
+        .virtual_library_service
+        .library_type_overrides(server_id)
+        .await
+        .map_err(ApplicationError::Storage)?;
+    if overrides.is_empty() {
+        return Ok(());
+    }
+    for item in items.iter_mut().filter(|item| {
+        matches!(
+            item.item_type,
+            crate::protocol::models::enums::BaseItemKind::UserView
+                | crate::protocol::models::enums::BaseItemKind::CollectionFolder
+        )
+    }) {
+        if let Some(kind) = overrides.get(&normalize_library_id(&item.id)) {
+            item.collection_type =
+                serde_json::from_value(serde_json::Value::String(kind.clone())).ok();
+        }
+    }
+    Ok(())
 }
 
 async fn track_discovered_libraries(
