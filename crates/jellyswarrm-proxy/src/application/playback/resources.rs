@@ -14,7 +14,6 @@ use crate::{
     domain::ids::{BackendItemId, PlaybackSessionId, ViewerId, VirtualItemId},
     playback::PlaybackSession,
     protocol::caller::JellyfinAuthorization,
-    servers::storage::Server,
     upstream::{
         delivery::{self, DeliveryResponse},
         hls::HlsContext,
@@ -123,12 +122,13 @@ async fn delivery_target(
 
 async fn forward_media_request(
     state: &MediaServices,
-    server: &Server,
+    target: &AuthorizedTarget,
     request: reqwest::Request,
     log_label: &str,
     proxy_api_key: Option<&str>,
     viewer: Option<&str>,
 ) -> Result<DeliveryResponse, ApplicationError> {
+    let server = target.server();
     let url = request.url().clone();
 
     match server.media_streaming_mode {
@@ -142,7 +142,15 @@ async fn forward_media_request(
             );
             let token = JellyfinAuthorization::from_headers_url(request.headers(), request.url())
                 .and_then(|auth| auth.token());
-            delivery::redirect(&request, token.as_deref()).map_err(ApplicationError::from)
+            let response = delivery::redirect(&request, token.as_deref())?;
+            if let (Some(session), Some(item)) =
+                (target.session(), extract_stream_item_id(url.path()))
+            {
+                state
+                    .bandwidth
+                    .redirected(session, server, &BackendItemId::from(item));
+            }
+            Ok(response)
         }
         MediaStreamingMode::Proxy => {
             debug!(
@@ -162,9 +170,18 @@ async fn forward_media_request(
                     timeout,
                 ),
             );
-            delivery::proxy(&context, request)
-                .await
-                .map_err(ApplicationError::from)
+            let mut response = delivery::proxy(&context, request).await?;
+            if let Some(session) = target.session() {
+                if response.status.is_success()
+                    && matches!(response.body, delivery::DeliveryBody::Stream(_))
+                {
+                    response.meter_stream(
+                        state.bandwidth.meter(session, Some(server)),
+                        state.bandwidth.backend_meter(server),
+                    );
+                }
+            }
+            Ok(response)
         }
     }
 }
@@ -241,7 +258,7 @@ pub(crate) async fn get_video_resource(
     let request = operation.build_for(state, &target).await?;
     forward_media_request(
         state,
-        target.server(),
+        &target,
         request,
         "media resource",
         proxy_api_key.as_deref(),
@@ -287,7 +304,7 @@ pub(crate) async fn get_stream(
             extract_stream_item_id(request.url().path()).map(BackendItemId::from);
         let response = forward_media_request(
             state,
-            &server,
+            &target,
             request,
             "media stream",
             proxy_api_key.as_deref(),
@@ -322,7 +339,7 @@ pub(crate) async fn get_stream(
     let request = operation.build_for(state, &target).await?;
     forward_media_request(
         state,
-        target.server(),
+        &target,
         request,
         "media stream",
         proxy_api_key.as_deref(),
@@ -340,6 +357,7 @@ mod tests {
     use super::*;
     use crate::application::playback::target::matching_session as matching_play_session;
     use crate::domain::ids::ServerId;
+    use crate::servers::storage::Server;
     use crate::test_support::MediaFixture;
     use hyper::StatusCode;
 

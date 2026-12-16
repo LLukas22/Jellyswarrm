@@ -43,6 +43,7 @@ impl MediaFixture {
         config: AppConfig,
         authorization: UserAuthorizationService,
     ) -> Self {
+        let bandwidth = crate::bandwidth::Bandwidth::new(pool.clone());
         let server_storage = Arc::new(ServerStorageService::new(pool.clone()));
         let media_storage = Arc::new(MediaStorageService::new(pool.clone()));
         let virtual_library_service = Arc::new(VirtualLibraryService::new(
@@ -83,6 +84,7 @@ impl MediaFixture {
             virtual_library_service.clone(),
         );
         let services = MediaServices::from(application::media_services::MediaServiceHandles {
+            bandwidth,
             mapping_authenticator,
             reqwest_client: reqwest::Client::new(),
             streaming_reqwest_client: reqwest::Client::new(),

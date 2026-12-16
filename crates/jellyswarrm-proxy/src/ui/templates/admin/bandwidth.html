@@ -1,0 +1,60 @@
+<div class="bw-scroll{% if !selected %} bw-overview{% endif %}">
+<svg class="bw-map" viewBox="{% if selected %}0 0 960{% else %}194 0 766{% endif %} {{ height }}" role="group" aria-label="Estimated bandwidth over the last 24 hours">
+    <g class="bw-heading">
+        {% if selected %}<text x="86" y="21">Devices</text>{% endif %}
+        <text x="{% if selected %}480{% else %}290{% endif %}" y="21">Proxy</text>
+        <text x="874" y="21">Backends</text>
+    </g>
+    {% for node in devices %}
+    <path class="bw-link{% if node.rate.is_none() %} unmeasured{% endif %}"
+          d="M170 {{ node.y }} H295 C355 {{ node.y }} 345 {{ center }} 400 {{ center }}" />
+    {% endfor %}
+    {% for node in servers %}
+    <path class="bw-link{% if node.rate.is_none() %} unmeasured{% endif %}"
+          d="{% if selected %}M560 {{ center }} C615 {{ center }} 605 {{ node.y }} 665{% else %}M370 {{ center }} C510 {{ center }} 475 {{ node.y }} 615{% endif %} {{ node.y }} H790" />
+    {% endfor %}
+    {% for link in redirects %}
+    <g class="bw-direct" tabindex="0" role="img" aria-label="{{ link.description }} · {{ link.rate.value }} · {{ link.rate.hint }}">
+        <title>{{ link.description }} · {{ link.rate.hint }}</title>
+        <path d="M170 {{ link.from }} H282 C360 {{ link.from }} 335 {{ link.lane }} 417 {{ link.lane }} H543 C625 {{ link.lane }} 600 {{ link.to }} 678 {{ link.to }} H790"/>
+        <text x="480" y="{{ link.lane }}">{{ link.rate.value }}</text>
+    </g>
+    {% endfor %}
+    {% for node in devices %}
+    <g class="bw-device" transform="translate(86 {{ node.y }})">
+        <title>{{ node.name }} · {{ node.detail }}</title>
+        <rect x="-84" y="-30" width="168" height="60" rx="6"/>
+        <text y="-9">{{ node.name|truncate(19) }}</text>
+        <text class="bw-secondary" y="12">{{ node.detail|truncate(22) }}</text>
+        {% if let Some(rate) = node.rate %}
+        <text class="bw-rate" x="156" y="0"><title>{{ rate.hint }}</title>{{ rate.value }}</text>
+        {% endif %}
+    </g>
+    {% endfor %}
+    <g class="bw-proxy" transform="translate({% if selected %}480{% else %}290{% endif %} {{ center }})">
+        <rect x="-80" y="-27" width="160" height="54" rx="6"/>
+        <text y="1">Jellyswarrm</text>
+    </g>
+    {% for node in servers %}
+    <g class="bw-server" transform="translate(874 {{ node.y }})">
+        <title>{{ node.name }} · {{ node.detail }}</title>
+        <rect x="-84" y="-30" width="168" height="60" rx="6"/>
+        <text y="-9">{{ node.name|truncate(19) }}</text>
+        <text class="bw-secondary" y="12">{{ node.detail }}</text>
+        {% if let Some(rate) = node.rate %}
+        <text class="bw-rate" x="-156" y="0"><title>{{ rate.hint }}</title>{{ rate.value }}</text>
+        {% endif %}
+    </g>
+    {% endfor %}
+    {% if selected && devices.is_empty() %}
+    <text class="bw-secondary" x="110" y="{{ center }}">No recent devices</text>
+    {% endif %}
+    {% if servers.is_empty() %}<text class="bw-secondary" x="850" y="{{ center }}">No servers configured</text>{% endif %}
+</svg>
+</div>
+<div class="bw-legend">
+    <span>Last 24 hours</span>
+    <span><i class="bw-solid"></i>Proxy link</span>
+    {% if !redirects.is_empty() %}<span><i class="bw-dashed"></i>Direct stream</span>{% endif %}
+    <span><i class="bw-muted"></i>No estimate</span>
+</div>

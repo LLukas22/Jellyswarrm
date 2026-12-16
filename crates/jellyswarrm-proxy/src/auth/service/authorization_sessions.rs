@@ -461,6 +461,29 @@ impl UserAuthorizationService {
         self.get_user_sessions_with(user_id, None).await
     }
 
+    /// Most recently used login on one backend, whoever owns it.
+    pub(crate) async fn latest_session(
+        &self,
+        server_id: i64,
+    ) -> Result<Option<(AuthorizationSession, Server)>, sqlx::Error> {
+        let Some(user) = sqlx::query_scalar::<_, String>(
+            "SELECT a.user_id FROM login_sessions a JOIN server_mappings m ON m.id = a.mapping_id
+             WHERE m.server_id = ? AND (a.expires_at IS NULL OR a.expires_at > ?)
+             ORDER BY a.updated_at DESC, a.id DESC LIMIT 1",
+        )
+        .bind(server_id)
+        .bind(chrono::Utc::now())
+        .fetch_optional(&self.pool)
+        .await?
+        else {
+            return Ok(None);
+        };
+        let sessions = self.get_user_sessions(&user).await?;
+        Ok(sessions
+            .into_iter()
+            .find(|(_, server)| server.id.as_i64() == server_id))
+    }
+
     /// Mapped servers and bindings for one player or integration login.
     pub(crate) async fn session_bindings(
         &self,

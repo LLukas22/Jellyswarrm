@@ -1,6 +1,7 @@
 //! Jellyswarrm server lifecycle. The executable supplies the Tokio runtime.
 mod application;
 mod auth;
+mod bandwidth;
 mod client_sessions;
 mod config;
 mod domain;

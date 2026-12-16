@@ -29,13 +29,14 @@ use crate::{
 };
 use std::sync::Arc;
 
-pub(super) struct HttpClients {
+pub(super) struct NetworkServices {
+    pub(super) bandwidth: crate::bandwidth::Bandwidth,
     pub(super) api: reqwest::Client,
     pub(super) streaming: reqwest::Client,
 }
 
 pub(super) fn adapter_state(
-    clients: HttpClients,
+    network: NetworkServices,
     config: AppConfig,
     paths: Paths,
     user_authorization: Arc<UserAuthorizationService>,
@@ -94,7 +95,7 @@ pub(super) fn adapter_state(
     );
     let mapping_authenticator = MappingAuthenticator::new(
         user_authorization.clone(),
-        clients.api.clone(),
+        network.api.clone(),
         credentials.password(),
     );
     let session_operations = SessionOperations::new(
@@ -135,7 +136,7 @@ pub(super) fn adapter_state(
         sessions: session_operations.clone(),
         server_credentials: ServerCredentials::new(
             server_storage.clone(),
-            clients.api.clone(),
+            network.api.clone(),
             (&credentials.password()).into(),
         ),
         server_administration: ServerAdministration::new(
@@ -150,13 +151,13 @@ pub(super) fn adapter_state(
             virtual_library_service.clone(),
             library_views,
             (&credentials.password()).into(),
-            clients.api.clone(),
+            network.api.clone(),
         ),
         user_administration: UserAdministration::new(
             server_storage.clone(),
             user_authorization.clone(),
             (&credentials.password()).into(),
-            clients.api.clone(),
+            network.api.clone(),
         ),
         mapping_authenticator: mapping_authenticator.clone(),
         credentials,
@@ -168,9 +169,10 @@ pub(super) fn adapter_state(
     };
     let media: application::media_services::MediaServices =
         application::media_services::MediaServiceHandles {
+            bandwidth: network.bandwidth,
             mapping_authenticator,
-            reqwest_client: clients.api,
-            streaming_reqwest_client: clients.streaming,
+            reqwest_client: network.api,
+            streaming_reqwest_client: network.streaming,
             user_authorization,
             server_storage,
             media_storage,

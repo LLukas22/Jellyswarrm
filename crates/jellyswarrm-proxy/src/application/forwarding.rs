@@ -41,6 +41,8 @@ struct PreparedForward {
 /// `POST /Sessions/Playing[/Progress|/Stopped]`: parsed once in `prepare`.
 struct PlaybackReport {
     member: crate::domain::ids::VirtualItemId,
+    original: crate::domain::ids::BackendItemId,
+    received: std::time::Instant,
     action: PlaybackSessionAction,
     /// The body as the client sent it.
     body: Value,
@@ -97,6 +99,7 @@ async fn prepare_report(
     input: &mut OperationRequest,
     action: PlaybackSessionAction,
 ) -> Result<(AuthorizedTarget, PlaybackReport), ApplicationError> {
+    let received = std::time::Instant::now();
     let invalid = |reason: &str| ApplicationError::InvalidRouting(anyhow::anyhow!("{reason}"));
     let analysis = input
         .body_analysis
@@ -149,6 +152,8 @@ async fn prepare_report(
         target,
         PlaybackReport {
             member: member.virtual_media_id,
+            original: member.original_media_id,
+            received,
             action,
             body,
             pending_update,
@@ -214,10 +219,16 @@ async fn send(
                     }
                 }
                 let headers = response.headers().clone();
+                // Only complete wire-sized bodies give a useful byte count.
+                let mut meter = state.bandwidth.backend_meter(prepared.target.server());
+                let length = response.content_length();
                 let body = response
                     .bytes()
                     .await
                     .map_err(|error| ApplicationError::UpstreamTransport(error.without_url()))?;
+                if status.is_success() && length == Some(body.len() as u64) {
+                    meter.observe(body.len(), true, std::time::Duration::ZERO);
+                }
                 (status, headers, body, page)
             }
         };
@@ -230,6 +241,16 @@ async fn send(
 
     if status.is_success() {
         if let Some(report) = prepared.report {
+            if let Some(session) = prepared.target.session() {
+                state.bandwidth.progress(
+                    session,
+                    prepared.target.server(),
+                    &report.original,
+                    report.action,
+                    &report.body,
+                    report.received,
+                );
+            }
             if let (Some(session), Some(ticks)) = (prepared.target.session(), report.resume_ticks())
             {
                 let source = prepared

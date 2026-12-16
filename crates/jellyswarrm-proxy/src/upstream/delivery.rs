@@ -53,6 +53,52 @@ pub(crate) struct DeliveryResponse {
     pub(crate) body: DeliveryBody,
 }
 
+impl DeliveryResponse {
+    pub(crate) fn meter_stream(
+        &mut self,
+        mut meter: crate::bandwidth::Meter,
+        mut backend: crate::bandwidth::BackendMeter,
+    ) {
+        let mut remaining = self
+            .headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok());
+        let body = std::mem::replace(&mut self.body, DeliveryBody::Empty);
+        self.body = match body {
+            DeliveryBody::Stream(mut stream) => {
+                // Time spent between yielding a chunk and the next poll is
+                // downstream backpressure. Pending polls wait on the backend.
+                let mut yielded = Some(std::time::Instant::now());
+                let mut downstream = std::time::Duration::ZERO;
+                DeliveryBody::Stream(Box::pin(futures_util::stream::poll_fn(move |cx| {
+                    use std::task::Poll;
+                    if let Some(at) = yielded.take() {
+                        downstream += at.elapsed();
+                    }
+                    let next = stream.as_mut().poll_next(cx);
+                    match &next {
+                        Poll::Ready(Some(Ok(bytes))) => {
+                            remaining = remaining.and_then(|n| n.checked_sub(bytes.len() as u64));
+                            let last = remaining == Some(0);
+                            backend.observe(bytes.len(), last, std::mem::take(&mut downstream));
+                            meter.observe(bytes.len(), last);
+                            yielded = Some(std::time::Instant::now());
+                        }
+                        Poll::Ready(None) if remaining.is_none() => {
+                            backend.observe(0, true, downstream);
+                            meter.observe(0, true);
+                        }
+                        _ => {}
+                    }
+                    next
+                })))
+            }
+            other => other,
+        };
+    }
+}
+
 /// Encode a backend-owned temporary redirect using already selected credentials.
 pub(crate) fn redirect(
     request: &reqwest::Request,

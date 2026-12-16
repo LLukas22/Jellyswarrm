@@ -90,6 +90,7 @@ pub(crate) fn ui_routes() -> axum::Router<AppState> {
         .route("/servers", get(admin::servers::servers_page))
         .route("/servers", post(admin::servers::add_server))
         .route("/servers/list", get(admin::servers::get_server_list))
+        .route("/servers/bandwidth", get(admin::bandwidth::graph))
         .route(
             "/servers/{id}",
             axum::routing::delete(admin::servers::delete_server),

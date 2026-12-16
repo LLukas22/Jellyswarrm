@@ -52,6 +52,7 @@ impl std::ops::DerefMut for MediaServices {
 
 #[derive(Clone)]
 pub(crate) struct MediaServiceHandles {
+    pub(crate) bandwidth: crate::bandwidth::Bandwidth,
     pub(crate) mapping_authenticator: crate::auth::mapping_authentication::MappingAuthenticator,
     pub(crate) reqwest_client: reqwest::Client,
     pub(crate) streaming_reqwest_client: reqwest::Client,

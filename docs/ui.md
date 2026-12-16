@@ -40,6 +40,40 @@ After you add a server, you can optionally provide admin credentials. This allow
 
 
 
+### Connection speeds
+
+Expand **Connection speeds** below the server list to see how fast Jellyswarrm can reach each backend. Pick a user at the top to add that user's recent devices on the left, with Jellyswarrm in the middle and every configured backend on the right. A number distinguishes devices with the same name. The graph refreshes every 30 seconds and uses observations from the last 24 hours.
+
+<p align="center">
+  <img src="./images/connection_speeds.png" alt="Connection speeds for one user" width="90%">
+</p>
+
+| Connection | How to read it |
+|---|---|
+| Device to Jellyswarrm | A local speed test takes precedence. Jellyswarrm estimates the rate from the gap between consecutive test requests, then falls back to test response timing or a proxied media transfer. The latter can be limited by the backend. |
+| Jellyswarrm to backend | Jellyswarrm times incoming media and eligible uncached API response bodies. It skips media intervals where more than 20% of the time went to waiting for the downstream reader. Opening the graph also runs a short speed test against backends without a rate from the last 15 minutes, including redirect-only ones. It downloads 1 MB, then 10 MB if the connection is fast. At least one user must be signed in on that backend. |
+| Dashed line from device to backend | An estimate for a device streaming straight from this backend in Redirect mode. Jellyswarrm never sees that traffic and works it out from playback reports. See below. Changing the server to Proxy mode hides the line. |
+| Faint line without a number | No qualifying estimate is available. This says nothing about whether the server is online. |
+
+Hover over a rate to see the source and age. Rates describe recent transfers. Network latency, socket buffers, transcoding and player pacing can affect them. Jellyswarrm never substitutes a playback limit or local speed test for the speed of a direct connection. Backend speed tests run only while someone views the graph, one backend at a time, using the most recent user login for that server. The graph does not change quality or routing.
+
+SQLite stores the latest backend rate per server and keeps device profiles separately by user, device ID, destination, delivery mode and source. These include client bitrate limits for diagnostics. Rates older than 24 hours disappear from the graph. Deleting the corresponding server or user removes its profiles. Writes are best effort so a busy database cannot stall playback.
+
+#### Direct connection estimates
+
+Jellyswarrm multiplies the seconds of media a player receives per second by the stream's bitrate. Three uninterrupted readings, about 30 seconds of playback, are needed. Pauses and seeks start over.
+
+| Shown as | Meaning |
+|---|---|
+| `28.5 Mbps` | The connection set the pace: an original file was still filling the player's buffer, or playback stalled waiting for data. Needs a client that reports its buffer, such as Jellyfin Web. |
+| `≥ 8.0 Mbps` | Playback kept up, so the connection carries at least this much. It may be far faster. Works for clients that do not report their buffer. |
+
+Transcodes always show `≥`, because the backend's encoder can be what holds them back. Their rate assumes the transcode reaches its target bitrate, so simple scenes can make it too high. Files whose bitrate varies a lot also give rougher numbers.
+
+#### Optional client report
+
+An integration can send an authenticated `POST /Playback/BandwidthReport` with a JSON body such as `{"ServerId":2,"Bytes":1000000,"ElapsedMs":500}`. Use Jellyswarrm's numeric backend ID and the actual downloaded byte count and elapsed milliseconds. The caller needs a session on that backend. Valid ranges are 100,000–100,000,000 bytes and 10–120,000 ms. The example yields 16 Mbps. A 202 response acknowledges the report for asynchronous processing.
+
 ### User Management & Federation
 
 Jellyswarrm allows you to link users across multiple Jellyfin servers into a single unified account. This way, users can log in once and access media from all their connected servers seamlessly.

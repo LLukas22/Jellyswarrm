@@ -135,7 +135,8 @@ pub(crate) async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let app_state = super::composition::adapter_state(
-        super::composition::HttpClients {
+        super::composition::NetworkServices {
+            bandwidth: crate::bandwidth::Bandwidth::new(pool.clone()),
             api: reqwest_client,
             streaming: streaming_reqwest_client,
         },

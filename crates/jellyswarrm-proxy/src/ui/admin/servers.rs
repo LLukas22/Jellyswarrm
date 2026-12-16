@@ -17,6 +17,7 @@ use crate::{
 #[derive(Template)]
 #[template(path = "admin/servers.html")]
 pub(crate) struct ServersPageTemplate {
+    users: Vec<(String, String)>,
     pub(crate) ui_route: String,
 }
 
@@ -90,8 +91,19 @@ async fn render_server_list(state: &ManagementState) -> Result<String, String> {
 }
 
 /// Main servers management page
-pub(crate) async fn servers_page(State(state): State<ManagementState>) -> impl IntoResponse {
+pub(crate) async fn servers_page(
+    State(state): State<ManagementState>,
+    State(media): State<crate::application::media_services::MediaServices>,
+) -> impl IntoResponse {
     let template = ServersPageTemplate {
+        users: media
+            .bandwidth
+            .user_choices()
+            .await
+            .unwrap_or_else(|error| {
+                error!(%error, "Could not load bandwidth users");
+                Vec::new()
+            }),
         ui_route: state.paths.ui_route(),
     };
 
