@@ -2,6 +2,7 @@
 use crate::{
     application::media_services::MediaServices,
     bandwidth::{backend, Backend, Recent},
+    ui::auth::AuthenticatedUser,
 };
 use askama::Template;
 use axum::{
@@ -20,7 +21,7 @@ pub(crate) struct Filter {
 }
 
 #[derive(Template)]
-#[template(path = "admin/bandwidth.html")]
+#[template(path = "components/bandwidth_graph.html")]
 struct Graph {
     height: usize,
     center: usize,
@@ -208,21 +209,48 @@ impl Graph {
     }
 }
 
-pub(crate) async fn graph(
+/// All servers, plus the devices of any one user.
+pub(crate) async fn admin_graph(
     Query(filter): Query<Filter>,
     State(state): State<MediaServices>,
 ) -> Response {
+    let servers = state.bandwidth.backends().await;
+    respond(&state, &filter.user, servers).await
+}
+
+/// The signed-in user's own devices and connected servers. The user comes from
+/// the login alone, so nobody can ask for someone else's.
+pub(crate) async fn user_graph(
+    AuthenticatedUser(user): AuthenticatedUser,
+    State(state): State<MediaServices>,
+) -> Response {
+    let servers = connected(&state, user.id.as_str()).await;
+    respond(&state, user.id.as_str(), servers).await
+}
+
+async fn connected(state: &MediaServices, user: &str) -> Result<Vec<Backend>, sqlx::Error> {
+    let connected = state.user_authorization.get_mapped_servers(user).await?;
+    let mut servers = state.bandwidth.backends().await?;
+    servers.retain(|server| connected.iter().any(|c| c.id.as_i64() == server.id));
+    Ok(servers)
+}
+
+async fn respond(
+    state: &MediaServices,
+    user: &str,
+    servers: Result<Vec<Backend>, sqlx::Error>,
+) -> Response {
     let load = async {
-        let mut servers = state.bandwidth.backends().await?;
-        if backend::refresh(&state, &servers, PROBE_WAIT).await {
-            servers = state.bandwidth.backends().await?;
+        let mut servers = servers?;
+        if backend::refresh(state, &servers, PROBE_WAIT).await {
+            let mut latest = state.bandwidth.backends().await?;
+            latest.retain(|server| servers.iter().any(|shown| shown.id == server.id));
+            servers = latest;
         }
-        Ok::<_, sqlx::Error>((state.bandwidth.recent(&filter.user).await?, servers))
+        Ok::<_, sqlx::Error>((state.bandwidth.recent(user).await?, servers))
     };
     match load.await {
-        Ok((rows, servers)) => {
-            crate::ui::render(Graph::build(&rows, &servers, !filter.user.is_empty()))
-        }
+        Ok((rows, servers)) => crate::ui::render(Graph::build(&rows, &servers, !user.is_empty())),
         Err(error) => {
             tracing::error!(%error, "Could not load bandwidth observations");
             Html("<small>Bandwidth stats are temporarily unavailable.</small>").into_response()

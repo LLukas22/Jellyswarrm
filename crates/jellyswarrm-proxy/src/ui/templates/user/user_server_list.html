@@ -62,6 +62,12 @@
         </tbody>
     </table>
     </div>
+
+    <details class="bandwidth-panel">
+        <summary>Connection speeds</summary>
+        {% let bandwidth_path = "user/servers/bandwidth" %}
+        {% include "components/bandwidth_results.html" %}
+    </details>
 {% endif %}
 
 {% if !unmapped_servers.is_empty() %}

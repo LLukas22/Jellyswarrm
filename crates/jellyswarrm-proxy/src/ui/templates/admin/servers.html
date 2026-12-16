@@ -60,10 +60,6 @@
             {% endfor %}
         </select>
     </label>
-    <!-- Loading runs short speed tests, so wait until someone looks. -->
-    <div class="bandwidth-results" hx-get="/{{ ui_route }}/servers/bandwidth"
-         hx-trigger="toggle[this.closest('details').open] from:closest details, change from:#bandwidth-user, every 30s [this.closest('details').open]"
-         hx-include="#bandwidth-user" hx-sync="this:replace">
-        <small>Measuring connections…</small>
-    </div>
+    {% let bandwidth_path = "servers/bandwidth" %}
+    {% include "components/bandwidth_results.html" %}
 </details>

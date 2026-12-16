@@ -18,6 +18,7 @@ use crate::{
 
 pub(crate) mod admin;
 pub(crate) mod auth;
+pub(crate) mod bandwidth;
 pub(crate) mod release_status;
 pub(crate) mod root;
 pub(crate) mod server_status;
@@ -90,7 +91,7 @@ pub(crate) fn ui_routes() -> axum::Router<AppState> {
         .route("/servers", get(admin::servers::servers_page))
         .route("/servers", post(admin::servers::add_server))
         .route("/servers/list", get(admin::servers::get_server_list))
-        .route("/servers/bandwidth", get(admin::bandwidth::graph))
+        .route("/servers/bandwidth", get(bandwidth::admin_graph))
         .route(
             "/servers/{id}",
             axum::routing::delete(admin::servers::delete_server),
@@ -150,6 +151,7 @@ pub(crate) fn ui_routes() -> axum::Router<AppState> {
             get(release_status::jellyswarrm_release_status),
         )
         .route("/user/servers", get(user::servers::get_user_servers))
+        .route("/user/servers/bandwidth", get(bandwidth::user_graph))
         .route(
             "/user/servers/{id}",
             axum::routing::delete(user::servers::delete_server_mapping),

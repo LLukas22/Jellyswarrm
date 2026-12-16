@@ -292,6 +292,10 @@ async fn bandwidth_paced_reader() {
 }
 
 async fn admin_client(f: &Fixture) -> reqwest::Client {
+    ui_client(f, "admin", "jellyswarrm").await
+}
+
+async fn ui_client(f: &Fixture, username: &str, password: &str) -> reqwest::Client {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -306,7 +310,7 @@ async fn admin_client(f: &Fixture) -> reqwest::Client {
         .is_redirection());
     let login = client
         .post(format!("{}/ui/login", f.url))
-        .form(&[("username", "admin"), ("password", "jellyswarrm")])
+        .form(&[("username", username), ("password", password)])
         .send()
         .await
         .unwrap();
@@ -617,4 +621,69 @@ async fn opening_the_graph_tests_idle_backends_once() {
         .to_str()
         .unwrap()
         .contains("Token="));
+}
+
+#[tokio::test]
+async fn users_see_only_their_own_devices_and_connected_servers() {
+    let f = Fixture::new().await;
+    sqlx::query("UPDATE servers SET media_streaming_mode = 'Redirect'")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO backend_bandwidth(server_id, bps) VALUES (1, 96000000), (2, 75000000)",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO bandwidth_profiles (user_id,device_id,device,server_id,mode,signal,bps) VALUES
+        (?1,'tv','Living room',1,'Redirect','Buffer growth',28000000),
+        (?1,'tv','Living room',2,'Redirect','Buffer growth',33000000),
+        (?2,'pc','Laptop',1,'Redirect','Buffer growth',14000000)",
+    )
+    .bind(f.user.id.as_str())
+    .bind(f.other.id.as_str())
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let mappings = f
+        .state
+        .user_authorization
+        .list_server_mappings(f.user.id.as_str())
+        .await
+        .unwrap();
+    let second = mappings.iter().find(|m| m.server_id.as_i64() == 2).unwrap();
+    f.state
+        .user_authorization
+        .delete_server_mapping(second.id)
+        .await
+        .unwrap();
+
+    let alice = ui_client(&f, "alice", "password").await;
+    let get =
+        |client: &reqwest::Client, path: &str| client.get(format!("{}/ui/{path}", f.url)).send();
+    let page = get(&alice, "user/servers").await.unwrap();
+    let page = page.text().await.unwrap();
+    assert!(page.contains("/proxy/ui/user/servers/bandwidth") && !page.contains("<select"));
+    // Naming another user changes nothing.
+    for query in ["", &format!("?user={}", f.other.id.as_str())] {
+        let response = get(&alice, &format!("user/servers/bandwidth{query}"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = response.text().await.unwrap();
+        assert!(html.contains("Living room") && html.contains("28.0 Mbps"));
+        assert!(!html.contains("Laptop") && !html.contains("14.0 Mbps"));
+        assert!(html.contains("Server 0") && html.contains("96.0 Mbps"));
+        assert!(!html.contains("Server 1") && !html.contains("75.0 Mbps"));
+        assert!(!html.contains("33.0 Mbps"));
+    }
+    let response = get(&alice, "servers/bandwidth").await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    // Without connected servers there is nothing to show, or to speed test.
+    let bob = ui_client(&f, "bob", "password").await;
+    let html = get(&bob, "user/servers/bandwidth").await.unwrap();
+    let html = html.text().await.unwrap();
+    assert!(!html.contains("class=\"bw-server\"") && !html.contains("Living room"));
 }
