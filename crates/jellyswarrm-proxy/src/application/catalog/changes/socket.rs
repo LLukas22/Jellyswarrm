@@ -398,10 +398,6 @@ mod tests {
             Arc::new(Mutex::new(Instant::now())),
         ));
         let (connection, _) = listener.accept().await.unwrap();
-        #[expect(
-            clippy::result_large_err,
-            reason = "tungstenite fixes the handshake callback error type"
-        )]
         let mut ws =
             tokio_tungstenite::accept_hdr_async(connection, |req: &Request, res: Response| {
                 assert_eq!(req.uri().to_string(), "/jellyfin/socket");
