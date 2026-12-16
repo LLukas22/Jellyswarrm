@@ -86,7 +86,6 @@ impl VirtualLibraryService {
             .iter()
             .filter(|l| {
                 l.server_id == server
-                    && !l.collection_type.trim().is_empty()
                     && !l.name.trim().is_empty()
                     && !l.original_library_id.trim().is_empty()
             })
@@ -123,10 +122,13 @@ impl VirtualLibraryService {
         let data = libraries
             .iter()
             .map(|l| {
+                let collection_type = l.collection_type.trim().to_ascii_lowercase();
+                let merge_key = (!collection_type.is_empty())
+                    .then(|| automatic_library_key(&collection_type, &l.name));
                 (
                     normalize_library_id(&l.original_library_id),
-                    l.collection_type.trim().to_ascii_lowercase(),
-                    automatic_library_key(&l.collection_type, &l.name),
+                    collection_type,
+                    merge_key,
                 )
             })
             .collect::<Vec<_>>();
@@ -144,8 +146,12 @@ impl VirtualLibraryService {
              SELECT ?, ?, json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]')
              FROM json_each(?) WHERE true
              ON CONFLICT(user_id, server_id, original_library_id) DO UPDATE SET
-                 collection_type = excluded.collection_type, merge_key = excluded.merge_key
-             WHERE collection_type IS NOT excluded.collection_type OR merge_key IS NOT excluded.merge_key",
+                 collection_type = CASE WHEN TRIM(excluded.collection_type) = ''
+                     THEN library_viewer_members.collection_type ELSE excluded.collection_type END,
+                 merge_key = CASE WHEN excluded.merge_key IS NULL
+                     THEN library_viewer_members.merge_key ELSE excluded.merge_key END
+             WHERE (TRIM(excluded.collection_type) != '' AND collection_type IS NOT excluded.collection_type)
+                OR (excluded.merge_key IS NOT NULL AND merge_key IS NOT excluded.merge_key)",
         ).bind(user).bind(server.as_i64()).bind(&data).execute(&mut *tx).await?;
         tx.commit().await?;
         if changed || upsert.rows_affected() > 0 || (initial && complete) {

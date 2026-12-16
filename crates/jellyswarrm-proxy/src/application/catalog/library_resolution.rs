@@ -407,6 +407,21 @@ pub(super) fn library_metadata(item: &MediaItem) -> Option<(&str, &str)> {
         .then_some((kind, name))
 }
 
+/// Viewer-inventory and discovery helper that also accepts untyped library
+/// folders (empty `CollectionType`) so access checks never depend on type.
+pub(super) fn library_folder_metadata(item: &MediaItem) -> Option<(&str, &str)> {
+    let name = item.name.as_deref()?.trim();
+    if !is_library_folder(item) || item.id.trim().is_empty() || name.is_empty() {
+        return None;
+    }
+    let kind = item
+        .collection_type
+        .as_ref()
+        .map(|ty| ty.as_str().trim())
+        .unwrap_or("");
+    Some((kind, name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

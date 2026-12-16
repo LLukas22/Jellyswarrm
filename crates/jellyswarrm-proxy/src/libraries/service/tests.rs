@@ -402,7 +402,18 @@ async fn first_and_last_assignment_set_and_clear_group_type() {
 #[tokio::test]
 async fn incompatible_member_is_rejected_without_moving_existing_assignment() {
     let fixture = Fixture::new(&[(1, 100)]).await;
-    let movies = fixture.configured_group(&[(1, "movie-library")]).await;
+    let music = fixture.service.create_group("Music").await.unwrap();
+    fixture
+        .service
+        .add_member(
+            &music.virtual_id,
+            ServerId::new(1),
+            "music-library",
+            "Music",
+            "music",
+        )
+        .await
+        .unwrap();
     let shows = fixture.service.create_group("Shows").await.unwrap();
     fixture
         .service
@@ -421,9 +432,9 @@ async fn incompatible_member_is_rejected_without_moving_existing_assignment() {
         .add_member(
             &shows.virtual_id,
             ServerId::new(1),
-            "movie-library",
-            "Movies",
-            "movies",
+            "music-library",
+            "Music",
+            "music",
         )
         .await
         .unwrap_err();
@@ -433,8 +444,8 @@ async fn incompatible_member_is_rejected_without_moving_existing_assignment() {
         AssignLibraryError::CollectionTypeMismatch { .. }
     ));
     assert_eq!(
-        fixture.assigned_group_id(1, "movie-library").await,
-        movies.virtual_id
+        fixture.assigned_group_id(1, "music-library").await,
+        music.virtual_id
     );
 }
 
@@ -822,15 +833,16 @@ async fn upgrading_automatic_routes_respects_complete_and_missing_inventories() 
 }
 
 #[tokio::test]
-async fn mixed_virtual_library_combines_movies_tvshows_and_mixed_but_rejects_music() {
+async fn mixed_virtual_library_combines_movies_tvshows_and_untyped_in_any_order_and_rejects_music()
+{
     let f = Fixture::new(&[(1, 100), (2, 50)]).await;
     f.service
         .track_discovered_libraries(&[
             DiscoveredLibrary {
                 server_id: ServerId::new(1),
-                original_library_id: "anime-mixed".into(),
+                original_library_id: "anime-untyped".into(),
                 name: "Anime".into(),
-                collection_type: MIXED_COLLECTION_TYPE.into(),
+                collection_type: "".into(),
             },
             DiscoveredLibrary {
                 server_id: ServerId::new(2),
@@ -854,28 +866,8 @@ async fn mixed_virtual_library_combines_movies_tvshows_and_mixed_but_rejects_mus
         .await
         .unwrap();
 
+    // Order 1: movies -> tvshows -> untyped
     let anime = f.service.create_group("Anime").await.unwrap();
-    f.service
-        .add_member(
-            &anime.virtual_id,
-            ServerId::new(1),
-            "anime-mixed",
-            "Anime",
-            MIXED_COLLECTION_TYPE,
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        f.service
-            .get_group(&anime.virtual_id)
-            .await
-            .unwrap()
-            .unwrap()
-            .collection_type
-            .as_deref(),
-        Some(MIXED_COLLECTION_TYPE)
-    );
-
     f.service
         .add_member(
             &anime.virtual_id,
@@ -894,7 +886,7 @@ async fn mixed_virtual_library_combines_movies_tvshows_and_mixed_but_rejects_mus
             .unwrap()
             .collection_type
             .as_deref(),
-        Some(MIXED_COLLECTION_TYPE)
+        Some("movies")
     );
 
     f.service
@@ -904,6 +896,27 @@ async fn mixed_virtual_library_combines_movies_tvshows_and_mixed_but_rejects_mus
             "anime-shows",
             "Anime Shows",
             "tvshows",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        f.service
+            .get_group(&anime.virtual_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .collection_type
+            .as_deref(),
+        Some(MIXED_COLLECTION_TYPE)
+    );
+
+    f.service
+        .add_member(
+            &anime.virtual_id,
+            ServerId::new(1),
+            "anime-untyped",
+            "Anime",
+            "",
         )
         .await
         .unwrap();
@@ -935,22 +948,23 @@ async fn mixed_virtual_library_combines_movies_tvshows_and_mixed_but_rejects_mus
     ));
 
     let viewer = scope("alice", &[1, 2]);
-    let resolved = f
+    match f
         .service
         .resolve(&anime.virtual_id, Some(&viewer))
         .await
-        .unwrap();
-    match resolved {
+        .unwrap()
+    {
         VirtualLibraryResolution::Resolved(resolved) => {
             assert_eq!(resolved.members.len(), 3);
+            assert_eq!(resolved.collection_type, None);
         }
         other => panic!("expected resolved mixed library, got {other:?}"),
     }
 
-    // Removing the mixed and movies members restores tvshows on the group.
+    // Removing the untyped and movies members restores tvshows on both the group and display type.
     assert!(f
         .service
-        .remove_member(&anime.virtual_id, ServerId::new(1), "anime-mixed")
+        .remove_member(&anime.virtual_id, ServerId::new(1), "anime-untyped")
         .await
         .unwrap());
     assert!(f
@@ -968,4 +982,135 @@ async fn mixed_virtual_library_combines_movies_tvshows_and_mixed_but_rejects_mus
             .as_deref(),
         Some("tvshows")
     );
+    match f
+        .service
+        .resolve(&anime.virtual_id, Some(&viewer))
+        .await
+        .unwrap()
+    {
+        VirtualLibraryResolution::Resolved(resolved) => {
+            assert_eq!(resolved.members.len(), 1);
+            assert_eq!(resolved.collection_type.as_deref(), Some("tvshows"));
+        }
+        other => panic!("expected resolved tvshows library, got {other:?}"),
+    }
+
+    // Order 2: untyped -> movies, and music rejects untyped
+    let reverse = f.service.create_group("Reverse").await.unwrap();
+    f.service
+        .add_member(
+            &reverse.virtual_id,
+            ServerId::new(1),
+            "anime-untyped",
+            "Anime",
+            "",
+        )
+        .await
+        .unwrap();
+    f.service
+        .add_member(
+            &reverse.virtual_id,
+            ServerId::new(2),
+            "anime-movies",
+            "Anime Movies",
+            "movies",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        f.service
+            .get_group(&reverse.virtual_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .collection_type
+            .as_deref(),
+        Some(MIXED_COLLECTION_TYPE)
+    );
+
+    let music_group = f.service.create_group("Audio").await.unwrap();
+    f.service
+        .add_member(
+            &music_group.virtual_id,
+            ServerId::new(1),
+            "music-lib",
+            "Music",
+            "music",
+        )
+        .await
+        .unwrap();
+    let reverse_err = f
+        .service
+        .add_member(
+            &music_group.virtual_id,
+            ServerId::new(1),
+            "anime-untyped",
+            "Anime",
+            "",
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        reverse_err,
+        AssignLibraryError::CollectionTypeMismatch { .. }
+    ));
+}
+
+#[tokio::test]
+async fn viewer_inventory_records_untyped_libraries_with_null_merge_key() {
+    let f = Fixture::new(&[(1, 100)]).await;
+    let group = f.service.create_group("Anime").await.unwrap();
+    f.service
+        .add_member(
+            &group.virtual_id,
+            ServerId::new(1),
+            "untyped-lib",
+            "Anime",
+            "",
+        )
+        .await
+        .unwrap();
+    let gen1 = f.service.begin_viewer_inventory().await.unwrap();
+    assert!(f
+        .service
+        .record_viewer_libraries(
+            "alice",
+            ServerId::new(1),
+            gen1,
+            true,
+            &[DiscoveredLibrary {
+                server_id: ServerId::new(1),
+                original_library_id: "untyped-lib".into(),
+                name: "Anime".into(),
+                collection_type: "".into(),
+            }],
+        )
+        .await
+        .unwrap());
+
+    let merge_key: Option<String> = sqlx::query_scalar(
+        "SELECT merge_key FROM library_viewer_members WHERE user_id = 'alice' AND server_id = 1 AND original_library_id = 'untyped-lib'",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(merge_key, None);
+
+    let viewer = scope("alice", &[1]);
+    assert_members(
+        &f.service,
+        &group.virtual_id,
+        &viewer,
+        &[(1, "untyped-lib")],
+    )
+    .await;
+
+    // Removing the untyped folder from a complete viewer inventory revokes access.
+    let gen2 = f.service.begin_viewer_inventory().await.unwrap();
+    assert!(f
+        .service
+        .record_viewer_libraries("alice", ServerId::new(1), gen2, true, &[])
+        .await
+        .unwrap());
+    assert_members(&f.service, &group.virtual_id, &viewer, &[]).await;
 }

@@ -61,7 +61,7 @@
                     <span class="library-server-name">{{ library.server_name }}</span>
                     <h3>{{ library.library_name }}</h3>
                     <div class="library-source-meta">
-                        <span>{% if library.collection_type.is_empty() %}Type unavailable{% else %}{{ library.collection_type }}{% endif %}</span>
+                        <span>{% if library.collection_type.is_empty() %}mixed{% else %}{{ library.collection_type }}{% endif %}</span>
                         {% if let Some(group_name) = library.assigned_group %}
                         <span class="library-assignment-state is-assigned">
                             <i class="fas fa-arrow-right" aria-hidden="true"></i>
@@ -180,7 +180,7 @@
                 {% if group.members.is_empty() %}
                 <div class="library-group-empty">
                     <span>Drop a real library here</span>
-                    <small>The first library sets the type.</small>
+                    <small>Movies, TV shows, and mixed libraries can be combined.</small>
                 </div>
                 {% else %}
                 <ul class="library-group-members" aria-label="Libraries in {{ group.name }}">

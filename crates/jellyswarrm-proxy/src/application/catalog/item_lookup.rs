@@ -21,7 +21,7 @@ use super::{
 struct RequestedItem {
     id: String,
     aggregate: bool,
-    library_name: Option<String>,
+    library: Option<(String, Option<String>)>,
     members: Vec<MediaMapping>,
 }
 
@@ -58,7 +58,7 @@ impl RequestedItems {
                 entries.push(RequestedItem {
                     id,
                     aggregate: false,
-                    library_name: Some(library.name),
+                    library: Some((library.name, library.collection_type)),
                     members: library
                         .members
                         .into_iter()
@@ -103,7 +103,7 @@ impl RequestedItems {
             entries.push(RequestedItem {
                 id,
                 aggregate,
-                library_name: None,
+                library: None,
                 members,
             });
         }
@@ -353,9 +353,12 @@ impl RequestedItems {
             if members.is_empty() {
                 continue;
             }
-            if let Some(name) = entry.library_name {
+            if let Some((name, collection_type)) = entry.library {
                 items.push(super::library_root::merge_virtual_library_items(
-                    members, name, entry.id,
+                    members,
+                    name,
+                    entry.id,
+                    Some(collection_type.as_deref()),
                 )?);
             } else if entry.aggregate {
                 // Queue clients can select these sources without opening detail.

@@ -115,9 +115,14 @@
             });
         };
 
+        const isVideoOrMixedType = (collectionType) => ['', 'movies', 'tvshows', 'mixed'].includes((collectionType || '').trim().toLowerCase());
+
         const acceptsDraggedLibrary = (dropzone) => {
-            const groupType = dropzone.dataset.collectionType;
-            return !groupType || groupType === draggedLibrary?.dataset.collectionType;
+            const groupType = (dropzone.dataset.collectionType || '').trim().toLowerCase();
+            const libraryType = (draggedLibrary?.dataset.collectionType || '').trim().toLowerCase();
+            return !groupType
+                || (libraryType && groupType === libraryType)
+                || (isVideoOrMixedType(groupType) && isVideoOrMixedType(libraryType));
         };
 
         const setLibraryCardDraggable = (card, enabled) => {

@@ -25,11 +25,13 @@ pub(crate) fn normalize_library_id(id: &str) -> String {
     }
 }
 
+#[cfg(test)]
+pub(crate) use super::models::MIXED_COLLECTION_TYPE;
 pub(crate) use super::models::{
-    collection_types_compatible, effective_group_collection_type, merged_group_collection_type,
-    normalize_discovered_collection_type, AssignLibraryError, AutomaticVirtualLibrary,
-    DiscoveredLibrary, LibraryGroup, LibraryGroupMemberRecord, ResolvedVirtualLibrary,
-    VirtualLibraryAccessScope, VirtualLibraryResolution, MIXED_COLLECTION_TYPE,
+    collection_types_compatible, display_collection_type, effective_group_collection_type,
+    merged_group_collection_type, AssignLibraryError, AutomaticVirtualLibrary, DiscoveredLibrary,
+    LibraryGroup, LibraryGroupMemberRecord, ResolvedVirtualLibrary, VirtualLibraryAccessScope,
+    VirtualLibraryResolution,
 };
 
 pub(crate) fn automatic_library_key(kind: &str, name: &str) -> String {
@@ -42,6 +44,7 @@ pub(crate) fn automatic_library_key(kind: &str, name: &str) -> String {
 
 const GROUP_DOMAINS: &[&crate::persistence::epochs::Epoch] = &[
     &crate::persistence::epochs::LIBRARY_GROUPS,
+    &crate::persistence::epochs::LIBRARIES,
     &crate::persistence::epochs::SERVERS,
 ];
 
@@ -124,27 +127,25 @@ async fn recompute_group_collection_type(
         return Ok(());
     }
 
-    let normalized_types: Vec<String> = member_types
+    let normalized_types: Vec<Option<String>> = member_types
         .into_iter()
         .filter_map(|(ty,)| ty)
         .map(|ty| {
             let trimmed = ty.trim();
-            if trimmed.is_empty() {
-                MIXED_COLLECTION_TYPE.to_string()
-            } else {
-                trimmed.to_ascii_lowercase()
-            }
+            (!trimmed.is_empty()).then(|| trimmed.to_ascii_lowercase())
         })
         .collect();
 
-    if let Some(updated_type) =
-        effective_group_collection_type(normalized_types.iter().map(String::as_str))
-    {
-        sqlx::query("UPDATE library_groups SET collection_type = ? WHERE virtual_id = ?")
-            .bind(updated_type)
-            .bind(group_virtual_id)
-            .execute(&mut **tx)
-            .await?;
+    if !normalized_types.is_empty() {
+        if let Some(updated_type) =
+            effective_group_collection_type(normalized_types.iter().map(|ty| ty.as_deref()))
+        {
+            sqlx::query("UPDATE library_groups SET collection_type = ? WHERE virtual_id = ?")
+                .bind(updated_type)
+                .bind(group_virtual_id)
+                .execute(&mut **tx)
+                .await?;
+        }
     }
     Ok(())
 }
@@ -185,6 +186,7 @@ async fn upsert_discovered_libraries(
 
 fn resolution(
     name: String,
+    collection_type: Option<String>,
     members: Vec<MappedMember>,
     catalog_scope_key: String,
 ) -> VirtualLibraryResolution {
@@ -193,6 +195,7 @@ fn resolution(
     } else {
         VirtualLibraryResolution::Resolved(ResolvedVirtualLibrary {
             name,
+            collection_type,
             members,
             catalog_scope_key,
         })

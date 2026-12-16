@@ -19,7 +19,7 @@ use crate::{
 
 use super::{
     item_store::StoredListing,
-    library_resolution::{is_library_folder, library_metadata, CatalogFetchTarget},
+    library_resolution::{is_library_folder, library_folder_metadata, CatalogFetchTarget},
     postprocessing::{Pagination, ResponseShape, ServerItems, SortKey, SortPolicy},
     query::CatalogEndpoint,
     request_policy::{
@@ -1301,7 +1301,7 @@ fn discovered_libraries_from_response(
         .items()
         .iter()
         .filter_map(|item| {
-            let (kind, name) = library_metadata(item)?;
+            let (kind, name) = library_folder_metadata(item)?;
             Some(DiscoveredLibrary {
                 server_id,
                 original_library_id: item.id.clone(),

@@ -31,20 +31,23 @@ impl VirtualLibraryService {
             return Ok(VirtualLibraryResolution::Unknown);
         };
         let viewer = access_scope.map(VirtualLibraryAccessScope::user_id);
-        let Some(collection) = collection else {
-            return Ok(VirtualLibraryResolution::Empty { name: name.clone() });
-        };
         let automatic = kind == MediaScopeKind::Automatic;
-        if automatic && viewer.is_none() {
+        if automatic && (collection.is_none() || viewer.is_none()) {
             return Ok(VirtualLibraryResolution::Empty { name: name.clone() });
         }
 
         // Both kinds use the latest complete viewer inventory, including an
-        // empty one. Until that exists only configured groups use global
-        // type sightings. Automatic membership is already viewer-specific.
-        type ResolutionRow = (i64, String, Option<i64>, Option<String>, Option<String>);
+        // empty one. Automatic membership is already viewer-specific.
+        type ResolutionRow = (
+            i64,
+            String,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
         let records: Vec<ResolutionRow> = sqlx::query_as(
-                "SELECT m.server_id, m.original_library_id, i.generation, v.collection_type, d.collection_type
+                "SELECT m.server_id, m.original_library_id, i.generation, v.original_library_id, v.collection_type, d.collection_type
                  FROM library_group_members m
                  LEFT JOIN library_viewer_inventories i ON i.user_id = ?3 AND i.server_id = m.server_id
                  LEFT JOIN library_viewer_members v ON v.user_id = i.user_id AND v.server_id = i.server_id
@@ -52,7 +55,7 @@ impl VirtualLibraryService {
                  LEFT JOIN discovered_libraries d ON d.server_id = m.server_id AND d.original_library_id = m.original_library_id
                  WHERE NOT ?1 AND m.group_virtual_id = ?2
                  UNION ALL
-                 SELECT v.server_id, v.original_library_id, NULL, v.collection_type, NULL
+                 SELECT v.server_id, v.original_library_id, NULL, v.original_library_id, v.collection_type, NULL
                  FROM library_viewer_members v
                  JOIN automatic_library_snapshots s ON s.user_id = v.user_id AND s.automatic_virtual_id = ?2
                  JOIN merged_libraries g ON g.virtual_id = s.automatic_virtual_id AND g.collection_type = v.merge_key
@@ -62,42 +65,23 @@ impl VirtualLibraryService {
             .bind(automatic)
             .bind(&id)
             .bind(viewer)
-            .bind(collection)
+            .bind(collection.unwrap_or_default())
             .fetch_all(&self.pool)
             .await?;
         let mut members = Vec::with_capacity(records.len());
-        for (server_id, original, generation, viewer_type, discovered_type) in records {
-            let compatible = if automatic {
-                true
-            } else if generation.is_some_and(|gen| gen > 0) {
-                viewer_type.as_deref().is_some_and(|ty| {
-                    collection_types_compatible(
-                        Some(collection),
-                        &normalize_discovered_collection_type(Some(ty)),
-                    )
-                }) || (collection.eq_ignore_ascii_case(MIXED_COLLECTION_TYPE)
-                    && discovered_type.as_deref().is_some_and(|ty| {
-                        let norm = normalize_discovered_collection_type(Some(ty));
-                        norm == MIXED_COLLECTION_TYPE
-                    }))
-            } else {
-                discovered_type.as_deref().is_none_or(|ty| {
-                    collection_types_compatible(
-                        Some(collection),
-                        &normalize_discovered_collection_type(Some(ty)),
-                    )
-                })
-            };
-            if !compatible {
+        let mut member_types: Vec<Option<String>> = Vec::with_capacity(records.len());
+        for (server_id, original, generation, viewer_member_id, viewer_type, discovered_type) in
+            records
+        {
+            let server_id = ServerId::new(server_id);
+            if !VirtualLibraryAccessScope::permits(server_id, access_scope, None) {
                 continue;
             }
-            let server_id = ServerId::new(server_id);
-            if !VirtualLibraryAccessScope::permits(server_id, access_scope, None)
-                || (automatic
-                    && index
-                        .compatible_position(server_id, &original, collection)
-                        .is_some())
-            {
+            if automatic {
+                if index.position(server_id, &original).is_some() {
+                    continue;
+                }
+            } else if generation.is_some_and(|gen| gen > 0) && viewer_member_id.is_none() {
                 continue;
             }
             let Some(server) = self.server_storage.get_server_by_id(server_id).await? else {
@@ -107,14 +91,31 @@ impl VirtualLibraryService {
                 .media_storage
                 .get_or_create_media_mapping(&original.as_str().into(), &server)
                 .await?;
+            let member_type = if automatic {
+                collection.map(str::to_owned)
+            } else if viewer_member_id.is_some() {
+                viewer_type
+            } else if discovered_type.is_some() {
+                discovered_type
+            } else {
+                collection.map(str::to_owned)
+            };
+            member_types.push(member_type);
             members.push(MappedMember { mapping, server });
         }
+        let resolved_collection_type =
+            display_collection_type(member_types.iter().map(|ty| ty.as_deref()));
         let key = MediaCatalogScope {
             kind,
             viewer: viewer.unwrap_or("anonymous"),
             resource_id: &id,
         };
-        let result = resolution(name.clone(), members, key.to_string());
+        let result = resolution(
+            name.clone(),
+            resolved_collection_type,
+            members,
+            key.to_string(),
+        );
         self.resolutions.insert(cache_key, stamp, result.clone());
         Ok(result)
     }
