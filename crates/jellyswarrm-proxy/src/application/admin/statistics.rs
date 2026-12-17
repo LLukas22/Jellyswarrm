@@ -1,99 +1,84 @@
-//! Titles and counts follow the local index. An explicit scan adds what the
-//! index does not hold: file sizes and video formats.
-use super::LibraryAdministration;
-pub(crate) mod inventory;
+//! Read every host for the statistics. The catalog index supplies counts and
+//! titles; these scans add what it does not hold: file sizes and video formats.
 mod linked;
 pub(crate) mod progress;
-pub(crate) mod rankings;
+
 use crate::{
-    domain::{ids::normalize_media_id, security::decrypt_password},
-    servers::Server,
+    application::library_views::LibraryViews,
+    auth::UserAuthorizationService,
+    domain::security::{decrypt_password, HashedPassword},
+    servers::{Server, ServerStorageService},
+    statistics::{
+        inventory::{self, Scan},
+        StatisticsService,
+    },
 };
 use futures_util::{stream, StreamExt};
-use inventory::{is_file, is_missing_episode, kind_index, ScannedItem};
 use jellyfin_api::{
     library_pagination::LibraryPagination,
-    models::{BaseItem, IncludeBaseItemFields, IncludeItemTypes, MediaFolder},
+    models::{IncludeBaseItemFields, IncludeItemTypes, MediaFolder},
     JellyfinClient,
 };
-use progress::{HostProgress, HostStage, RunningScan};
-use rankings::{Formats, Title};
-use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use progress::{HostProgress, HostStage, RunningScan, ScanProgress};
+use std::{collections::HashSet, sync::Arc};
 
-pub(crate) const KINDS: [(&str, &str); 7] = [
-    ("Movie", "Movies"),
-    ("Series", "Series"),
-    ("Episode", "Episodes"),
-    ("MusicArtist", "Artists"),
-    ("MusicAlbum", "Albums"),
-    ("Audio", "Songs"),
-    ("Book", "Ebooks"),
-];
-
-#[derive(Default, Serialize, Deserialize)]
-pub(crate) struct Totals {
-    pub(crate) counts: BTreeMap<String, u64>,
-    pub(crate) bytes: u64,
-    pub(crate) missing_sizes: u64,
-    /// Known only through linked users, who may not see every library.
-    #[serde(default)]
-    pub(crate) partial: bool,
+/// Scans every host in the background and reports how far it is.
+#[derive(Clone)]
+pub(crate) struct StatisticsAdministration {
+    servers: Arc<ServerStorageService>,
+    users: Arc<UserAuthorizationService>,
+    views: LibraryViews,
+    statistics: Arc<StatisticsService>,
+    admin_key: HashedPassword,
+    transport: reqwest::Client,
+    progress: ScanProgress,
 }
 
-/// What one host's scan read.
-#[derive(Default)]
-pub(crate) struct Scan {
-    pub(crate) libraries: Vec<LibrarySize>,
-    pub(crate) items: Vec<ScannedItem>,
-    /// Read through linked users, who may not see every library.
-    pub(crate) partial: bool,
-}
+impl StatisticsAdministration {
+    pub(crate) fn new(
+        servers: Arc<ServerStorageService>,
+        users: Arc<UserAuthorizationService>,
+        views: LibraryViews,
+        statistics: Arc<StatisticsService>,
+        admin_key: HashedPassword,
+        transport: reqwest::Client,
+    ) -> Self {
+        Self {
+            servers,
+            users,
+            views,
+            statistics,
+            admin_key,
+            transport,
+            progress: ScanProgress::default(),
+        }
+    }
 
-/// Name, files and bytes.
-pub(crate) type LibrarySize = (String, u64, u64);
-
-/// A host's live figures, and what its scans recorded.
-#[derive(Default)]
-pub(crate) struct HostReport {
-    pub(crate) name: String,
-    pub(crate) id: i64,
-    pub(crate) totals: Totals,
-    /// A linked account's library is in the local index.
-    pub(crate) indexed: bool,
-    pub(crate) scanned_at: Option<String>,
-    pub(crate) issue: Option<String>,
-    pub(crate) libraries: Vec<LibrarySize>,
-    /// Figures at the scan before the last one.
-    pub(crate) previous_totals: Option<Totals>,
-}
-
-impl LibraryAdministration {
     /// Hosts of the running scan, or `None` while no scan runs.
-    pub(crate) fn statistics_progress(&self) -> Option<Vec<HostProgress>> {
-        self.statistics_scan.snapshot()
+    pub(crate) fn progress(&self) -> Option<Vec<HostProgress>> {
+        self.progress.snapshot()
     }
 
     /// Starts a scan in the background, unless one is already running. It does
     /// not depend on the request, so leaving the page does not cancel it.
-    pub(crate) async fn start_statistics_scan(&self) -> Result<(), sqlx::Error> {
+    pub(crate) async fn start_scan(&self) -> Result<(), sqlx::Error> {
         let servers = self.servers.list_servers().await?;
-        if let Some(running) = self.statistics_scan.begin(&servers) {
+        if let Some(running) = self.progress.begin(&servers) {
             let administration = self.clone();
             tokio::spawn(async move {
-                administration.run_statistics_scan(&servers, &running).await;
+                administration.run_scan(&servers, &running).await;
             });
         }
         Ok(())
     }
 
     /// Saves each host as it finishes, so a slow host does not hold back others.
-    async fn run_statistics_scan(&self, servers: &[Server], running: &RunningScan) {
+    async fn run_scan(&self, servers: &[Server], running: &RunningScan) {
         stream::iter(servers)
             .for_each_concurrent(3, |server| async move {
                 let report = |stage| running.set(server.id, stage);
                 report(HostStage::Connecting);
-                let result = self.scan_statistics(server, &report).await;
+                let result = self.scan_host(server, &report).await;
                 let outcome = match &result {
                     Ok(saved) => HostStage::Done {
                         items: saved.items.len() as u64,
@@ -101,10 +86,10 @@ impl LibraryAdministration {
                     },
                     Err(issue) => HostStage::Failed(issue),
                 };
-                match self.servers.save_statistics(server.id, result).await {
+                match self.statistics.save_scan(server.id, result).await {
                     Ok(()) => report(outcome),
                     Err(error) => {
-                        tracing::error!(%error, server = %server.name, "Could not save library statistics");
+                        tracing::error!(%error, server = %server.name, "Could not save a statistics scan");
                         report(HostStage::Failed("Could not save results"));
                     }
                 }
@@ -112,12 +97,12 @@ impl LibraryAdministration {
             .await;
     }
 
-    async fn scan_statistics(
+    async fn scan_host(
         &self,
         server: &Server,
         progress: &(impl Fn(HostStage) + Sync),
     ) -> Result<Scan, &'static str> {
-        let index = self.servers.statistics_index(server.id).await;
+        let index = self.statistics.index(server.id).await;
         let indexed: HashSet<String> = index
             .map_err(|_| "Could not read the local index")?
             .into_iter()
@@ -129,7 +114,7 @@ impl LibraryAdministration {
         }
     }
 
-    fn statistics_client(&self, server: &Server) -> Result<JellyfinClient, &'static str> {
+    fn client(&self, server: &Server) -> Result<JellyfinClient, &'static str> {
         JellyfinClient::new_with_client(
             server.url.as_str(),
             jellyfin_api::ClientInfo {
@@ -159,7 +144,7 @@ impl LibraryAdministration {
         let Ok(password) = decrypt_password(&admin.password, &self.admin_key) else {
             return Ok(None);
         };
-        let client = self.statistics_client(server)?;
+        let client = self.client(server)?;
         let user = match client
             .authenticate_by_name(&admin.username, password.as_str())
             .await
@@ -265,8 +250,8 @@ async fn collect(
             );
             reading(pages.fetched_count(), total);
             for item in page.items {
-                library_files += u64::from(is_file(&item.type_));
-                library_bytes += sizes(&item, &mut library_sources).0;
+                library_files += u64::from(inventory::is_file(&item.type_));
+                library_bytes += inventory::sizes(&item, &mut library_sources).0;
                 if seen_items.insert(item.id.clone()) {
                     scan.observe(item, &mut sources, indexed);
                 }
@@ -281,93 +266,10 @@ async fn collect(
     Ok(scan)
 }
 
-impl Scan {
-    fn observe(
-        &mut self,
-        item: BaseItem,
-        sources: &mut HashSet<String>,
-        indexed: &HashSet<String>,
-    ) {
-        let Some(kind) = kind_index(&item.type_) else {
-            return;
-        };
-        if is_missing_episode(&item.type_, item.extra.get("LocationType")) {
-            return;
-        }
-        let id = normalize_media_id(&item.id);
-        let indexed = indexed.contains(&id);
-        let title = (!indexed).then(|| {
-            let provider_ids = item.extra.get("ProviderIds").cloned();
-            Title::new(&item.type_, &item.name, item.production_year, provider_ids)
-        });
-        let (bytes, missing) = sizes(&item, sources);
-        self.items.push(ScannedItem {
-            id,
-            kind,
-            bytes,
-            missing,
-            formats: Formats::from_item(&item),
-            indexed,
-            title: title.flatten(),
-        });
-    }
-}
-
-/// Bytes of the item's files not in `sources` yet, and how many lack a size.
-fn sizes(item: &BaseItem, sources: &mut HashSet<String>) -> (u64, u64) {
-    let (mut bytes, mut missing) = (0, 0);
-    let mut add = |size: Option<u64>| match size {
-        Some(size) => bytes += size,
-        None => missing += 1,
-    };
-    if !is_file(&item.type_) {
-        return (0, 0);
-    }
-    let media = item.extra.get("MediaSources").and_then(|v| v.as_array());
-    if let Some(media) = media.filter(|v| !v.is_empty()) {
-        for source in media {
-            if source["Path"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .or_else(|| source["Id"].as_str().filter(|s| !s.is_empty()))
-                .is_some_and(|key| !sources.insert(key.to_owned()))
-            {
-                continue;
-            }
-            add(source["Size"].as_u64());
-        }
-    } else {
-        add(item.extra.get("Size").and_then(|v| v.as_u64()));
-    }
-    (bytes, missing)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn scans_count_each_file_once_and_keep_titles_the_index_lacks() {
-        let mut scan = Scan::default();
-        let mut sources = HashSet::new();
-        let indexed = HashSet::from(["a".to_owned()]);
-        for (id, kind) in [
-            ("a", "Movie"),
-            ("b", "Movie"),
-            ("c", "Series"),
-            ("d", "Book"),
-        ] {
-            let item = serde_json::from_value(json!({"Id":id,"Name":"Example","Type":kind,
-                "ProviderIds":{"Tmdb":"123"},"MediaSources":[{"Id":"first","Size":1024},{"Id":"second"}]})).unwrap();
-            scan.observe(item, &mut sources, &indexed);
-        }
-        let (totals, titles) = inventory::combine(1, None, Some(scan.items));
-        assert_eq!(totals.counts["Movie"], 2);
-        // The title of an indexed item is not stored again.
-        assert_eq!(titles.len(), 2);
-        assert_eq!((totals.bytes, totals.missing_sizes), (1024, 1));
-    }
 
     #[tokio::test]
     async fn collecting_reports_progress_per_library() {

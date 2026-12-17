@@ -414,8 +414,8 @@ mod tests {
         }
         // The same pass feeds the admin statistics. The listing merges both
         // copies, but each host keeps its own.
-        let statistics = state.server_storage.statistics().await.unwrap();
-        let [title] = statistics.rankings.titles.as_slice() else {
+        let statistics = state.statistics.current().await.unwrap();
+        let [title] = statistics.titles.as_slice() else {
             panic!("one title")
         };
         assert_eq!(

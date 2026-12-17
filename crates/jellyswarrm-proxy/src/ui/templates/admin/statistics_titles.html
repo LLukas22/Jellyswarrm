@@ -3,10 +3,10 @@
     {% let overview = false %}{% include "admin/statistics_nav.html" %}
     <form id="title-filters" class="stats-filters"
           hx-get="/{{ ui_route }}/statistics/titles/results" hx-target="#title-results"
-          hx-sync="#title-filters:replace" hx-trigger="load, submit, input delay:180ms from:find input, change">
+          hx-sync="#title-filters:replace" hx-trigger="submit, input delay:180ms from:find input, change">
         <label>Search titles<input type="search" name="q" placeholder="Movie or series title" autocomplete="off"></label>
         <label>Media type<select name="kind"><option value="">All titles</option><option value="movie">Movies</option><option value="series">Series &amp; anime</option></select></label>
         <label>Video format<select name="format"><option value="">Any format</option><option value="hd">HD</option><option value="uhd">4K</option><option value="hdr">HDR</option></select></label>
     </form>
-    <div id="title-results" aria-live="polite">Loading titles…</div>
+    <div id="title-results" aria-live="polite">{{ results|safe }}</div>
 </section>

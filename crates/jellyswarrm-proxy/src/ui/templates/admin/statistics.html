@@ -1,4 +1,5 @@
-<section class="inventory-stats" aria-labelledby="stats-heading">
+<section class="inventory-stats" aria-labelledby="stats-heading"
+         hx-get="/{{ ui_route }}/statistics" hx-trigger="scan-finished" hx-target="#main-content">
     <div class="stats-header">
         <h2 id="stats-heading">Library statistics</h2>
         <button hx-post="/{{ ui_route }}/statistics" hx-target="#main-content" hx-disabled-elt="this"{% if scan.is_some() %} disabled{% endif %}>
@@ -6,7 +7,7 @@
         </button>
     </div>
     {% let overview = true %}{% include "admin/statistics_nav.html" %}
-    {% if scan.is_some() %}{% include "admin/statistics_progress.html" %}{% endif %}
+    {% if let Some(scan) = scan %}{% include "admin/statistics_progress.html" %}{% endif %}
     <div class="stats-cards">
         <article><small>Connected hosts</small><strong>{{ connected }} <span>/ {{ hosts.len() }}</span></strong></article>
         <article><small>Media items</small><strong>{% if reports > 0 %}{{ items }}{% else %}—{% endif %}</strong></article>
@@ -25,7 +26,7 @@
     {% endif %}
     <article>
         <h3>Hosts</h3>
-        {% if !hosts.is_empty() %}<p>Counts and titles come from the local index of your linked users. Scan hosts to add file sizes and video quality.{% if partial > 0 %} {{ partial }} host{% if partial == 1 %} is{% else %}s are{% endif %} known only through linked users, so libraries they can’t see are missing.{% endif %}{% if missing != "0" %} Files without a size: {{ missing }}.{% endif %}</p>{% endif %}
+        {% if !hosts.is_empty() %}<p>Counts and titles come from the local index of your linked users. Scan hosts to add file sizes and video quality.{% if partial > 0 %} {{ partial }} host{% if partial == 1 %} is{% else %}s are{% endif %} known only through linked users, so libraries they can’t see are missing.{% endif %}{% if let Some(missing) = missing %} Files without a size: {{ missing }}.{% endif %}</p>{% endif %}
         {% if hosts.is_empty() %}<p>Add a server to view statistics.</p>{% else %}
         <div class="overflow-auto"><table><thead><tr><th>Host</th><th>Items</th><th>Media size</th><th>Change</th><th>Last scan (UTC)</th><th>Scan status</th></tr></thead><tbody>
         {% for host in hosts %}<tr><th scope="row">{% if host.libraries.is_empty() %}{{ host.name }}{% else %}

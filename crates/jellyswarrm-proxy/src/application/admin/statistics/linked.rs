@@ -1,7 +1,7 @@
 //! Read a host through the accounts users linked to it, for hosts without a
 //! usable administrator account. Together the users may see every library or
 //! only some, so these reports are marked partial.
-use super::{collect, file_types, item_types, HostStage, Library, LibraryAdministration, Scan};
+use super::{collect, file_types, item_types, HostStage, Library, Scan, StatisticsAdministration};
 use crate::{
     auth::mapping_authentication::AuthenticatedMapping, libraries::service::normalize_library_id,
     servers::Server,
@@ -10,7 +10,7 @@ use futures_util::{stream, StreamExt};
 use jellyfin_api::models::MediaFolder;
 use std::{collections::HashSet, future::Future};
 
-impl LibraryAdministration {
+impl StatisticsAdministration {
     pub(super) async fn scan_linked(
         &self,
         server: &Server,
@@ -26,7 +26,7 @@ impl LibraryAdministration {
             return Err("No admin or linked user account");
         }
         // An unreachable host should not wait for a timeout per user.
-        self.statistics_client(server)?
+        self.client(server)?
             .get_public_system_info()
             .await
             .map_err(|_| "Connection failed")?;
@@ -177,6 +177,7 @@ mod tests {
         media::MediaStorageService,
         persistence::MIGRATOR,
         servers::ServerStorageService,
+        statistics::StatisticsService,
     };
     use serde_json::{json, Value};
     use std::sync::Arc;
@@ -226,15 +227,15 @@ mod tests {
         let libraries = Arc::new(VirtualLibraryService::new(
             pool.clone(),
             (*servers).clone(),
-            MediaStorageService::new(pool),
+            MediaStorageService::new(pool.clone()),
         ));
         let authenticator =
             MappingAuthenticator::new(users.clone(), reqwest::Client::new(), admin_password);
-        let administration = LibraryAdministration::new(
+        let administration = StatisticsAdministration::new(
             servers.clone(),
             users.clone(),
-            libraries.clone(),
             LibraryViews::new(Arc::default(), libraries, users.clone(), authenticator),
+            Arc::new(StatisticsService::new(pool)),
             key.clone(),
             reqwest::Client::new(),
         );
@@ -243,7 +244,7 @@ mod tests {
             .await
             .unwrap();
         let server = servers.get_server_by_id(id).await.unwrap().unwrap();
-        let scan = || administration.scan_statistics(&server, &|_| {});
+        let scan = || administration.scan_host(&server, &|_| {});
         assert_eq!(scan().await.err(), Some("No admin or linked user account"));
 
         reply(

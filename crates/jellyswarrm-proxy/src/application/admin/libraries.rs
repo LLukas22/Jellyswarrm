@@ -18,7 +18,6 @@ struct DiscoveryKey {
     mappings: Option<epochs::Stamp>,
 }
 type LastDiscovery = Arc<Mutex<Option<(DiscoveryKey, Instant)>>>;
-pub(crate) mod statistics;
 
 use crate::{
     auth::{service::LocalUser, UserAuthorizationService},
@@ -53,7 +52,6 @@ pub(crate) struct LibraryAdministration {
     views: LibraryViews,
     admin_key: HashedPassword,
     transport: reqwest::Client,
-    statistics_scan: statistics::progress::ScanProgress,
     checks: moka::sync::Cache<ServerId, LastDiscovery>,
 }
 
@@ -73,7 +71,6 @@ impl LibraryAdministration {
             views,
             admin_key,
             transport,
-            statistics_scan: Default::default(),
             checks: moka::sync::Cache::new(1024),
         }
     }

@@ -354,7 +354,7 @@ impl Probe {
         // Count what the scan of a whole library counts.
         if !params
             .iter()
-            .any(|(k, _)| k == "ParentId" || k.eq_ignore_ascii_case("IncludeItemTypes"))
+            .any(|(key, _)| super::request_policy::narrows_library(key))
         {
             let (key, value) = super::request_policy::UNGROUPED;
             params.push((key.into(), value.into()));

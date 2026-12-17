@@ -1,4 +1,5 @@
-//! Rank the last successful inventories. Multiple editions on one host count once.
+//! Rank movies and series by how many hosts have them. Several editions on one
+//! host count once.
 use crate::media::{
     grouping::MediaDedupPlan,
     identity::{MediaAlias, MediaKind},
@@ -77,7 +78,7 @@ impl Title {
 }
 
 /// One copy of a title on a host.
-pub(crate) struct HostedTitle {
+pub(super) struct HostedTitle {
     pub(super) host: i64,
     pub(super) item_id: String,
     pub(super) title: Title,
@@ -100,76 +101,70 @@ pub(crate) struct RankedTitle {
     pub(crate) hdr: usize,
 }
 
-#[derive(Default)]
-pub(crate) struct Rankings {
-    pub(crate) titles: Vec<RankedTitle>,
-}
-
-impl Rankings {
-    pub(crate) fn from_catalog(catalog: Vec<HostedTitle>) -> Self {
-        let entries = catalog.into_iter().map(|copy| {
-            let title = &copy.title;
-            let kind = if title.series {
-                MediaKind::Series
-            } else {
-                MediaKind::Movie
-            };
-            let aliases = MediaAlias::from_provider_ids(kind, title.provider_ids.as_ref(), "");
-            let fallback = if !aliases.is_empty() {
-                String::new()
-            } else if let Some(year) = title.year.filter(|_| !title.name.trim().is_empty()) {
-                format!(
-                    "{}:{year}:{}",
-                    kind.as_str(),
-                    title.name.trim().to_lowercase()
-                )
-            } else {
-                format!("item:{}:{}", copy.host, copy.item_id)
-            };
-            (copy, aliases, fallback)
-        });
-        let mut rankings = Self::default();
-        for mut group in MediaDedupPlan::group(entries, false).into_groups() {
-            let title = &group.members[0].title;
-            let mut row = RankedTitle {
-                series: title.series,
-                hosts: Vec::new(),
-                search_names: title.name.to_lowercase(),
-                name: title.name.clone(),
-                year: title.year,
-                scanned: 0,
-                hd: 0,
-                uhd: 0,
-                hdr: 0,
-            };
-            for copy in &group.members[1..] {
-                let name = copy.title.name.to_lowercase();
-                if !row.search_names.lines().any(|known| known == name) {
-                    row.search_names.push('\n');
-                    row.search_names.push_str(&name);
-                }
+/// The most widely available titles first.
+pub(super) fn rank(copies: Vec<HostedTitle>) -> Vec<RankedTitle> {
+    let entries = copies.into_iter().map(|copy| {
+        let title = &copy.title;
+        let kind = if title.series {
+            MediaKind::Series
+        } else {
+            MediaKind::Movie
+        };
+        let aliases = MediaAlias::from_provider_ids(kind, title.provider_ids.as_ref(), "");
+        let fallback = if !aliases.is_empty() {
+            String::new()
+        } else if let Some(year) = title.year.filter(|_| !title.name.trim().is_empty()) {
+            format!(
+                "{}:{year}:{}",
+                kind.as_str(),
+                title.name.trim().to_lowercase()
+            )
+        } else {
+            format!("item:{}:{}", copy.host, copy.item_id)
+        };
+        (copy, aliases, fallback)
+    });
+    let mut titles = Vec::new();
+    for mut group in MediaDedupPlan::group(entries, false).into_groups() {
+        let title = &group.members[0].title;
+        let mut row = RankedTitle {
+            series: title.series,
+            hosts: Vec::new(),
+            search_names: title.name.to_lowercase(),
+            name: title.name.clone(),
+            year: title.year,
+            scanned: 0,
+            hd: 0,
+            uhd: 0,
+            hdr: 0,
+        };
+        for copy in &group.members[1..] {
+            let name = copy.title.name.to_lowercase();
+            if !row.search_names.lines().any(|known| known == name) {
+                row.search_names.push('\n');
+                row.search_names.push_str(&name);
             }
-            group.members.sort_unstable_by_key(|copy| copy.host);
-            for editions in group.members.chunk_by(|a, b| a.host == b.host) {
-                let formats = || editions.iter().filter_map(|copy| copy.formats);
-                row.hosts.push(editions[0].host);
-                row.scanned += usize::from(formats().next().is_some());
-                row.hd += usize::from(formats().any(|formats| formats.hd));
-                row.uhd += usize::from(formats().any(|formats| formats.uhd));
-                row.hdr += usize::from(formats().any(|formats| formats.hdr));
-            }
-            rankings.titles.push(row);
         }
-        rankings.titles.sort_by(|a, b| {
-            b.hosts
-                .len()
-                .cmp(&a.hosts.len())
-                .then_with(|| a.search_names.cmp(&b.search_names))
-                .then_with(|| a.year.cmp(&b.year))
-                .then_with(|| a.series.cmp(&b.series))
-        });
-        rankings
+        group.members.sort_unstable_by_key(|copy| copy.host);
+        for editions in group.members.chunk_by(|a, b| a.host == b.host) {
+            let formats = || editions.iter().filter_map(|copy| copy.formats);
+            row.hosts.push(editions[0].host);
+            row.scanned += usize::from(formats().next().is_some());
+            row.hd += usize::from(formats().any(|formats| formats.hd));
+            row.uhd += usize::from(formats().any(|formats| formats.uhd));
+            row.hdr += usize::from(formats().any(|formats| formats.hdr));
+        }
+        titles.push(row);
     }
+    titles.sort_by(|a, b| {
+        b.hosts
+            .len()
+            .cmp(&a.hosts.len())
+            .then_with(|| a.search_names.cmp(&b.search_names))
+            .then_with(|| a.year.cmp(&b.year))
+            .then_with(|| a.series.cmp(&b.series))
+    });
+    titles
 }
 
 #[cfg(test)]
@@ -204,32 +199,28 @@ mod tests {
         for i in (0..15).rev() {
             catalog.push(title(1, "Movie", &format!("Film {i:02}"), json!({}), 0));
         }
-        let ranks = Rankings::from_catalog(catalog);
-        assert_eq!(ranks.titles.len(), 17);
-        let top = &ranks.titles[0];
+        let ranks = rank(catalog);
+        assert_eq!(ranks.len(), 17);
+        let top = &ranks[0];
         assert_eq!(top.name, "The Terminator");
         assert_eq!((top.hosts.len(), top.hd, top.uhd, top.hdr), (3, 1, 2, 2));
         assert_eq!(top.scanned, 2);
         assert!(top.search_names.lines().any(|name| name == "terminator"));
-        assert_eq!(ranks.titles.last().unwrap().name, "Film 14");
-        assert_eq!(ranks.titles.iter().find(|t| t.series).unwrap().hosts, [1]);
+        assert_eq!(ranks.last().unwrap().name, "Film 14");
+        assert_eq!(ranks.iter().find(|t| t.series).unwrap().hosts, [1]);
     }
 
     #[test]
     fn unidentified_remakes_stay_separate() {
         let mut remake = title(3, "Movie", "Example", json!({}), 0);
         remake.title.year = Some(2020);
-        let ranks = Rankings::from_catalog(vec![
+        let ranks = rank(vec![
             title(1, "Movie", "Example", json!({}), 0),
             title(2, "Movie", "example", json!({}), 0),
             remake,
         ]);
         assert_eq!(
-            ranks
-                .titles
-                .iter()
-                .map(|t| t.hosts.len())
-                .collect::<Vec<_>>(),
+            ranks.iter().map(|t| t.hosts.len()).collect::<Vec<_>>(),
             [2, 1]
         );
     }

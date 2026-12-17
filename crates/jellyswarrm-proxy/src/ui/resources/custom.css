@@ -1320,9 +1320,13 @@ i.danger {
 }
 
 /* Assignment changes refresh the board, not the page. Avoid fading and
-   highlighting the entire workspace for a single library change. */
+   highlighting the entire workspace for a single library change. Statistics
+   refresh in place as well, every second while a scan runs. */
 #library-groups-list.htmx-swapping,
-#library-groups-list .htmx-added {
+#library-groups-list .htmx-added,
+.inventory-stats.htmx-added,
+.inventory-stats .htmx-added,
+.inventory-stats .htmx-swapping {
   animation: none;
 }
 

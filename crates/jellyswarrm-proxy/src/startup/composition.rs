@@ -5,6 +5,7 @@ use crate::{
         admin::{
             libraries::LibraryAdministration,
             servers::{ServerAdministration, ServerCredentials},
+            statistics::StatisticsAdministration,
             users::UserAdministration,
         },
         client_sessions::{access::MediaAccess, SessionOperations},
@@ -21,6 +22,7 @@ use crate::{
     media::MediaStorageService,
     playback::PlaybackRegistry,
     servers::ServerStorageService,
+    statistics::StatisticsService,
     syncplay::SyncPlayService,
     translation::{
         request_analyzer::RequestAnalyzer, request_processor::RequestProcessor,
@@ -34,6 +36,7 @@ pub(super) struct HttpClients {
     pub(super) streaming: reqwest::Client,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn adapter_state(
     clients: HttpClients,
     config: AppConfig,
@@ -42,6 +45,7 @@ pub(super) fn adapter_state(
     server_storage: Arc<ServerStorageService>,
     media_storage: Arc<MediaStorageService>,
     virtual_library_service: Arc<VirtualLibraryService>,
+    statistics: Arc<StatisticsService>,
 ) -> AppState {
     let credentials = config.admin_credentials();
     let startup = config.startup_config();
@@ -123,6 +127,7 @@ pub(super) fn adapter_state(
         user_authorization: user_authorization.clone(),
         server_storage: server_storage.clone(),
         virtual_library_service: virtual_library_service.clone(),
+        statistics: statistics.clone(),
         federated_users: Arc::new(FederatedUserService::new(
             server_storage.clone(),
             user_authorization.clone(),
@@ -148,7 +153,15 @@ pub(super) fn adapter_state(
             server_storage.clone(),
             user_authorization.clone(),
             virtual_library_service.clone(),
+            library_views.clone(),
+            (&credentials.password()).into(),
+            clients.api.clone(),
+        ),
+        statistics_administration: StatisticsAdministration::new(
+            server_storage.clone(),
+            user_authorization.clone(),
             library_views,
+            statistics.clone(),
             (&credentials.password()).into(),
             clients.api.clone(),
         ),
@@ -175,6 +188,7 @@ pub(super) fn adapter_state(
             server_storage,
             media_storage,
             virtual_library_service,
+            statistics,
             playback_registry,
             config: settings,
             url_selection: selection,

@@ -1,12 +1,9 @@
+//! Show what every host holds, rank its titles and follow running scans.
 use crate::{
-    application::admin::libraries::statistics::{
-        progress::{HostProgress, HostStage},
-        rankings::RankedTitle,
-        HostReport, KINDS,
-    },
+    application::admin::statistics::progress::{HostProgress, HostStage},
     domain::ids::ServerId,
     http::state::ManagementState,
-    servers::storage::statistics::Statistics,
+    statistics::{rankings::RankedTitle, HostReport, Statistics, KINDS},
 };
 use askama::Template;
 use axum::{
@@ -29,7 +26,8 @@ struct Overview {
     items: String,
     storage: String,
     storage_change: Option<String>,
-    missing: String,
+    /// Files without a size.
+    missing: Option<String>,
     counts: Vec<(&'static str, String, String)>,
     scan: Option<ScanView>,
 }
@@ -44,12 +42,12 @@ struct HostRow {
     libraries: Vec<(String, String, String)>,
 }
 
-/// Polls while a scan runs, then reloads the overview.
+/// Refreshes itself every second while a scan runs.
 #[derive(Template)]
 #[template(path = "admin/statistics_progress.html")]
 struct ScanProgressPanel {
     ui_route: String,
-    scan: Option<ScanView>,
+    scan: ScanView,
 }
 
 struct ScanView {
@@ -162,7 +160,7 @@ impl Overview {
         let mut comparable = true;
         let mut previous_bytes = 0;
         for row in rows {
-            let was_scanned = row.scanned_at.is_some();
+            let was_scanned = row.scanned();
             let status = match &row.issue {
                 Some(issue) => issue,
                 None if was_scanned && row.totals.partial => "Scanned via linked users",
@@ -179,7 +177,7 @@ impl Overview {
                 change: "—".into(),
                 libraries: Vec::new(),
             };
-            if was_scanned || row.indexed {
+            if row.has_data() {
                 reports += 1;
                 partial += usize::from(row.totals.partial);
                 host.items = number(row.totals.counts.values().sum());
@@ -237,7 +235,7 @@ impl Overview {
             storage: size(bytes),
             storage_change: (comparable && reports > 0)
                 .then(|| change(bytes, previous_bytes, size)),
-            missing: number(unknown),
+            missing: (unknown > 0).then(|| number(unknown)),
             counts,
             scan,
         }
@@ -245,7 +243,7 @@ impl Overview {
 }
 
 pub(crate) async fn refresh(State(state): State<ManagementState>) -> Response {
-    if let Err(error) = state.library_administration.start_statistics_scan().await {
+    if let Err(error) = state.statistics_administration.start_scan().await {
         tracing::error!(%error, "Could not start the statistics scan");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -257,21 +255,26 @@ pub(crate) async fn refresh(State(state): State<ManagementState>) -> Response {
 }
 
 pub(crate) async fn progress(State(state): State<ManagementState>) -> Response {
-    crate::ui::render(ScanProgressPanel {
-        ui_route: state.paths.ui_route(),
-        scan: scan_view(&state),
-    })
+    match scan_view(&state) {
+        Some(scan) => crate::ui::render(ScanProgressPanel {
+            ui_route: state.paths.ui_route(),
+            scan,
+        }),
+        // Without content the panel stays until the overview reloads, so the
+        // page changes only once.
+        None => (StatusCode::NO_CONTENT, [("HX-Trigger", "scan-finished")]).into_response(),
+    }
 }
 
 fn scan_view(state: &ManagementState) -> Option<ScanView> {
-    let progress = state.library_administration.statistics_progress();
+    let progress = state.statistics_administration.progress();
     progress.map(ScanView::from)
 }
 
 pub(crate) async fn page(State(state): State<ManagementState>) -> Response {
     // Read before the reports: a scan that ends in between still reloads the page.
     let scan = scan_view(&state);
-    match state.server_storage.statistics().await {
+    match state.statistics.current().await {
         Ok(statistics) => {
             let mut connected = 0;
             for row in &statistics.hosts {
@@ -290,15 +293,17 @@ pub(crate) async fn page(State(state): State<ManagementState>) -> Response {
                 state.paths.ui_route(),
             ))
         }
-        Err(error) => {
-            tracing::error!(%error,"Could not load library statistics");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Could not load inventory statistics.",
-            )
-                .into_response()
-        }
+        Err(error) => unavailable(&error),
     }
+}
+
+fn unavailable(error: &sqlx::Error) -> Response {
+    tracing::error!(%error, "Could not load library statistics");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Could not load library statistics.",
+    )
+        .into_response()
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -312,14 +317,19 @@ pub(crate) struct TitleQuery {
 
 #[derive(Template)]
 #[template(path = "admin/statistics_titles.html")]
-struct TitlesPage {
+struct TitlesPage<'a> {
     ui_route: String,
+    results: TitleResults<'a>,
 }
 
 pub(crate) async fn titles(State(state): State<ManagementState>) -> Response {
-    crate::ui::render(TitlesPage {
-        ui_route: state.paths.ui_route(),
-    })
+    match state.statistics.current().await {
+        Ok(statistics) => crate::ui::render(TitlesPage {
+            ui_route: state.paths.ui_route(),
+            results: TitleResults::new(&statistics, &TitleQuery::default(), state.paths.ui_route()),
+        }),
+        Err(error) => unavailable(&error),
+    }
 }
 
 #[derive(Template)]
@@ -340,7 +350,7 @@ struct TitleResults<'a> {
 }
 
 impl<'a> TitleResults<'a> {
-    fn new(index: &'a Statistics, query: &TitleQuery, ui_route: String) -> Self {
+    fn new(statistics: &'a Statistics, query: &TitleQuery, ui_route: String) -> Self {
         const PAGE_SIZE: usize = 25;
         let needle = query.q.trim().to_lowercase();
         type Count = fn(&RankedTitle) -> usize;
@@ -350,8 +360,7 @@ impl<'a> TitleResults<'a> {
             "hdr" => ("HDR ", Some(|title| title.hdr)),
             _ => ("", None),
         };
-        let mut matches: Vec<_> = index
-            .rankings
+        let mut matches: Vec<_> = statistics
             .titles
             .iter()
             .filter(|title| match query.kind.as_str() {
@@ -366,13 +375,13 @@ impl<'a> TitleResults<'a> {
             // Stable, so ties keep the overall ranking.
             matches.sort_by_key(|title| std::cmp::Reverse(hosts(title)));
         }
-        let names: HashMap<_, _> = index
+        let names: HashMap<_, _> = statistics
             .hosts
             .iter()
             .map(|host| (host.id, host.name.as_str()))
             .collect();
         let hosts = |wanted: fn(&HostReport) -> bool| {
-            index.hosts.iter().filter(|host| wanted(host)).count()
+            statistics.hosts.iter().filter(|host| wanted(host)).count()
         };
         let pages = matches.len().div_ceil(PAGE_SIZE).max(1);
         let page = query.page.clamp(1, pages);
@@ -394,11 +403,9 @@ impl<'a> TitleResults<'a> {
             total: number(matches.len() as u64),
             page,
             pages,
-            missing: hosts(|host| !host.indexed && host.scanned_at.is_none()),
-            unscanned: hosts(|host| host.indexed && host.scanned_at.is_none()),
-            partial: hosts(|host| {
-                host.totals.partial && (host.indexed || host.scanned_at.is_some())
-            }),
+            missing: hosts(|host| !host.has_data()),
+            unscanned: hosts(|host| host.indexed && !host.scanned()),
+            partial: hosts(|host| host.totals.partial && host.has_data()),
         }
     }
 }
@@ -407,23 +414,19 @@ pub(crate) async fn results(
     State(state): State<ManagementState>,
     Query(query): Query<TitleQuery>,
 ) -> Response {
-    match state.server_storage.statistics().await {
-        Ok(index) => crate::ui::render(TitleResults::new(&index, &query, state.paths.ui_route())),
-        Err(error) => {
-            tracing::error!(%error, "Could not load saved titles");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Could not load saved titles.",
-            )
-                .into_response()
-        }
+    match state.statistics.current().await {
+        Ok(statistics) => crate::ui::render(TitleResults::new(
+            &statistics,
+            &query,
+            state.paths.ui_route(),
+        )),
+        Err(error) => unavailable(&error),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::application::admin::libraries::statistics::rankings::Rankings;
 
     fn title(name: &str, series: bool, hosts: Vec<i64>, uhd: usize) -> RankedTitle {
         RankedTitle {
@@ -453,8 +456,8 @@ mod tests {
             indexed: true,
             ..HostReport::default()
         };
-        let index = Statistics {
-            rankings: Rankings { titles },
+        let statistics = Statistics {
+            titles,
             hosts: vec![host(1, "Beta"), host(2, "Alpha")],
         };
         let find = |q: &str, kind: &str, format: &str, page| {
@@ -465,7 +468,7 @@ mod tests {
                 format,
                 page,
             };
-            let found = TitleResults::new(&index, &query, "ui".into());
+            let found = TitleResults::new(&statistics, &query, "ui".into());
             let names: Vec<_> = found.rows.iter().map(|(t, _)| t.name.clone()).collect();
             (names, found.page, found.pages)
         };
@@ -475,7 +478,7 @@ mod tests {
         let (rows, page, pages) = find("", "", "", 99);
         assert_eq!((rows.len(), page, pages), (8, 2, 2));
         assert!(find("nothing", "", "", 1).0.is_empty());
-        let all = TitleResults::new(&index, &TitleQuery::default(), "ui".into());
+        let all = TitleResults::new(&statistics, &TitleQuery::default(), "ui".into());
         assert_eq!(all.rows[0].1, ["Alpha", "Beta"]);
         assert_eq!((all.missing, all.unscanned), (0, 2));
     }
@@ -497,5 +500,19 @@ mod tests {
         assert_eq!((&*indexed.items, &*indexed.size), ("1,200", "—"));
         assert_eq!(indexed.status, "Not scanned");
         assert_eq!((&*empty.items, &*empty.status), ("—", "No data yet"));
+    }
+
+    #[tokio::test]
+    async fn a_finished_scan_keeps_its_panel_until_the_overview_reloads() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        crate::persistence::MIGRATOR.run(&pool).await.unwrap();
+        let fixture =
+            crate::test_support::adapters::AdapterFixture::new(pool, Default::default()).await;
+        let response = progress(State(fixture.management.clone())).await;
+        // htmx does not swap a response without content.
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let event = response.headers()["HX-Trigger"].to_str().unwrap();
+        let overview = Overview::new(&[], 0, None, "ui".into()).render().unwrap();
+        assert!(overview.contains(&format!("hx-trigger=\"{event}\"")));
     }
 }

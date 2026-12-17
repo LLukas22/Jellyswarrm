@@ -1,24 +1,26 @@
-//! What a host holds. Items and titles come from the local index, sizes and
+//! What a host holds. Items and titles come from the catalog index, sizes and
 //! video formats from the host's last scan.
 use super::{
     rankings::{Formats, HostedTitle, Title},
     Totals, KINDS,
 };
+use crate::{domain::ids::normalize_media_id, protocol::models::MediaItem};
+use jellyfin_api::models::BaseItem;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Position in [`KINDS`], or `None` for items the statistics leave out.
-pub(super) fn kind_index(kind: &str) -> Option<u8> {
+fn kind_index(kind: &str) -> Option<u8> {
     let position = KINDS.iter().position(|(known, _)| *known == kind)?;
     u8::try_from(position).ok()
 }
 
-pub(super) fn is_file(kind: &str) -> bool {
+pub(crate) fn is_file(kind: &str) -> bool {
     matches!(kind, "Movie" | "Episode" | "Audio" | "Book")
 }
 
 /// Episodes a host knows about but does not have.
-pub(super) fn is_missing_episode(kind: &str, location: Option<&serde_json::Value>) -> bool {
+fn is_missing_episode(kind: &str, location: Option<&serde_json::Value>) -> bool {
     kind == "Episode" && location.is_some_and(|location| location == "Virtual")
 }
 
@@ -32,14 +34,14 @@ pub(crate) struct IndexedItem {
 }
 
 impl IndexedItem {
-    /// `item` as the backend sent it, before its ID was translated.
-    pub(crate) fn new(item: &crate::protocol::models::MediaItem) -> Option<Self> {
+    /// `id` is the backend's, which translation replaces in `item`.
+    pub(crate) fn new(id: &str, item: &MediaItem) -> Option<Self> {
         let kind = item.item_type.as_str();
         if is_missing_episode(kind, item.extra.get("LocationType")) {
             return None;
         }
         Some(Self {
-            id: crate::domain::ids::normalize_media_id(&item.id),
+            id: normalize_media_id(id),
             kind: kind_index(kind)?,
             title: Title::new(
                 kind,
@@ -53,13 +55,6 @@ impl IndexedItem {
     pub(crate) fn id(&self) -> &str {
         &self.id
     }
-
-    /// Scans that reuse known items receive their provider IDs separately.
-    pub(crate) fn set_provider_ids(&mut self, ids: Option<&serde_json::Value>) {
-        if let Some(title) = &mut self.title {
-            title.provider_ids = ids.cloned();
-        }
-    }
 }
 
 /// What a scan adds to an item.
@@ -67,14 +62,11 @@ impl IndexedItem {
 pub(crate) struct ScannedItem {
     pub(super) id: String,
     pub(super) kind: u8,
-    #[serde(default)]
-    pub(super) bytes: u64,
+    pub(crate) bytes: u64,
     /// Media sources without a size.
-    #[serde(default)]
     pub(super) missing: u64,
-    #[serde(default)]
     pub(super) formats: Formats,
-    /// In the local index at the time. Once it leaves the index it is gone
+    /// In the catalog index at the time. Once it leaves the index it is gone
     /// from the host. Other items are hidden from every linked account.
     pub(super) indexed: bool,
     /// Kept only for items the index lacks.
@@ -82,10 +74,85 @@ pub(crate) struct ScannedItem {
     pub(super) title: Option<Title>,
 }
 
+/// Name, files and bytes.
+pub(crate) type LibrarySize = (String, u64, u64);
+
+/// What one host's scan read.
+#[derive(Default)]
+pub(crate) struct Scan {
+    pub(crate) libraries: Vec<LibrarySize>,
+    pub(crate) items: Vec<ScannedItem>,
+    /// Read through linked users, who may not see every library.
+    pub(crate) partial: bool,
+}
+
+impl Scan {
+    /// Adds an item. Files in `sources` were already counted, and items in
+    /// `indexed` already have a title.
+    pub(crate) fn observe(
+        &mut self,
+        item: BaseItem,
+        sources: &mut HashSet<String>,
+        indexed: &HashSet<String>,
+    ) {
+        let Some(kind) = kind_index(&item.type_) else {
+            return;
+        };
+        if is_missing_episode(&item.type_, item.extra.get("LocationType")) {
+            return;
+        }
+        let id = normalize_media_id(&item.id);
+        let indexed = indexed.contains(&id);
+        let title = (!indexed).then(|| {
+            let provider_ids = item.extra.get("ProviderIds").cloned();
+            Title::new(&item.type_, &item.name, item.production_year, provider_ids)
+        });
+        let (bytes, missing) = sizes(&item, sources);
+        self.items.push(ScannedItem {
+            id,
+            kind,
+            bytes,
+            missing,
+            formats: Formats::from_item(&item),
+            indexed,
+            title: title.flatten(),
+        });
+    }
+}
+
+/// Bytes of the item's files not in `sources` yet, and how many lack a size.
+pub(crate) fn sizes(item: &BaseItem, sources: &mut HashSet<String>) -> (u64, u64) {
+    let (mut bytes, mut missing) = (0, 0);
+    let mut add = |size: Option<u64>| match size {
+        Some(size) => bytes += size,
+        None => missing += 1,
+    };
+    if !is_file(&item.type_) {
+        return (0, 0);
+    }
+    let media = item.extra.get("MediaSources").and_then(|v| v.as_array());
+    if let Some(media) = media.filter(|v| !v.is_empty()) {
+        for source in media {
+            if source["Path"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| source["Id"].as_str().filter(|s| !s.is_empty()))
+                .is_some_and(|key| !sources.insert(key.to_owned()))
+            {
+                continue;
+            }
+            add(source["Size"].as_u64());
+        }
+    } else {
+        add(item.extra.get("Size").and_then(|v| v.as_u64()));
+    }
+    (bytes, missing)
+}
+
 pub(crate) type Index = HashMap<String, IndexedItem>;
 
 /// Joins a host's index, if any account has one, with its last scan.
-pub(crate) fn combine(
+pub(super) fn combine(
     host: i64,
     index: Option<Index>,
     scan: Option<Vec<ScannedItem>>,
@@ -133,13 +200,13 @@ pub(crate) fn combine(
 }
 
 /// Compressed JSON. Equal items always give equal bytes.
-pub(crate) fn pack<T: Serialize>(items: &[T]) -> std::io::Result<Vec<u8>> {
+pub(super) fn pack<T: Serialize>(items: &[T]) -> std::io::Result<Vec<u8>> {
     let mut writer = zstd::Encoder::new(Vec::new(), 3)?;
     serde_json::to_writer(&mut writer, items)?;
     writer.finish()
 }
 
-pub(crate) fn unpack<T: DeserializeOwned>(bytes: &[u8]) -> std::io::Result<Vec<T>> {
+pub(super) fn unpack<T: DeserializeOwned>(bytes: &[u8]) -> std::io::Result<Vec<T>> {
     let reader = std::io::BufReader::new(zstd::Decoder::new(bytes)?);
     Ok(serde_json::from_reader(reader)?)
 }
@@ -151,7 +218,7 @@ mod tests {
 
     fn indexed(kind: &str, id: &str) -> IndexedItem {
         let item = json!({"Id": id, "Name": id, "Type": kind, "ProviderIds": {"Tmdb": id}});
-        IndexedItem::new(&serde_json::from_value(item).unwrap()).unwrap()
+        IndexedItem::new(id, &serde_json::from_value(item).unwrap()).unwrap()
     }
 
     fn scanned(kind: &str, id: &str, indexed: bool) -> ScannedItem {
@@ -210,10 +277,32 @@ mod tests {
 
     #[test]
     fn index_items_skip_folders_and_missing_episodes() {
-        let item = |value| IndexedItem::new(&serde_json::from_value(value).unwrap());
+        let item = |value| IndexedItem::new("a", &serde_json::from_value(value).unwrap());
         assert!(item(json!({"Id": "a", "Type": "Folder"})).is_none());
         assert!(item(json!({"Id": "a", "Type": "Episode", "LocationType": "Virtual"})).is_none());
         let episode = item(json!({"Id": "a", "Type": "Episode", "LocationType": "FileSystem"}));
         assert!(episode.unwrap().title.is_none());
+    }
+
+    #[test]
+    fn scans_count_each_file_once_and_keep_titles_the_index_lacks() {
+        let mut scan = Scan::default();
+        let mut sources = HashSet::new();
+        let indexed = HashSet::from(["a".to_owned()]);
+        for (id, kind) in [
+            ("a", "Movie"),
+            ("b", "Movie"),
+            ("c", "Series"),
+            ("d", "Book"),
+        ] {
+            let item = serde_json::from_value(json!({"Id":id,"Name":"Example","Type":kind,
+                "ProviderIds":{"Tmdb":"123"},"MediaSources":[{"Id":"first","Size":1024},{"Id":"second"}]})).unwrap();
+            scan.observe(item, &mut sources, &indexed);
+        }
+        let (totals, titles) = combine(1, None, Some(scan.items));
+        assert_eq!(totals.counts["Movie"], 2);
+        // The title of an indexed item is not stored again.
+        assert_eq!(titles.len(), 2);
+        assert_eq!((totals.bytes, totals.missing_sizes), (1024, 1));
     }
 }

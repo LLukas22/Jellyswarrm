@@ -349,6 +349,11 @@ pub(super) fn ensure_duplicate_identity_field(url: &mut url::Url) {
     ensure_item_fields(url, &["ProviderIds"]);
 }
 
+/// Whether a query key narrows an item listing to a part of the library.
+pub(super) fn narrows_library(key: &str) -> bool {
+    key.eq_ignore_ascii_case("ParentId") || key.eq_ignore_ascii_case("IncludeItemTypes")
+}
+
 /// Adapt a listing of an account's whole library. Servers that group movies
 /// into collections list a collection in place of each of its movies, even
 /// repeatedly, unless told otherwise. Statistics match titles across hosts by

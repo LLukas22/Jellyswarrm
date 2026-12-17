@@ -48,6 +48,9 @@ and can share a scan already in progress.
    before indexing. When several copies become one visible title, the proxy
    keeps the member IDs needed to select a particular copy later.
 
+A scan of an account's whole library also records which items that server has
+for the [admin statistics](src/statistics/mod.rs), before copies are grouped.
+
 The local catalog consists of **complete listings and their indexes**.
 The [item store](src/application/catalog/item_store.rs) holds translated
 metadata. The [index](src/application/catalog/search.rs) points into a listing

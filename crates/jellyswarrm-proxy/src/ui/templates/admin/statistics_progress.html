@@ -1,6 +1,5 @@
-{% if let Some(scan) = scan %}
 <article id="scan-progress" class="scan-progress" aria-labelledby="scan-heading"
-         hx-get="/{{ ui_route }}/statistics/progress" hx-trigger="every 1s" hx-swap="outerHTML">
+         hx-get="/{{ ui_route }}/statistics/progress" hx-trigger="every 1s" hx-target="this" hx-swap="outerHTML">
     <h3 id="scan-heading">Scanning hosts <small>{{ scan.finished }} of {{ scan.hosts.len() }} finished</small></h3>
     <ul>
     {% for host in scan.hosts %}
@@ -14,6 +13,3 @@
     {% endfor %}
     </ul>
 </article>
-{% else %}
-<div hx-get="/{{ ui_route }}/statistics" hx-trigger="load" hx-target="#main-content"></div>
-{% endif %}
