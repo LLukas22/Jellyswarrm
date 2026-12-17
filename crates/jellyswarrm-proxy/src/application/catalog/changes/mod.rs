@@ -351,6 +351,14 @@ impl Probe {
                 .filter(|(k, _)| k.eq_ignore_ascii_case("IncludeItemTypes"))
                 .cloned(),
         );
+        // Count what the scan of a whole library counts.
+        if !params
+            .iter()
+            .any(|(key, _)| super::request_policy::narrows_library(key))
+        {
+            let (key, value) = super::request_policy::UNGROUPED;
+            params.push((key.into(), value.into()));
+        }
         Self {
             base: target.server.url.as_str().trim_end_matches('/').to_owned(),
             auth: target.session.to_authorization().to_header_value(),

@@ -40,6 +40,30 @@ After you add a server, you can optionally provide admin credentials. This allow
 
 
 
+### Library statistics
+
+**Statistics → Overview** shows item counts per host, media size and changes since the previous scan. Expand a scanned host for its library breakdown.
+
+**Statistics → Titles** lists every movie and series (including anime), ranked by how many hosts have it. Search by name, filter by type, or pick HD, 4K or HDR to rank by the hosts offering that format. Expand a title to see its hosts. Several editions on one host count once.
+
+Counts and titles come from the local index, so they need no scan. Whenever Jellyswarrm indexes the library of a linked user, it records which items that host has. A host combines everything its linked users can see. New and removed media show up with the next index refresh.
+
+![Counts from the local index, before any scan, with sample data](./images/statistics-index.png)
+
+The index does not hold file sizes or video formats. Choose **Scan hosts** to read them. They are stored only for these pages. Media added since the last scan counts as a file without a size until the next one. If a scan fails, the previous one stays visible.
+
+A scan signs in with the host’s saved admin account, or else with the accounts your users linked to that host. Without an admin account, libraries hidden from all linked users are missing from the figures, and the host shows **Scanned via linked users**. An admin scan adds those libraries too. A host with an admin account but no linked user is filled in by the scan alone, as is every host when the catalog cache is turned off.
+
+While a scan runs, Overview shows a progress bar for each host with the library being read. The scan continues if you leave the page, and each host’s results are saved as soon as it finishes. Up to three hosts are scanned at a time.
+
+![Scan progress for each host with sample data](./images/statistics-scan.png)
+
+Titles match across shared TMDb, IMDb or TVDB IDs. Entries without provider IDs match by title and year.
+
+![Library statistics overview with sample data](./images/statistics.png)
+
+![Searchable title list with sample data](./images/statistics-titles.png)
+
 ### User Management & Federation
 
 Jellyswarrm allows you to link users across multiple Jellyfin servers into a single unified account. This way, users can log in once and access media from all their connected servers seamlessly.
