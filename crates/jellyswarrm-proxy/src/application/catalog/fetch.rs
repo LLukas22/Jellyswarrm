@@ -19,7 +19,7 @@ use crate::{
 
 use super::{
     item_store::StoredListing,
-    library_resolution::{is_library_folder, library_folder_metadata, CatalogFetchTarget},
+    library_resolution::{is_library_folder, library_metadata, CatalogFetchTarget},
     postprocessing::{Pagination, ResponseShape, ServerItems, SortKey, SortPolicy},
     query::CatalogEndpoint,
     request_policy::{
@@ -1198,8 +1198,8 @@ async fn fetch_library_inventory(
     // must not make a partial inventory look authoritative.
     let libraries = discovered_libraries_from_response(server.id, &response);
     if let Some(generation) = generation {
-        // A folder without a usable name or type was skipped by discovery.
-        // Its absence from the typed list cannot justify removing a route.
+        // A folder without a usable name was skipped by discovery.
+        // Its absence from the list cannot justify removing a route.
         let complete = unfiltered
             && response
                 .items()
@@ -1301,7 +1301,7 @@ fn discovered_libraries_from_response(
         .items()
         .iter()
         .filter_map(|item| {
-            let (kind, name) = library_folder_metadata(item)?;
+            let (kind, name) = library_metadata(item)?;
             Some(DiscoveredLibrary {
                 server_id,
                 original_library_id: item.id.clone(),

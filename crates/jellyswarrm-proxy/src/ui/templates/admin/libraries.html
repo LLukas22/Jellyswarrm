@@ -115,14 +115,10 @@
             });
         };
 
-        const isVideoOrMixedType = (collectionType) => ['', 'movies', 'tvshows', 'mixed'].includes((collectionType || '').trim().toLowerCase());
-
         const acceptsDraggedLibrary = (dropzone) => {
-            const groupType = (dropzone.dataset.collectionType || '').trim().toLowerCase();
-            const libraryType = (draggedLibrary?.dataset.collectionType || '').trim().toLowerCase();
-            return !groupType
-                || (libraryType && groupType === libraryType)
-                || (isVideoOrMixedType(groupType) && isVideoOrMixedType(libraryType));
+            // The server already lists every compatible group on the card.
+            const groups = draggedLibrary?.querySelector('[name="group_virtual_id"]')?.options ?? [];
+            return Array.from(groups).some((option) => option.value === dropzone.dataset.groupId);
         };
 
         const setLibraryCardDraggable = (card, enabled) => {

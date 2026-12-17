@@ -166,44 +166,51 @@ async fn configured_detail_uses_visible_member_and_falls_back_before_discovery()
 }
 
 #[tokio::test]
-async fn type_changed_member_stays_in_configured_group_as_mixed() {
-    let f = Fixture::new().await;
-    let id = configured(&f).await;
-    for (index, upstream) in f.upstreams.iter().enumerate() {
-        let kind = if index == 0 { "tvshows" } else { "movies" };
-        Mock::given(path("/UserViews"))
-            .respond_with(list(vec![library(kind)]))
-            .mount(upstream)
-            .await;
-        Mock::given(path(format!("/Items/{LIBRARY}")))
-            .respond_with(ResponseTemplate::new(200).set_body_json(library(kind)))
-            .mount(upstream)
-            .await;
-        Mock::given(path("/Items"))
-            .and(wiremock::matchers::query_param("Ids", LIBRARY))
-            .respond_with(list(vec![library(kind)]))
-            .mount(upstream)
-            .await;
-        Mock::given(path("/Items"))
-            .respond_with(list(vec![json!({"Id":format!("{:032x}", index+2),"Type":if index == 0 { "Series" } else { "Movie" },"Name":"Content"})]))
-            .mount(upstream)
-            .await;
+async fn configured_members_of_different_types_present_one_mixed_library() {
+    let mut untyped = library("movies");
+    untyped.as_object_mut().unwrap().remove("CollectionType");
+    for (first, shared) in [
+        (library("movies"), Some("movies")),
+        (library("tvshows"), None),
+        (untyped, None),
+    ] {
+        let f = Fixture::new().await;
+        let id = configured(&f).await;
+        for (index, (upstream, folder)) in f
+            .upstreams
+            .iter()
+            .zip([first, library("movies")])
+            .enumerate()
+        {
+            Mock::given(path("/UserViews"))
+                .respond_with(list(vec![folder.clone()]))
+                .mount(upstream)
+                .await;
+            Mock::given(path(format!("/Items/{LIBRARY}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(&folder))
+                .mount(upstream)
+                .await;
+            Mock::given(path("/Items"))
+                .and(wiremock::matchers::query_param("Ids", LIBRARY))
+                .respond_with(list(vec![folder]))
+                .mount(upstream)
+                .await;
+            Mock::given(path("/Items"))
+                .respond_with(list(vec![json!({"Id":format!("{:032x}", index+2),"Type":"Movie","Name":format!("Content {index}")})]))
+                .mount(upstream)
+                .await;
+        }
+        let root = catalog(&f, "/UserViews").await;
+        assert_eq!(root["Items"].as_array().unwrap().len(), 1);
+        let detail = catalog(&f, &format!("/Items/{id}")).await;
+        let batch = catalog(&f, &format!("/Items?Ids={id}")).await;
+        for folder in [&root["Items"][0], &detail, &batch["Items"][0]] {
+            assert_eq!(folder["Id"], id);
+            assert_eq!(folder["CollectionType"].as_str(), shared);
+        }
+        let browse = catalog(&f, &format!("/Items?ParentId={id}&Recursive=true")).await;
+        assert_eq!(browse["TotalRecordCount"], 2);
     }
-    let root = catalog(&f, "/UserViews").await;
-    assert_eq!(root["Items"].as_array().unwrap().len(), 1);
-    assert_eq!(root["Items"][0]["Id"], id);
-    assert!(root["Items"][0]["CollectionType"].is_null());
-
-    let detail = catalog(&f, &format!("/Items/{id}")).await;
-    assert_eq!(detail["Id"], id);
-    assert!(detail.get("CollectionType").is_none());
-
-    let batch = catalog(&f, &format!("/Items?Ids={id}")).await;
-    assert_eq!(batch["Items"][0]["Id"], id);
-    assert!(batch["Items"][0]["CollectionType"].is_null());
-
-    let browse = catalog(&f, &format!("/Items?ParentId={id}&Recursive=true")).await;
-    assert_eq!(browse["TotalRecordCount"], 2);
 }
 
 #[tokio::test]
@@ -345,147 +352,37 @@ async fn failed_viewer_refresh_preserves_members_and_recovery_updates_them() {
 }
 
 #[tokio::test]
-async fn configured_assignments_keep_precedence_and_unassigned_libraries_auto_merge() {
+async fn assigned_libraries_never_merge_automatically_after_a_type_change() {
     let f = Fixture::new().await;
     let configured_id = configured(&f).await;
     f.state.config.write().await.merge_libraries = true;
-    let extra_library = json!({
-        "Id": "33333333333333333333333333333333",
-        "Type": "CollectionFolder",
-        "CollectionType": "tvshows",
-        "Name": "Extra Shows",
-        "ChildCount": 2
-    });
+    let mut other = library("tvshows");
+    other["Id"] = json!("33333333333333333333333333333333");
     for upstream in &f.upstreams {
-        Mock::given(path("/UserViews"))
-            .respond_with(list(vec![library("tvshows"), extra_library.clone()]))
-            .mount(upstream)
-            .await;
-        Mock::given(path("/Items"))
-            .and(wiremock::matchers::query_param(
-                "Ids",
-                "33333333333333333333333333333333",
-            ))
-            .respond_with(list(vec![extra_library.clone()]))
-            .mount(upstream)
-            .await;
-        Mock::given(path("/Items"))
-            .respond_with(list(vec![library("tvshows")]))
-            .mount(upstream)
-            .await;
+        for route in ["/UserViews", "/Items"] {
+            Mock::given(path(route))
+                .respond_with(list(vec![library("tvshows"), other.clone()]))
+                .mount(upstream)
+                .await;
+        }
     }
     let root = catalog(&f, "/UserViews").await;
-    let items = root["Items"].as_array().unwrap();
-    assert_eq!(items.len(), 2);
-    let configured_item = items
+    let ids: Vec<_> = root["Items"]
+        .as_array()
+        .unwrap()
         .iter()
-        .find(|item| item["Id"] == configured_id)
-        .unwrap();
-    assert_eq!(configured_item["CollectionType"], "tvshows");
-    let automatic = items
-        .iter()
-        .find(|item| item["Id"] != configured_id)
-        .unwrap()["Id"]
-        .as_str()
-        .unwrap();
-    let lookup = catalog(&f, &format!("/Items?Ids={automatic}")).await;
-    assert_eq!(lookup["Items"][0]["Id"], automatic);
-    assert_eq!(lookup["Items"][0]["ChildCount"], 4);
-    assert_eq!(
-        catalog(&f, &format!("/Items?ParentId={configured_id}")).await["TotalRecordCount"],
-        2
-    );
-}
-
-#[tokio::test]
-async fn mixed_configured_virtual_library_omits_collection_type_across_root_detail_and_ids() {
-    let f = Fixture::new().await;
-    healthy(&f).await;
-    let group = f
-        .state
-        .virtual_library_service
-        .create_group("Anime")
-        .await
-        .unwrap();
-    let servers = f.state.server_storage.list_servers().await.unwrap();
-    f.state
-        .virtual_library_service
-        .add_member(&group.virtual_id, servers[0].id, LIBRARY, "Anime", "")
-        .await
-        .unwrap();
-    f.state
-        .virtual_library_service
-        .add_member(
-            &group.virtual_id,
-            servers[1].id,
-            LIBRARY,
-            "Anime Movies",
-            "movies",
-        )
-        .await
-        .unwrap();
-
-    let untyped_anime = json!({
-        "Id": LIBRARY,
-        "Type": "CollectionFolder",
-        "Name": "Anime",
-        "ChildCount": 3,
-        "ImageTags": {"Primary": "art"}
-    });
-    Mock::given(path("/UserViews"))
-        .respond_with(list(vec![untyped_anime.clone()]))
-        .mount(&f.upstreams[0])
-        .await;
-    Mock::given(path(format!("/Items/{LIBRARY}")))
-        .respond_with(ResponseTemplate::new(200).set_body_json(untyped_anime.clone()))
-        .mount(&f.upstreams[0])
-        .await;
-    Mock::given(path("/Items"))
-        .and(wiremock::matchers::query_param("Ids", LIBRARY))
-        .respond_with(list(vec![untyped_anime]))
-        .mount(&f.upstreams[0])
-        .await;
-    Mock::given(path("/UserViews"))
-        .respond_with(list(vec![library("movies")]))
-        .mount(&f.upstreams[1])
-        .await;
-    Mock::given(path(format!("/Items/{LIBRARY}")))
-        .respond_with(ResponseTemplate::new(200).set_body_json(library("movies")))
-        .mount(&f.upstreams[1])
-        .await;
-    Mock::given(path("/Items"))
-        .and(wiremock::matchers::query_param("Ids", LIBRARY))
-        .respond_with(list(vec![library("movies")]))
-        .mount(&f.upstreams[1])
-        .await;
-    for (index, upstream) in f.upstreams.iter().enumerate() {
-        Mock::given(path("/Items"))
-            .respond_with(list(vec![json!({
-                "Id": format!("{:032x}", index + 10),
-                "Type": if index == 0 { "Series" } else { "Movie" },
-                "Name": "Anime Item"
-            })]))
-            .mount(upstream)
-            .await;
+        .map(|item| item["Id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 2);
+    let automatic = ids.iter().find(|id| **id != configured_id).unwrap();
+    for (id, name) in [
+        (configured_id.as_str(), "My Movies"),
+        (*automatic, "Movies"),
+    ] {
+        let lookup = catalog(&f, &format!("/Items?Ids={id}")).await;
+        assert_eq!(lookup["Items"][0]["Name"], name);
+        assert_eq!(lookup["Items"][0]["ChildCount"], 4);
     }
-
-    let id = &group.virtual_id;
-    let root = catalog(&f, "/UserViews").await;
-    assert_eq!(root["Items"].as_array().unwrap().len(), 1);
-    assert_eq!(root["Items"][0]["Id"], *id);
-    assert_eq!(root["Items"][0]["ChildCount"], 5);
-    assert!(root["Items"][0]["CollectionType"].is_null());
-
-    let detail = catalog(&f, &format!("/Items/{id}")).await;
-    assert_eq!(detail["Id"], *id);
-    assert!(detail.get("CollectionType").is_none());
-
-    let batch = catalog(&f, &format!("/Items?Ids={id}")).await;
-    assert_eq!(batch["Items"][0]["Id"], *id);
-    assert!(batch["Items"][0]["CollectionType"].is_null());
-
-    let browse = catalog(&f, &format!("/Items?ParentId={id}&Recursive=true")).await;
-    assert_eq!(browse["TotalRecordCount"], 2);
 }
 
 #[tokio::test]
@@ -572,6 +469,7 @@ async fn batched_root_preserves_assignments_and_catalog_sort_across_servers() {
 
 #[tokio::test]
 async fn music_library_links_artists_albums_tracks_and_routes_each_audio_source() {
+    use wiremock::matchers::query_param;
     let f = Fixture::new().await;
     healthy(&f).await;
     {
@@ -592,7 +490,7 @@ async fn music_library_links_artists_albums_tracks_and_routes_each_audio_source(
             .mount(upstream)
             .await;
         Mock::given(path("/Items"))
-            .and(wiremock::matchers::query_param("ParentId", LIBRARY))
+            .and(query_param("ParentId", LIBRARY))
             .respond_with(list(vec![singer.clone(), release, song.clone()]))
             .mount(upstream)
             .await;
@@ -601,8 +499,8 @@ async fn music_library_links_artists_albums_tracks_and_routes_each_audio_source(
             .mount(upstream)
             .await;
         Mock::given(path("/Items"))
-            .and(wiremock::matchers::query_param("ParentId", album.clone()))
-            .and(wiremock::matchers::query_param("ArtistIds", artist))
+            .and(query_param("ParentId", album.clone()))
+            .and(query_param("ArtistIds", artist))
             .respond_with(list(vec![song.clone()]))
             .expect(1)
             .mount(upstream)
@@ -614,7 +512,7 @@ async fn music_library_links_artists_albums_tracks_and_routes_each_audio_source(
             .mount(upstream)
             .await;
         Mock::given(path(format!("/Audio/{track}/stream")))
-            .and(wiremock::matchers::query_param("MediaSourceId", source))
+            .and(query_param("MediaSourceId", source))
             .respond_with(ResponseTemplate::new(200).set_body_string(format!("server-{n}")))
             .expect(1)
             .mount(upstream)
@@ -1304,7 +1202,7 @@ async fn incomplete_ancestors_and_backend_collections_reuse_only_fresh_source_pa
 
 #[tokio::test]
 async fn indexed_read_preserves_owner_for_conditional_requests_and_writes() {
-    use wiremock::matchers::header;
+    use wiremock::matchers::{header, query_param};
     let f = Fixture::new().await;
     f.healthy().await;
     f.state.config.write().await.deduplicate_media = false;
@@ -1357,7 +1255,7 @@ async fn indexed_read_preserves_owner_for_conditional_requests_and_writes() {
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
     Mock::given(method("GET"))
         .and(path(&owner_route))
-        .and(wiremock::matchers::query_param("UserId", "backend-user-1"))
+        .and(query_param("UserId", "backend-user-1"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"PlaybackPositionTicks":10})))
         .expect(1)
         .mount(&f.upstreams[1])

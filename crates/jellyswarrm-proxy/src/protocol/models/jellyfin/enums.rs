@@ -172,25 +172,6 @@ pub(crate) enum CollectionType {
 }
 
 impl CollectionType {
-    pub(crate) fn from_name(s: &str) -> Self {
-        match s.to_ascii_lowercase().as_str() {
-            "unknown" => Self::Unknown,
-            "movies" => Self::Movies,
-            "tvshows" => Self::TvShows,
-            "music" => Self::Music,
-            "musicvideos" => Self::MusicVideos,
-            "trailers" => Self::Trailers,
-            "homevideos" => Self::HomeVideos,
-            "boxsets" => Self::BoxSets,
-            "books" => Self::Books,
-            "photos" => Self::Photos,
-            "livetv" => Self::LiveTv,
-            "playlists" => Self::Playlists,
-            "folders" => Self::Folders,
-            _ => Self::UnknownVariant(s.to_owned()),
-        }
-    }
-
     pub(crate) fn as_str(&self) -> &str {
         match self {
             Self::Unknown => "unknown",
@@ -226,7 +207,22 @@ impl<'de> Deserialize<'de> for CollectionType {
         D: Deserializer<'de>,
     {
         let s = String::deserialize(deserializer)?;
-        Ok(Self::from_name(&s))
+        match s.as_str() {
+            "unknown" => Ok(CollectionType::Unknown),
+            "movies" => Ok(CollectionType::Movies),
+            "tvshows" => Ok(CollectionType::TvShows),
+            "music" => Ok(CollectionType::Music),
+            "musicvideos" => Ok(CollectionType::MusicVideos),
+            "trailers" => Ok(CollectionType::Trailers),
+            "homevideos" => Ok(CollectionType::HomeVideos),
+            "boxsets" => Ok(CollectionType::BoxSets),
+            "books" => Ok(CollectionType::Books),
+            "photos" => Ok(CollectionType::Photos),
+            "livetv" => Ok(CollectionType::LiveTv),
+            "playlists" => Ok(CollectionType::Playlists),
+            "folders" => Ok(CollectionType::Folders),
+            _ => Ok(CollectionType::UnknownVariant(s)),
+        }
     }
 }
 

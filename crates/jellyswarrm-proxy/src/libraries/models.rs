@@ -2,77 +2,6 @@
 
 use crate::{domain::ids::ServerId, media::storage::MappedMember};
 
-pub(crate) const MIXED_COLLECTION_TYPE: &str = "mixed";
-
-pub(crate) fn is_video_or_mixed_collection_type(collection_type: &str) -> bool {
-    matches!(
-        collection_type.trim().to_ascii_lowercase().as_str(),
-        "" | "movies" | "tvshows" | MIXED_COLLECTION_TYPE
-    )
-}
-
-pub(crate) fn collection_types_compatible(group_type: Option<&str>, library_type: &str) -> bool {
-    let library_type = library_type.trim().to_ascii_lowercase();
-    let Some(group_type) = group_type
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase)
-    else {
-        return true;
-    };
-    (!library_type.is_empty() && group_type == library_type)
-        || (is_video_or_mixed_collection_type(&group_type)
-            && is_video_or_mixed_collection_type(&library_type))
-}
-
-pub(crate) fn effective_group_collection_type<'a>(
-    types: impl IntoIterator<Item = Option<&'a str>>,
-) -> Option<String> {
-    let mut distinct = Vec::new();
-    let mut saw_any = false;
-    let mut saw_mixed_or_untyped = false;
-
-    for ty in types {
-        saw_any = true;
-        let Some(trimmed) = ty.map(str::trim).filter(|s| !s.is_empty()) else {
-            saw_mixed_or_untyped = true;
-            continue;
-        };
-        let normalized = trimmed.to_ascii_lowercase();
-        if normalized == MIXED_COLLECTION_TYPE {
-            saw_mixed_or_untyped = true;
-            continue;
-        }
-        if !distinct.contains(&normalized) {
-            distinct.push(normalized);
-        }
-    }
-
-    if !saw_any {
-        None
-    } else if saw_mixed_or_untyped || distinct.len() > 1 {
-        Some(MIXED_COLLECTION_TYPE.to_string())
-    } else {
-        distinct.into_iter().next()
-    }
-}
-
-pub(crate) fn display_collection_type<'a>(
-    types: impl IntoIterator<Item = Option<&'a str>>,
-) -> Option<String> {
-    effective_group_collection_type(types)
-        .filter(|ty| !ty.eq_ignore_ascii_case(MIXED_COLLECTION_TYPE))
-}
-
-pub(crate) fn merged_group_collection_type(current: Option<&str>, added: &str) -> Option<String> {
-    let current = current.map(str::trim).filter(|s| !s.is_empty());
-    if let Some(current) = current {
-        effective_group_collection_type([Some(current), Some(added)])
-    } else {
-        effective_group_collection_type([Some(added)])
-    }
-}
-
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub(crate) struct AutomaticVirtualLibrary {
     pub(crate) virtual_id: String,
@@ -128,7 +57,15 @@ impl VirtualLibraryAccessScope {
 pub(crate) struct LibraryGroup {
     pub(crate) virtual_id: String,
     pub(crate) name: String,
+    /// Shared type of the assigned libraries, `mixed`, or `None` when unknown.
     pub(crate) collection_type: Option<String>,
+}
+
+/// Guards new assignments only. Movies, shows and untyped (mixed) libraries
+/// combine freely, anything else needs the same type.
+pub(crate) fn collection_types_compatible(group_type: Option<&str>, library_type: &str) -> bool {
+    let video = |kind| matches!(kind, "" | "mixed" | "movies" | "tvshows");
+    group_type.is_none_or(|group| group == library_type || (video(group) && video(library_type)))
 }
 
 #[derive(Debug, Clone)]
@@ -162,7 +99,8 @@ pub(crate) struct DiscoveredLibrary {
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedVirtualLibrary {
     pub(crate) name: String,
-    pub(crate) collection_type: Option<String>,
+    /// Accessible members report different types, so clients must not see one.
+    pub(crate) mixed: bool,
     pub(crate) members: Vec<MappedMember>,
     pub(crate) catalog_scope_key: String,
 }

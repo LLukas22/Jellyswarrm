@@ -46,21 +46,23 @@ impl VirtualLibraryService {
             server_id: Option<i64>,
             original_library_id: Option<String>,
             library_name: Option<String>,
-            discovered_type: Option<String>,
         }
         let mut tx = self.pool.begin().await?;
         let rows = sqlx::query_as::<_, Row>(
-            "SELECT g.virtual_id, g.name, g.collection_type,
-                        m.server_id, m.original_library_id, m.library_name,
-                        d.collection_type AS discovered_type
-                 FROM library_groups g
-                 LEFT JOIN library_group_members m ON m.group_virtual_id = g.virtual_id
-                 LEFT JOIN discovered_libraries d
-                   ON d.server_id = m.server_id AND d.original_library_id = m.original_library_id
+                "SELECT g.virtual_id, g.name,
+                        (SELECT CASE COUNT(DISTINCT d.collection_type)
+                                WHEN 0 THEN NULL
+                                WHEN 1 THEN COALESCE(NULLIF(MIN(d.collection_type), ''), 'mixed')
+                                ELSE 'mixed' END
+                         FROM library_group_members gm
+                         JOIN discovered_libraries d USING (server_id, original_library_id)
+                         WHERE gm.group_virtual_id = g.virtual_id) AS collection_type,
+                        m.server_id, m.original_library_id, m.library_name
+                 FROM library_groups g LEFT JOIN library_group_members m ON m.group_virtual_id = g.virtual_id
                  ORDER BY g.sort_order, g.name, m.library_name, m.server_id, m.original_library_id",
-        )
-        .fetch_all(&mut *tx)
-        .await?;
+            )
+            .fetch_all(&mut *tx)
+            .await?;
         let automatic = sqlx::query_as::<_, AutomaticVirtualLibrary>(
             "SELECT virtual_id, collection_type, name FROM merged_libraries",
         )
@@ -74,7 +76,6 @@ impl VirtualLibraryService {
                 .insert(library.collection_type.clone(), library.virtual_id.clone());
             index.automatic.insert(library.virtual_id.clone(), library);
         }
-        let mut group_discovered_types: Vec<Vec<Option<String>>> = Vec::new();
         for row in rows {
             if index
                 .groups
@@ -85,7 +86,6 @@ impl VirtualLibraryService {
                     .by_id
                     .insert(row.group.virtual_id.clone(), index.groups.len());
                 index.groups.push((row.group, Vec::new()));
-                group_discovered_types.push(Vec::new());
             }
             if let (Some(server), Some(original_library_id), Some(library_name)) =
                 (row.server_id, row.original_library_id, row.library_name)
@@ -96,23 +96,11 @@ impl VirtualLibraryService {
                     (server_id, normalize_library_id(&original_library_id)),
                     position,
                 );
-                if let Some(ty) = row.discovered_type {
-                    let trimmed = ty.trim();
-                    group_discovered_types[position]
-                        .push((!trimmed.is_empty()).then(|| trimmed.to_ascii_lowercase()));
-                }
                 index.groups[position].1.push(LibraryGroupMemberRecord {
                     server_id,
                     original_library_id,
                     library_name,
                 });
-            }
-        }
-        for ((group, _), discovered_types) in index.groups.iter_mut().zip(group_discovered_types) {
-            if !discovered_types.is_empty() {
-                group.collection_type = effective_group_collection_type(
-                    discovered_types.iter().map(|ty| ty.as_deref()),
-                );
             }
         }
         Ok(Arc::new(index))
@@ -168,42 +156,16 @@ impl VirtualLibraryService {
         let group_virtual_id = normalize_library_id(group_virtual_id);
         let original_library_id = normalize_library_id(original_library_id);
         let collection_type = collection_type.trim().to_ascii_lowercase();
-        let mut tx = self.pool.begin().await?;
-
-        let previous_group: Option<(String,)> = sqlx::query_as(
-            "SELECT group_virtual_id FROM library_group_members \
-             WHERE server_id = ? AND original_library_id = ?",
-        )
-        .bind(server_id.as_i64())
-        .bind(&original_library_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-
-        let existing: Option<(Option<String>,)> =
-            sqlx::query_as("SELECT collection_type FROM library_groups WHERE virtual_id = ?")
-                .bind(&group_virtual_id)
-                .fetch_optional(&mut *tx)
-                .await?;
-
-        let Some((current_group_type,)) = existing else {
-            return Err(AssignLibraryError::GroupNotFound);
-        };
-
-        if !collection_types_compatible(current_group_type.as_deref(), &collection_type) {
+        let index = self.index().await?;
+        let group = index
+            .group(&group_virtual_id)
+            .ok_or(AssignLibraryError::GroupNotFound)?;
+        if !collection_types_compatible(group.collection_type.as_deref(), &collection_type) {
             return Err(AssignLibraryError::CollectionTypeMismatch {
-                group_type: current_group_type.unwrap_or_default(),
+                group_type: group.collection_type.clone().unwrap_or_default(),
                 library_type: collection_type,
             });
         }
-
-        let updated_group_type =
-            merged_group_collection_type(current_group_type.as_deref(), &collection_type);
-
-        sqlx::query("UPDATE library_groups SET collection_type = ? WHERE virtual_id = ?")
-            .bind(&updated_group_type)
-            .bind(&group_virtual_id)
-            .execute(&mut *tx)
-            .await?;
 
         sqlx::query(
             "INSERT INTO library_group_members \
@@ -217,17 +179,8 @@ impl VirtualLibraryService {
         .bind(server_id.as_i64())
         .bind(&original_library_id)
         .bind(library_name.trim())
-        .execute(&mut *tx)
+        .execute(&self.pool)
         .await?;
-
-        if let Some((previous_group,)) = previous_group {
-            if previous_group != group_virtual_id {
-                recompute_group_collection_type(&mut tx, &previous_group).await?;
-            }
-        }
-        recompute_group_collection_type(&mut tx, &group_virtual_id).await?;
-
-        tx.commit().await?;
         self.assignments_changed();
 
         debug!(
@@ -245,7 +198,6 @@ impl VirtualLibraryService {
     ) -> Result<bool, sqlx::Error> {
         let group_virtual_id = normalize_library_id(group_virtual_id);
         let original_library_id = normalize_library_id(original_library_id);
-        let mut tx = self.pool.begin().await?;
         let result = sqlx::query(
             "DELETE FROM library_group_members \
              WHERE group_virtual_id = ? AND server_id = ? AND original_library_id = ?",
@@ -253,12 +205,8 @@ impl VirtualLibraryService {
         .bind(&group_virtual_id)
         .bind(server_id.as_i64())
         .bind(&original_library_id)
-        .execute(&mut *tx)
+        .execute(&self.pool)
         .await?;
-        if result.rows_affected() > 0 {
-            recompute_group_collection_type(&mut tx, &group_virtual_id).await?;
-        }
-        tx.commit().await?;
         self.assignments_changed();
         Ok(result.rows_affected() > 0)
     }

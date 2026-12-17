@@ -178,18 +178,8 @@ pub(crate) async fn get_item_detail(
             response["DisplayPreferencesId"] = serde_json::Value::String(virtual_id);
             response["Name"] = serde_json::Value::String(name.clone());
             response["SortName"] = serde_json::Value::String(name.to_lowercase());
-            if let Some(object) = response.as_object_mut() {
-                match resolved.collection_type {
-                    Some(collection_type) => {
-                        object.insert(
-                            "CollectionType".to_string(),
-                            serde_json::Value::String(collection_type),
-                        );
-                    }
-                    None => {
-                        object.remove("CollectionType");
-                    }
-                }
+            if let (true, Some(detail)) = (resolved.mixed, response.as_object_mut()) {
+                detail.remove("CollectionType");
             }
         }
     }

@@ -25,11 +25,8 @@ pub(crate) fn normalize_library_id(id: &str) -> String {
     }
 }
 
-#[cfg(test)]
-pub(crate) use super::models::MIXED_COLLECTION_TYPE;
 pub(crate) use super::models::{
-    collection_types_compatible, display_collection_type, effective_group_collection_type,
-    merged_group_collection_type, AssignLibraryError, AutomaticVirtualLibrary, DiscoveredLibrary,
+    collection_types_compatible, AssignLibraryError, AutomaticVirtualLibrary, DiscoveredLibrary,
     LibraryGroup, LibraryGroupMemberRecord, ResolvedVirtualLibrary, VirtualLibraryAccessScope,
     VirtualLibraryResolution,
 };
@@ -104,52 +101,6 @@ impl VirtualLibraryService {
     }
 }
 
-async fn recompute_group_collection_type(
-    tx: &mut Transaction<'_, Sqlite>,
-    group_virtual_id: &str,
-) -> Result<(), sqlx::Error> {
-    let member_types: Vec<(Option<String>,)> = sqlx::query_as(
-        "SELECT d.collection_type \
-         FROM library_group_members m \
-         LEFT JOIN discovered_libraries d \
-           ON d.server_id = m.server_id AND d.original_library_id = m.original_library_id \
-         WHERE m.group_virtual_id = ?",
-    )
-    .bind(group_virtual_id)
-    .fetch_all(&mut **tx)
-    .await?;
-
-    if member_types.is_empty() {
-        sqlx::query("UPDATE library_groups SET collection_type = NULL WHERE virtual_id = ?")
-            .bind(group_virtual_id)
-            .execute(&mut **tx)
-            .await?;
-        return Ok(());
-    }
-
-    let normalized_types: Vec<Option<String>> = member_types
-        .into_iter()
-        .filter_map(|(ty,)| ty)
-        .map(|ty| {
-            let trimmed = ty.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_ascii_lowercase())
-        })
-        .collect();
-
-    if !normalized_types.is_empty() {
-        if let Some(updated_type) =
-            effective_group_collection_type(normalized_types.iter().map(|ty| ty.as_deref()))
-        {
-            sqlx::query("UPDATE library_groups SET collection_type = ? WHERE virtual_id = ?")
-                .bind(updated_type)
-                .bind(group_virtual_id)
-                .execute(&mut **tx)
-                .await?;
-        }
-    }
-    Ok(())
-}
-
 /// Record libraries a backend listed. Rows that would not change are left
 /// alone, so listing the same libraries again writes nothing. Returns whether
 /// any row was added or changed.
@@ -172,12 +123,10 @@ async fn upsert_discovered_libraries(
         query.push(
             " ON CONFLICT(server_id, original_library_id) DO UPDATE SET
                  name = excluded.name,
-                 collection_type = CASE WHEN TRIM(excluded.collection_type) = ''
-                     THEN discovered_libraries.collection_type ELSE excluded.collection_type END,
+                 collection_type = excluded.collection_type,
                  last_seen_at = CURRENT_TIMESTAMP
              WHERE discovered_libraries.name IS NOT excluded.name
-                OR (TRIM(excluded.collection_type) != ''
-                    AND discovered_libraries.collection_type IS NOT excluded.collection_type)",
+                OR discovered_libraries.collection_type IS NOT excluded.collection_type",
         );
         changed |= query.build().execute(&mut **tx).await?.rows_affected() > 0;
     }
@@ -186,7 +135,7 @@ async fn upsert_discovered_libraries(
 
 fn resolution(
     name: String,
-    collection_type: Option<String>,
+    mixed: bool,
     members: Vec<MappedMember>,
     catalog_scope_key: String,
 ) -> VirtualLibraryResolution {
@@ -195,7 +144,7 @@ fn resolution(
     } else {
         VirtualLibraryResolution::Resolved(ResolvedVirtualLibrary {
             name,
-            collection_type,
+            mixed,
             members,
             catalog_scope_key,
         })
