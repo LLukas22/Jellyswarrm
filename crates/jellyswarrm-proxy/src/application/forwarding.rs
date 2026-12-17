@@ -220,14 +220,14 @@ async fn send(
                 }
                 let headers = response.headers().clone();
                 // Only complete wire-sized bodies give a useful byte count.
-                let mut meter = state.bandwidth.backend_meter(prepared.target.server());
+                let meter = state.bandwidth.backend_meter(prepared.target.server());
                 let length = response.content_length();
                 let body = response
                     .bytes()
                     .await
                     .map_err(|error| ApplicationError::UpstreamTransport(error.without_url()))?;
                 if status.is_success() && length == Some(body.len() as u64) {
-                    meter.observe(body.len(), true, std::time::Duration::ZERO);
+                    meter.complete(body.len());
                 }
                 (status, headers, body, page)
             }

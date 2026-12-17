@@ -8,6 +8,7 @@ use crate::{
             statistics::StatisticsAdministration,
             users::UserAdministration,
         },
+        bandwidth::ConnectionSpeeds,
         client_sessions::{access::MediaAccess, SessionOperations},
         syncplay::SyncPlayOperations,
     },
@@ -15,6 +16,7 @@ use crate::{
         federation::FederatedUserService, mapping_authentication::MappingAuthenticator,
         quick_connect::QuickConnectStorage, UserAuthorizationService,
     },
+    bandwidth::BandwidthService,
     client_sessions,
     config::{AppConfig, Paths, SettingsView},
     http::state::{AdapterPaths, AppState, ManagementState, SettingsState},
@@ -31,15 +33,14 @@ use crate::{
 };
 use std::sync::Arc;
 
-pub(super) struct NetworkServices {
-    pub(super) bandwidth: crate::bandwidth::Bandwidth,
+pub(super) struct HttpClients {
     pub(super) api: reqwest::Client,
     pub(super) streaming: reqwest::Client,
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn adapter_state(
-    network: NetworkServices,
+    clients: HttpClients,
     config: AppConfig,
     paths: Paths,
     user_authorization: Arc<UserAuthorizationService>,
@@ -47,6 +48,7 @@ pub(super) fn adapter_state(
     media_storage: Arc<MediaStorageService>,
     virtual_library_service: Arc<VirtualLibraryService>,
     statistics: Arc<StatisticsService>,
+    bandwidth: Arc<BandwidthService>,
 ) -> AppState {
     let credentials = config.admin_credentials();
     let startup = config.startup_config();
@@ -99,7 +101,7 @@ pub(super) fn adapter_state(
     );
     let mapping_authenticator = MappingAuthenticator::new(
         user_authorization.clone(),
-        network.api.clone(),
+        clients.api.clone(),
         credentials.password(),
     );
     let session_operations = SessionOperations::new(
@@ -141,7 +143,7 @@ pub(super) fn adapter_state(
         sessions: session_operations.clone(),
         server_credentials: ServerCredentials::new(
             server_storage.clone(),
-            network.api.clone(),
+            clients.api.clone(),
             (&credentials.password()).into(),
         ),
         server_administration: ServerAdministration::new(
@@ -156,7 +158,7 @@ pub(super) fn adapter_state(
             virtual_library_service.clone(),
             library_views.clone(),
             (&credentials.password()).into(),
-            network.api.clone(),
+            clients.api.clone(),
         ),
         statistics_administration: StatisticsAdministration::new(
             server_storage.clone(),
@@ -164,13 +166,19 @@ pub(super) fn adapter_state(
             library_views,
             statistics.clone(),
             (&credentials.password()).into(),
-            network.api.clone(),
+            clients.api.clone(),
         ),
         user_administration: UserAdministration::new(
             server_storage.clone(),
             user_authorization.clone(),
             (&credentials.password()).into(),
-            network.api.clone(),
+            clients.api.clone(),
+        ),
+        connection_speeds: ConnectionSpeeds::new(
+            bandwidth.clone(),
+            server_storage.clone(),
+            user_authorization.clone(),
+            clients.streaming.clone(),
         ),
         mapping_authenticator: mapping_authenticator.clone(),
         credentials,
@@ -182,15 +190,15 @@ pub(super) fn adapter_state(
     };
     let media: application::media_services::MediaServices =
         application::media_services::MediaServiceHandles {
-            bandwidth: network.bandwidth,
             mapping_authenticator,
-            reqwest_client: network.api,
-            streaming_reqwest_client: network.streaming,
+            reqwest_client: clients.api,
+            streaming_reqwest_client: clients.streaming,
             user_authorization,
             server_storage,
             media_storage,
             virtual_library_service,
             statistics,
+            bandwidth,
             playback_registry,
             config: settings,
             url_selection: selection,

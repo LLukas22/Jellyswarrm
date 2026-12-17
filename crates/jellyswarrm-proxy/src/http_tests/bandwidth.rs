@@ -3,14 +3,38 @@ use reqwest::Method;
 use std::time::Duration;
 use wiremock::{matchers::path, Mock, ResponseTemplate};
 
-async fn wait_for(f: &Fixture, signal: &str, samples: i64) -> crate::bandwidth::Recent {
+/// A stored observation. Production code only sees the estimates made from them.
+#[derive(sqlx::FromRow)]
+struct Observation {
+    device: String,
+    destination: String,
+    mode: String,
+    signal: String,
+    bps: i64,
+    samples: i64,
+}
+
+async fn observations(f: &Fixture) -> Vec<Observation> {
+    sqlx::query_as(
+        "SELECT b.device, coalesce(s.name, 'Jellyswarrm') AS destination, b.mode, b.signal,
+                b.bps, b.samples
+         FROM bandwidth_profiles b LEFT JOIN servers s ON s.id = b.server_id
+         WHERE b.user_id = ?",
+    )
+    .bind(&f.user.id)
+    .fetch_all(&f.pool)
+    .await
+    .unwrap()
+}
+
+async fn wait_for(f: &Fixture, signal: &str, samples: i64) -> Observation {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let rows = f.state.bandwidth.recent(f.user.id.as_str()).await.unwrap();
-            if let Some(row) = rows
+            let found = observations(f)
+                .await
                 .into_iter()
-                .find(|r| r.signal == signal && r.samples == samples)
-            {
+                .find(|row| row.signal == signal && row.samples == samples);
+            if let Some(row) = found {
                 return row;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -18,6 +42,17 @@ async fn wait_for(f: &Fixture, signal: &str, samples: i64) -> crate::bandwidth::
     })
     .await
     .unwrap()
+}
+
+/// Changes every server, or one, behind the registry's back.
+async fn set_mode(f: &Fixture, mode: &str, server: Option<i64>) {
+    sqlx::query("UPDATE servers SET media_streaming_mode = ?1 WHERE id = ifnull(?2, id)")
+        .bind(mode)
+        .bind(server)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    crate::persistence::epochs::SERVERS.bump();
 }
 
 // Real Jellyfin servers may pad the last block of a bitrate test.
@@ -106,14 +141,7 @@ async fn proxy_bytes_survive_a_slow_reader_and_are_attributed_to_the_owner() {
     assert_eq!(row.destination, "Server 1");
     assert_eq!(row.mode, "Proxy");
     // Waiting for the reader should not create a backend speed measurement.
-    assert!(f
-        .state
-        .bandwidth
-        .backends()
-        .await
-        .unwrap()
-        .iter()
-        .all(|s| s.bps.is_none()));
+    assert!(f.state.bandwidth.backends().await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -185,17 +213,12 @@ async fn redirect_limits_and_reported_rates_stay_separate() {
     }
     let row = wait_for(&f, "Client test", 1).await;
     assert_eq!(row.bps, 16_000_000);
-    assert_eq!(row.username, "alice");
     assert_eq!(row.device, "Device tv");
-    assert_eq!(
-        f.state
-            .bandwidth
-            .recent(f.user.id.as_str())
-            .await
-            .unwrap()
-            .len(),
-        2
-    );
+    assert_eq!(observations(&f).await.len(), 2);
+    // Any part of the application can look up what a device achieved.
+    let devices = f.state.bandwidth.devices(&f.user.id).await.unwrap();
+    assert_eq!(devices["tv"].direct[&server.id].rate.bps, 16_000_000);
+    assert_eq!(devices["tv"].proxy, None);
     let client = admin_client(&f).await;
     let html = panel_html(&f, &client, f.user.id.as_str()).await;
     assert_eq!(html.matches("class=\"bw-direct\"").count(), 1);
@@ -211,7 +234,7 @@ async fn redirect_limits_and_reported_rates_stay_separate() {
     assert!(f
         .state
         .bandwidth
-        .recent(f.user.id.as_str())
+        .devices(&f.user.id)
         .await
         .unwrap()
         .is_empty());
@@ -276,7 +299,7 @@ async fn bandwidth_paced_reader() {
         assert_eq!(bytes, size);
         let reader = bytes as f64 * 8.0 / start.elapsed().as_secs_f64() / 1e6;
         println!("{size} bytes, reader {reader:.2} Mbps");
-        for row in f.state.bandwidth.recent(f.user.id.as_str()).await.unwrap() {
+        for row in observations(&f).await {
             println!(
                 "  Latest {} = {:.2} Mbps ({} samples)",
                 row.signal,
@@ -357,10 +380,7 @@ async fn bandwidth_graph_keeps_proxy_and_direct_links_separate() {
             && page.contains(">alice</option>")
             && page.contains(">bob</option>")
     );
-    sqlx::query("UPDATE servers SET media_streaming_mode = 'Redirect' WHERE id = 1")
-        .execute(&f.pool)
-        .await
-        .unwrap();
+    set_mode(&f, "Redirect", Some(1)).await;
     sqlx::query(
         "INSERT INTO backend_bandwidth(server_id, bps, updated)
         VALUES (1, 96000000, unixepoch()-60), (2, 75000000, unixepoch()-86401)",
@@ -411,10 +431,7 @@ async fn bandwidth_graph_keeps_proxy_and_direct_links_separate() {
     assert!(panel_html(&f, &client, "unknown")
         .await
         .contains("No recent devices"));
-    sqlx::query("UPDATE servers SET media_streaming_mode = 'Proxy'")
-        .execute(&f.pool)
-        .await
-        .unwrap();
+    set_mode(&f, "Proxy", None).await;
     assert!(!panel_html(&f, &client, f.other.id.as_str())
         .await
         .contains("bw-direct"));
@@ -469,11 +486,10 @@ async fn bandwidth_graph_times_backend_reads_independently() {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.bytes().await.unwrap().len(), 1_250_000);
     wait_for(&f, "Proxy send", 1).await;
-    let servers = f.state.bandwidth.backends().await.unwrap();
-    assert_eq!(servers[0].bps, None);
-    assert!(servers[1]
-        .bps
-        .is_some_and(|bps| bps > 0 && bps < 60_000_000));
+    let backends = f.state.bandwidth.backends().await.unwrap();
+    assert_eq!(backends.len(), 1);
+    let bps = backends[&crate::domain::ids::ServerId::new(2)].bps;
+    assert!(bps > 0 && bps < 60_000_000, "{bps}");
     task.abort();
 }
 
@@ -505,11 +521,7 @@ async fn redirected_playback_is_estimated_from_client_reports() {
 /// Returns the stored rate and the graph of the watching user.
 async fn watch_redirected(method: &str, signal: &str) -> (i64, String) {
     let f = Fixture::new().await;
-    sqlx::query("UPDATE servers SET media_streaming_mode = 'Redirect'")
-        .execute(&f.pool)
-        .await
-        .unwrap();
-    crate::persistence::epochs::SERVERS.bump();
+    set_mode(&f, "Redirect", None).await;
     f.healthy().await;
     let item = f.original(1).await;
     let transcoding_url = format!(
@@ -640,10 +652,7 @@ async fn opening_the_graph_accepts_padded_backend_tests_and_reuses_rates() {
 #[tokio::test]
 async fn users_see_only_their_own_devices_and_connected_servers() {
     let f = Fixture::new().await;
-    sqlx::query("UPDATE servers SET media_streaming_mode = 'Redirect'")
-        .execute(&f.pool)
-        .await
-        .unwrap();
+    set_mode(&f, "Redirect", None).await;
     sqlx::query(
         "INSERT INTO backend_bandwidth(server_id, bps) VALUES (1, 96000000), (2, 75000000)",
     )

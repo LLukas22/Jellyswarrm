@@ -10,14 +10,15 @@ use serde::Deserialize;
 use tracing::{error, info};
 
 use crate::{
-    config::MediaStreamingMode, domain::ids::ServerId, domain::security::Password,
-    http::state::ManagementState, servers::storage::Server,
+    auth::service::LocalUser, config::MediaStreamingMode, domain::ids::ServerId,
+    domain::security::Password, http::state::ManagementState, servers::storage::Server,
 };
 
 #[derive(Template)]
 #[template(path = "admin/servers.html")]
 pub(crate) struct ServersPageTemplate {
-    users: Vec<(String, String)>,
+    /// Choices for the connection speeds.
+    users: Vec<LocalUser>,
     pub(crate) ui_route: String,
 }
 
@@ -91,19 +92,13 @@ async fn render_server_list(state: &ManagementState) -> Result<String, String> {
 }
 
 /// Main servers management page
-pub(crate) async fn servers_page(
-    State(state): State<ManagementState>,
-    State(media): State<crate::application::media_services::MediaServices>,
-) -> impl IntoResponse {
+pub(crate) async fn servers_page(State(state): State<ManagementState>) -> impl IntoResponse {
+    let users = state.user_authorization.list_users().await;
     let template = ServersPageTemplate {
-        users: media
-            .bandwidth
-            .user_choices()
-            .await
-            .unwrap_or_else(|error| {
-                error!(%error, "Could not load bandwidth users");
-                Vec::new()
-            }),
+        users: users.unwrap_or_else(|error| {
+            error!(%error, "Could not load users for the connection speeds");
+            Vec::new()
+        }),
         ui_route: state.paths.ui_route(),
     };
 

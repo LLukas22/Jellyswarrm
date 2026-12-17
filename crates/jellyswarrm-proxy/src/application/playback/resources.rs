@@ -10,12 +10,13 @@ use crate::{
         context::{AuthorizedTarget, RequestContext},
         input::OperationRequest,
     },
+    bandwidth::metered,
     config::MediaStreamingMode,
     domain::ids::{BackendItemId, PlaybackSessionId, ViewerId, VirtualItemId},
     playback::PlaybackSession,
     protocol::caller::JellyfinAuthorization,
     upstream::{
-        delivery::{self, DeliveryResponse},
+        delivery::{self, DeliveryBody, DeliveryResponse},
         hls::HlsContext,
     },
 };
@@ -171,19 +172,25 @@ async fn forward_media_request(
                 ),
             );
             let mut response = delivery::proxy(&context, request).await?;
-            if let Some(session) = target.session() {
-                if response.status.is_success()
-                    && matches!(response.body, delivery::DeliveryBody::Stream(_))
-                {
-                    response.meter_stream(
-                        state.bandwidth.meter(session, Some(server)),
+            if let Some(session) = target.session().filter(|_| response.status.is_success()) {
+                response.body = match response.body {
+                    DeliveryBody::Stream(stream) => DeliveryBody::Stream(Box::pin(metered(
+                        stream,
+                        content_length(&response.headers),
+                        state.bandwidth.stream_meter(session, server),
                         state.bandwidth.backend_meter(server),
-                    );
-                }
+                    ))),
+                    other => other,
+                };
             }
             Ok(response)
         }
     }
+}
+
+fn content_length(headers: &hyper::HeaderMap) -> Option<u64> {
+    let length = headers.get(hyper::header::CONTENT_LENGTH)?;
+    length.to_str().ok()?.parse().ok()
 }
 
 fn proxy_api_key(context: &RequestContext) -> Option<String> {

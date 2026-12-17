@@ -55,8 +55,8 @@
     <label class="bandwidth-user" for="bandwidth-user">Show devices for
         <select id="bandwidth-user" name="user" autocomplete="off">
             <option value="">Servers only</option>
-            {% for (id, name) in users %}
-            <option value="{{ id }}">{{ name }}</option>
+            {% for user in users %}
+            <option value="{{ user.id }}">{{ user.original_username }}</option>
             {% endfor %}
         </select>
     </label>

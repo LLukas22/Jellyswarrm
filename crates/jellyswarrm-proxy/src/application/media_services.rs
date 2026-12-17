@@ -9,6 +9,7 @@ use crate::{
         request::{response, UpstreamRequestBuilder},
     },
     auth::UserAuthorizationService,
+    bandwidth::BandwidthService,
     client_sessions::ClientSessionService,
     config::SettingsView,
     libraries::VirtualLibraryService,
@@ -53,7 +54,6 @@ impl std::ops::DerefMut for MediaServices {
 
 #[derive(Clone)]
 pub(crate) struct MediaServiceHandles {
-    pub(crate) bandwidth: crate::bandwidth::Bandwidth,
     pub(crate) mapping_authenticator: crate::auth::mapping_authentication::MappingAuthenticator,
     pub(crate) reqwest_client: reqwest::Client,
     pub(crate) streaming_reqwest_client: reqwest::Client,
@@ -62,6 +62,7 @@ pub(crate) struct MediaServiceHandles {
     pub(crate) media_storage: Arc<MediaStorageService>,
     pub(crate) virtual_library_service: Arc<VirtualLibraryService>,
     pub(crate) statistics: Arc<StatisticsService>,
+    pub(crate) bandwidth: Arc<BandwidthService>,
     pub(crate) playback_registry: Arc<PlaybackRegistry>,
     pub(crate) config: SettingsView,
     pub(crate) url_selection: UrlSelection,

@@ -6,10 +6,14 @@
 //! original file still fills, or runs dry. Otherwise it is a lower bound.
 //! Transcodes only ever give a lower bound, because the backend's encoder may
 //! be what limits them.
+use super::{BandwidthService, Signal};
 use crate::{
     auth::service::AuthorizationSession,
     config::MediaStreamingMode,
-    domain::ids::{normalize_media_id, BackendItemId, PlaybackSessionId, ServerId},
+    domain::{
+        ids::{normalize_media_id, BackendItemId, PlaybackSessionId, ServerId},
+        user_id::UserId,
+    },
     protocol::{models::MediaSource, routes::PlaybackSessionAction},
     servers::Server,
 };
@@ -26,7 +30,7 @@ const HISTORY: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Hash, Eq, PartialEq)]
 struct Path {
-    user: String,
+    user: UserId,
     device: String,
     server: ServerId,
 }
@@ -34,7 +38,7 @@ struct Path {
 impl Path {
     fn new(session: &AuthorizationSession, server: &Server) -> Self {
         Self {
-            user: session.user_id.as_str().into(),
+            user: session.user_id.clone(),
             device: session.device.device_id.clone(),
             server: server.id,
         }
@@ -83,7 +87,6 @@ impl Source {
 }
 
 /// Bounded, in-memory only. Nothing but the final rate is stored.
-#[derive(Clone)]
 pub(super) struct Redirects {
     plays: Cache<(Path, PlaybackSessionId), Arc<Mutex<Playback>>>,
     /// Jellyfin Web omits the play session from direct play URLs, so a redirect
@@ -107,7 +110,7 @@ impl Default for Redirects {
     }
 }
 
-impl super::Bandwidth {
+impl BandwidthService {
     pub(crate) fn negotiated(
         &self,
         session: &AuthorizationSession,
@@ -181,10 +184,10 @@ impl super::Bandwidth {
                 let transcoded = point.transcoded;
                 if let Some(reading) = play.window.push(point) {
                     let (signal, bps) = match reading {
-                        Reading::Buffered(bps) => ("Buffered playback", bps),
-                        Reading::Speed(bps) => ("Buffer growth", bps),
-                        Reading::AtLeast(bps) if transcoded => ("Transcode floor", bps),
-                        Reading::AtLeast(bps) => ("Playback floor", bps),
+                        Reading::Buffered(bps) => (Signal::BufferedPlayback, bps),
+                        Reading::Speed(bps) => (Signal::BufferGrowth, bps),
+                        Reading::AtLeast(bps) if transcoded => (Signal::TranscodeFloor, bps),
+                        Reading::AtLeast(bps) => (Signal::PlaybackFloor, bps),
                     };
                     self.record(session, Some(server), signal, bps);
                 }

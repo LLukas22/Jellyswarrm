@@ -5,6 +5,7 @@ use crate::{
         error::ApplicationError, forwarding, media_services::MediaServices,
         request::context::Principal,
     },
+    bandwidth::Signal,
     domain::ids::ServerId,
     protocol::body::payload_from_request,
     translation::response_processor::ResponseProcessingProfile,
@@ -104,7 +105,7 @@ pub(crate) async fn report(
     state.bandwidth.record(
         session,
         Some(target.server()),
-        "Client test",
+        Signal::ClientTest,
         report.bytes * 8000 / report.elapsed_ms,
     );
     Ok(StatusCode::ACCEPTED)

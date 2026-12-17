@@ -121,6 +121,12 @@ impl AdapterFixture {
                 (&credentials.password()).into(),
                 client.clone(),
             ),
+            connection_speeds: application::bandwidth::ConnectionSpeeds::new(
+                media.bandwidth.clone(),
+                media.server_storage.clone(),
+                media.user_authorization.clone(),
+                media.streaming_reqwest_client.clone(),
+            ),
             mapping_authenticator,
             credentials,
         };
