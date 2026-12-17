@@ -5,6 +5,7 @@
             <i class="fas fa-rotate" aria-hidden="true"></i> Scan hosts
         </button>
     </div>
+    {% let overview = true %}{% include "admin/statistics_nav.html" %}
     <p id="scan-progress" class="htmx-indicator" role="status">Scanning libraries…</p>
     <div class="stats-cards">
         <article><small>Connected hosts</small><strong>{{ connected }} <span>/ {{ hosts.len() }}</span></strong></article>
@@ -12,24 +13,6 @@
         <article><small>Reported media size</small><strong>{% if reports > 0 %}{{ storage }}{% else %}—{% endif %}</strong>{% if let Some(delta) = storage_change %}<small>{{ delta }} since last scan</small>{% endif %}</article>
     </div>
     {% if reports > 0 %}
-    <h3>Most widely available</h3>
-    {% if legacy_hosts > 0 %}<p>Scan hosts to include {{ legacy_hosts }} older inventories in the rankings.</p>{% endif %}
-    <div class="stats-grid">
-        <article>
-            <h4>Top 10 movies</h4>
-            {% if rankings.movies.is_empty() %}<p>No movies cataloged.</p>{% else %}
-            <div class="overflow-auto"><table><thead><tr><th>Title</th><th>Hosts</th><th>HD</th><th>4K</th><th>HDR</th></tr></thead><tbody>
-            {% for title in rankings.movies %}<tr><th scope="row">{{ title.name }}{% if let Some(year) = title.year %} ({{ year }}){% endif %}</th><td>{{ title.hosts }}</td><td>{{ title.hd }}</td><td>{{ title.uhd }}</td><td>{{ title.hdr }}</td></tr>{% endfor %}
-            </tbody></table></div>{% endif %}
-        </article>
-        <article>
-            <h4>Top 10 series &amp; anime</h4>
-            {% if rankings.series.is_empty() %}<p>No series cataloged.</p>{% else %}
-            <table><thead><tr><th>Title</th><th>Hosts</th></tr></thead><tbody>
-            {% for title in rankings.series %}<tr><th scope="row">{{ title.name }}{% if let Some(year) = title.year %} ({{ year }}){% endif %}</th><td>{{ title.hosts }}</td></tr>{% endfor %}
-            </tbody></table>{% endif %}
-        </article>
-    </div>
     <div class="stats-grid">
         <article>
             <h3>Media counts</h3>

@@ -42,13 +42,17 @@ After you add a server, you can optionally provide admin credentials. This allow
 
 ### Library statistics
 
-Choose **Statistics → Scan hosts** to refresh counts and sizes using each host’s saved admin credentials. Expand a host for its library breakdown. If a scan fails, the last successful report stays visible.
+**Statistics → Overview** shows item counts, media size and changes since the previous scan. Expand a host for its library breakdown.
 
-**Most widely available** ranks movies and series (including anime) by distinct hosts. Multiple editions on one host count once. Movies also show how many hosts report HD, 4K or HDR video. A host can appear in several format columns.
+**Statistics → Titles** lists every movie and series (including anime), ranked by how many hosts have it. Search by name, filter by type, or pick HD, 4K or HDR to rank by the hosts offering that format. Expand a title to see its hosts. Several editions on one host count once.
 
-Rankings use saved scans in SQLite. Titles match across shared TMDb, IMDb or TVDB IDs. Entries without provider IDs can match each other by title and year. Scan each host once after upgrading from an older statistics report to include it in the rankings.
+Both tabs read the last successful scan of each host from SQLite. Choose **Scan hosts** to refresh it using each host’s saved admin credentials. The scan is separate from the browsing cache, which holds only what each user may see and does not record file sizes. If a scan fails, the host’s previous report stays visible.
+
+Titles match across shared TMDb, IMDb or TVDB IDs. Entries without provider IDs match by title and year.
 
 ![Library statistics overview with sample data](./images/statistics.png)
+
+![Searchable title list with sample data](./images/statistics-titles.png)
 
 ### User Management & Federation
 

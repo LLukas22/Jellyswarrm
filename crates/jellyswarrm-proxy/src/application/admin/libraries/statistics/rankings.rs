@@ -45,7 +45,7 @@ pub(crate) struct Title {
 }
 
 impl Title {
-    pub(super) fn from_item(item: &BaseItem) -> Option<Self> {
+    pub(crate) fn from_item(item: &BaseItem) -> Option<Self> {
         let series = match item.type_.as_str() {
             "Movie" => false,
             "Series" => true,
@@ -80,9 +80,13 @@ impl Title {
 }
 
 pub(crate) struct RankedTitle {
+    pub(crate) series: bool,
+    /// Distinct hosts carrying the title.
+    pub(crate) hosts: Vec<i64>,
+    /// Every lowercase name the hosts use, one per line, the displayed one first.
+    pub(crate) search_names: String,
     pub(crate) name: String,
     pub(crate) year: Option<i32>,
-    pub(crate) hosts: usize,
     pub(crate) hd: usize,
     pub(crate) uhd: usize,
     pub(crate) hdr: usize,
@@ -90,8 +94,7 @@ pub(crate) struct RankedTitle {
 
 #[derive(Default)]
 pub(crate) struct Rankings {
-    pub(crate) movies: Vec<RankedTitle>,
-    pub(crate) series: Vec<RankedTitle>,
+    pub(crate) titles: Vec<RankedTitle>,
 }
 
 impl Rankings {
@@ -119,34 +122,40 @@ impl Rankings {
         let mut rankings = Self::default();
         for mut group in MediaDedupPlan::group(entries, false).into_groups() {
             let title = &group.members[0].1;
-            let ranking = if title.series {
-                &mut rankings.series
-            } else {
-                &mut rankings.movies
-            };
             let mut row = RankedTitle {
+                series: title.series,
+                hosts: Vec::new(),
+                search_names: title.name.to_lowercase(),
                 name: title.name.clone(),
                 year: title.year,
-                hosts: 0,
                 hd: 0,
                 uhd: 0,
                 hdr: 0,
             };
+            for (_, title) in &group.members[1..] {
+                let name = title.name.to_lowercase();
+                if !row.search_names.lines().any(|known| known == name) {
+                    row.search_names.push('\n');
+                    row.search_names.push_str(&name);
+                }
+            }
             group.members.sort_unstable_by_key(|(host, _)| *host);
             for editions in group.members.chunk_by(|a, b| a.0 == b.0) {
-                row.hosts += 1;
+                row.hosts.push(editions[0].0);
                 row.hd += usize::from(editions.iter().any(|(_, title)| title.formats.hd));
                 row.uhd += usize::from(editions.iter().any(|(_, title)| title.formats.uhd));
                 row.hdr += usize::from(editions.iter().any(|(_, title)| title.formats.hdr));
             }
-            ranking.push(row);
+            rankings.titles.push(row);
         }
-        for ranking in [&mut rankings.movies, &mut rankings.series] {
-            ranking.sort_by_cached_key(|t| {
-                (std::cmp::Reverse(t.hosts), t.name.to_lowercase(), t.year)
-            });
-            ranking.truncate(10);
-        }
+        rankings.titles.sort_by(|a, b| {
+            b.hosts
+                .len()
+                .cmp(&a.hosts.len())
+                .then_with(|| a.search_names.cmp(&b.search_names))
+                .then_with(|| a.year.cmp(&b.year))
+                .then_with(|| a.series.cmp(&b.series))
+        });
         rankings
     }
 }
@@ -197,12 +206,13 @@ mod tests {
             catalog.push((1, title("Movie", &format!("Film {i:02}"), json!({}), 0)));
         }
         let ranks = Rankings::from_catalog(catalog);
-        assert_eq!(ranks.movies.len(), 10);
-        let top = &ranks.movies[0];
+        assert_eq!(ranks.titles.len(), 17);
+        let top = &ranks.titles[0];
         assert_eq!(top.name, "The Terminator");
-        assert_eq!((top.hosts, top.hd, top.uhd, top.hdr), (3, 1, 2, 2));
-        assert_eq!(ranks.movies[9].name, "Film 08");
-        assert_eq!(ranks.series[0].hosts, 1);
+        assert_eq!((top.hosts.len(), top.hd, top.uhd, top.hdr), (3, 1, 2, 2));
+        assert!(top.search_names.lines().any(|name| name == "terminator"));
+        assert_eq!(ranks.titles.last().unwrap().name, "Film 14");
+        assert_eq!(ranks.titles.iter().find(|t| t.series).unwrap().hosts, [1]);
     }
 
     #[test]
@@ -215,7 +225,11 @@ mod tests {
             (3, remake),
         ]);
         assert_eq!(
-            ranks.movies.iter().map(|t| t.hosts).collect::<Vec<_>>(),
+            ranks
+                .titles
+                .iter()
+                .map(|t| t.hosts.len())
+                .collect::<Vec<_>>(),
             [2, 1]
         );
     }

@@ -1387,7 +1387,7 @@ i.danger {
 }
 
 .stats-header, .stats-cards, .stats-grid { display: grid; gap: 1rem; }
-.stats-header { grid-template-columns: 1fr auto; align-items: center; margin-bottom: 1rem; }
+.stats-header { grid-template-columns: 1fr auto; align-items: center; min-height: 3.1rem; margin-bottom: 1rem; }
 .stats-header :is(h2, button), .inventory-stats table, .inventory-stats details { margin-bottom: 0; }
 .stats-cards { grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); }
 .stats-cards article { border-top: 3px solid var(--pico-primary); }
@@ -1402,3 +1402,11 @@ i.danger {
 .inventory-stats details ul { margin-top: .75rem; }
 .inventory-stats summary { white-space: nowrap; }
 #scan-progress:not(.htmx-request) { display: none; }
+
+.stats-nav { justify-content: flex-start; gap: .5rem; margin-bottom: 1.25rem; }
+.stats-nav button { margin: 0; width: auto; padding: .35rem .85rem; }
+.stats-nav [aria-current] { background: var(--pico-primary-background); color: var(--pico-primary-inverse); }
+.stats-filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); gap: 0 1rem; }
+#title-results :is(td, th) { vertical-align: baseline; }
+#title-results summary { white-space: normal; }
+#title-results details p { margin: .35rem 0 0; color: var(--pico-muted-color); font-size: inherit; }

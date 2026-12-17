@@ -1,10 +1,56 @@
 use super::*;
-use crate::application::admin::libraries::statistics::{HostReport, Report};
+use crate::{
+    application::admin::libraries::statistics::{
+        rankings::{Rankings, Title},
+        HostReport, Report,
+    },
+    persistence::epochs,
+};
+
+pub(super) const TITLE_INDEX_DOMAINS: &[&epochs::Epoch] = &[&epochs::SERVERS, &epochs::STATISTICS];
+
+#[derive(Default)]
+pub(crate) struct TitleIndex {
+    pub(crate) rankings: Rankings,
+    pub(crate) names: HashMap<i64, String>,
+    /// Hosts without a saved title inventory.
+    pub(crate) missing: usize,
+}
+
+type TitleRow = (i64, String, Option<sqlx::types::Json<Vec<Title>>>);
 
 impl ServerStorageService {
+    pub(crate) async fn title_index(&self) -> Result<Arc<TitleIndex>, sqlx::Error> {
+        self.title_index
+            .get_or_load((), self.load_title_index())
+            .await
+    }
+
+    async fn load_title_index(&self) -> Result<Arc<TitleIndex>, sqlx::Error> {
+        let rows: Vec<TitleRow> = sqlx::query_as(
+            "SELECT s.id, s.name, json_extract(i.report, '$.catalog')
+             FROM servers s LEFT JOIN inventory_statistics i ON i.server_id = s.id
+             ORDER BY s.id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut index = TitleIndex::default();
+        let mut catalog = Vec::new();
+        for (id, name, titles) in rows {
+            index.names.insert(id, name);
+            match titles {
+                Some(titles) => catalog.extend(titles.0.into_iter().map(|title| (id, title))),
+                None => index.missing += 1,
+            }
+        }
+        index.rankings = Rankings::from_catalog(catalog);
+        Ok(Arc::new(index))
+    }
+
     pub(crate) async fn statistics(&self) -> Result<Vec<HostReport>, sqlx::Error> {
         sqlx::query_as(
-            "SELECT s.name, s.id, i.scanned_at, i.issue, i.report, i.previous_totals
+            "SELECT s.name, s.id, i.scanned_at, i.issue, i.previous_totals,
+                        json_remove(i.report, '$.catalog') AS report
                         FROM servers s LEFT JOIN inventory_statistics i ON i.server_id = s.id
                         ORDER BY s.name COLLATE NOCASE, s.id",
         )
@@ -32,7 +78,9 @@ impl ServerStorageService {
                     issue = excluded.issue")
                 .bind(report).bind(issue).bind(id.as_i64()).execute(&mut *tx).await?;
         }
-        tx.commit().await
+        tx.commit().await?;
+        epochs::STATISTICS.bump();
+        Ok(())
     }
 }
 
@@ -76,5 +124,49 @@ mod tests {
         assert_eq!(empty.report.unwrap().totals.bytes, 0);
         assert_eq!(empty.previous_totals.unwrap().bytes, 1024);
         assert!(empty.issue.is_none());
+    }
+
+    #[tokio::test]
+    async fn title_index_follows_scans_and_keeps_failed_hosts() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        MIGRATOR.run(&pool).await.unwrap();
+        let registry = ServerStorageService::new(pool);
+        let mut ids = Vec::new();
+        for name in ["First", "Second"] {
+            let url = format!("http://{name}.test");
+            let mode = MediaStreamingMode::Proxy;
+            ids.push(registry.add_server(name, &url, 1, mode).await.unwrap());
+        }
+        let index = registry.title_index().await.unwrap();
+        assert_eq!((index.rankings.titles.len(), index.missing), (0, 2));
+
+        let item = serde_json::from_value(serde_json::json!({
+            "Id": "movie", "Name": "Dune", "Type": "Movie", "ProviderIds": {"Tmdb": "1"}
+        }))
+        .unwrap();
+        let report = || Report {
+            catalog: Some(vec![Title::from_item(&item).unwrap()]),
+            ..Report::default()
+        };
+        registry
+            .save_statistics(vec![(ids[0], Ok(report())), (ids[1], Err("Offline"))])
+            .await
+            .unwrap();
+        let index = registry.title_index().await.unwrap();
+        assert_eq!(index.rankings.titles[0].hosts, [ids[0].as_i64()]);
+        assert_eq!(index.missing, 1);
+
+        registry
+            .save_statistics(vec![(ids[0], Err("Offline")), (ids[1], Ok(report()))])
+            .await
+            .unwrap();
+        let index = registry.title_index().await.unwrap();
+        assert_eq!(index.rankings.titles[0].hosts.len(), 2);
+        assert_eq!(index.missing, 0);
+        // The overview does not load the titles.
+        let rows = registry.statistics().await.unwrap();
+        assert!(rows
+            .into_iter()
+            .all(|row| row.report.unwrap().0.catalog.is_none()));
     }
 }

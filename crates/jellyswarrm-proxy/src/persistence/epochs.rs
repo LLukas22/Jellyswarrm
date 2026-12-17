@@ -34,6 +34,8 @@ pub(crate) static AUTH: Epoch = Epoch::new();
 /// The server registry. Deleting a server also deletes its media mappings,
 /// version memberships and library members.
 pub(crate) static SERVERS: Epoch = Epoch::new();
+/// Saved administrator statistics inventories.
+pub(crate) static STATISTICS: Epoch = Epoch::new();
 /// Movie-version groups, members, aliases, sightings and source routes.
 pub(crate) static MEDIA_VERSIONS: Epoch = Epoch::new();
 /// Configured assignments and automatic definitions, independent of viewer inventories.

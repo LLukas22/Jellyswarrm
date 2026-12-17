@@ -1,11 +1,12 @@
 use crate::{
-    application::admin::libraries::statistics::{rankings::Rankings, HostReport, KINDS},
+    application::admin::libraries::statistics::{rankings::RankedTitle, HostReport, KINDS},
     domain::ids::ServerId,
     http::state::ManagementState,
+    servers::storage::statistics::TitleIndex,
 };
 use askama::Template;
 use axum::{
-    extract::State,
+    extract::{Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -23,8 +24,6 @@ struct Statistics {
     storage_change: Option<String>,
     missing: String,
     counts: Vec<(&'static str, String, String)>,
-    rankings: Rankings,
-    legacy_hosts: usize,
 }
 
 struct HostRow {
@@ -76,8 +75,6 @@ impl Statistics {
     fn new(rows: Vec<HostReport>, connected: usize, ui_route: String) -> Self {
         let mut totals = BTreeMap::<String, u64>::new();
         let mut previous = BTreeMap::<String, u64>::new();
-        let mut catalog = Vec::new();
-        let mut legacy_hosts = 0;
         let mut hosts = Vec::new();
         let (mut bytes, mut unknown, mut libraries, mut reports) = (0, 0, 0, 0);
         let mut comparable = true;
@@ -98,7 +95,7 @@ impl Statistics {
                 change: "—".into(),
                 libraries: Vec::new(),
             };
-            if let Some(mut report) = row.report {
+            if let Some(report) = row.report {
                 reports += 1;
                 bytes += report.totals.bytes;
                 unknown += report.totals.missing_sizes;
@@ -120,11 +117,6 @@ impl Statistics {
                     }
                 } else {
                     comparable = false;
-                }
-                if let Some(titles) = report.catalog.take() {
-                    catalog.extend(titles.into_iter().map(|title| (row.id, title)));
-                } else {
-                    legacy_hosts += 1;
                 }
             }
             hosts.push(host);
@@ -152,8 +144,6 @@ impl Statistics {
                 .then(|| change(bytes, previous_bytes, size)),
             missing: number(unknown),
             counts,
-            rankings: Rankings::from_catalog(catalog),
-            legacy_hosts,
         }
     }
 }
@@ -193,5 +183,162 @@ pub(crate) async fn page(State(state): State<ManagementState>) -> Response {
             )
                 .into_response()
         }
+    }
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct TitleQuery {
+    q: String,
+    kind: String,
+    format: String,
+    page: usize,
+}
+
+#[derive(Template)]
+#[template(path = "admin/statistics_titles.html")]
+struct TitlesPage {
+    ui_route: String,
+}
+
+pub(crate) async fn titles(State(state): State<ManagementState>) -> Response {
+    crate::ui::render(TitlesPage {
+        ui_route: state.paths.ui_route(),
+    })
+}
+
+#[derive(Template)]
+#[template(path = "admin/statistics_results.html")]
+struct TitleResults<'a> {
+    ui_route: String,
+    rows: Vec<(&'a RankedTitle, Vec<&'a str>)>,
+    total: String,
+    /// Qualifies "hosts" when a video format decides the order.
+    ranked_by: &'static str,
+    page: usize,
+    pages: usize,
+    missing: usize,
+}
+
+impl<'a> TitleResults<'a> {
+    fn new(index: &'a TitleIndex, query: &TitleQuery, ui_route: String) -> Self {
+        const PAGE_SIZE: usize = 25;
+        let needle = query.q.trim().to_lowercase();
+        type Count = fn(&RankedTitle) -> usize;
+        let (ranked_by, format): (_, Option<Count>) = match query.format.as_str() {
+            "hd" => ("HD ", Some(|title| title.hd)),
+            "uhd" => ("4K ", Some(|title| title.uhd)),
+            "hdr" => ("HDR ", Some(|title| title.hdr)),
+            _ => ("", None),
+        };
+        let mut matches: Vec<_> = index
+            .rankings
+            .titles
+            .iter()
+            .filter(|title| match query.kind.as_str() {
+                "movie" => !title.series,
+                "series" => title.series,
+                _ => true,
+            })
+            .filter(|title| format.is_none_or(|hosts| hosts(title) > 0))
+            .filter(|title| title.search_names.contains(&needle))
+            .collect();
+        if let Some(hosts) = format {
+            // Stable, so ties keep the overall ranking.
+            matches.sort_by_key(|title| std::cmp::Reverse(hosts(title)));
+        }
+        let pages = matches.len().div_ceil(PAGE_SIZE).max(1);
+        let page = query.page.clamp(1, pages);
+        let rows = matches
+            .iter()
+            .skip((page - 1) * PAGE_SIZE)
+            .take(PAGE_SIZE)
+            .map(|title| {
+                let names = title.hosts.iter().filter_map(|id| index.names.get(id));
+                let mut names: Vec<_> = names.map(String::as_str).collect();
+                names.sort_unstable();
+                (*title, names)
+            })
+            .collect();
+        Self {
+            ui_route,
+            rows,
+            ranked_by,
+            total: number(matches.len() as u64),
+            page,
+            pages,
+            missing: index.missing,
+        }
+    }
+}
+
+pub(crate) async fn results(
+    State(state): State<ManagementState>,
+    Query(query): Query<TitleQuery>,
+) -> Response {
+    match state.server_storage.title_index().await {
+        Ok(index) => crate::ui::render(TitleResults::new(&index, &query, state.paths.ui_route())),
+        Err(error) => {
+            tracing::error!(%error, "Could not load saved titles");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not load saved titles.",
+            )
+                .into_response()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::admin::libraries::statistics::rankings::Rankings;
+
+    fn title(name: &str, series: bool, hosts: Vec<i64>, uhd: usize) -> RankedTitle {
+        RankedTitle {
+            series,
+            hosts,
+            search_names: name.to_lowercase(),
+            name: name.into(),
+            year: None,
+            hd: 0,
+            uhd,
+            hdr: 0,
+        }
+    }
+
+    #[test]
+    fn titles_are_searched_filtered_and_paged() {
+        let mut titles = vec![
+            title("Dune", false, vec![1, 2], 1),
+            title("Heat", false, vec![2], 2),
+            title("Dark", true, vec![1], 0),
+        ];
+        titles.extend((0..30).map(|i| title(&format!("Film {i}"), false, vec![1], 0)));
+        let index = TitleIndex {
+            rankings: Rankings { titles },
+            names: [(1, "Beta".into()), (2, "Alpha".into())].into(),
+            missing: 0,
+        };
+        let find = |q: &str, kind: &str, format: &str, page| {
+            let (q, kind, format) = (q.into(), kind.into(), format.into());
+            let query = TitleQuery {
+                q,
+                kind,
+                format,
+                page,
+            };
+            let found = TitleResults::new(&index, &query, "ui".into());
+            let names: Vec<_> = found.rows.iter().map(|(t, _)| t.name.clone()).collect();
+            (names, found.page, found.pages)
+        };
+        assert_eq!(find(" DUNE ", "", "", 0), (vec!["Dune".into()], 1, 1));
+        assert_eq!(find("", "series", "", 1).0, ["Dark"]);
+        assert_eq!(find("", "", "uhd", 1).0, ["Heat", "Dune"]);
+        let (rows, page, pages) = find("", "", "", 99);
+        assert_eq!((rows.len(), page, pages), (8, 2, 2));
+        assert!(find("nothing", "", "", 1).0.is_empty());
+        let all = TitleResults::new(&index, &TitleQuery::default(), "ui".into());
+        assert_eq!(all.rows[0].1, ["Alpha", "Beta"]);
     }
 }
