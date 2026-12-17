@@ -6,6 +6,7 @@ pub(crate) mod alloc;
 use crate::{
     application::{self, media_services::MediaServices},
     auth::UserAuthorizationService,
+    bandwidth::BandwidthService,
     client_sessions::{connections::ConnectionHub, ClientSessionService},
     config::{AppConfig, SettingsView},
     domain::ids::ServerId,
@@ -47,6 +48,7 @@ impl MediaFixture {
         let server_storage = Arc::new(ServerStorageService::new(pool.clone()));
         let media_storage = Arc::new(MediaStorageService::new(pool.clone()));
         let statistics = Arc::new(StatisticsService::new(pool.clone()));
+        let bandwidth = Arc::new(BandwidthService::new(pool.clone()));
         let virtual_library_service = Arc::new(VirtualLibraryService::new(
             pool,
             (*server_storage).clone(),
@@ -93,6 +95,7 @@ impl MediaFixture {
             media_storage,
             virtual_library_service,
             statistics,
+            bandwidth,
             playback_registry,
             config: settings,
             url_selection,

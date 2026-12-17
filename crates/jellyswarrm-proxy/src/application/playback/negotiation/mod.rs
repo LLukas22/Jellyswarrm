@@ -302,6 +302,10 @@ pub(crate) async fn playback_info(
             super::lifecycle::PlaybackLifecycle::new(&state.playback_registry)
                 .bind_original(&play_session, &viewer, server.id, &original_item_id)
                 .await;
+            let sources = &response.media_sources;
+            state
+                .bandwidth
+                .negotiated(session, server, &play_session, sources);
             if is_playback && !response.media_sources.is_empty() {
                 if let Some(continuity) = &continuity {
                     continuity.remember(&state.client_sessions, server.id).await;

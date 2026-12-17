@@ -40,6 +40,30 @@ After you add a server, you can optionally provide admin credentials. This allow
 
 
 
+### Connection speeds
+
+Expand **Connection speeds** below the server list to see how fast Jellyswarrm reaches each backend. Pick a user to add their recent devices. Signed-in users get the same graph on their own **Servers** page, limited to their own devices and connected servers.
+
+<p align="center">
+  <img src="./images/connection_speeds.png" alt="Connection speeds for one user" width="90%">
+</p>
+
+| Connection | Where the speed comes from |
+|---|---|
+| Device to Jellyswarrm | The client's own speed test, or else a proxied stream, which the backend can slow down too. |
+| Jellyswarrm to backend | Proxied streams, unless the client was what slowed them down. Opening the graph also tests backends without a rate from the last 15 minutes, using the latest user login there. |
+| Dashed line from device to backend | An estimate for backends in Redirect mode. Jellyswarrm never sees that traffic and works it out from playback reports. |
+
+Hover over a rate to see its source and age. Rates older than 24 hours disappear. They are estimates: latency, buffers and transcoding all affect them. The graph does not change quality or routing.
+
+For direct connections, Jellyswarrm multiplies the seconds of media a player receives per second by the stream's bitrate. This takes about 30 seconds of playback without pauses or seeks.
+
+| Shown as | Meaning |
+|---|---|
+| `28.5 Mbps` | The connection set the pace: the player was still filling its buffer, or stalled waiting for data. Needs a client that reports its buffer, such as Jellyfin Web. |
+| `≥ 8.0 Mbps` | Playback kept up, so the connection carries at least this much. Always used for transcodes, which the backend's encoder can hold back. |
+| `8.0 Mbps played` | The file was already buffered. This is its playback rate, as the speed is unknown. |
+
 ### Library statistics
 
 **Statistics → Overview** shows item counts per host, media size and changes since the previous scan. Expand a scanned host for its library breakdown.

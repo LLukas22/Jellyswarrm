@@ -2,8 +2,8 @@
 #[cfg(debug_assertions)]
 use super::debug_initialization;
 use crate::{
-    libraries::VirtualLibraryService, media::MediaStorageService, servers::ServerStorageService,
-    statistics::StatisticsService,
+    bandwidth::BandwidthService, libraries::VirtualLibraryService, media::MediaStorageService,
+    servers::ServerStorageService, statistics::StatisticsService,
 };
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tower_sessions_sqlx_store::SqliteStore;
@@ -147,6 +147,7 @@ pub(crate) async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Arc::new(media_storage),
         Arc::new(virtual_library_service),
         Arc::new(StatisticsService::new(pool.clone())),
+        Arc::new(BandwidthService::new(pool.clone())),
     );
 
     let session_store = SqliteStore::new(pool.clone());

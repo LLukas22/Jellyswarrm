@@ -8,6 +8,7 @@ use crate::{
             statistics::StatisticsAdministration,
             users::UserAdministration,
         },
+        bandwidth::ConnectionSpeeds,
         client_sessions::SessionOperations,
         media_services::MediaServices,
         syncplay::SyncPlayOperations,
@@ -153,6 +154,7 @@ pub(crate) struct ManagementState {
     pub(crate) library_administration: LibraryAdministration,
     pub(crate) statistics_administration: StatisticsAdministration,
     pub(crate) user_administration: UserAdministration,
+    pub(crate) connection_speeds: ConnectionSpeeds,
 }
 
 #[cfg(test)]
