@@ -1,0 +1,43 @@
+<section class="inventory-stats" aria-labelledby="stats-heading">
+    <div class="stats-header">
+        <h2 id="stats-heading">Library statistics</h2>
+        <button hx-post="/{{ ui_route }}/statistics" hx-target="#main-content" hx-disabled-elt="this" hx-indicator="#scan-progress">
+            <i class="fas fa-rotate" aria-hidden="true"></i> Scan hosts
+        </button>
+    </div>
+    <p id="scan-progress" class="htmx-indicator" role="status">Scanning libraries…</p>
+    <div class="stats-cards">
+        <article><small>Connected hosts</small><strong>{{ connected }} <span>/ {{ hosts.len() }}</span></strong></article>
+        <article><small>Libraries scanned</small><strong>{% if reports > 0 %}{{ libraries }}{% else %}—{% endif %}</strong></article>
+        <article><small>Reported media size</small><strong>{% if reports > 0 %}{{ storage }}{% else %}—{% endif %}</strong>{% if let Some(delta) = storage_change %}<small>{{ delta }} since last scan</small>{% endif %}</article>
+    </div>
+    {% if reports > 0 %}
+    <div class="stats-grid">
+        <article>
+            <h3>Content inventory</h3>
+            <p>Each item counts once per host. Changes compare consecutive scans.</p>
+            <table><thead><tr><th>Media</th><th>Items</th><th>Change</th></tr></thead><tbody>
+            {% for (label, count, delta) in counts %}<tr><th scope="row">{{ label }}</th><td>{{ count }}</td><td>{{ delta }}</td></tr>{% endfor %}
+            </tbody></table>
+        </article>
+        <article>
+            <h3>Title redundancy</h3>
+            <p>Titles on exactly this many hosts, matched by their first available TMDb, IMDb or TVDB ID.</p>
+            {% if redundancy.is_empty() %}<p>No multi-host matches in the scanned inventory.</p>{% else %}
+            <table><thead><tr><th>Hosts per title</th><th>Movies</th><th>Series</th></tr></thead><tbody>
+            {% for (n, values) in redundancy %}<tr><th scope="row">{{ n }} hosts</th><td>{{ values[0] }}</td><td>{{ values[1] }}</td></tr>{% endfor %}
+            </tbody></table>{% endif %}
+        </article>
+    </div>
+    {% else %}<article><h3>No inventory yet</h3><p>Scan hosts to collect library counts and file sizes using each host’s saved administrator credentials.</p></article>{% endif %}
+    <article>
+        <h3>Host inventory</h3>
+        <p>{{ reports }} of {{ hosts.len() }} hosts have a saved inventory. Totals include each host’s last successful scan.{% if reports > 0 %} Sources without a reported size: {{ missing }}.{% endif %}</p>
+        {% if hosts.is_empty() %}<p>Add a server to start collecting statistics.</p>{% else %}
+        <div class="overflow-auto"><table><thead><tr><th>Host / libraries</th><th>Scan status</th><th>Last success (UTC)</th><th>Media size</th><th>Change</th></tr></thead><tbody>
+        {% for host in hosts %}<tr><th scope="row">{% if host.libraries.is_empty() %}{{ host.name }}{% else %}
+        <details><summary>{{ host.name }}</summary><ul>{% for (name, count, size) in host.libraries %}<li>{{ name }} · {{ count }} items · {{ size }}</li>{% endfor %}</ul></details>{% endif %}</th>
+        <td>{{ host.status }}</td><td>{{ host.scanned }}</td><td>{{ host.size }}</td><td>{{ host.change }}</td></tr>{% endfor %}
+        </tbody></table></div>{% endif %}
+    </article>
+</section>

@@ -134,6 +134,10 @@ pub(crate) fn ui_routes() -> axum::Router<AppState> {
             "/libraries/groups/{virtual_id}/rename",
             post(admin::libraries::rename_group),
         )
+        .route(
+            "/statistics",
+            get(admin::statistics::page).post(admin::statistics::refresh),
+        )
         // Settings
         .route("/settings", get(admin::settings::settings_page))
         .route("/settings/form", get(admin::settings::settings_form))

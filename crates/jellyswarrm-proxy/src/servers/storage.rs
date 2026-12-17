@@ -1,4 +1,5 @@
 //! Persist the backend registry and track availability through background health checks.
+mod statistics;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sqlx::{sqlite::SqliteRow, Row, SqlitePool};

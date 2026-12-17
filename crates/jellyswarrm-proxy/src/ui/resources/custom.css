@@ -1385,3 +1385,20 @@ i.danger {
 .footer-details i {
   margin-right: 0.25rem;
 }
+
+.stats-header, .stats-cards, .stats-grid { display: grid; gap: 1rem; }
+.stats-header { grid-template-columns: 1fr auto; align-items: center; margin-bottom: 1rem; }
+.stats-header :is(h2, button), .inventory-stats table, .inventory-stats details { margin-bottom: 0; }
+.stats-cards { grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); }
+.stats-cards article { border-top: 3px solid var(--pico-primary); }
+.stats-cards strong { display: block; font-size: clamp(1.5rem, 3vw, 2.2rem); }
+.stats-cards small, .stats-cards span, .inventory-stats article p { color: var(--pico-muted-color); }
+.stats-cards span { font-size: .6em; }
+.stats-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr)); align-items: start; }
+.inventory-stats h3 { font-size: 1.15rem; }
+.inventory-stats article p, .inventory-stats table { font-size: .85rem; }
+.inventory-stats td { font-variant-numeric: tabular-nums; }
+.stats-grid :is(td, th):not(:first-child) { text-align: right; }
+.inventory-stats details ul { margin-top: .75rem; }
+.inventory-stats summary { white-space: nowrap; }
+#scan-progress:not(.htmx-request) { display: none; }

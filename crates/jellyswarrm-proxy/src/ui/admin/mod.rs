@@ -2,4 +2,5 @@
 pub(crate) mod libraries;
 pub(crate) mod servers;
 pub(crate) mod settings;
+pub(crate) mod statistics;
 pub(crate) mod users;

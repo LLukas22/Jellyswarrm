@@ -40,6 +40,14 @@ After you add a server, you can optionally provide admin credentials. This allow
 
 
 
+### Library statistics
+
+Open **Statistics** and choose **Scan hosts** to collect an inventory using each server’s saved administrator credentials. Opening the panel reads the saved report. Expand a host to see item counts and reported media size by library.
+
+The inventory counts each item once per host. The redundancy table counts distinct hosts that share a movie or series provider ID. Reported size sums known source sizes across hosts, including redundant copies. A failed scan keeps that host’s last successful report and timestamp. A successful empty scan replaces it with zero.
+
+![Library statistics overview with sample data](./images/statistics.png)
+
 ### User Management & Federation
 
 Jellyswarrm allows you to link users across multiple Jellyfin servers into a single unified account. This way, users can log in once and access media from all their connected servers seamlessly.
