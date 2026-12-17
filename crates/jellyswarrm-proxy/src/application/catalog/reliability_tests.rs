@@ -578,6 +578,16 @@ async fn home_rows_use_the_feed_cache_during_an_outage_but_counts_do_not() {
                 requests.push(upstreams[0].received_requests().await.unwrap().len() - before);
             }
             assert_eq!(requests, [1, 0, 0], "{path}, merged: {merged}");
+            // An expired outage feed must finish refreshing before responding.
+            state.catalog_snapshots.age();
+            let before = upstreams[0].received_requests().await.unwrap().len();
+            get_catalog(&state.services, outage_request(path, &sessions, 1))
+                .await
+                .unwrap();
+            assert_eq!(
+                upstreams[0].received_requests().await.unwrap().len(),
+                before + 1
+            );
         }
         use super::derived::{read, Projection};
         let counts = outage_request("/Items/Counts", &sessions, 1);

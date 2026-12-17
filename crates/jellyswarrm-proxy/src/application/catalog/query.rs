@@ -326,11 +326,16 @@ impl CatalogQuery {
                 | "enabletotalrecordcount"
                 | "api_key"
                 | "apikey" => true,
-                "sortby" => !values.any(|sort| {
-                    USER_DATA_SORTS
-                        .iter()
-                        .chain(&["Random"])
-                        .any(|name| sort.eq_ignore_ascii_case(name))
+                "sortby" => values.all(|sort| {
+                    [
+                        "SortName",
+                        "Name",
+                        "DateCreated",
+                        "ProductionYear",
+                        "PremiereDate",
+                    ]
+                    .iter()
+                    .any(|name| sort.eq_ignore_ascii_case(name))
                 }),
                 "excludepersontypes" => directory,
                 "includeitemtypes" => {
@@ -678,6 +683,7 @@ mod tests {
             "/Persons?ExcludePersonTypes=Artist,AlbumArtist&userId=u&Fields=CanDelete&Limit=1",
             "/Artists?userId=u",
             "/jellyfin/Artists/AlbumArtists?SortBy=SortName&SortOrder=Ascending",
+            "/Genres?SortBy=sortname,ProductionYear",
             "/Genres",
             "/Years?api_key=secret",
             "/Studios?userId=u&parentId=p&includeItemTypes=Series&fields=DateCreated&enableImageTypes=Thumb&enableTotalRecordCount=false",
@@ -686,6 +692,10 @@ mod tests {
             assert!(follows(path), "{path}");
         }
         for suffix in [
+            "SortBy=FutureSort",
+            "SortBy=SortName,FutureSort",
+            "SortBy=Name&sortby=Unknown",
+            "SortBy=",
             "SortBy=Random",
             "SortBy=SortName,Random",
             "SortBy=DatePlayed",

@@ -450,14 +450,17 @@ mod tests {
         }
     }
 
-    /// Backend requests per server in three idle preload passes. `sockets`
-    /// says, for each usable server, whether its event socket works.
-    async fn idle_passes(sockets: &[bool], offline_sibling: bool, due: bool) -> Vec<Vec<usize>> {
+    /// Paths requested per pass and server. The optional clock measures only
+    /// warm preload work, excluding fixture setup and foreground assertions.
+    async fn idle_passes(
+        sockets: &[bool],
+        offline_sibling: bool,
+        due: bool,
+        person_count: usize,
+        clock: Option<fn() -> Duration>,
+    ) -> Vec<Vec<Vec<String>>> {
         use axum::{extract::ws::WebSocketUpgrade, http::StatusCode, routing::get, Json, Router};
-        use std::sync::{
-            atomic::{AtomicUsize, Ordering},
-            Arc,
-        };
+        use std::sync::{Arc, Mutex};
         let (mut state, _, mut sessions, _mocks) = super::super::tests::setup().await;
         state.services.catalog_snapshots =
             Arc::new(super::super::snapshots::CatalogSnapshots::default().with_change_tracking());
@@ -473,8 +476,8 @@ mod tests {
         let (live, mut connected) = tokio::sync::mpsc::unbounded_channel();
         for ((session, server), works) in sessions.iter_mut().zip(sockets.iter().copied()) {
             session.user_id = user.id.clone();
-            let count = Arc::new(AtomicUsize::new(0));
-            requests.push(count.clone());
+            let paths = Arc::new(Mutex::new(Vec::new()));
+            requests.push(paths.clone());
             let live = live.clone();
             let socket = move |ws: WebSocketUpgrade| async move {
                 if !works {
@@ -491,9 +494,9 @@ mod tests {
             let app =
                 Router::new().route("/socket", get(socket)).fallback(
                     move |uri: axum::http::Uri| {
-                        count.fetch_add(1, Ordering::SeqCst);
+                        paths.lock().unwrap().push(uri.path().to_owned());
                         let items = match uri.path() {
-                            "/Persons" => json!([{"Id":"person","Type":"Person","Name":"Ann"}]),
+                            "/Persons" => serde_json::Value::Array((0..person_count).map(|id| json!({"Id":format!("person{id}"),"Type":"Person","Name":format!("Ann {id}")})).collect()),
                             _ => json!([]),
                         };
                         let total = items.as_array().unwrap().len();
@@ -510,19 +513,36 @@ mod tests {
 
         let mut passes = Vec::new();
         let mut people = None;
-        for pass in 0..3 {
-            let before: Vec<_> = requests.iter().map(|n| n.load(Ordering::SeqCst)).collect();
+        let mut cpu = Duration::ZERO;
+        // Two passes establish the socket and a baseline under that socket.
+        for pass in 0..if clock.is_some() { 6 } else { 3 } {
+            if pass > 0 && due {
+                state
+                    .catalog_snapshots
+                    .age_sources(Duration::from_secs(300));
+            }
+            for paths in &requests {
+                paths.lock().unwrap().clear();
+            }
+            let start = clock.map(|now| now());
             Indexer::warm(&state, &user, scope.clone(), sessions.clone())
                 .await
                 .unwrap();
             state.catalog_snapshots.settle().await;
+            if let (Some(now), Some(start)) = (clock, start) {
+                if pass >= 2 {
+                    cpu += now() - start;
+                }
+            }
             passes.push(
                 requests
                     .iter()
-                    .zip(before)
-                    .map(|(n, before)| n.load(Ordering::SeqCst) - before)
+                    .map(|paths| paths.lock().unwrap().clone())
                     .collect(),
             );
+            if clock.is_some() && pass > 0 {
+                continue;
+            }
             // Reused sources keep their names, labelled once.
             let request = reqwest::Request::new(
                 reqwest::Method::GET,
@@ -551,34 +571,61 @@ mod tests {
                 .iter()
                 .map(|item| item["Name"].as_str().unwrap().to_owned())
                 .collect();
-            assert_eq!(names.len(), sockets.len());
+            assert_eq!(names.len(), sockets.len() * person_count);
             assert_eq!(people.get_or_insert(names.clone()), &names);
             if pass == 0 {
                 for _ in sockets.iter().filter(|works| **works) {
                     connected.recv().await.unwrap();
                 }
             }
-            if due {
-                state.catalog_snapshots.age();
-            }
+        }
+        if clock.is_some() {
+            eprintln!(
+                "sockets={sockets:?}, {person_count} people per server, CPU per warm pass: {:?}",
+                cpu / 4
+            );
         }
         passes
     }
 
     #[tokio::test]
     async fn an_offline_server_does_not_make_every_pass_rescan_the_others() {
-        let passes = idle_passes(&[true], true, false).await;
-        assert!(passes[0][0] > 0);
-        assert_eq!(passes[1..], [[0], [0]], "{passes:?}");
+        let passes = idle_passes(&[true], true, false, 1, None).await;
+        assert!(!passes[0][0].is_empty());
+        assert!(
+            passes[1..].iter().all(|pass| pass[0].is_empty()),
+            "{passes:?}"
+        );
     }
 
     #[tokio::test]
     async fn a_due_pass_rescans_only_servers_without_an_event_stream() {
-        let healthy = idle_passes(&[true, true], false, true).await;
-        assert!(healthy[0].iter().all(|n| *n > 0));
-        assert_eq!(healthy[2], [0, 0], "{healthy:?}");
-        let mixed = idle_passes(&[true, false], false, true).await;
-        assert_eq!(mixed[2][0], 0, "{mixed:?}");
-        assert!(mixed[2][1] > 0, "{mixed:?}");
+        // At five minutes the two-minute UserViews check is due even with
+        // working sockets. The thirty-minute directory check is not.
+        let healthy = idle_passes(&[true, true], false, true, 1, None).await;
+        for paths in &healthy[2] {
+            assert_eq!(paths, &["/UserViews"]);
+        }
+        let mixed = idle_passes(&[true, false], false, true, 1, None).await;
+        assert_eq!(mixed[2][0], ["/UserViews"]);
+        assert!(mixed[2][1].iter().any(|path| path == "/Persons"));
+        let outage = idle_passes(&[true], true, true, 1, None).await;
+        assert_eq!(outage[2][0], ["/UserViews"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "process CPU benchmark, run alone with --ignored --nocapture"]
+    async fn idle_preload_cpu() {
+        fn cpu() -> Duration {
+            use rustix::time::{clock_gettime, ClockId};
+            clock_gettime(ClockId::ProcessCPUTime).try_into().unwrap()
+        }
+        for connected in [false, true] {
+            let passes = idle_passes(&[connected; 2], false, true, 400, Some(cpu)).await;
+            for paths in passes[2..].iter().flatten() {
+                assert_eq!(paths.iter().any(|path| path == "/Persons"), !connected);
+            }
+        }
     }
 }

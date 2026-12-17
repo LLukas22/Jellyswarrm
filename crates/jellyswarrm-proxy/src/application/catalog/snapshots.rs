@@ -9,6 +9,8 @@
 //! background, so a large library is scanned behind the client rather than
 //! while it waits. A rebuild that fails or comes back partial keeps the old
 //! snapshot, and the next attempt waits another freshness period.
+//! During an outage, callers share fresh results but wait for due refreshes.
+//! A failed refresh never extends the lifetime of a degraded listing.
 //!
 //! Listings keep their items in the shared [`ItemStore`], so two listings of
 //! the same items store each item once. The budget charges every record that a
@@ -143,8 +145,7 @@ pub(crate) struct Snapshot {
     /// Unique per built or restored listing, for remembering served pages.
     id: u64,
     pub(super) listing: StoredListing,
-    /// How the build went. Kept with the listing for diagnostics and tests.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Cached results with unavailable sources require synchronous refresh.
     pub(super) report: super::scan::CatalogReport,
     /// The viewer's user-data revision when the build started.
     user_data_revision: u64,
@@ -727,6 +728,31 @@ impl CatalogSnapshots {
             }
         }
         if let Some(snapshot) = hit {
+            // A cached report can have failures only for unavailable servers.
+            // Keep the deadline expired until verification succeeds, so concurrent
+            // callers join the same refresh and failures cannot renew stale data.
+            if snapshot.report.failure_count() > 0 {
+                let due = *snapshot.refresh_at.lock().unwrap() <= Instant::now()
+                    || snapshot.baseline.as_ref().is_some_and(|b| b.dirty())
+                    || snapshot.user_data_revision < user_data_revision;
+                if !due {
+                    return Ok((snapshot, None));
+                }
+                return self
+                    .start_build(
+                        key,
+                        user_data_revision,
+                        freshness,
+                        BuildOptions {
+                            stale: Some(snapshot),
+                            ..options
+                        },
+                        build,
+                    )
+                    .await
+                    .map(|snapshot| (snapshot, None))
+                    .map_err(ApplicationError::Shared);
+            }
             // Serve the stale listing now. The rebuild replaces it for later
             // requests, and a failed or partial one leaves it alone.
             let refresh = Self::claim_refresh(&snapshot).then(|| {
@@ -890,6 +916,8 @@ impl CatalogSnapshots {
                             if let Some(entry) = snapshots.cache().entries.get_mut(&key) {
                                 if Arc::ptr_eq(&entry.snapshot, &previous) {
                                     entry.verified = Instant::now();
+                                    *previous.refresh_at.lock().unwrap() =
+                                        entry.verified + previous.fresh_for;
                                 }
                             }
                             return Ok(previous);
@@ -1135,6 +1163,17 @@ impl CatalogSnapshots {
         let now = Instant::now();
         for entry in self.cache().entries.values() {
             *entry.snapshot.refresh_at.lock().unwrap() = now;
+        }
+    }
+
+    /// Advance the source ages too, after test readers and builds have finished.
+    pub(super) fn age_sources(&self, elapsed: Duration) {
+        self.age();
+        for entry in self.cache().entries.values_mut() {
+            let snapshot = Arc::get_mut(&mut entry.snapshot).expect("snapshot still in use");
+            if let Some(baseline) = &mut snapshot.baseline {
+                baseline.age_sources(elapsed);
+            }
         }
     }
 
@@ -2461,6 +2500,40 @@ mod materialization_tests {
         assert_eq!(page["FutureEnvelope"], 42);
         assert_eq!(page["TotalRecordCount"], 2);
         assert_eq!(hit.report.outcomes()[0].outcome, FetchOutcome::Complete);
+    }
+
+    #[tokio::test]
+    async fn a_failed_outage_refresh_stays_due_until_a_successful_retry() {
+        let cache = Arc::new(CatalogSnapshots::default());
+        let build = || async {
+            let mut response = result(FetchOutcome::Complete);
+            response.report =
+                super::super::scan::CatalogReport::new(response.report.outcomes().to_vec(), 1);
+            Ok(response)
+        };
+        let old = cache
+            .materialize("outage".into(), 0, build())
+            .await
+            .unwrap();
+        cache.age();
+        assert!(cache
+            .materialize("outage".into(), 0, async {
+                Err(ApplicationError::Storage(sqlx::Error::RowNotFound))
+            })
+            .await
+            .is_err());
+        let retry = cache
+            .materialize("outage".into(), 0, build())
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(&old, &retry));
+        let hit = cache
+            .materialize("outage".into(), 0, async {
+                panic!("a successful retry should be reused")
+            })
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&retry, &hit));
     }
 
     #[tokio::test]

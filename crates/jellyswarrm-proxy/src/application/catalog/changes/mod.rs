@@ -44,6 +44,13 @@ pub(super) struct Baseline {
 }
 
 impl Baseline {
+    #[cfg(test)]
+    pub(super) fn age_sources(&mut self, elapsed: Duration) {
+        for scan in self.marks.iter_mut().filter_map(|mark| mark.scan.as_mut()) {
+            scan.started -= elapsed;
+        }
+    }
+
     pub(super) fn bytes(&self) -> usize {
         self.bytes
     }
@@ -123,15 +130,18 @@ impl Plan {
             .iter()
             .map(|target| {
                 let signal = monitors.watch(target);
+                let epoch = signal.read();
                 let resolved = !has_parent || target.parent.is_some();
                 let check = match tracking {
                     Tracking::Inventory if resolved => Check::Inventory(Probe::new(target, query)),
                     Tracking::Window => Check::Events,
-                    Tracking::Stream if resolved => Check::Stream,
+                    // A directory scan started without a connected socket can
+                    // never be verified later. Skip retaining and compressing it.
+                    Tracking::Stream if resolved && epoch % 2 == 1 => Check::Stream,
                     _ => Check::AlwaysFetch,
                 };
                 Input {
-                    epoch: signal.read(),
+                    epoch,
                     signal,
                     check,
                     reuse: OnceLock::new(),
