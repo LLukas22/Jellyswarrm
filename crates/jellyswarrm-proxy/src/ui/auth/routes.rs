@@ -7,18 +7,20 @@ use axum::{
     routing::{get, post},
     Form, Router,
 };
-use axum_messages::{Message, Messages};
 use serde::Deserialize;
+use tower_sessions::Session;
 
 use crate::{
     http::state::{AdapterPaths, AppState},
     ui::auth::{AuthSession, Credentials},
 };
 
+const FLASH: &str = "login.flash";
+
 #[derive(Template)]
 #[template(path = "login.html")]
 pub(crate) struct LoginTemplate {
-    messages: Vec<Message>,
+    message: Option<String>,
     next: Option<String>,
     ui_route: String,
 }
@@ -45,14 +47,14 @@ mod post {
 
     pub(crate) async fn login(
         State(state): axum::extract::State<AdapterPaths>,
-        mut auth_session: AuthSession,
-        messages: Messages,
+        auth_session: AuthSession,
+        session: Session,
         Form(creds): Form<Credentials>,
     ) -> impl IntoResponse {
         let user = match auth_session.authenticate(creds.clone()).await {
             Ok(Some(user)) => user,
             Ok(None) => {
-                messages.error("Invalid credentials");
+                session.insert(FLASH, "Invalid credentials").await.ok();
 
                 let mut login_url = format!("/{}/login", state.ui_route());
                 if let Some(next) = creds.next {
@@ -70,7 +72,13 @@ mod post {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
 
-        messages.success(format!("Successfully logged in as {}", user.username));
+        session
+            .insert(
+                FLASH,
+                format!("Successfully logged in as {}", user.username),
+            )
+            .await
+            .ok();
 
         if let Some(ref next) = creds.next {
             Redirect::to(next)
@@ -89,13 +97,13 @@ mod get {
 
     pub(crate) async fn login(
         State(state): axum::extract::State<AdapterPaths>,
-        messages: Messages,
+        session: Session,
         Query(NextUrl { next }): Query<NextUrl>,
     ) -> Html<String> {
         info!("Rendering login page, base={:?}", state.ui_route());
         Html(
             LoginTemplate {
-                messages: messages.into_iter().collect(),
+                message: session.remove(FLASH).await.unwrap_or_default(),
                 next,
                 ui_route: state.ui_route(),
             }
@@ -106,7 +114,7 @@ mod get {
 
     pub(crate) async fn logout(
         State(state): axum::extract::State<AdapterPaths>,
-        mut auth_session: AuthSession,
+        auth_session: AuthSession,
     ) -> impl IntoResponse {
         match auth_session.logout().await {
             Ok(_) => Redirect::to(&format!("/{}/login", state.ui_route())).into_response(),
