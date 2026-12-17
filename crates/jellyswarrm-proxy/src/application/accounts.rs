@@ -4,7 +4,7 @@ use crate::application::error::{ApplicationError, FailureStage};
 use hyper::HeaderMap;
 use tracing::{debug, error, info, warn};
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use crate::{
     application::media_services::MediaServices,
@@ -231,7 +231,81 @@ pub(crate) async fn server_info(
     })
 }
 
-// Authenticates a user by trying all configured servers in parallel
+/// How long a login that one mapped server accepted still waits for the others.
+/// Later servers are bound by the automatic login of a following request.
+const SLOW_SERVER_GRACE: Duration = Duration::from_secs(3);
+
+/// The upstream attempts of one login and their results so far.
+#[derive(Default)]
+struct LoginAttempts {
+    tasks: tokio::task::JoinSet<(usize, Result<BackendLogin, AuthError>)>,
+    successful: Vec<(usize, BackendLogin)>,
+    /// Attempts whose server accepted or rejected the credentials.
+    answered: HashSet<usize>,
+    failures: Vec<ApplicationError>,
+    storage_failure: Option<sqlx::Error>,
+}
+
+impl LoginAttempts {
+    /// Collect results until every attempt has ended or, with a `grace` period,
+    /// until that much time has passed since the first success.
+    async fn collect(&mut self, grace: Option<Duration>) {
+        use crate::auth::mapping_authentication::MappingAuthenticationError as MappingError;
+        let mut deadline = None;
+        loop {
+            let next = self.tasks.join_next();
+            let next = match deadline {
+                Some(deadline) => match tokio::time::timeout_at(deadline, next).await {
+                    Ok(next) => next,
+                    Err(_) => return,
+                },
+                None => next.await,
+            };
+            let Some(task) = next else { return };
+            match task {
+                Ok((order, Ok(login))) => {
+                    info!(
+                        "Successfully authenticated on server '{}'",
+                        login.server.name
+                    );
+                    self.answered.insert(order);
+                    self.successful.push((order, login));
+                    if deadline.is_none() {
+                        deadline = grace.map(|grace| tokio::time::Instant::now() + grace);
+                    }
+                }
+                Ok((
+                    _,
+                    Err(
+                        AuthError::Storage(error)
+                        | AuthError::Mapping(MappingError::Storage(error)),
+                    ),
+                )) => {
+                    self.storage_failure = Some(error);
+                }
+                Ok((order, Err(e))) => {
+                    debug!("Authentication attempt failed: {:?}", e);
+                    if matches!(
+                        e,
+                        AuthError::Mapping(MappingError::Backend(
+                            jellyfin_api::error::Error::AuthenticationFailed(_)
+                        ))
+                    ) {
+                        self.answered.insert(order);
+                    }
+                    self.failures.push(ApplicationError::Internal(e.into()));
+                }
+                Err(join_err) => {
+                    error!("Authentication task failed: {}", join_err);
+                    self.failures
+                        .push(ApplicationError::Internal(join_err.into()));
+                }
+            }
+        }
+    }
+}
+
+// Authenticates a user on the configured servers in parallel
 pub(crate) async fn authenticate_by_name(
     state: &AuthenticationService,
     headers: HeaderMap,
@@ -265,9 +339,9 @@ pub(crate) async fn authenticate_by_name(
         servers.len()
     );
 
-    // The operation owns all attempts. Cancellation aborts unfinished work
-    // instead of detaching backend logins after the local request has ended.
-    let mut auth_tasks = tokio::task::JoinSet::new();
+    // The operation owns all attempts until the login is stored. Cancelling the
+    // request before that aborts unfinished work instead of detaching it.
+    let mut attempts = LoginAttempts::default();
 
     let existing_user = state
         .user_authorization
@@ -297,14 +371,16 @@ pub(crate) async fn authenticate_by_name(
         return Err(unauthenticated());
     }
 
-    let _device_guard = state
+    let device_guard = state
         .user_authorization
         .lock_preserved_device(&authentication)
         .await;
     let upstream_auth = state
         .user_authorization
         .upstream_login_device(&authentication);
-    let is_existing_user = existing_user.is_some();
+    // Mappings of an existing user, by the order of their attempts.
+    let mut mapping_ids = Vec::new();
+    let total_servers;
 
     if let Some(user) = existing_user {
         let server_mappings = state
@@ -313,42 +389,29 @@ pub(crate) async fn authenticate_by_name(
             .await
             .map_err(ApplicationError::Storage)?;
 
-        if !server_mappings.is_empty() {
-            for server_mapping in server_mappings {
-                if let Some(pos) = servers
-                    .iter()
-                    .position(|s| s.id == server_mapping.server_id)
-                {
-                    let server = servers.remove(pos);
-                    info!(
-                        "Using server mapping for user '{}' on server '{}'",
-                        &payload.username, server.name
-                    );
-                    {
-                        let state = state.clone();
-                        let authentication = upstream_auth.clone();
-                        let payload = payload.clone();
-                        let order = auth_tasks.len();
-                        auth_tasks.spawn(async move {
-                            (
-                                order,
-                                authenticate_on_server(
-                                    state.clone(),
-                                    authentication.clone(),
-                                    payload.clone(),
-                                    server,
-                                    Some(server_mapping),
-                                )
-                                .await,
-                            )
-                        });
-                    }
-                }
+        // Servers that fail their health check, or were not checked yet, only
+        // get their turn if no healthy server accepts the login.
+        let mut healthy = Vec::new();
+        let mut fallback = Vec::new();
+        for mapping in server_mappings {
+            let Some(pos) = servers.iter().position(|s| s.id == mapping.server_id) else {
+                continue;
+            };
+            let server = servers.remove(pos);
+            let order = mapping_ids.len();
+            mapping_ids.push(mapping.id);
+            if state
+                .server_storage
+                .server_status(server.id)
+                .await
+                .is_healthy()
+            {
+                healthy.push((order, server, mapping));
+            } else {
+                fallback.push((order, server, mapping));
             }
         }
-    }
-
-    if is_existing_user {
+        total_servers = mapping_ids.len();
         if !servers.is_empty() {
             info!(
                 "Skipping {} unmapped servers for existing user '{}' during login",
@@ -356,7 +419,50 @@ pub(crate) async fn authenticate_by_name(
                 payload.username
             );
         }
+
+        for group in [healthy, fallback] {
+            if attempts.storage_failure.is_some() || !attempts.successful.is_empty() {
+                for (_, server, _) in group {
+                    info!(
+                        "Not trying unavailable server '{}' during login of user '{}'",
+                        server.name, payload.username
+                    );
+                }
+                break;
+            }
+            for (order, server, mapping) in group {
+                info!(
+                    "Using server mapping for user '{}' on server '{}'",
+                    payload.username, server.name
+                );
+                // Automatic logins wait for this attempt, even a late one,
+                // instead of running into the same stall.
+                let lock = state
+                    .mapping_authenticator
+                    .try_lock_mapping(mapping.id)
+                    .await;
+                let state = state.clone();
+                let authentication = upstream_auth.clone();
+                let payload = payload.clone();
+                attempts.tasks.spawn(async move {
+                    let _lock = lock;
+                    (
+                        order,
+                        authenticate_on_server(
+                            state,
+                            authentication,
+                            payload,
+                            server,
+                            Some(mapping),
+                        )
+                        .await,
+                    )
+                });
+            }
+            attempts.collect(Some(SLOW_SERVER_GRACE)).await;
+        }
     } else {
+        total_servers = servers.len();
         // For first-time users we still probe all configured servers so mappings can be created.
         for server in servers {
             let state = state.clone();
@@ -367,52 +473,26 @@ pub(crate) async fn authenticate_by_name(
                 payload.username, server.name
             );
 
-            let order = auth_tasks.len();
-            auth_tasks.spawn(async move {
+            let order = attempts.tasks.len();
+            attempts.tasks.spawn(async move {
                 (
                     order,
                     authenticate_on_server(state, authentication, payload, server, None).await,
                 )
             });
         }
+        // Mappings come only from logins that succeed here, and later sign-ins
+        // skip unmapped servers, so every server gets the time it needs.
+        attempts.collect(None).await;
     }
 
-    // Wait for all authentication attempts to complete
-    let mut successful_auths = Vec::new();
-    let mut storage_failure = None;
-    let mut failures = Vec::new();
-    let total_servers = auth_tasks.len();
-
-    while let Some(task) = auth_tasks.join_next().await {
-        match task {
-            Ok((order, Ok(auth_response))) => {
-                info!("Successfully authenticated user: {}", payload.username);
-                successful_auths.push((order, auth_response));
-            }
-            Ok((
-                _,
-                Err(
-                    AuthError::Storage(error)
-                    | AuthError::Mapping(
-                        crate::auth::mapping_authentication::MappingAuthenticationError::Storage(
-                            error,
-                        ),
-                    ),
-                ),
-            )) => {
-                storage_failure = Some(error);
-            }
-            Ok((_, Err(e))) => {
-                tracing::debug!("Authentication attempt failed: {:?}", e);
-                failures.push(ApplicationError::Internal(e.into()));
-            }
-            Err(join_err) => {
-                tracing::error!("Authentication task failed: {}", join_err);
-                failures.push(ApplicationError::Internal(join_err.into()));
-            }
-        }
-    }
-
+    let LoginAttempts {
+        tasks: mut unfinished,
+        successful: mut successful_auths,
+        answered,
+        failures,
+        storage_failure,
+    } = attempts;
     if let Some(error) = storage_failure {
         return Err(ApplicationError::Storage(error));
     }
@@ -443,6 +523,39 @@ pub(crate) async fn authenticate_by_name(
                 e => ApplicationError::Storage(e),
             })?;
         user.login_id = Some(login_id);
+
+        if !unfinished.is_empty() {
+            info!(
+                "Not waiting any longer for {} slow servers during login of user '{}'",
+                unfinished.len(),
+                payload.username
+            );
+            // Dropping a late result queues its token for logout. Until then the
+            // device stays locked: the late login could otherwise invalidate a
+            // newer token for the same device.
+            tokio::spawn(async move {
+                let _device_guard = device_guard;
+                while unfinished.join_next().await.is_some() {}
+            });
+        }
+        // A server that did not judge these credentials gets an automatic login
+        // later, even if it rejected the saved password in the past.
+        let unanswered: Vec<_> = mapping_ids
+            .iter()
+            .enumerate()
+            .filter(|(order, _)| !answered.contains(order))
+            .map(|(_, id)| *id)
+            .collect();
+        if !unanswered.is_empty() {
+            if let Err(error) = state
+                .user_authorization
+                .resume_automatic_login(&user.id, &unanswered)
+                .await
+            {
+                warn!(%error, "Could not resume automatic sign-in for mapped servers");
+            }
+        }
+
         let auth_response = decorate_auth_response(
             state,
             &user,

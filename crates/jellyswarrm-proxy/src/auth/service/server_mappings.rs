@@ -567,6 +567,28 @@ impl UserAuthorizationService {
         Ok(())
     }
 
+    /// Let automatic sign-in try these mappings of one user again after their
+    /// saved password was rejected. `updated_at` stays as it is: it identifies
+    /// failed attempts, so touching it would also restart those of other logins.
+    pub(crate) async fn resume_automatic_login(
+        &self,
+        user_id: &str,
+        mapping_ids: &[i64],
+    ) -> Result<(), sqlx::Error> {
+        let _changed = super::AuthChange;
+        let mut query = sqlx::QueryBuilder::new(
+            "UPDATE server_mappings SET key_password_rejected = FALSE
+             WHERE key_password_rejected AND user_id = ",
+        );
+        query.push_bind(user_id).push(" AND id IN (");
+        let mut ids = query.separated(", ");
+        for id in mapping_ids {
+            ids.push_bind(id);
+        }
+        query.push(")").build().execute(&self.pool).await?;
+        Ok(())
+    }
+
     /// Resolve a backend account only when it identifies one virtual user on
     /// this server. Multiple devices are fine; ambiguous account aliases aren't.
     pub(crate) async fn virtual_user_id_for_backend(
