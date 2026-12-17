@@ -25,6 +25,7 @@ each tier so you can find all of them by name:
 | SyncPlay | `http/syncplay.rs` | `application/syncplay.rs` | `syncplay/` |
 | Playback | `http/client_routes/` | `application/playback/` | `playback.rs` |
 | Catalog and item details | `http/client_routes/` | `application/catalog/`, `application/details/` | `media/` |
+| Statistics (admin) | `ui/admin/statistics.rs` | `application/admin/statistics.rs` | `statistics/` |
 | Libraries, servers (admin) | `ui/admin/` | `application/admin/` | `libraries/`, `servers/` |
 
 Add a workflow tier only when an operation needs more than one feature service;
@@ -55,6 +56,7 @@ point, `run()`. Startup wires the modules together.
 | `servers/` | Backend registration, addresses, health and stable server ordering. |
 | `libraries/` | Virtual library groups and their backend members. |
 | `media/` | Media identity, grouping and deduplication rules, virtual ID mappings, versions and catalog inventory. |
+| `statistics/` | What each host holds, for the admin statistics: items from the catalog index, sizes and formats from explicit scans, and the title ranking. |
 | `playback.rs` | Playback-session and stream bindings that keep later requests on the right backend. |
 | `client_sessions/` | Connected client presence, observed playback state and bounded message delivery. |
 | `syncplay/` | Group membership, shared queues and synchronized playback control. |

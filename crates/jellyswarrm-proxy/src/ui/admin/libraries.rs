@@ -12,7 +12,9 @@ use serde::Deserialize;
 use tracing::{error, info};
 
 use crate::{
-    domain::ids::ServerId, http::state::ManagementState, libraries::service::AssignLibraryError,
+    domain::ids::ServerId,
+    http::state::ManagementState,
+    libraries::service::{collection_types_compatible, AssignLibraryError},
     persistence::epochs::LIBRARIES,
 };
 
@@ -78,10 +80,8 @@ impl DiscoveredLibraryView {
     pub(crate) fn assignment_block_reason(&self) -> Option<&str> {
         if !self.assignable_groups.is_empty() {
             None
-        } else if self.collection_type.trim().is_empty() {
-            Some("Library type unavailable. Refresh libraries; if it remains missing, check the content type on the Jellyfin server.")
         } else {
-            Some("No compatible virtual library. Create an empty virtual library or one with the same library type.")
+            Some("No compatible virtual library. Create an empty virtual library or one with a compatible library type.")
         }
     }
 }
@@ -276,7 +276,7 @@ async fn render_library_groups_list_with_errors(
             let assignable_groups = group_views
                 .iter()
                 .filter(|group| {
-                    accepts_collection_type(group.collection_type.as_deref(), &collection_type)
+                    collection_types_compatible(group.collection_type.as_deref(), &collection_type)
                 })
                 .map(|group| LibraryGroupOptionView {
                     virtual_id: group.virtual_id.clone(),
@@ -311,11 +311,6 @@ async fn render_library_groups_list_with_errors(
     template
         .render()
         .map_err(|e| format!("Template error: {e}"))
-}
-
-fn accepts_collection_type(group_type: Option<&str>, library_type: &str) -> bool {
-    !library_type.trim().is_empty()
-        && group_type.is_none_or(|group_type| group_type.eq_ignore_ascii_case(library_type))
 }
 
 fn discovery_message(issue: crate::application::admin::libraries::DiscoveryIssue) -> String {
@@ -443,13 +438,9 @@ pub(crate) async fn assign_library(
         }) => (
             StatusCode::CONFLICT,
             Html(format!(
-                "<div class=\"alert alert-error\">This virtual library contains {group_type} libraries, not {library_type} libraries.</div>"
+                "<div class=\"alert alert-error\">This virtual library contains {group_type} libraries, not {} libraries.</div>",
+                if library_type.is_empty() { "mixed" } else { &library_type }
             )),
-        )
-            .into_response(),
-        Err(AssignLibraryError::MissingCollectionType) => (
-            StatusCode::BAD_REQUEST,
-            Html("<div class=\"alert alert-error\">The library type is required.</div>".to_string()),
         )
             .into_response(),
         Err(AssignLibraryError::GroupNotFound) => (
@@ -651,7 +642,6 @@ mod tests {
 
         assert!(html.contains("class=\"library-assignment-form\""));
         assert!(html.contains("name=\"group_virtual_id\""));
-        assert!(html.contains("data-collection-type=\"movies\""));
         assert!(html.contains("hx-post=\"/admin/libraries/assign\""));
         assert!(html.contains("data-library-popover"));
         assert!(html.contains("aria-haspopup=\"true\""));
@@ -669,7 +659,7 @@ mod tests {
     }
 
     #[test]
-    fn library_board_explains_missing_types_and_incompatible_groups() {
+    fn library_board_labels_untyped_libraries_and_explains_incompatible_groups() {
         let library = |id: &str, collection_type: &str| DiscoveredLibraryView {
             server_id: 1,
             server_name: "Primary".into(),
@@ -687,25 +677,30 @@ mod tests {
         }
         .render()
         .unwrap();
-        assert!(html.contains("Type unavailable"));
-        assert!(html.contains("check the content type on the Jellyfin server"));
+        assert!(html.contains("<span>mixed</span>"));
         assert!(html.contains("Create an empty virtual library"));
         assert_eq!(html.matches("data-can-drag=\"false\"").count(), 2);
         assert!(!html.contains("class=\"library-assignment-form\""));
     }
 
     #[test]
-    fn untyped_virtual_library_accepts_any_collection_type() {
-        assert!(accepts_collection_type(None, "movies"));
-    }
-
-    #[test]
-    fn typed_virtual_library_rejects_different_collection_type() {
-        assert!(!accepts_collection_type(Some("movies"), "tvshows"));
-    }
-
-    #[test]
-    fn virtual_library_rejects_library_without_collection_type() {
-        assert!(!accepts_collection_type(None, ""));
+    fn video_and_mixed_libraries_combine_but_other_types_stay_separate() {
+        for (group, library, accepted) in [
+            (None, "", true),
+            (None, "music", true),
+            (Some("music"), "music", true),
+            (Some("movies"), "tvshows", true),
+            (Some("tvshows"), "", true),
+            (Some("mixed"), "movies", true),
+            (Some("mixed"), "music", false),
+            (Some("music"), "movies", false),
+            (Some("music"), "", false),
+        ] {
+            assert_eq!(
+                collection_types_compatible(group, library),
+                accepted,
+                "{group:?} + {library:?}"
+            );
+        }
     }
 }

@@ -1321,9 +1321,13 @@ i.danger {
 }
 
 /* Assignment changes refresh the board, not the page. Avoid fading and
-   highlighting the entire workspace for a single library change. */
+   highlighting the entire workspace for a single library change. Statistics
+   refresh in place as well, every second while a scan runs. */
 #library-groups-list.htmx-swapping,
-#library-groups-list .htmx-added {
+#library-groups-list .htmx-added,
+.inventory-stats.htmx-added,
+.inventory-stats .htmx-added,
+.inventory-stats .htmx-swapping {
   animation: none;
 }
 
@@ -1584,3 +1588,42 @@ i.danger {
     color: var(--pico-muted-color);
   }
 }
+
+.stats-header, .stats-cards, .stats-grid { display: grid; gap: 1rem; }
+.stats-header { grid-template-columns: 1fr auto; align-items: center; min-height: 3.1rem; margin-bottom: 1rem; }
+.stats-header :is(h2, button), .inventory-stats table, .inventory-stats details { margin-bottom: 0; }
+.stats-cards { grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); }
+.stats-cards article { border-top: 3px solid var(--pico-primary); }
+.stats-cards strong { display: block; font-size: clamp(1.5rem, 3vw, 2.2rem); }
+.stats-cards small, .stats-cards span, .inventory-stats article p { color: var(--pico-muted-color); }
+.stats-cards span { font-size: .6em; }
+.stats-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr)); align-items: start; }
+.inventory-stats h3 { font-size: 1.15rem; }
+.inventory-stats article p, .inventory-stats table { font-size: .85rem; }
+.inventory-stats td { font-variant-numeric: tabular-nums; }
+.stats-grid :is(td, th):not(:first-child) { text-align: right; }
+.inventory-stats details ul { margin-top: .75rem; }
+.inventory-stats summary { white-space: nowrap; }
+
+.scan-progress h3 small { margin-left: .5rem; font-weight: normal; }
+.scan-progress :is(small, .scan-detail), .scan-waiting { color: var(--pico-muted-color); }
+.scan-progress ul { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr)); gap: 1rem 2rem; margin: 0; padding: 0; }
+.scan-host { display: grid; grid-template-columns: auto 1fr; gap: .4rem 1rem; margin: 0; font-size: .85rem; list-style: none; }
+.scan-host .scan-detail { overflow: hidden; text-align: right; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.scan-host i { width: 1.25em; color: var(--scan-color); }
+.scan-track { grid-column: 1 / -1; height: .4rem; overflow: hidden; border-radius: 1rem; background: var(--pico-progress-background-color); }
+.scan-track div { height: 100%; border-radius: inherit; background: var(--scan-color); transition: width 1s linear; }
+.scan-waiting { --scan-color: var(--pico-muted-color); }
+.scan-active { --scan-color: var(--pico-primary); }
+.scan-done { --scan-color: var(--pico-ins-color); }
+.scan-failed { --scan-color: var(--pico-del-color); }
+@media (prefers-reduced-motion: reduce) { .scan-track div { transition: none; } }
+
+.stats-nav { justify-content: flex-start; gap: .5rem; margin-bottom: 1.25rem; }
+.stats-nav button { margin: 0; width: auto; padding: .35rem .85rem; }
+.stats-nav [aria-current] { background: var(--pico-primary-background); color: var(--pico-primary-inverse); }
+.stats-filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); gap: 0 1rem; }
+.stats-notes { color: var(--pico-muted-color); font-size: .85rem; }
+#title-results :is(td, th) { vertical-align: baseline; }
+#title-results summary { white-space: normal; }
+#title-results details p { margin: .35rem 0 0; color: var(--pico-muted-color); font-size: inherit; }

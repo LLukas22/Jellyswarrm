@@ -15,6 +15,7 @@ mod playback;
 mod protocol;
 mod servers;
 mod startup;
+mod statistics;
 mod syncplay;
 mod translation;
 mod ui;

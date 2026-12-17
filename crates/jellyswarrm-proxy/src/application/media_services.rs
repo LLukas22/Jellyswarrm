@@ -15,6 +15,7 @@ use crate::{
     media::{version_preference::VersionHints, MediaStorageService},
     playback::PlaybackRegistry,
     servers::{Server, ServerStorageService},
+    statistics::StatisticsService,
     translation::{
         response_processor::{ResponseProcessingContext, ResponseProcessingProfile},
         ProxyProcessors,
@@ -60,6 +61,7 @@ pub(crate) struct MediaServiceHandles {
     pub(crate) server_storage: Arc<ServerStorageService>,
     pub(crate) media_storage: Arc<MediaStorageService>,
     pub(crate) virtual_library_service: Arc<VirtualLibraryService>,
+    pub(crate) statistics: Arc<StatisticsService>,
     pub(crate) playback_registry: Arc<PlaybackRegistry>,
     pub(crate) config: SettingsView,
     pub(crate) url_selection: UrlSelection,

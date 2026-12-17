@@ -15,6 +15,7 @@ use crate::{
         LiveStreamBinding, PlaybackRegistry, PreparedLiveStream, RevisionedPlaybackSession,
     },
     servers::ServerStorageService,
+    statistics::StatisticsService,
     syncplay::SyncPlayService,
     translation::{
         request_analyzer::RequestAnalyzer, request_processor::RequestProcessor,
@@ -46,6 +47,7 @@ impl MediaFixture {
         let bandwidth = crate::bandwidth::Bandwidth::new(pool.clone());
         let server_storage = Arc::new(ServerStorageService::new(pool.clone()));
         let media_storage = Arc::new(MediaStorageService::new(pool.clone()));
+        let statistics = Arc::new(StatisticsService::new(pool.clone()));
         let virtual_library_service = Arc::new(VirtualLibraryService::new(
             pool,
             (*server_storage).clone(),
@@ -92,6 +94,7 @@ impl MediaFixture {
             server_storage,
             media_storage,
             virtual_library_service,
+            statistics,
             playback_registry,
             config: settings,
             url_selection,

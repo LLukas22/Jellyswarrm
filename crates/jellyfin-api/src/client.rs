@@ -403,6 +403,7 @@ impl JellyfinClient {
         sort_by: Option<String>,
         sort_order: Option<String>,
         include_fields: Option<Vec<IncludeBaseItemFields>>,
+        collapse_box_sets: Option<bool>,
     ) -> Result<crate::models::ItemsResponse, Error> {
         let mut query = vec![
             ("Recursive", recursive.to_string()),
@@ -416,6 +417,10 @@ impl JellyfinClient {
                 .collect::<Vec<String>>()
                 .join(",");
             query.push(("Fields", fields_str));
+        }
+
+        if let Some(collapse) = collapse_box_sets {
+            query.push(("CollapseBoxSetItems", collapse.to_string()));
         }
 
         if let Some(pid) = parent_id {

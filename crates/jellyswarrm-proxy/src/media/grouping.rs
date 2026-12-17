@@ -116,6 +116,10 @@ impl<T> MediaDedupPlan<T> {
         }
     }
 
+    pub(crate) fn into_groups(self) -> Vec<CatalogGroup<T>> {
+        self.groups
+    }
+
     pub(crate) fn joined(
         self,
         stable_groups: &HashMap<VirtualItemId, StableMediaGroup>,
@@ -277,7 +281,7 @@ pub(crate) fn merge_media_group(mut members: Vec<TaggedMediaItem>, group_id: &st
 
     best.item.id = group_id.to_string();
     if let Some(data) = &mut best.item.user_data {
-        data.item_id = group_id.to_string();
+        data.item_id = Some(group_id.to_string());
     }
     // Only playable items advertise the combined version count.
     if advertises_versions {
@@ -382,7 +386,7 @@ pub(crate) fn duplicate_key(item: &MediaItem) -> String {
 
 fn episode_duplicate_key(item: &MediaItem) -> String {
     if let Some(user_key) = item.user_data.as_ref().and_then(|data| {
-        let key = data.key.trim();
+        let key = data.key.as_deref()?.trim();
         if key.is_empty() || key.chars().all(|character| character == '0') {
             None
         } else {

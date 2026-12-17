@@ -1,0 +1,21 @@
+{% if missing + unscanned + partial > 0 %}<p class="stats-notes">
+    {% if missing > 0 %}<span>{{ missing }} host{% if missing != 1 %}s{% endif %} without data.</span>{% endif %}
+    {% if unscanned > 0 %}<span>{{ unscanned }} host{% if unscanned != 1 %}s{% endif %} not scanned for video quality.</span>{% endif %}
+    {% if partial > 0 %}<span>{{ partial }} host{% if partial != 1 %}s{% endif %} limited to what linked users can see.</span>{% endif %}
+</p>{% endif %}
+{% if rows.is_empty() %}<p>No matching titles.</p>{% else %}
+<p>{{ total }} title{% if total != "1" %}s{% endif %}, ranked by {{ ranked_by }}hosts. Expand a title to see which.</p>
+<div class="overflow-auto"><table><thead><tr><th>Title</th><th>Type</th><th>Hosts</th><th>HD</th><th>4K</th><th>HDR</th></tr></thead>
+<tbody>{% for (title,hosts) in rows %}<tr>
+    <th scope="row"><details><summary>{{ title.name }}{% if let Some(year) = title.year %} ({{ year }}){% endif %}</summary>
+        <p>{{ hosts.join(", ") }}</p></details></th>
+    <td>{% if title.series %}Series{% else %}Movie{% endif %}</td><td>{{ title.hosts.len() }}</td>
+    {% if title.series || title.scanned == 0 %}<td>—</td><td>—</td><td>—</td>{% else %}<td>{{ title.hd }}</td><td>{{ title.uhd }}</td><td>{{ title.hdr }}</td>{% endif %}
+</tr>{% endfor %}</tbody></table></div>
+{% if pages > 1 %}
+<nav class="library-pagination" aria-label="Title pages" hx-target="#title-results" hx-include="#title-filters" hx-sync="#title-filters:replace">
+    <button class="outline" {% if page > 1 %}hx-get="/{{ ui_route }}/statistics/titles/results?page={{ page - 1 }}"{% else %}disabled{% endif %}>Previous</button>
+    <span>Page {{ page }} of {{ pages }}</span>
+    <button class="outline" {% if page < pages %}hx-get="/{{ ui_route }}/statistics/titles/results?page={{ page + 1 }}"{% else %}disabled{% endif %}>Next</button>
+</nav>
+{% endif %}{% endif %}

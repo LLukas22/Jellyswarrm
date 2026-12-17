@@ -5,6 +5,7 @@ use crate::{
         admin::{
             libraries::LibraryAdministration,
             servers::{ServerAdministration, ServerCredentials},
+            statistics::StatisticsAdministration,
             users::UserAdministration,
         },
         client_sessions::SessionOperations,
@@ -18,6 +19,7 @@ use crate::{
     config::{service::ConfigurationService, AdminCredentials, SettingsView},
     libraries::VirtualLibraryService,
     servers::ServerStorageService,
+    statistics::StatisticsService,
 };
 use axum::extract::FromRef;
 use std::sync::Arc;
@@ -136,6 +138,7 @@ pub(crate) struct ManagementState {
     pub(crate) user_authorization: Arc<UserAuthorizationService>,
     pub(crate) server_storage: Arc<ServerStorageService>,
     pub(crate) virtual_library_service: Arc<VirtualLibraryService>,
+    pub(crate) statistics: Arc<StatisticsService>,
     pub(crate) federated_users: Arc<FederatedUserService>,
     pub(crate) quick_connect: QuickConnectStorage,
     pub(crate) credentials: AdminCredentials,
@@ -148,6 +151,7 @@ pub(crate) struct ManagementState {
     pub(crate) server_administration: ServerAdministration,
     pub(crate) library_views: crate::application::library_views::LibraryViews,
     pub(crate) library_administration: LibraryAdministration,
+    pub(crate) statistics_administration: StatisticsAdministration,
     pub(crate) user_administration: UserAdministration,
 }
 

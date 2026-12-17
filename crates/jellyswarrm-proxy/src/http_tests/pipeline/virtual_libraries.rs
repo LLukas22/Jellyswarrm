@@ -166,25 +166,51 @@ async fn configured_detail_uses_visible_member_and_falls_back_before_discovery()
 }
 
 #[tokio::test]
-async fn type_changed_member_excluded_from_browse() {
-    let f = Fixture::new().await;
-    let id = configured(&f).await;
-    for (index, upstream) in f.upstreams.iter().enumerate() {
-        Mock::given(path("/UserViews"))
-            .respond_with(list(vec![library(if index == 0 {
-                "tvshows"
-            } else {
-                "movies"
-            })]))
-            .mount(upstream)
-            .await;
-        Mock::given(path("/Items")).respond_with(list(vec![json!({"Id":format!("{:032x}", index+2),"Type":if index == 0 { "Series" } else { "Movie" },"Name":"Content"})])).mount(upstream).await;
+async fn configured_members_of_different_types_present_one_mixed_library() {
+    let mut untyped = library("movies");
+    untyped.as_object_mut().unwrap().remove("CollectionType");
+    for (first, shared) in [
+        (library("movies"), Some("movies")),
+        (library("tvshows"), None),
+        (untyped, None),
+    ] {
+        let f = Fixture::new().await;
+        let id = configured(&f).await;
+        for (index, (upstream, folder)) in f
+            .upstreams
+            .iter()
+            .zip([first, library("movies")])
+            .enumerate()
+        {
+            Mock::given(path("/UserViews"))
+                .respond_with(list(vec![folder.clone()]))
+                .mount(upstream)
+                .await;
+            Mock::given(path(format!("/Items/{LIBRARY}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(&folder))
+                .mount(upstream)
+                .await;
+            Mock::given(path("/Items"))
+                .and(wiremock::matchers::query_param("Ids", LIBRARY))
+                .respond_with(list(vec![folder]))
+                .mount(upstream)
+                .await;
+            Mock::given(path("/Items"))
+                .respond_with(list(vec![json!({"Id":format!("{:032x}", index+2),"Type":"Movie","Name":format!("Content {index}")})]))
+                .mount(upstream)
+                .await;
+        }
+        let root = catalog(&f, "/UserViews").await;
+        assert_eq!(root["Items"].as_array().unwrap().len(), 1);
+        let detail = catalog(&f, &format!("/Items/{id}")).await;
+        let batch = catalog(&f, &format!("/Items?Ids={id}")).await;
+        for folder in [&root["Items"][0], &detail, &batch["Items"][0]] {
+            assert_eq!(folder["Id"], id);
+            assert_eq!(folder["CollectionType"].as_str(), shared);
+        }
+        let browse = catalog(&f, &format!("/Items?ParentId={id}&Recursive=true")).await;
+        assert_eq!(browse["TotalRecordCount"], 2);
     }
-    let root = catalog(&f, "/UserViews").await;
-    assert_eq!(root["Items"].as_array().unwrap().len(), 2);
-    let browse = catalog(&f, &format!("/Items?ParentId={id}&Recursive=true")).await;
-    assert_eq!(browse["TotalRecordCount"], 1);
-    assert_eq!(browse["Items"][0]["Type"], "Movie");
 }
 
 #[tokio::test]
@@ -326,30 +352,37 @@ async fn failed_viewer_refresh_preserves_members_and_recovery_updates_them() {
 }
 
 #[tokio::test]
-async fn incompatible_assignments_do_not_block_new_automatic_memberships() {
+async fn assigned_libraries_never_merge_automatically_after_a_type_change() {
     let f = Fixture::new().await;
     let configured_id = configured(&f).await;
     f.state.config.write().await.merge_libraries = true;
+    let mut other = library("tvshows");
+    other["Id"] = json!("33333333333333333333333333333333");
     for upstream in &f.upstreams {
-        Mock::given(path("/UserViews"))
-            .respond_with(list(vec![library("tvshows")]))
-            .mount(upstream)
-            .await;
-        Mock::given(path("/Items"))
-            .respond_with(list(vec![library("tvshows")]))
-            .mount(upstream)
-            .await;
+        for route in ["/UserViews", "/Items"] {
+            Mock::given(path(route))
+                .respond_with(list(vec![library("tvshows"), other.clone()]))
+                .mount(upstream)
+                .await;
+        }
     }
     let root = catalog(&f, "/UserViews").await;
-    let automatic = root["Items"][0]["Id"].as_str().unwrap();
-    assert_ne!(automatic, configured_id);
-    let lookup = catalog(&f, &format!("/Items?Ids={automatic}")).await;
-    assert_eq!(lookup["Items"][0]["Id"], automatic);
-    assert_eq!(lookup["Items"][0]["ChildCount"], 4);
-    assert_eq!(
-        catalog(&f, &format!("/Items?ParentId={configured_id}")).await["TotalRecordCount"],
-        0
-    );
+    let ids: Vec<_> = root["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["Id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 2);
+    let automatic = ids.iter().find(|id| **id != configured_id).unwrap();
+    for (id, name) in [
+        (configured_id.as_str(), "My Movies"),
+        (*automatic, "Movies"),
+    ] {
+        let lookup = catalog(&f, &format!("/Items?Ids={id}")).await;
+        assert_eq!(lookup["Items"][0]["Name"], name);
+        assert_eq!(lookup["Items"][0]["ChildCount"], 4);
+    }
 }
 
 #[tokio::test]
