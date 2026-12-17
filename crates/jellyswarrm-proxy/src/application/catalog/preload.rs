@@ -449,4 +449,129 @@ mod tests {
             backend.verify().await;
         }
     }
+
+    /// Backend requests per server in three idle preload passes. `sockets`
+    /// says, for each usable server, whether its event socket works.
+    async fn idle_passes(sockets: &[bool], offline_sibling: bool, due: bool) -> Vec<Vec<usize>> {
+        use axum::{extract::ws::WebSocketUpgrade, http::StatusCode, routing::get, Json, Router};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let (mut state, _, mut sessions, _mocks) = super::super::tests::setup().await;
+        state.services.catalog_snapshots =
+            Arc::new(super::super::snapshots::CatalogSnapshots::default().with_change_tracking());
+        state.config.write().await.include_server_name_in_media = true;
+        let auth = &state.user_authorization;
+        let user = auth.create_user("viewer", &"pw".into()).await.unwrap();
+        let mapped = sockets.len() + usize::from(offline_sibling);
+        let scope =
+            VirtualLibraryAccessScope::new(&user.id, sessions[..mapped].iter().map(|s| s.1.id));
+        sessions.truncate(sockets.len());
+
+        let mut requests = Vec::new();
+        let (live, mut connected) = tokio::sync::mpsc::unbounded_channel();
+        for ((session, server), works) in sessions.iter_mut().zip(sockets.iter().copied()) {
+            session.user_id = user.id.clone();
+            let count = Arc::new(AtomicUsize::new(0));
+            requests.push(count.clone());
+            let live = live.clone();
+            let socket = move |ws: WebSocketUpgrade| async move {
+                if !works {
+                    return axum::response::IntoResponse::into_response(StatusCode::NOT_FOUND);
+                }
+                ws.on_upgrade(move |mut socket| async move {
+                    // The first heartbeat follows the recorded connection.
+                    if let Some(Ok(_)) = socket.recv().await {
+                        let _ = live.send(());
+                    }
+                    while let Some(Ok(_)) = socket.recv().await {}
+                })
+            };
+            let app =
+                Router::new().route("/socket", get(socket)).fallback(
+                    move |uri: axum::http::Uri| {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        let items = match uri.path() {
+                            "/Persons" => json!([{"Id":"person","Type":"Person","Name":"Ann"}]),
+                            _ => json!([]),
+                        };
+                        let total = items.as_array().unwrap().len();
+                        async move {
+                            Json(json!({"Items":items,"TotalRecordCount":total,"StartIndex":0}))
+                        }
+                    },
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            server.url = crate::servers::url::ServerUrl::parse(&url).unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        }
+
+        let mut passes = Vec::new();
+        let mut people = None;
+        for pass in 0..3 {
+            let before: Vec<_> = requests.iter().map(|n| n.load(Ordering::SeqCst)).collect();
+            Indexer::warm(&state, &user, scope.clone(), sessions.clone())
+                .await
+                .unwrap();
+            state.catalog_snapshots.settle().await;
+            passes.push(
+                requests
+                    .iter()
+                    .zip(before)
+                    .map(|(n, before)| n.load(Ordering::SeqCst) - before)
+                    .collect(),
+            );
+            // Reused sources keep their names, labelled once.
+            let request = reqwest::Request::new(
+                reqwest::Method::GET,
+                format!("http://localhost/Persons?ExcludePersonTypes=Artist,AlbumArtist&userId={}&Fields=PrimaryImageAspectRatio,CanDelete,MediaSourceCount", user.id).parse().unwrap(),
+            );
+            let context = RequestContext::new(
+                &request,
+                Some(JellyfinAuthorization::XEmbyToken("client".into())),
+                Some(user.clone()),
+                Some(sessions.clone()),
+                Some(scope.clone()),
+            );
+            let input = OperationRequest {
+                original_request: request,
+                context,
+                body_analysis: None,
+            };
+            let page = get_catalog(&state, input)
+                .await
+                .unwrap()
+                .into_json()
+                .unwrap();
+            let names: Vec<_> = page["Items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["Name"].as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(names.len(), sockets.len());
+            assert_eq!(people.get_or_insert(names.clone()), &names);
+            if pass == 0 {
+                for _ in sockets.iter().filter(|works| **works) {
+                    connected.recv().await.unwrap();
+                }
+            }
+            if due {
+                state.catalog_snapshots.age();
+            }
+        }
+        passes
+    }
+
+    #[tokio::test]
+    async fn a_due_pass_rescans_only_servers_without_an_event_stream() {
+        let healthy = idle_passes(&[true, true], false, true).await;
+        assert!(healthy[0].iter().all(|n| *n > 0));
+        assert_eq!(healthy[2], [0, 0], "{healthy:?}");
+        let mixed = idle_passes(&[true, false], false, true).await;
+        assert_eq!(mixed[2][0], 0, "{mixed:?}");
+        assert!(mixed[2][1] > 0, "{mixed:?}");
+    }
 }

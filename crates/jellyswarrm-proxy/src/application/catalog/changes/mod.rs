@@ -70,9 +70,22 @@ impl Baseline {
 // trust a continuous stream for a short interval, then verify by reading.
 const WINDOW_RECHECK: Duration = Duration::from_secs(120);
 
+/// What can show that a listing is unchanged, decided from its query.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Tracking {
+    None,
+    Inventory,
+    Window,
+    Stream,
+}
+
 enum Check {
     AlwaysFetch,
+    /// A home window or library root, trusted for [`WINDOW_RECHECK`].
     Events,
+    /// A directory without a timestamp probe. Only a stream that stayed
+    /// connected without a library event vouches for it.
+    Stream,
     Inventory(Probe),
 }
 
@@ -99,8 +112,7 @@ impl Plan {
         client: &reqwest::Client,
         targets: &[CatalogFetchTarget],
         query: &CatalogQuery,
-        inventory: bool,
-        window: bool,
+        tracking: Tracking,
         budget: u64,
     ) -> Arc<Self> {
         let has_parent = query
@@ -111,12 +123,12 @@ impl Plan {
             .iter()
             .map(|target| {
                 let signal = monitors.watch(target);
-                let check = if inventory && (!has_parent || target.parent.is_some()) {
-                    Check::Inventory(Probe::new(target, query))
-                } else if window {
-                    Check::Events
-                } else {
-                    Check::AlwaysFetch
+                let resolved = !has_parent || target.parent.is_some();
+                let check = match tracking {
+                    Tracking::Inventory if resolved => Check::Inventory(Probe::new(target, query)),
+                    Tracking::Window => Check::Events,
+                    Tracking::Stream if resolved => Check::Stream,
+                    _ => Check::AlwaysFetch,
                 };
                 Input {
                     epoch: signal.read(),
@@ -146,6 +158,12 @@ impl Plan {
             .map(|i| i.signal.playback.load(Ordering::Acquire))
             .max()
             .unwrap_or_default()
+    }
+
+    /// Whether a directory source is kept so that another server's change
+    /// does not scan it again.
+    pub(super) fn keeps_directory(&self, index: usize) -> bool {
+        matches!(self.inputs[index].check, Check::Stream)
     }
 
     pub(super) fn record(&self, index: usize, count: usize) {
@@ -285,7 +303,7 @@ impl Input {
         let max_age = match self.check {
             Check::AlwaysFetch => return false,
             Check::Events => WINDOW_RECHECK,
-            Check::Inventory(_) => RECONCILE_AFTER,
+            Check::Stream | Check::Inventory(_) => RECONCILE_AFTER,
         };
         if scan.started.elapsed() >= max_age {
             return false;

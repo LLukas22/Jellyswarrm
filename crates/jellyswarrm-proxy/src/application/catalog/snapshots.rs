@@ -1211,14 +1211,6 @@ fn depends_on_user_data(query: &super::query::CatalogQuery) -> bool {
         "Dislikes",
         "IsFavoriteOrLikes",
     ];
-    const SORTS: &[&str] = &[
-        "DatePlayed",
-        "SeriesDatePlayed",
-        "PlayCount",
-        "IsFavoriteOrLiked",
-        "IsPlayed",
-        "IsUnplayed",
-    ];
     let listed = |value: &str, names: &[&str]| {
         value.split(',').any(|value| {
             names
@@ -1228,7 +1220,7 @@ fn depends_on_user_data(query: &super::query::CatalogQuery) -> bool {
     };
     query.parameters().iter().any(|(key, value)| {
         (key.eq_ignore_ascii_case("Filters") && listed(value, FILTERS))
-            || (key.eq_ignore_ascii_case("SortBy") && listed(value, SORTS))
+            || (key.eq_ignore_ascii_case("SortBy") && listed(value, super::query::USER_DATA_SORTS))
             || ["IsPlayed", "IsFavorite", "IsLiked", "IsResumable"]
                 .iter()
                 .any(|name| key.eq_ignore_ascii_case(name))
@@ -1313,13 +1305,20 @@ impl SnapshotRequest {
                 &state.reqwest_client,
                 targets,
                 &query,
-                patchable
-                    && !policy.inventory_types.is_empty()
-                    && request.original_request.method() == reqwest::Method::GET,
-                request.original_request.method() == reqwest::Method::GET
-                    && (endpoint.is_library_root()
-                        || endpoint == super::query::CatalogEndpoint::Latest
-                        || policy.is_bounded_row()),
+                if request.original_request.method() != reqwest::Method::GET {
+                    changes::Tracking::None
+                } else if patchable && !policy.inventory_types.is_empty() {
+                    changes::Tracking::Inventory
+                } else if endpoint.is_library_root()
+                    || endpoint == super::query::CatalogEndpoint::Latest
+                    || policy.is_bounded_row()
+                {
+                    changes::Tracking::Window
+                } else if query.follows_library_events() {
+                    changes::Tracking::Stream
+                } else {
+                    changes::Tracking::None
+                },
                 state.catalog_snapshots.settings.max_bytes,
             )
         });

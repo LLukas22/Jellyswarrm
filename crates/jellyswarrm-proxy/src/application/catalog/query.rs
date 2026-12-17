@@ -159,6 +159,30 @@ fn last_segment(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+/// `SortBy` values that order a listing by the viewer's watched, favorite or
+/// rating state.
+pub(super) const USER_DATA_SORTS: &[&str] = &[
+    "DatePlayed",
+    "SeriesDatePlayed",
+    "PlayCount",
+    "IsFavoriteOrLiked",
+    "IsPlayed",
+    "IsUnplayed",
+];
+
+/// Item types that change with the guide or a channel's own source, without a
+/// library event.
+const LIVE_TV_TYPES: &[&str] = &[
+    "TvChannel",
+    "LiveTvChannel",
+    "TvProgram",
+    "LiveTvProgram",
+    "Program",
+    "Recording",
+    "Channel",
+    "ChannelFolderItem",
+];
+
 pub(crate) struct CatalogQuery {
     endpoint: CatalogEndpoint,
     pub(super) pagination: Pagination,
@@ -276,6 +300,66 @@ impl CatalogQuery {
                         .as_str(),
                     "persons" | "studios" | "genres" | "years"
                 ))
+    }
+
+    /// Whether every change to this listing comes with a library event, so a
+    /// silent event stream proves it unchanged. An allow-list: only search
+    /// directories and the untyped video list, with parameters known to
+    /// select or shape library items. Anything else has to be fetched.
+    pub(super) fn follows_library_events(&self) -> bool {
+        let directory = self.is_search_directory();
+        if !directory && self.endpoint != CatalogEndpoint::Items {
+            return false;
+        }
+        let (mut recursive, mut video, mut without_channels) = (false, false, false);
+        for (key, value) in &self.parameters {
+            let mut values = value.split(',').map(str::trim);
+            let known = match key.to_ascii_lowercase().as_str() {
+                "userid"
+                | "parentid"
+                | "fields"
+                | "sortorder"
+                | "enableimages"
+                | "enableimagetypes"
+                | "imagetypelimit"
+                | "enableuserdata"
+                | "enabletotalrecordcount"
+                | "api_key"
+                | "apikey" => true,
+                "sortby" => !values.any(|sort| {
+                    USER_DATA_SORTS
+                        .iter()
+                        .chain(&["Random"])
+                        .any(|name| sort.eq_ignore_ascii_case(name))
+                }),
+                "excludepersontypes" => directory,
+                "includeitemtypes" => {
+                    directory
+                        && !values.any(|kind| {
+                            LIVE_TV_TYPES
+                                .iter()
+                                .any(|name| kind.eq_ignore_ascii_case(name))
+                        })
+                }
+                "excludeitemtypes" => {
+                    without_channels |= values.any(|kind| kind.eq_ignore_ascii_case("TvChannel"));
+                    true
+                }
+                "recursive" => {
+                    recursive = value.eq_ignore_ascii_case("true");
+                    true
+                }
+                "mediatypes" => {
+                    video = value.eq_ignore_ascii_case("Video");
+                    !directory && video
+                }
+                _ => false,
+            };
+            if !known {
+                return false;
+            }
+        }
+        directory || (recursive && video && without_channels)
     }
 
     pub(super) fn path(&self) -> &str {
@@ -579,6 +663,57 @@ mod tests {
                 expected,
                 "{path}"
             );
+        }
+    }
+
+    #[test]
+    fn only_known_directory_and_video_lists_follow_library_events() {
+        let follows = |path: &str| {
+            let url = format!("http://proxy{path}").parse().unwrap();
+            CatalogQuery::from_url(&url).follows_library_events()
+        };
+        const VIDEO: &str =
+            "/Items?Recursive=true&MediaTypes=Video&ExcludeItemTypes=Movie,Episode,TvChannel";
+        for path in [
+            "/Persons?ExcludePersonTypes=Artist,AlbumArtist&userId=u&Fields=CanDelete&Limit=1",
+            "/Artists?userId=u",
+            "/jellyfin/Artists/AlbumArtists?SortBy=SortName&SortOrder=Ascending",
+            "/Genres",
+            "/Years?api_key=secret",
+            "/Studios?userId=u&parentId=p&includeItemTypes=Series&fields=DateCreated&enableImageTypes=Thumb&enableTotalRecordCount=false",
+            VIDEO,
+        ] {
+            assert!(follows(path), "{path}");
+        }
+        for suffix in [
+            "SortBy=Random",
+            "SortBy=SortName,Random",
+            "SortBy=DatePlayed",
+            "SortBy=SortName,playcount",
+            "Filters=IsFavorite",
+            "IsFavorite=true",
+            "IsAiring=true",
+            "IncludeItemTypes=LiveTvProgram",
+            "IncludeItemTypes=Movie,TvChannel",
+            "X-Future=1",
+        ] {
+            for path in [format!("/Artists?{suffix}"), format!("{VIDEO}&{suffix}")] {
+                assert!(!follows(&path), "{path}");
+            }
+        }
+        for path in [
+            "/Items?Recursive=true",
+            "/Items?Recursive=true&MediaTypes=Video",
+            "/Items?Recursive=true&MediaTypes=Video&ExcludeItemTypes=Movie",
+            "/Items?Recursive=true&MediaTypes=Audio&ExcludeItemTypes=TvChannel",
+            "/Items?MediaTypes=Video&ExcludeItemTypes=TvChannel",
+            "/Items?Recursive=true&IncludeItemTypes=LiveTvProgram",
+            "/Items/Latest",
+            "/UserViews",
+            "/LiveTv/Programs",
+            "/LiveTv/Channels",
+        ] {
+            assert!(!follows(path), "{path}");
         }
     }
 
