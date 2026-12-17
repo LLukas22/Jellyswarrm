@@ -121,8 +121,8 @@ pub(crate) struct ServerStorageService {
     /// Every server, in priority order. The table is tiny and read by almost
     /// every request.
     registry: crate::persistence::epochs::EpochCache<(), Arc<[Server]>>,
-    /// Saved inventories grouped into titles, for searching without a rescan.
-    title_index: crate::persistence::epochs::EpochCache<(), Arc<statistics::TitleIndex>>,
+    /// Every host's figures and titles for the statistics pages.
+    statistics: crate::persistence::epochs::EpochCache<(), Arc<statistics::Statistics>>,
     health_status: Arc<RwLock<HashMap<ServerId, ServerHealthStatus>>>,
     pub(crate) http_client: reqwest::Client,
     pub(crate) client_info: ClientInfo,
@@ -151,8 +151,8 @@ impl ServerStorageService {
                 1,
                 std::time::Duration::from_secs(3600),
             ),
-            title_index: crate::persistence::epochs::EpochCache::new(
-                statistics::TITLE_INDEX_DOMAINS,
+            statistics: crate::persistence::epochs::EpochCache::new(
+                statistics::DOMAINS,
                 1,
                 std::time::Duration::from_secs(3600),
             ),

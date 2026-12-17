@@ -402,6 +402,26 @@ mod tests {
         let mut indexer = Indexer::default();
         indexer.pass(&state).await.unwrap();
         assert_eq!(indexer.logins.len(), 2);
+        for backend in &upstreams {
+            let requests = backend.received_requests().await.unwrap();
+            let library = requests.iter().find(|request| {
+                let query = request.url.query().unwrap_or_default();
+                request.url.path() == "/Items" && !query.contains("MediaTypes")
+            });
+            // Movies must not hide behind their collections.
+            let query = library.unwrap().url.query().unwrap();
+            assert!(query.contains("CollapseBoxSetItems=false"), "{query}");
+        }
+        // The same pass feeds the admin statistics. The listing merges both
+        // copies, but each host keeps its own.
+        let statistics = state.server_storage.statistics().await.unwrap();
+        let [title] = statistics.rankings.titles.as_slice() else {
+            panic!("one title")
+        };
+        assert_eq!(
+            (title.name.as_str(), title.hosts.len()),
+            ("Before login", 2)
+        );
         indexer.pass(&state).await.unwrap();
         assert_eq!(
             sqlx::query_scalar::<_, i64>("SELECT count(*) FROM client_logins")

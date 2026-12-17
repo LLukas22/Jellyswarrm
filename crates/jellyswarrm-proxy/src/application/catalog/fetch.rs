@@ -7,6 +7,7 @@ use tracing::{debug, error, trace, warn};
 
 use crate::application::media_services::MediaServices;
 use crate::{
+    application::admin::libraries::statistics::inventory::IndexedItem,
     application::request::response::response_json_to_payload,
     auth::service::AuthorizationSession,
     domain::ids::{ServerId, VirtualItemId},
@@ -690,11 +691,18 @@ async fn scan_pages<P: Send + 'static>(
 ) -> Result<ResponseShape, ApplicationError> {
     let proxy_api_key = JellyfinAuthorization::from_headers_url(request.headers(), request.url())
         .and_then(|auth| auth.token_ref().map(str::to_string));
-    let request = prepare_backend_request(request, state, session, server).await?;
+    let mut request = prepare_backend_request(request, state, session, server).await?;
     let types = super::query::CatalogQuery::from_url(request.url())
         .policy()
         .inventory_types;
     let inventory = matches!(policy, ScanPolicy::Items) && !types.is_empty();
+    // The admin statistics follow every account's complete library.
+    let indexes_library =
+        inventory && !super::request_policy::has_query_key(request.url(), LIBRARY_SUBSETS);
+    if indexes_library {
+        super::request_policy::complete_library_listing(request.url_mut());
+    }
+    let mut indexed = Vec::new();
     let began = std::time::Instant::now();
     if inventory {
         tracing::info!(server = %server.name, server_id = %server.id, ?types, "Starting backend media scan");
@@ -737,6 +745,7 @@ async fn scan_pages<P: Send + 'static>(
         permits: state.catalog_snapshots.scan_permits(server.id),
         page_timeout,
         translate: matches!(policy, ScanPolicy::Items),
+        indexes_library,
         prepare,
     });
     let mut in_flight = InFlight {
@@ -779,6 +788,7 @@ async fn scan_pages<P: Send + 'static>(
         let FetchedPage {
             meta,
             libraries: discovered,
+            indexed: page_index,
             processed,
         } = task
             .await
@@ -793,6 +803,7 @@ async fn scan_pages<P: Send + 'static>(
         let step = progress.accept_meta(&meta)?;
         libraries.extend(discovered);
         accept_page(processed?)?;
+        indexed.extend(page_index);
         if step == super::scan::ScanStep::Complete || bare_inventory {
             break;
         }
@@ -822,12 +833,22 @@ async fn scan_pages<P: Send + 'static>(
     if matches!(policy, ScanPolicy::Items) {
         track_libraries(state, server, &libraries).await;
     }
+    if indexes_library {
+        let storage = &state.server_storage;
+        let saved = storage.save_statistics_index(server.id, &session.user_id, indexed);
+        if let Err(error) = saved.await {
+            warn!(%error, server = %server.name, "Could not update library statistics");
+        }
+    }
     Ok(if counted {
         ResponseShape::Counted
     } else {
         ResponseShape::Bare
     })
 }
+
+/// Keys that limit an otherwise complete item listing to a part of the library.
+const LIBRARY_SUBSETS: &[&str] = &["ParentId", "IncludeItemTypes"];
 
 /// Turns a translated page into what the scan's consumer takes, on the
 /// page's own task. Pages of scans that share item data come with their
@@ -889,6 +910,8 @@ impl PageError {
 struct FetchedPage<P> {
     meta: super::scan::PageMeta,
     libraries: Vec<DiscoveredLibrary>,
+    /// The page's items for the admin statistics, if the scan feeds them.
+    indexed: Vec<IndexedItem>,
     processed: Result<P, ApplicationError>,
 }
 
@@ -911,6 +934,7 @@ struct PageJob<P> {
     page_timeout: Duration,
     /// Item scans translate their pages; inventory scans keep them raw.
     translate: bool,
+    indexes_library: bool,
     prepare: Box<PreparePage<P>>,
 }
 
@@ -929,10 +953,16 @@ impl<P: Send + 'static> PageJob<P> {
             return Ok(FetchedPage {
                 meta,
                 libraries: Vec::new(),
+                indexed: Vec::new(),
                 processed: (self.prepare)(page, None),
             });
         }
         let libraries = discovered_libraries_from_response(self.server.id, &page);
+        let mut indexed = if self.indexes_library {
+            page.items().iter().map(IndexedItem::new).collect()
+        } else {
+            Vec::new()
+        };
         let processed = match &self.shared {
             Some(scan) => {
                 self.translate_shared(
@@ -955,9 +985,19 @@ impl<P: Send + 'static> PageJob<P> {
             .await
             .map(|page| (page, None)),
         };
+        // Pages that reuse known items arrive without their provider IDs.
+        // Processing completes them and keeps every item in place.
+        if let Ok((page, _)) = &processed {
+            for (known, item) in indexed.iter_mut().zip(page.items()) {
+                if let Some(known) = known {
+                    known.set_provider_ids(item.provider_ids.as_ref());
+                }
+            }
+        }
         Ok(FetchedPage {
             meta,
             libraries,
+            indexed: indexed.into_iter().flatten().collect(),
             processed: processed.and_then(|(page, records)| (self.prepare)(page, records)),
         })
     }

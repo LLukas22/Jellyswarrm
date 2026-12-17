@@ -6,7 +6,7 @@ use crate::{
     },
     domain::ids::ServerId,
     http::state::ManagementState,
-    servers::storage::statistics::TitleIndex,
+    servers::storage::statistics::Statistics,
 };
 use askama::Template;
 use axum::{
@@ -14,17 +14,19 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Template)]
 #[template(path = "admin/statistics.html")]
-struct Statistics {
+struct Overview {
     ui_route: String,
     hosts: Vec<HostRow>,
     connected: usize,
+    /// Hosts with figures from the index or a scan.
     reports: usize,
+    scanned: usize,
     partial: usize,
-    libraries: usize,
+    items: String,
     storage: String,
     storage_change: Option<String>,
     missing: String,
@@ -36,6 +38,7 @@ struct HostRow {
     name: String,
     status: String,
     scanned: String,
+    items: String,
     size: String,
     change: String,
     libraries: Vec<(String, String, String)>,
@@ -145,72 +148,78 @@ fn change(current: u64, previous: u64, fmt: fn(u64) -> String) -> String {
     format!("{sign}{}", fmt(current.abs_diff(previous)))
 }
 
-impl Statistics {
+impl Overview {
     fn new(
-        rows: Vec<HostReport>,
+        rows: &[HostReport],
         connected: usize,
         scan: Option<ScanView>,
         ui_route: String,
     ) -> Self {
-        let mut totals = BTreeMap::<String, u64>::new();
-        let mut previous = BTreeMap::<String, u64>::new();
+        let mut totals = BTreeMap::<&str, u64>::new();
+        let mut previous = BTreeMap::<&str, u64>::new();
         let mut hosts = Vec::new();
-        let (mut bytes, mut unknown, mut libraries, mut reports, mut partial) = (0, 0, 0, 0, 0);
+        let (mut bytes, mut unknown, mut reports, mut scanned, mut partial) = (0, 0, 0, 0, 0);
         let mut comparable = true;
         let mut previous_bytes = 0;
         for row in rows {
+            let was_scanned = row.scanned_at.is_some();
+            let status = match &row.issue {
+                Some(issue) => issue,
+                None if was_scanned && row.totals.partial => "Scanned via linked users",
+                None if was_scanned => "Scanned",
+                None if row.indexed => "Not scanned",
+                None => "No data yet",
+            };
             let mut host = HostRow {
-                name: row.name,
-                status: row.issue.unwrap_or_else(|| {
-                    match &row.report {
-                        Some(report) if report.totals.partial => "Scanned via linked users",
-                        Some(_) => "Scanned",
-                        None => "Awaiting scan",
-                    }
-                    .into()
-                }),
-                scanned: row.scanned_at.unwrap_or_else(|| "—".into()),
+                name: row.name.clone(),
+                status: status.into(),
+                scanned: row.scanned_at.clone().unwrap_or_else(|| "—".into()),
+                items: "—".into(),
                 size: "—".into(),
                 change: "—".into(),
                 libraries: Vec::new(),
             };
-            if let Some(report) = row.report {
+            if was_scanned || row.indexed {
                 reports += 1;
-                partial += usize::from(report.totals.partial);
-                bytes += report.totals.bytes;
-                unknown += report.totals.missing_sizes;
-                libraries += report.libraries.len();
-                host.size = size(report.totals.bytes);
-                host.libraries = report
-                    .libraries
-                    .iter()
-                    .map(|(name, n, bytes)| (name.clone(), number(*n), size(*bytes)))
-                    .collect();
-                for (kind, count) in &report.totals.counts {
-                    *totals.entry(kind.clone()).or_default() += count;
+                partial += usize::from(row.totals.partial);
+                host.items = number(row.totals.counts.values().sum());
+                for (kind, count) in &row.totals.counts {
+                    *totals.entry(kind).or_default() += count;
                 }
                 // A change of access is not a change of the library.
                 let previous_totals = row
                     .previous_totals
-                    .filter(|prev| prev.partial == report.totals.partial);
+                    .as_ref()
+                    .filter(|prev| prev.partial == row.totals.partial);
                 if let Some(prev) = previous_totals {
                     previous_bytes += prev.bytes;
-                    host.change = change(report.totals.bytes, prev.bytes, size);
+                    host.change = change(row.totals.bytes, prev.bytes, size);
                     for (kind, n) in &prev.counts {
-                        *previous.entry(kind.clone()).or_default() += n;
+                        *previous.entry(kind).or_default() += n;
                     }
                 } else {
                     comparable = false;
                 }
+            }
+            if was_scanned {
+                scanned += 1;
+                bytes += row.totals.bytes;
+                unknown += row.totals.missing_sizes;
+                host.size = size(row.totals.bytes);
+                host.libraries = row
+                    .libraries
+                    .iter()
+                    .map(|(name, n, bytes)| (name.clone(), number(*n), size(*bytes)))
+                    .collect();
             }
             hosts.push(host);
         }
         let counts = KINDS
             .iter()
             .map(|(key, label)| {
-                let n = *totals.get(*key).unwrap_or(&0);
+                let n = *totals.get(key).unwrap_or(&0);
                 let delta = if comparable && reports > 0 {
-                    change(n, *previous.get(*key).unwrap_or(&0), number)
+                    change(n, *previous.get(key).unwrap_or(&0), number)
                 } else {
                     "—".into()
                 };
@@ -222,8 +231,9 @@ impl Statistics {
             hosts,
             connected,
             reports,
+            scanned,
             partial,
-            libraries,
+            items: number(totals.values().sum()),
             storage: size(bytes),
             storage_change: (comparable && reports > 0)
                 .then(|| change(bytes, previous_bytes, size)),
@@ -262,9 +272,9 @@ pub(crate) async fn page(State(state): State<ManagementState>) -> Response {
     // Read before the reports: a scan that ends in between still reloads the page.
     let scan = scan_view(&state);
     match state.server_storage.statistics().await {
-        Ok(rows) => {
+        Ok(statistics) => {
             let mut connected = 0;
-            for row in &rows {
+            for row in &statistics.hosts {
                 connected += usize::from(
                     state
                         .server_storage
@@ -273,8 +283,8 @@ pub(crate) async fn page(State(state): State<ManagementState>) -> Response {
                         .is_healthy(),
                 );
             }
-            crate::ui::render(Statistics::new(
-                rows,
+            crate::ui::render(Overview::new(
+                &statistics.hosts,
                 connected,
                 scan,
                 state.paths.ui_route(),
@@ -322,12 +332,15 @@ struct TitleResults<'a> {
     ranked_by: &'static str,
     page: usize,
     pages: usize,
+    /// Hosts without any titles, without video formats, and with titles only
+    /// from linked users.
     missing: usize,
+    unscanned: usize,
     partial: usize,
 }
 
 impl<'a> TitleResults<'a> {
-    fn new(index: &'a TitleIndex, query: &TitleQuery, ui_route: String) -> Self {
+    fn new(index: &'a Statistics, query: &TitleQuery, ui_route: String) -> Self {
         const PAGE_SIZE: usize = 25;
         let needle = query.q.trim().to_lowercase();
         type Count = fn(&RankedTitle) -> usize;
@@ -353,6 +366,14 @@ impl<'a> TitleResults<'a> {
             // Stable, so ties keep the overall ranking.
             matches.sort_by_key(|title| std::cmp::Reverse(hosts(title)));
         }
+        let names: HashMap<_, _> = index
+            .hosts
+            .iter()
+            .map(|host| (host.id, host.name.as_str()))
+            .collect();
+        let hosts = |wanted: fn(&HostReport) -> bool| {
+            index.hosts.iter().filter(|host| wanted(host)).count()
+        };
         let pages = matches.len().div_ceil(PAGE_SIZE).max(1);
         let page = query.page.clamp(1, pages);
         let rows = matches
@@ -360,8 +381,8 @@ impl<'a> TitleResults<'a> {
             .skip((page - 1) * PAGE_SIZE)
             .take(PAGE_SIZE)
             .map(|title| {
-                let names = title.hosts.iter().filter_map(|id| index.names.get(id));
-                let mut names: Vec<_> = names.map(String::as_str).collect();
+                let names = title.hosts.iter().filter_map(|id| names.get(id).copied());
+                let mut names: Vec<_> = names.collect();
                 names.sort_unstable();
                 (*title, names)
             })
@@ -373,8 +394,11 @@ impl<'a> TitleResults<'a> {
             total: number(matches.len() as u64),
             page,
             pages,
-            missing: index.missing,
-            partial: index.partial,
+            missing: hosts(|host| !host.indexed && host.scanned_at.is_none()),
+            unscanned: hosts(|host| host.indexed && host.scanned_at.is_none()),
+            partial: hosts(|host| {
+                host.totals.partial && (host.indexed || host.scanned_at.is_some())
+            }),
         }
     }
 }
@@ -383,7 +407,7 @@ pub(crate) async fn results(
     State(state): State<ManagementState>,
     Query(query): Query<TitleQuery>,
 ) -> Response {
-    match state.server_storage.title_index().await {
+    match state.server_storage.statistics().await {
         Ok(index) => crate::ui::render(TitleResults::new(&index, &query, state.paths.ui_route())),
         Err(error) => {
             tracing::error!(%error, "Could not load saved titles");
@@ -408,6 +432,7 @@ mod tests {
             search_names: name.to_lowercase(),
             name: name.into(),
             year: None,
+            scanned: 1,
             hd: 0,
             uhd,
             hdr: 0,
@@ -422,11 +447,15 @@ mod tests {
             title("Dark", true, vec![1], 0),
         ];
         titles.extend((0..30).map(|i| title(&format!("Film {i}"), false, vec![1], 0)));
-        let index = TitleIndex {
+        let host = |id, name: &str| HostReport {
+            id,
+            name: name.into(),
+            indexed: true,
+            ..HostReport::default()
+        };
+        let index = Statistics {
             rankings: Rankings { titles },
-            names: [(1, "Beta".into()), (2, "Alpha".into())].into(),
-            missing: 0,
-            partial: 0,
+            hosts: vec![host(1, "Beta"), host(2, "Alpha")],
         };
         let find = |q: &str, kind: &str, format: &str, page| {
             let (q, kind, format) = (q.into(), kind.into(), format.into());
@@ -448,5 +477,25 @@ mod tests {
         assert!(find("nothing", "", "", 1).0.is_empty());
         let all = TitleResults::new(&index, &TitleQuery::default(), "ui".into());
         assert_eq!(all.rows[0].1, ["Alpha", "Beta"]);
+        assert_eq!((all.missing, all.unscanned), (0, 2));
+    }
+
+    #[test]
+    fn hosts_show_counts_before_their_first_scan() {
+        let mut indexed = HostReport {
+            indexed: true,
+            ..HostReport::default()
+        };
+        indexed.totals.counts.insert("Movie".into(), 1200);
+        let empty = HostReport::default();
+        let overview = Overview::new(&[indexed, empty], 2, None, "ui".into());
+        assert_eq!((overview.reports, overview.scanned), (1, 0));
+        assert_eq!(overview.counts[0].1, "1,200");
+        let [indexed, empty] = overview.hosts.as_slice() else {
+            unreachable!()
+        };
+        assert_eq!((&*indexed.items, &*indexed.size), ("1,200", "—"));
+        assert_eq!(indexed.status, "Not scanned");
+        assert_eq!((&*empty.items, &*empty.status), ("—", "No data yet"));
     }
 }

@@ -9,8 +9,8 @@
     {% if scan.is_some() %}{% include "admin/statistics_progress.html" %}{% endif %}
     <div class="stats-cards">
         <article><small>Connected hosts</small><strong>{{ connected }} <span>/ {{ hosts.len() }}</span></strong></article>
-        <article><small>Libraries scanned</small><strong>{% if reports > 0 %}{{ libraries }}{% else %}—{% endif %}</strong></article>
-        <article><small>Reported media size</small><strong>{% if reports > 0 %}{{ storage }}{% else %}—{% endif %}</strong>{% if let Some(delta) = storage_change %}<small>{{ delta }} since last scan</small>{% endif %}</article>
+        <article><small>Media items</small><strong>{% if reports > 0 %}{{ items }}{% else %}—{% endif %}</strong></article>
+        <article><small>Reported media size</small><strong>{% if scanned > 0 %}{{ storage }}{% else %}—{% endif %}</strong>{% if let Some(delta) = storage_change %}<small>{{ delta }} since last scan</small>{% endif %}</article>
     </div>
     {% if reports > 0 %}
     <div class="stats-grid">
@@ -22,15 +22,15 @@
             </tbody></table>
         </article>
     </div>
-    {% else if !hosts.is_empty() && scan.is_none() %}<p>Scan hosts to collect counts and sizes. Hosts are read with their saved admin account, or else with the accounts your users linked.</p>{% endif %}
+    {% endif %}
     <article>
         <h3>Hosts</h3>
-        {% if reports > 0 %}<p>Totals use the last successful scan from {{ reports }} of {{ hosts.len() }} hosts.{% if partial > 0 %} {{ partial }} {% if partial == 1 %}was{% else %}were{% endif %} read via linked users, so libraries they can’t see are missing.{% endif %}{% if missing != "0" %} Sources missing a size: {{ missing }}.{% endif %}</p>{% endif %}
+        {% if !hosts.is_empty() %}<p>Counts and titles come from the local index of your linked users. Scan hosts to add file sizes and video quality.{% if partial > 0 %} {{ partial }} host{% if partial == 1 %} is{% else %}s are{% endif %} known only through linked users, so libraries they can’t see are missing.{% endif %}{% if missing != "0" %} Files without a size: {{ missing }}.{% endif %}</p>{% endif %}
         {% if hosts.is_empty() %}<p>Add a server to view statistics.</p>{% else %}
-        <div class="overflow-auto"><table><thead><tr><th>Host</th><th>Scan status</th><th>Last success (UTC)</th><th>Media size</th><th>Change</th></tr></thead><tbody>
+        <div class="overflow-auto"><table><thead><tr><th>Host</th><th>Items</th><th>Media size</th><th>Change</th><th>Last scan (UTC)</th><th>Scan status</th></tr></thead><tbody>
         {% for host in hosts %}<tr><th scope="row">{% if host.libraries.is_empty() %}{{ host.name }}{% else %}
-        <details><summary>{{ host.name }}</summary><ul>{% for (name, count, size) in host.libraries %}<li>{{ name }} · {{ count }} items · {{ size }}</li>{% endfor %}</ul></details>{% endif %}</th>
-        <td>{{ host.status }}</td><td>{{ host.scanned }}</td><td>{{ host.size }}</td><td>{{ host.change }}</td></tr>{% endfor %}
+        <details><summary>{{ host.name }}</summary><ul>{% for (name, count, size) in host.libraries %}<li>{{ name }} · {{ count }} files · {{ size }}</li>{% endfor %}</ul></details>{% endif %}</th>
+        <td>{{ host.items }}</td><td>{{ host.size }}</td><td>{{ host.change }}</td><td>{{ host.scanned }}</td><td>{{ host.status }}</td></tr>{% endfor %}
         </tbody></table></div>{% endif %}
     </article>
 </section>

@@ -1,21 +1,22 @@
 //! Read a host through the accounts users linked to it, for hosts without a
 //! usable administrator account. Together the users may see every library or
 //! only some, so these reports are marked partial.
-use super::{collect, item_types, HostStage, Library, LibraryAdministration, Report};
+use super::{collect, file_types, item_types, HostStage, Library, LibraryAdministration, Scan};
 use crate::{
     auth::mapping_authentication::AuthenticatedMapping, libraries::service::normalize_library_id,
     servers::Server,
 };
 use futures_util::{stream, StreamExt};
 use jellyfin_api::models::MediaFolder;
-use std::future::Future;
+use std::{collections::HashSet, future::Future};
 
 impl LibraryAdministration {
     pub(super) async fn scan_linked(
         &self,
         server: &Server,
+        indexed: &HashSet<String>,
         progress: &(impl Fn(HostStage) + Sync),
-    ) -> Result<Report, &'static str> {
+    ) -> Result<Scan, &'static str> {
         let users = self
             .users
             .mapped_users(server.id)
@@ -37,7 +38,7 @@ impl LibraryAdministration {
         let result = if logins.is_empty() {
             Err("No linked user could sign in")
         } else {
-            scan_as(&logins, progress)
+            scan_as(&logins, indexed, progress)
                 .await
                 .map_err(|_| "Inventory incomplete")
         };
@@ -50,8 +51,9 @@ impl LibraryAdministration {
 
 async fn scan_as(
     logins: &[AuthenticatedMapping],
+    indexed: &HashSet<String>,
     progress: &(impl Fn(HostStage) + Sync),
-) -> anyhow::Result<Report> {
+) -> anyhow::Result<Scan> {
     // A linked administrator sees everything on their own.
     if let Some(admin) = logins.iter().find(|login| {
         let policy = login.user.policy.as_ref();
@@ -59,7 +61,7 @@ async fn scan_as(
     }) {
         let folders = admin.client.get_media_folders(None).await?;
         let libraries = folders.into_iter().map(|folder| library(admin, folder));
-        return collect(libraries.collect(), progress).await;
+        return collect(libraries.collect(), &item_types(), indexed, progress).await;
     }
 
     let views = logins.iter().map(|login| async move {
@@ -97,9 +99,15 @@ async fn scan_as(
     for (folder, viewers) in shared {
         libraries.push(library(widest(&viewers, &folder.id).await, folder));
     }
-    let mut report = collect(libraries, progress).await?;
-    report.totals.partial = true;
-    Ok(report)
+    // The index lists everything these users see. Only files have sizes.
+    let types = if indexed.is_empty() {
+        item_types()
+    } else {
+        file_types()
+    };
+    let mut scan = collect(libraries, &types, indexed, progress).await?;
+    scan.partial = true;
+    Ok(scan)
 }
 
 /// Results in the order of `requests`, with at most four in flight.
@@ -144,6 +152,7 @@ async fn widest<'a>(
             None,
             None,
             None,
+            Some(false),
         );
         items.await.map_or(-1, |page| page.total_record_count)
     });
@@ -270,11 +279,11 @@ mod tests {
         library(&upstream, "adult", "films", &["a", "b"]).await;
         library(&upstream, "guest", "shorts", &["c"]).await;
 
-        let report = scan().await.unwrap();
-        assert!(report.totals.partial);
-        assert_eq!(report.totals.counts["Movie"], 3);
-        assert_eq!(report.totals.bytes, 30);
-        let names: Vec<_> = report.libraries.iter().map(|(name, ..)| name).collect();
+        let result = scan().await.unwrap();
+        assert!(result.partial);
+        assert_eq!(result.items.len(), 3);
+        assert_eq!(result.items.iter().map(|item| item.bytes).sum::<u64>(), 30);
+        let names: Vec<_> = result.libraries.iter().map(|(name, ..)| name).collect();
         assert_eq!(names, ["films", "shorts"]);
         let requests = upstream.received_requests().await.unwrap();
         let logouts = requests
@@ -288,6 +297,6 @@ mod tests {
             .add_server_admin(id, "guest", &password)
             .await
             .unwrap();
-        assert!(scan().await.unwrap().totals.partial);
+        assert!(scan().await.unwrap().partial);
     }
 }

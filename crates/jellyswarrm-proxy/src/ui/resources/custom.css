@@ -1420,6 +1420,7 @@ i.danger {
 .stats-nav button { margin: 0; width: auto; padding: .35rem .85rem; }
 .stats-nav [aria-current] { background: var(--pico-primary-background); color: var(--pico-primary-inverse); }
 .stats-filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); gap: 0 1rem; }
+.stats-notes { color: var(--pico-muted-color); font-size: .85rem; }
 #title-results :is(td, th) { vertical-align: baseline; }
 #title-results summary { white-space: normal; }
 #title-results details p { margin: .35rem 0 0; color: var(--pico-muted-color); font-size: inherit; }

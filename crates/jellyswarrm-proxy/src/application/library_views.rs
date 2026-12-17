@@ -390,6 +390,7 @@ async fn items(
             offset.map(|_| "DateCreated".into()),
             offset.map(|_| "Descending".into()),
             None,
+            None,
         )
         .await
         .map_err(|_| ViewError::Upstream)
