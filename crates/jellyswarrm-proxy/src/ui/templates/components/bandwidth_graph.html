@@ -1,4 +1,4 @@
-<div{% if pending %} data-pending{% endif %} class="bw-scroll{% if !selected %} bw-overview{% endif %}">
+<div{% if pending %} data-pending{% endif %} class="bw-graph{% if !selected %} bw-overview{% endif %}">
 <svg class="bw-map" viewBox="{% if selected %}0 0 960{% else %}194 0 766{% endif %} {{ height }}" role="group" aria-label="Estimated bandwidth over the last 24 hours">
     <g class="bw-heading">
         {% if selected %}<text x="86" y="21">Devices</text>{% endif %}

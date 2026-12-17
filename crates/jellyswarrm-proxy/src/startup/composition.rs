@@ -176,7 +176,6 @@ pub(super) fn adapter_state(
         ),
         connection_speeds: ConnectionSpeeds::new(
             bandwidth.clone(),
-            server_storage.clone(),
             user_authorization.clone(),
             clients.streaming.clone(),
         ),

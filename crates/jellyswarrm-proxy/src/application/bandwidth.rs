@@ -3,10 +3,10 @@
 //! redirect-only backends, and run only while someone looks at the report.
 use crate::{
     auth::UserAuthorizationService,
-    bandwidth::{BandwidthService, DeviceSpeeds, Rate},
+    bandwidth::{BandwidthService, DeviceSpeeds, Estimate},
     domain::{ids::ServerId, user_id::UserId},
     protocol::url::join_server_url,
-    servers::{Server, ServerStorageService},
+    servers::Server,
 };
 use moka::sync::Cache;
 use reqwest::header::AUTHORIZATION;
@@ -33,7 +33,7 @@ pub(crate) enum BackendTest {
 
 pub(crate) struct BackendSpeed {
     pub(crate) server: Server,
-    pub(crate) rate: Option<Rate>,
+    pub(crate) speed: Option<Estimate>,
     pub(crate) test: BackendTest,
 }
 
@@ -46,7 +46,6 @@ pub(crate) struct ConnectionReport {
 #[derive(Clone)]
 pub(crate) struct ConnectionSpeeds {
     bandwidth: Arc<BandwidthService>,
-    servers: Arc<ServerStorageService>,
     users: Arc<UserAuthorizationService>,
     /// Must not negotiate compression, so that bytes match the wire.
     transport: reqwest::Client,
@@ -57,13 +56,11 @@ pub(crate) struct ConnectionSpeeds {
 impl ConnectionSpeeds {
     pub(crate) fn new(
         bandwidth: Arc<BandwidthService>,
-        servers: Arc<ServerStorageService>,
         users: Arc<UserAuthorizationService>,
         transport: reqwest::Client,
     ) -> Self {
         Self {
             bandwidth,
-            servers,
             users,
             transport,
             tests: Cache::builder()
@@ -73,50 +70,23 @@ impl ConnectionSpeeds {
         }
     }
 
-    /// Every backend, plus the devices of any one user.
-    pub(crate) async fn all_backends(
-        &self,
-        user: Option<&UserId>,
-    ) -> Result<ConnectionReport, sqlx::Error> {
-        self.report(user, self.servers.list_servers().await?).await
-    }
-
-    /// The user's own devices and only the backends they are connected to.
-    pub(crate) async fn connected_backends(
+    /// The devices of one user and Jellyswarrm's connections to `servers`.
+    ///
+    /// Speeds that are missing or old are tested in the background. Reports
+    /// show the test as running until a later one picks up the result.
+    pub(crate) async fn report(
         &self,
         user: &UserId,
-    ) -> Result<ConnectionReport, sqlx::Error> {
-        let servers = self.users.get_mapped_servers(user).await?;
-        self.report(Some(user), servers).await
-    }
-
-    async fn report(
-        &self,
-        user: Option<&UserId>,
         servers: Vec<Server>,
     ) -> Result<ConnectionReport, sqlx::Error> {
-        let rates = self.bandwidth.backends().await?;
-        let backends = self.test_stale(servers, |server| rates.get(&server.id).copied());
-        let devices = match user {
-            Some(user) => self.bandwidth.devices(user).await?,
-            None => BTreeMap::new(),
-        };
-        Ok(ConnectionReport { devices, backends })
-    }
-
-    /// Snapshot the state before starting downloads so the first report always
-    /// asks for a follow-up, even if a download finishes while it is rendered.
-    fn test_stale(
-        &self,
-        servers: Vec<Server>,
-        rate: impl Fn(&Server) -> Option<Rate>,
-    ) -> Vec<BackendSpeed> {
+        let devices = self.bandwidth.devices(user).await?;
+        let speeds = self.bandwidth.backends().await?;
         let mut due = Vec::new();
         let backends = servers
             .into_iter()
             .map(|server| {
-                let rate = rate(&server);
-                let test = if rate.is_some_and(|rate| rate.age < FRESH) {
+                let speed = speeds.get(&server.id).copied();
+                let test = if speed.is_some_and(|speed| speed.age < FRESH) {
                     BackendTest::Complete
                 } else {
                     let claim = self.tests.entry(server.id).or_insert(BackendTest::Running);
@@ -125,7 +95,11 @@ impl ConnectionSpeeds {
                     }
                     claim.into_value()
                 };
-                BackendSpeed { server, rate, test }
+                BackendSpeed {
+                    server,
+                    speed,
+                    test,
+                }
             })
             .collect();
         if !due.is_empty() {
@@ -141,7 +115,7 @@ impl ConnectionSpeeds {
                 }
             });
         }
-        backends
+        Ok(ConnectionReport { devices, backends })
     }
 
     async fn test(&self, id: ServerId) -> anyhow::Result<BackendTest> {
@@ -150,22 +124,12 @@ impl ConnectionSpeeds {
             return Ok(BackendTest::NoSession);
         };
         let auth = session.to_authorization().to_header_value();
-        let mut bps = None;
-        for size in SIZES {
-            let Ok((rate, elapsed)) = self.download(&server, &auth, size).await.inspect_err(
-                |error| tracing::debug!(server = %server.name, size, %error, "Backend speed test failed"),
-            ) else {
-                break;
-            };
-            bps = Some(rate);
-            if elapsed >= LONG_ENOUGH {
-                break;
-            }
+        let mut result = self.download(&server, &auth, SIZES[0]).await?;
+        if result.1 < LONG_ENOUGH {
+            let larger = self.download(&server, &auth, SIZES[1]).await;
+            result = larger.unwrap_or(result);
         }
-        let Some(bps) = bps else {
-            return Ok(BackendTest::Failed);
-        };
-        self.bandwidth.save_backend(id, bps).await?;
+        let _ = self.bandwidth.record_backend(id, result.0).await;
         Ok(BackendTest::Complete)
     }
 

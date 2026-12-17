@@ -183,15 +183,6 @@ pub(crate) async fn playback_info(
     .map_err(|error| {
         ApplicationError::PlaybackResolution(error).at(FailureStage::NegotiationSelection)
     })?;
-    // A client ceiling may be manual. Keep it separate from transfer measurements.
-    let client_limit = input
-        .original_request
-        .url()
-        .query_pairs()
-        .find(|(key, _)| key.eq_ignore_ascii_case("MaxStreamingBitrate"))
-        .map_or(payload.max_streaming_bitrate, |(_, value)| {
-            value.parse().ok()
-        });
     let mut request = input.original_request;
     debug!(reason = ?plan.reason, "Playback selection planned");
     if let Some(member) = plan.target.member {
@@ -311,18 +302,10 @@ pub(crate) async fn playback_info(
             super::lifecycle::PlaybackLifecycle::new(&state.playback_registry)
                 .bind_original(&play_session, &viewer, server.id, &original_item_id)
                 .await;
-            if !response.media_sources.is_empty() {
-                if let Some(bps) = client_limit {
-                    state.bandwidth.limit(session, server, bps);
-                }
-                state.bandwidth.negotiated(
-                    session,
-                    server,
-                    &play_session,
-                    &original_item_id,
-                    &response.media_sources,
-                );
-            }
+            let sources = &response.media_sources;
+            state
+                .bandwidth
+                .negotiated(session, server, &play_session, sources);
             if is_playback && !response.media_sources.is_empty() {
                 if let Some(continuity) = &continuity {
                     continuity.remember(&state.client_sessions, server.id).await;

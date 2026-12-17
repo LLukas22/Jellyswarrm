@@ -1,10 +1,11 @@
 //! Server-rendered network diagram. Keep the two proxy legs independent.
 use crate::{
     application::bandwidth::{BackendSpeed, BackendTest, ConnectionReport},
-    bandwidth::{self, Bound, DeviceSpeeds, Estimate, Signal},
+    bandwidth::{DeviceSpeeds, Estimate, Signal},
     config::MediaStreamingMode,
     domain::user_id::UserId,
     http::state::ManagementState,
+    servers::Server,
     ui::auth::AuthenticatedUser,
 };
 use askama::Template;
@@ -54,48 +55,39 @@ struct Rate {
     hint: String,
 }
 
-impl Rate {
-    fn new(rate: bandwidth::Rate, source: &str) -> Self {
-        let bandwidth::Rate { bps, age } = rate;
-        let value = if bps >= 1_000_000_000 {
-            format!("{:.2} Gbps", bps as f64 / 1_000_000_000.0)
-        } else if bps < 100_000 {
-            format!("{:.1} kbps", bps as f64 / 1000.0)
-        } else {
-            format!("{:.1} Mbps", bps as f64 / 1_000_000.0)
+impl From<Estimate> for Rate {
+    fn from(Estimate { bps, age, signal }: Estimate) -> Self {
+        let mbps = bps as f64 / 1e6;
+        let value = match bps {
+            1_000_000_000.. => format!("{:.2} Gbps", mbps / 1000.0),
+            ..100_000 => format!("{:.1} kbps", mbps * 1000.0),
+            _ => format!("{mbps:.1} Mbps"),
         };
         let time = match age {
             ..60 => "Just now".into(),
             60..3600 => format!("{} min ago", age / 60),
             _ => format!("{} h ago", age / 3600),
         };
+        let (value, source) = match signal {
+            Signal::TestInterval => (value, "Speed test"),
+            Signal::TestSend => (value, "Server timing"),
+            Signal::ProxySend => (value, "Proxied transfer"),
+            Signal::Backend => (value, "Measured by Jellyswarrm"),
+            Signal::BufferGrowth => (value, "Estimated from how fast the player buffers"),
+            Signal::PlaybackFloor => (format!("≥ {value}"), "Played without falling behind"),
+            Signal::TranscodeFloor => (
+                format!("≥ {value}"),
+                "Based on the transcode's target bitrate",
+            ),
+            Signal::BufferedPlayback => (
+                format!("{value} played"),
+                "Already buffered · Network speed unknown",
+            ),
+        };
         Self {
             value,
             hint: format!("{source} · {time}"),
         }
-    }
-}
-
-impl From<Estimate> for Rate {
-    fn from(estimate: Estimate) -> Self {
-        let source = match estimate.signal {
-            Signal::TestInterval => "Speed test",
-            Signal::TestSend => "Server timing",
-            Signal::ProxySend => "Proxied transfer",
-            Signal::ClientLimit => "Limit set by the client",
-            Signal::ClientTest => "Measured by the client",
-            Signal::BufferGrowth => "Estimated from how fast the player buffers",
-            Signal::PlaybackFloor => "Played without falling behind",
-            Signal::TranscodeFloor => "Based on the transcode's target bitrate",
-            Signal::BufferedPlayback => "Already buffered · Network speed unknown",
-        };
-        let mut rate = Self::new(estimate.rate, source);
-        match estimate.signal.bound() {
-            Bound::Measured => {}
-            Bound::AtLeast => rate.value.insert_str(0, "≥ "),
-            Bound::PlaybackOnly => rate.value.push_str(" played"),
-        }
-        rate
     }
 }
 
@@ -105,9 +97,7 @@ impl From<BackendSpeed> for Node {
             name: backend.server.name,
             detail: backend.server.media_streaming_mode.to_string(),
             y: 0,
-            rate: backend
-                .rate
-                .map(|rate| Rate::new(rate, "Measured by Jellyswarrm")),
+            rate: backend.speed.map(Rate::from),
             missing: match backend.test {
                 BackendTest::Running => "Testing…",
                 BackendTest::NoSession => "No login",
@@ -140,8 +130,7 @@ fn device_nodes<'a>(devices: impl Iterator<Item = &'a DeviceSpeeds>, username: &
 }
 
 impl Graph {
-    /// `username` owns the devices. Without one only servers are shown.
-    fn build(report: ConnectionReport, username: Option<&str>) -> Self {
+    fn build(report: ConnectionReport, username: &str, selected: bool) -> Self {
         let mut direct = Vec::new();
         for (from, device) in report.devices.values().enumerate() {
             for (to, backend) in report.backends.iter().enumerate() {
@@ -158,7 +147,7 @@ impl Graph {
             .backends
             .iter()
             .any(|backend| backend.test == BackendTest::Running);
-        let mut devices = device_nodes(report.devices.values(), username.unwrap_or_default());
+        let mut devices = device_nodes(report.devices.values(), username);
         let mut servers: Vec<Node> = report.backends.into_iter().map(Node::from).collect();
 
         // Evenly space the two columns independently. Each direct link gets
@@ -207,7 +196,7 @@ impl Graph {
             devices,
             servers,
             redirects,
-            selected: username.is_some(),
+            selected,
             pending,
         }
     }
@@ -218,19 +207,8 @@ pub(crate) async fn admin_graph(
     Query(filter): Query<Filter>,
     State(state): State<ManagementState>,
 ) -> Response {
-    if filter.user.is_empty() {
-        return respond(state.connection_speeds.all_backends(None).await, None);
-    }
-    let user = UserId::from(filter.user);
-    let report = async {
-        let name = state.user_authorization.get_user_by_id(&user).await?;
-        let report = state.connection_speeds.all_backends(Some(&user)).await?;
-        Ok::<_, sqlx::Error>((report, name.map(|user| user.original_username)))
-    };
-    match report.await {
-        Ok((report, name)) => respond(Ok(report), Some(&name.unwrap_or_default())),
-        Err(error) => respond(Err(error), None),
-    }
+    let servers = state.server_storage.list_servers().await;
+    graph(&state, &filter.user.into(), servers).await
 }
 
 /// The signed-in user's own devices and connected servers. The user comes from
@@ -239,13 +217,28 @@ pub(crate) async fn user_graph(
     AuthenticatedUser(user): AuthenticatedUser,
     State(state): State<ManagementState>,
 ) -> Response {
-    let report = state.connection_speeds.connected_backends(&user.id).await;
-    respond(report, Some(&user.username))
+    let servers = state.user_authorization.get_mapped_servers(&user.id).await;
+    graph(&state, &user.id, servers).await
 }
 
-fn respond(report: Result<ConnectionReport, sqlx::Error>, username: Option<&str>) -> Response {
-    match report {
-        Ok(report) => crate::ui::render(Graph::build(report, username)),
+/// Without a `user` only servers are shown.
+async fn graph(
+    state: &ManagementState,
+    user: &UserId,
+    servers: Result<Vec<Server>, sqlx::Error>,
+) -> Response {
+    let load = async {
+        let report = state.connection_speeds.report(user, servers?).await?;
+        let owner = state.user_authorization.get_user_by_id(user).await?;
+        let username = owner.map(|owner| owner.original_username);
+        Ok::<_, sqlx::Error>(Graph::build(
+            report,
+            &username.unwrap_or_default(),
+            !user.is_empty(),
+        ))
+    };
+    match load.await {
+        Ok(graph) => crate::ui::render(graph),
         Err(error) => {
             tracing::error!(%error, "Could not load connection speeds");
             Html("<small>Connection speeds are temporarily unavailable.</small>").into_response()

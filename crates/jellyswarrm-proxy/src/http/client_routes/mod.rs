@@ -72,7 +72,6 @@ pub(crate) fn router() -> Router<AppState> {
                 .route("/{item_id}/SpecialFeatures", get(item_list))
                 .route("/{item_id}/PlaybackInfo", get(playback_info).post(playback_info)))
             .route("/Playback/BitrateTest", get(super::bandwidth::bitrate_test))
-            .route("/Playback/BandwidthReport", post(super::bandwidth::report))
             .route("/MediaSegments/{item_id}", get(item_list))
             .nest("/Shows", Router::new()
                 .route("/{item_id}/Seasons", get(show_children))

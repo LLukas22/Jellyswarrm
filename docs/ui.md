@@ -42,42 +42,27 @@ After you add a server, you can optionally provide admin credentials. This allow
 
 ### Connection speeds
 
-Expand **Connection speeds** below the server list to see how fast Jellyswarrm can reach each backend. Pick a user at the top to add that user's recent devices on the left, with Jellyswarrm in the middle and every configured backend on the right. A number distinguishes devices with the same name. The graph shows saved observations from the last 24 hours immediately. It checks for new results every 750 ms while backend tests run, then every 30 seconds. Narrow screens show the connections as a list.
+Expand **Connection speeds** below the server list to see how fast Jellyswarrm reaches each backend. Pick a user to add their recent devices. Signed-in users get the same graph on their own **Servers** page, limited to their own devices and connected servers.
 
 <p align="center">
   <img src="./images/connection_speeds.png" alt="Connection speeds for one user" width="90%">
 </p>
 
-| Connection | How to read it |
+| Connection | Where the speed comes from |
 |---|---|
-| Device to Jellyswarrm | The client's own speed test takes precedence. Jellyswarrm estimates the rate from the gap between consecutive test requests, then falls back to test response timing or a proxied media transfer. The latter can be limited by the backend. A backend still answers the client's speed test, so automatic quality accounts for both connections. Only Jellyswarrm's reply is timed here. |
-| Jellyswarrm to backend | Jellyswarrm times incoming media and eligible uncached API response bodies. It skips media intervals where more than 20% of the time went to waiting for the downstream reader. Opening the graph also runs a short speed test against backends without a rate from the last 15 minutes, including redirect-only ones. It requests 500 KB, then 4 MB on fast links. A transfer can end early after 250 ms and at least 128 KB. At least one user must be signed in on that backend. |
-| Dashed line from device to backend | An estimate for a device streaming straight from this backend in Redirect mode. Jellyswarrm never sees that traffic and works it out from playback reports. See below. Changing the server to Proxy mode hides the line. |
-| Faint line | **Testing…** indicates a queued or running test. **No login** means the backend needs a signed-in user. **Test failed** means the probe did not return a usable sample. **No sample** means no qualifying transfer was observed for that link. |
+| Device to Jellyswarrm | The client's own speed test, or else a proxied stream, which the backend can slow down too. |
+| Jellyswarrm to backend | Proxied streams, unless the client was what slowed them down. Opening the graph also tests backends without a rate from the last 15 minutes, using the latest user login there. |
+| Dashed line from device to backend | An estimate for backends in Redirect mode. Jellyswarrm never sees that traffic and works it out from playback reports. |
 
-The dashboard itself sends no client speed test. A device that streams directly to a backend may have a direct estimate but no device-to-Jellyswarrm sample until it runs a bitrate test or uses a proxied stream. For bitrate tests Jellyswarrm matches the requested sizes in sequence and measures the actual bytes delivered, including any padding from Jellyfin.
+Hover over a rate to see its source and age. Rates older than 24 hours disappear. They are estimates: latency, buffers and transcoding all affect them. The graph does not change quality or routing.
 
-Signed-in users get the same graph below the connected servers on their own **Servers** page. It shows only their own devices and the servers they are connected to.
-
-Hover over a rate to see the source and age. Rates describe recent transfers. Network latency, socket buffers, transcoding and player pacing can affect them. Jellyswarrm never substitutes a playback limit or the client's speed test for the speed of a direct connection. Backend speed tests run only while someone views the graph, one backend at a time, using the most recent user login for that server. The graph does not change quality or routing.
-
-SQLite stores the latest backend rate per server and keeps device profiles separately by user, device ID, destination, delivery mode and source. These include client bitrate limits for diagnostics. Rates older than 24 hours disappear from the graph. Deleting the corresponding server or user removes its profiles. Writes are best effort so a busy database cannot stall playback.
-
-#### Direct connection estimates
-
-Jellyswarrm multiplies the seconds of media a player receives per second by the stream's bitrate. Three uninterrupted readings, about 30 seconds of playback, are needed. Pauses and seeks start over.
+For direct connections, Jellyswarrm multiplies the seconds of media a player receives per second by the stream's bitrate. This takes about 30 seconds of playback without pauses or seeks.
 
 | Shown as | Meaning |
 |---|---|
-| `28.5 Mbps` | The connection set the pace: an original file was still filling the player's buffer, or playback stalled waiting for data. Needs a client that reports its buffer, such as Jellyfin Web. |
-| `8.0 Mbps played` | Playback advanced while the buffer stayed fixed. The file may already be fully downloaded. This shows the playback rate only when no direct speed estimate is available. |
-| `≥ 8.0 Mbps` | Playback kept up, so the connection carries at least this much. It may be far faster. Works for clients that do not report their buffer. |
-
-Network estimates for transcodes always show `≥`, because the backend's encoder can be what holds them back. Their rate assumes the transcode reaches its target bitrate, so simple scenes can make it too high. Files whose bitrate varies a lot also give rougher numbers.
-
-#### Optional client report
-
-An integration can send an authenticated `POST /Playback/BandwidthReport` with a JSON body such as `{"ServerId":2,"Bytes":1000000,"ElapsedMs":500}`. Use Jellyswarrm's numeric backend ID and the actual downloaded byte count and elapsed milliseconds. The caller needs a session on that backend. Valid ranges are 100,000–100,000,000 bytes and 10–120,000 ms. The example yields 16 Mbps. A 202 response acknowledges the report for asynchronous processing.
+| `28.5 Mbps` | The connection set the pace: the player was still filling its buffer, or stalled waiting for data. Needs a client that reports its buffer, such as Jellyfin Web. |
+| `≥ 8.0 Mbps` | Playback kept up, so the connection carries at least this much. Always used for transcodes, which the backend's encoder can hold back. |
+| `8.0 Mbps played` | The file was already buffered. This is its playback rate, as the speed is unknown. |
 
 ### Library statistics
 

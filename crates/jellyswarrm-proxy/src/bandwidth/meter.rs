@@ -1,234 +1,139 @@
 //! Time transfers as they pass through Jellyswarrm.
-use super::{
-    storage::{Observation, Sample},
-    Signal,
-};
-use crate::{
-    auth::service::AuthorizationSession, config::MediaStreamingMode, domain::ids::ServerId,
-    domain::user_id::UserId, protocol::device::Device, servers::Server,
-};
-use futures_util::{Stream, StreamExt};
+use super::{BandwidthService, Signal};
+use crate::{auth::service::AuthorizationSession, domain::user_id::UserId, servers::Server};
+use futures_util::{stream, Stream, StreamExt};
 use hyper::body::Bytes;
+use moka::sync::Cache;
 use std::{
+    convert::Infallible,
+    sync::Arc,
     task::Poll,
     time::{Duration, Instant},
 };
-use tokio::sync::mpsc;
 
-const MIN_BYTES: u64 = 1_000_000;
-const MIN_TIME: Duration = Duration::from_millis(100);
 /// Long transfers report once per interval.
 const INTERVAL: Duration = Duration::from_secs(5);
 
-fn bits_per_second(bytes: u64, elapsed: Duration) -> i64 {
-    (bytes * 8000 / elapsed.as_millis() as u64) as i64
+/// Too little data or time says more about buffers than about the connection.
+fn rate(bytes: usize, elapsed: Duration) -> Option<i64> {
+    (bytes >= 1_000_000 && elapsed >= Duration::from_millis(100))
+        .then(|| (bytes as f64 * 8.0 / elapsed.as_secs_f64()) as i64)
 }
 
 /// The last speed test reply of each device, until its next request.
-#[derive(Clone)]
-pub(super) struct ClientProbes(moka::sync::Cache<(UserId, String), ClientProbe>);
+pub(super) type ClientTests = Cache<(UserId, String), ClientTest>;
 
 #[derive(Clone)]
-struct ClientProbe {
+pub(super) struct ClientTest {
     next_size: u64,
-    bytes: u64,
+    bytes: usize,
     start: Instant,
 }
 
-impl Default for ClientProbes {
-    fn default() -> Self {
-        Self(
-            moka::sync::Cache::builder()
-                .max_capacity(4096)
-                .time_to_live(Duration::from_secs(5))
-                .build(),
-        )
-    }
+pub(super) fn client_tests() -> ClientTests {
+    Cache::builder()
+        .max_capacity(4096)
+        .time_to_live(INTERVAL)
+        .build()
 }
 
-impl ClientProbes {
-    /// The rate of the previous reply, if `size` continues its test.
-    pub(super) fn finish(&self, session: &AuthorizationSession, size: Option<u64>) -> Option<i64> {
+impl BandwidthService {
+    /// Call when a speed test request arrives. Jellyfin Web waits for each
+    /// reply before requesting the next larger size. Unlike the time it took
+    /// to send the previous reply, the interval includes draining it.
+    pub(crate) fn test_requested(&self, session: &AuthorizationSession, size: Option<u64>) {
         let key = (session.user_id.clone(), session.device.device_id.clone());
-        let previous = self.0.remove(&key)?;
+        let Some(previous) = self.tests.remove(&key) else {
+            return;
+        };
         let elapsed = previous.start.elapsed().as_secs_f64();
-        (size == Some(previous.next_size) && (0.001..=5.0).contains(&elapsed))
-            .then(|| (previous.bytes as f64 * 8.0 / elapsed) as i64)
-    }
-}
-
-/// Timing reads from the response body includes upstream pacing and socket
-/// buffers. This is the server's send rate, not an acknowledgement from a client.
-pub(crate) struct ClientMeter {
-    queue: mpsc::Sender<Observation>,
-    probes: ClientProbes,
-    user: UserId,
-    device: Device,
-    /// `None` for a speed test.
-    server: Option<ServerId>,
-    requested: Option<u64>,
-    start: Instant,
-    bytes: u64,
-}
-
-impl ClientMeter {
-    pub(super) fn test(
-        queue: mpsc::Sender<Observation>,
-        probes: ClientProbes,
-        session: &AuthorizationSession,
-        requested: Option<u64>,
-    ) -> Self {
-        Self {
-            queue,
-            probes,
-            user: session.user_id.clone(),
-            device: session.device.clone(),
-            server: None,
-            requested,
-            start: Instant::now(),
-            bytes: 0,
+        if size == Some(previous.next_size) && elapsed >= 0.001 {
+            let bps = (previous.bytes as f64 * 8.0 / elapsed) as i64;
+            self.record(session, None, Signal::TestInterval, bps);
         }
     }
 
-    pub(super) fn stream(
-        queue: mpsc::Sender<Observation>,
-        probes: ClientProbes,
+    /// Times the reply to a client's speed test for `size` bytes.
+    pub(crate) fn test_reply(
+        self: &Arc<Self>,
+        session: AuthorizationSession,
+        size: Option<u64>,
+        mut body: Bytes,
+    ) -> impl Stream<Item = Result<Bytes, Infallible>> {
+        let (service, start, bytes) = (self.clone(), Instant::now(), body.len());
+        // Match the sequence by requested size. Jellyfin can pad its replies.
+        let next_size = match size {
+            Some(500_000) => Some(1_000_000),
+            Some(1_000_000) => Some(3_000_000),
+            _ => None,
+        };
+        if let Some(next_size) = next_size {
+            let key = (session.user_id.clone(), session.device.device_id.clone());
+            let test = ClientTest {
+                next_size,
+                bytes,
+                start,
+            };
+            self.tests.insert(key, test);
+        }
+        // Small slices make the timing follow the client's reads.
+        stream::poll_fn(move |_| {
+            let chunk = body.split_to(body.len().min(65536));
+            if chunk.is_empty() {
+                return Poll::Ready(None);
+            }
+            if body.is_empty() {
+                if let Some(bps) = rate(bytes, start.elapsed()) {
+                    service.record(&session, None, Signal::TestSend, bps);
+                }
+            }
+            Poll::Ready(Some(Ok(chunk)))
+        })
+    }
+
+    /// Passes a proxied body through unchanged while timing both of its legs.
+    /// `length` is the announced size, if any.
+    pub(crate) fn metered<E>(
+        self: &Arc<Self>,
         session: &AuthorizationSession,
         server: &Server,
-    ) -> Self {
-        Self {
-            server: Some(server.id),
-            ..Self::test(queue, probes, session, None)
-        }
-    }
-
-    pub(crate) fn observe(&mut self, length: usize, last: bool) {
-        self.bytes += length as u64;
-        if !Device::has_known_device_id(&self.device.device_id) {
-            return;
-        }
-        // Match the request sequence by requested size. Jellyfin can send
-        // padded responses, so use the actual byte count for the rate.
-        if last {
-            let next_size = match self.requested {
-                Some(500_000) if self.bytes >= 500_000 => Some(1_000_000),
-                Some(1_000_000) if self.bytes >= 1_000_000 => Some(3_000_000),
-                _ => None,
+        length: Option<usize>,
+        mut body: impl Stream<Item = Result<Bytes, E>> + Unpin,
+    ) -> impl Stream<Item = Result<Bytes, E>> {
+        let (service, session, server) = (self.clone(), session.clone(), server.clone());
+        let mut remaining = length;
+        let (mut start, mut bytes) = (Instant::now(), 0);
+        // Time between yielding a chunk and the next poll is spent waiting for
+        // the client. Pending polls wait for the backend.
+        let (mut yielded, mut waited) = (Some(start), Duration::ZERO);
+        stream::poll_fn(move |cx| {
+            if let Some(at) = yielded.take() {
+                waited += at.elapsed();
+            }
+            let next = body.poll_next_unpin(cx);
+            let last = match &next {
+                Poll::Ready(Some(Ok(chunk))) => {
+                    bytes += chunk.len();
+                    remaining = remaining.and_then(|left| left.checked_sub(chunk.len()));
+                    yielded = Some(Instant::now());
+                    remaining == Some(0)
+                }
+                Poll::Ready(None) => remaining.is_none(),
+                _ => return next,
             };
-            if let Some(next_size) = next_size {
-                self.probes.0.insert(
-                    (self.user.clone(), self.device.device_id.clone()),
-                    ClientProbe {
-                        next_size,
-                        bytes: self.bytes,
-                        start: self.start,
-                    },
-                );
+            let elapsed = start.elapsed();
+            // Slow links need longer than one interval to become measurable.
+            let measured = rate(bytes, elapsed).filter(|_| last || elapsed >= INTERVAL);
+            if let Some(bps) = measured {
+                service.record(&session, Some(&server), Signal::ProxySend, bps);
+                // A slow client can stop the proxy from reading. That is not
+                // the backend's speed.
+                if waited <= elapsed / 5 {
+                    service.record_backend(server.id, bps);
+                }
+                (start, bytes, waited) = (Instant::now(), 0, Duration::ZERO);
             }
-        }
-        if self.bytes < MIN_BYTES || (!last && self.server.is_none()) {
-            return;
-        }
-        let elapsed = self.start.elapsed();
-        if elapsed < MIN_TIME || (!last && elapsed < INTERVAL) {
-            return;
-        }
-        let _ = self.queue.try_send(Observation::Device(Sample {
-            user: self.user.clone(),
-            device: self.device.clone(),
-            server: self.server.map(|id| (id, MediaStreamingMode::Proxy)),
-            signal: match self.server {
-                Some(_) => Signal::ProxySend,
-                None => Signal::TestSend,
-            },
-            bps: bits_per_second(self.bytes, elapsed),
-        }));
-        self.start = Instant::now();
-        self.bytes = 0;
+            next
+        })
     }
-}
-
-/// Estimate body throughput after headers. A slow downstream can stop the
-/// proxy reading altogether. Skip those windows instead of attributing the
-/// reader's speed to the backend or extrapolating from already buffered data.
-pub(crate) struct BackendMeter {
-    queue: mpsc::Sender<Observation>,
-    server: ServerId,
-    start: Instant,
-    downstream: Duration,
-    bytes: u64,
-}
-
-impl BackendMeter {
-    pub(super) fn new(queue: mpsc::Sender<Observation>, server: ServerId) -> Self {
-        Self {
-            queue,
-            server,
-            start: Instant::now(),
-            downstream: Duration::ZERO,
-            bytes: 0,
-        }
-    }
-
-    /// A body that was read in one go, without a client to wait for.
-    pub(crate) fn complete(mut self, length: usize) {
-        self.observe(length, true, Duration::ZERO);
-    }
-
-    fn observe(&mut self, length: usize, last: bool, downstream: Duration) {
-        self.bytes += length as u64;
-        self.downstream += downstream;
-        let elapsed = self.start.elapsed();
-        if !last && elapsed < INTERVAL {
-            return;
-        }
-        if self.bytes >= MIN_BYTES && elapsed >= MIN_TIME && self.downstream <= elapsed / 5 {
-            let _ = self.queue.try_send(Observation::Backend {
-                server: self.server,
-                bps: bits_per_second(self.bytes, elapsed),
-            });
-        }
-        self.start = Instant::now();
-        self.downstream = Duration::ZERO;
-        self.bytes = 0;
-    }
-}
-
-/// Passes a proxied body through unchanged while timing both of its legs.
-/// `length` is the announced size, if any.
-pub(crate) fn metered<S, E>(
-    mut stream: S,
-    length: Option<u64>,
-    mut client: ClientMeter,
-    mut backend: BackendMeter,
-) -> impl Stream<Item = Result<Bytes, E>>
-where
-    S: Stream<Item = Result<Bytes, E>> + Unpin,
-{
-    let mut remaining = length;
-    // Time spent between yielding a chunk and the next poll is downstream
-    // backpressure. Pending polls wait on the backend.
-    let mut yielded = Some(Instant::now());
-    let mut downstream = Duration::ZERO;
-    futures_util::stream::poll_fn(move |cx| {
-        if let Some(at) = yielded.take() {
-            downstream += at.elapsed();
-        }
-        let next = stream.poll_next_unpin(cx);
-        match &next {
-            Poll::Ready(Some(Ok(bytes))) => {
-                remaining = remaining.and_then(|left| left.checked_sub(bytes.len() as u64));
-                let last = remaining == Some(0);
-                backend.observe(bytes.len(), last, std::mem::take(&mut downstream));
-                client.observe(bytes.len(), last);
-                yielded = Some(Instant::now());
-            }
-            Poll::Ready(None) if remaining.is_none() => {
-                backend.observe(0, true, downstream);
-                client.observe(0, true);
-            }
-            _ => {}
-        }
-        next
-    })
 }

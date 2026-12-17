@@ -1,24 +1,26 @@
 //! How fast devices, Jellyswarrm and backends reach each other.
 //!
-//! Observations are passive and best effort. [`BandwidthService`] stores the
-//! latest one per connection and source, and answers with the estimate that
-//! describes each connection best. Callers never interpret raw observations.
+//! Transfers and playback reports leave passive, best-effort observations.
+//! [`BandwidthService`] keeps the latest one per connection and source, and
+//! answers with the one that describes each connection best.
 
 mod meter;
 mod redirect;
-mod storage;
 
-pub(crate) use meter::metered;
-pub(crate) use storage::BandwidthService;
+use crate::{
+    auth::service::AuthorizationSession,
+    domain::{ids::ServerId, user_id::UserId},
+    protocol::device::Device,
+    servers::Server,
+};
+use sqlx::{query::Query, sqlite::SqliteArguments, FromRow, Sqlite, SqlitePool};
+use std::collections::{BTreeMap, HashMap};
+use tokio::task::JoinHandle;
 
-use crate::domain::ids::ServerId;
-use std::collections::HashMap;
-
-/// Where an observation of a device's connection comes from.
+/// Where an estimate comes from, and so how far it can be trusted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
 pub(crate) enum Signal {
-    /// Time between two requests of the client's own speed test. A backend
-    /// answers that test, but only Jellyswarrm's reply is timed.
+    /// Time between two requests of the client's own speed test.
     #[sqlx(rename = "Test interval")]
     TestInterval,
     /// Time Jellyswarrm needed to send a speed test reply.
@@ -27,167 +29,203 @@ pub(crate) enum Signal {
     /// A proxied stream, which the backend can slow down as well.
     #[sqlx(rename = "Proxy send")]
     ProxySend,
-    /// A preference of the client, never a speed.
-    #[sqlx(rename = "Client limit")]
-    ClientLimit,
-    /// A download from the backend that the client timed itself.
-    #[sqlx(rename = "Client test")]
-    ClientTest,
+    /// A transfer from a backend to Jellyswarrm.
+    Backend,
+    /// How fast a player filled its buffer straight from a backend.
     #[sqlx(rename = "Buffer growth")]
     BufferGrowth,
+    /// Playback kept up, so the connection is at least this fast.
     #[sqlx(rename = "Playback floor")]
     PlaybackFloor,
+    /// The same for a transcode, assuming it reaches its target bitrate.
     #[sqlx(rename = "Transcode floor")]
     TranscodeFloor,
+    /// Played from the buffer. The connection's speed is unknown.
     #[sqlx(rename = "Buffered playback")]
     BufferedPlayback,
 }
 
-/// What an estimate says about the connection's real speed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Bound {
-    Measured,
-    /// Playback kept up, so the connection may be far faster.
-    AtLeast,
-    /// Played from the buffer. The connection's speed is unknown.
-    PlaybackOnly,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::FromRow)]
+pub(crate) struct Estimate {
+    pub(crate) bps: i64,
+    /// In seconds.
+    pub(crate) age: i64,
+    pub(crate) signal: Signal,
 }
 
-impl Signal {
-    pub(crate) fn bound(self) -> Bound {
-        match self {
-            Self::PlaybackFloor | Self::TranscodeFloor => Bound::AtLeast,
-            Self::BufferedPlayback | Self::ClientLimit => Bound::PlaybackOnly,
-            Self::TestInterval
-            | Self::TestSend
-            | Self::ProxySend
-            | Self::ClientTest
-            | Self::BufferGrowth => Bound::Measured,
+impl Estimate {
+    /// Whether this still says more about a connection than a newer estimate.
+    fn outlives(self, newer: Self) -> bool {
+        use Signal::*;
+        match (self.signal, newer.signal) {
+            (TestInterval, TestSend | ProxySend) | (TestSend, ProxySend) => true,
+            (BufferGrowth, PlaybackFloor | TranscodeFloor) => self.bps >= newer.bps,
+            (BufferGrowth | PlaybackFloor | TranscodeFloor, BufferedPlayback) => true,
+            _ => false,
         }
     }
 }
 
-/// A transfer rate in bits per second, and its age in seconds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::FromRow)]
-pub(crate) struct Rate {
-    pub(crate) bps: i64,
-    pub(crate) age: i64,
-}
-
-/// The best known rate of one connection of a device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Estimate {
-    pub(crate) rate: Rate,
-    pub(crate) signal: Signal,
-}
-
-/// One device of a user, with what its recent connections achieved.
-#[derive(Debug)]
+/// What the recent connections of one device achieved.
 pub(crate) struct DeviceSpeeds {
     pub(crate) name: String,
     /// To Jellyswarrm. Applies to everything that is proxied.
     pub(crate) proxy: Option<Estimate>,
-    /// Straight to a backend, while that backend was in redirect mode.
+    /// Straight to a backend in redirect mode.
     pub(crate) direct: HashMap<ServerId, Estimate>,
 }
 
-/// One device's connection to Jellyswarrm. A speed test beats a proxied
-/// stream, which may have been paced by the backend.
-fn proxy_estimate(observations: &[Estimate]) -> Option<Estimate> {
-    observations
-        .iter()
-        .filter_map(|estimate| {
-            let priority = match estimate.signal {
-                Signal::TestInterval => 0,
-                Signal::TestSend => 1,
-                Signal::ProxySend => 2,
-                _ => return None,
-            };
-            Some(((priority, estimate.rate.age), *estimate))
-        })
-        .min_by_key(|(key, _)| *key)
-        .map(|(_, estimate)| estimate)
+#[derive(sqlx::FromRow)]
+struct Row {
+    device_id: String,
+    device: String,
+    server_id: Option<i64>,
+    #[sqlx(flatten)]
+    estimate: Estimate,
 }
 
-/// One device's connection to one backend. Steady playback only proves a lower
-/// bound, so it matters without a measurement or once it exceeds an older one.
-fn direct_estimate(observations: &[Estimate]) -> Option<Estimate> {
-    let newest = |bound: Bound| {
-        observations
-            .iter()
-            .filter(|estimate| match estimate.signal {
-                Signal::ClientTest
-                | Signal::BufferGrowth
-                | Signal::PlaybackFloor
-                | Signal::TranscodeFloor
-                | Signal::BufferedPlayback => estimate.signal.bound() == bound,
-                Signal::TestInterval
-                | Signal::TestSend
-                | Signal::ProxySend
-                | Signal::ClientLimit => false,
-            })
-            .min_by_key(|estimate| estimate.rate.age)
-            .copied()
-    };
-    match (newest(Bound::Measured), newest(Bound::AtLeast)) {
-        (Some(speed), Some(floor))
-            if floor.rate.age < speed.rate.age && floor.rate.bps > speed.rate.bps =>
-        {
-            Some(floor)
+pub(crate) struct BandwidthService {
+    pool: SqlitePool,
+    tests: meter::ClientTests,
+    plays: redirect::Plays,
+}
+
+impl BandwidthService {
+    pub(crate) fn new(pool: SqlitePool) -> Self {
+        Self {
+            pool,
+            tests: meter::client_tests(),
+            plays: redirect::plays(),
         }
-        (Some(speed), _) => Some(speed),
-        (None, floor) => floor.or_else(|| newest(Bound::PlaybackOnly)),
+    }
+
+    /// The user's devices of the last 24 hours, by client device ID.
+    pub(crate) async fn devices(
+        &self,
+        user: &UserId,
+    ) -> Result<BTreeMap<String, DeviceSpeeds>, sqlx::Error> {
+        let rows = sqlx::query(
+            "SELECT device_id, device, server_id, signal, bps, unixepoch() - updated AS age
+             FROM bandwidth_profiles WHERE user_id = ? AND updated >= unixepoch() - 86400
+             ORDER BY updated DESC",
+        )
+        .bind(user)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut devices = BTreeMap::new();
+        // Skips signals that only another version knows.
+        for row in rows.iter().filter_map(|row| Row::from_row(row).ok()) {
+            let device = devices
+                .entry(row.device_id)
+                .or_insert_with(|| DeviceSpeeds {
+                    name: row.device,
+                    proxy: None,
+                    direct: HashMap::new(),
+                });
+            let older = row.estimate;
+            let best = match row.server_id {
+                Some(server) if older.signal != Signal::ProxySend => {
+                    device.direct.entry(ServerId::new(server)).or_insert(older)
+                }
+                _ => device.proxy.get_or_insert(older),
+            };
+            if older.outlives(*best) {
+                *best = older;
+            }
+        }
+        Ok(devices)
+    }
+
+    /// How fast Jellyswarrm reached each backend in the last 24 hours.
+    pub(crate) async fn backends(&self) -> Result<HashMap<ServerId, Estimate>, sqlx::Error> {
+        let rows: Vec<(i64, i64, i64)> = sqlx::query_as(
+            "SELECT server_id, bps, unixepoch() - updated FROM backend_bandwidth
+             WHERE updated >= unixepoch() - 86400",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let signal = Signal::Backend;
+        Ok(rows
+            .into_iter()
+            .map(|(server, bps, age)| (ServerId::new(server), Estimate { bps, age, signal }))
+            .collect())
+    }
+
+    pub(crate) fn record_backend(&self, server: ServerId, bps: i64) -> JoinHandle<()> {
+        self.save(
+            sqlx::query(
+                "INSERT INTO backend_bandwidth(server_id, bps) VALUES (?, ?)
+                 ON CONFLICT(server_id) DO UPDATE SET bps = excluded.bps, updated = unixepoch()",
+            )
+            .bind(server.as_i64())
+            .bind(bps),
+        )
+    }
+
+    /// `server` is `None` for speed tests, which end at Jellyswarrm.
+    fn record(
+        &self,
+        session: &AuthorizationSession,
+        server: Option<&Server>,
+        signal: Signal,
+        bps: i64,
+    ) {
+        let device = &session.device;
+        if !Device::has_known_device_id(&device.device_id) {
+            return;
+        }
+        let mode = server.map(|server| server.media_streaming_mode.to_string());
+        self.save(
+            sqlx::query(
+                "INSERT INTO bandwidth_profiles(user_id, device_id, device, server_id, mode, signal, bps)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT DO UPDATE SET device = excluded.device, bps = excluded.bps,
+                     samples = samples + 1, updated = unixepoch()",
+            )
+            .bind(session.user_id.clone())
+            .bind(device.device_id.clone())
+            .bind(device.device.clone())
+            .bind(server.map(|server| server.id.as_i64()))
+            .bind(mode.unwrap_or_default())
+            .bind(signal)
+            .bind(bps),
+        );
+    }
+
+    /// In the background: a busy database must not stall playback.
+    fn save(&self, query: Query<'static, Sqlite, SqliteArguments<'static>>) -> JoinHandle<()> {
+        let pool = self.pool.clone();
+        tokio::spawn(async move {
+            if let Err(error) = query.execute(&pool).await {
+                tracing::warn!(%error, "Could not save bandwidth observation");
+            }
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Signal::*, *};
 
-    fn seen(signal: Signal, bps: i64, age: i64) -> Estimate {
-        Estimate {
-            rate: Rate { bps, age },
+    #[test]
+    fn better_sources_outlive_newer_estimates() {
+        let seen = |signal, bps| Estimate {
+            bps,
+            age: 0,
             signal,
-        }
-    }
-
-    #[test]
-    fn a_speed_test_outranks_newer_proxied_streams() {
-        let stream = seen(Signal::ProxySend, 9, 0);
-        let send = seen(Signal::TestSend, 80, 10);
-        let interval = seen(Signal::TestInterval, 42, 20);
-        let limit = seen(Signal::ClientLimit, 30, 0);
-        let direct = seen(Signal::BufferGrowth, 50, 0);
-        assert_eq!(
-            proxy_estimate(&[limit, stream, send, interval]),
-            Some(interval)
-        );
-        assert_eq!(proxy_estimate(&[limit, stream, send]), Some(send));
-        assert_eq!(
-            proxy_estimate(&[stream, seen(Signal::ProxySend, 20, 5)]),
-            Some(stream)
-        );
-        assert_eq!(proxy_estimate(&[limit, direct]), None);
-    }
-
-    #[test]
-    fn steady_playback_only_raises_older_direct_measurements() {
-        let speed = seen(Signal::BufferGrowth, 20, 60);
-        let buffered = seen(Signal::BufferedPlayback, 99, 0);
-        let faster = seen(Signal::PlaybackFloor, 30, 10);
-        assert_eq!(direct_estimate(&[speed, faster, buffered]), Some(faster));
-        for floor in [
-            seen(Signal::PlaybackFloor, 10, 10),
-            seen(Signal::TranscodeFloor, 30, 90),
+        };
+        for (older, newer, outlives) in [
+            (seen(TestInterval, 42), seen(TestSend, 80), true),
+            (seen(TestSend, 42), seen(ProxySend, 80), true),
+            (seen(ProxySend, 80), seen(TestSend, 42), false),
+            (seen(ProxySend, 80), seen(ProxySend, 42), false),
+            // Steady playback only proves a lower bound.
+            (seen(BufferGrowth, 20), seen(PlaybackFloor, 10), true),
+            (seen(BufferGrowth, 20), seen(TranscodeFloor, 30), false),
+            (seen(PlaybackFloor, 30), seen(BufferGrowth, 20), false),
+            (seen(PlaybackFloor, 10), seen(BufferedPlayback, 99), true),
         ] {
-            assert_eq!(direct_estimate(&[floor, speed, buffered]), Some(speed));
-            assert_eq!(direct_estimate(&[floor, buffered]), Some(floor));
+            assert_eq!(older.outlives(newer), outlives, "{older:?} {newer:?}");
         }
-        assert_eq!(direct_estimate(&[buffered]), Some(buffered));
-        let unrelated = [
-            seen(Signal::ClientLimit, 1, 0),
-            seen(Signal::TestSend, 1, 0),
-        ];
-        assert_eq!(direct_estimate(&unrelated), None);
     }
 }

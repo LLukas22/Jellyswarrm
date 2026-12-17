@@ -49,8 +49,6 @@ impl MediaFixture {
         let media_storage = Arc::new(MediaStorageService::new(pool.clone()));
         let statistics = Arc::new(StatisticsService::new(pool.clone()));
         let bandwidth = Arc::new(BandwidthService::new(pool.clone()));
-        let writer = bandwidth.clone();
-        tokio::spawn(async move { writer.write_loop().await });
         let virtual_library_service = Arc::new(VirtualLibraryService::new(
             pool,
             (*server_storage).clone(),

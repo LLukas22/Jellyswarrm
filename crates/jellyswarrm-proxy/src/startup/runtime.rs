@@ -21,10 +21,6 @@ impl ApplicationRuntime {
         media: crate::application::media_services::MediaServices,
     ) -> Self {
         let mut tasks = JoinSet::new();
-        let bandwidth = media.bandwidth.clone();
-        tasks.spawn(async move {
-            bandwidth.write_loop().await;
-        });
         tasks.spawn(async move {
             sessions.maintenance_loop(expiry_days).await;
         });

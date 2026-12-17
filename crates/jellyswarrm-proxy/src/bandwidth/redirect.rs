@@ -11,7 +11,7 @@ use crate::{
     auth::service::AuthorizationSession,
     config::MediaStreamingMode,
     domain::{
-        ids::{normalize_media_id, BackendItemId, PlaybackSessionId, ServerId},
+        ids::{normalize_media_id, PlaybackSessionId, ServerId},
         user_id::UserId,
     },
     protocol::{models::MediaSource, routes::PlaybackSessionAction},
@@ -28,26 +28,17 @@ const MIN_INTERVAL: f64 = 5.0;
 const MAX_INTERVAL: Duration = Duration::from_secs(45);
 const HISTORY: Duration = Duration::from_secs(300);
 
-#[derive(Clone, Hash, Eq, PartialEq)]
-struct Path {
-    user: UserId,
-    device: String,
-    server: ServerId,
+/// Bounded, in-memory only. Nothing but the final rate is stored.
+pub(super) type Plays = Cache<(UserId, String, ServerId, PlaybackSessionId), Arc<Mutex<Playback>>>;
+
+pub(super) fn plays() -> Plays {
+    Cache::builder()
+        .max_capacity(4096)
+        .time_to_idle(Duration::from_secs(3600))
+        .build()
 }
 
-impl Path {
-    fn new(session: &AuthorizationSession, server: &Server) -> Self {
-        Self {
-            user: session.user_id.clone(),
-            device: session.device.device_id.clone(),
-            server: server.id,
-        }
-    }
-}
-
-struct Playback {
-    item: BackendItemId,
-    negotiated: Instant,
+pub(super) struct Playback {
     sources: Vec<Source>,
     window: Window,
 }
@@ -86,115 +77,68 @@ impl Source {
     }
 }
 
-/// Bounded, in-memory only. Nothing but the final rate is stored.
-pub(super) struct Redirects {
-    plays: Cache<(Path, PlaybackSessionId), Arc<Mutex<Playback>>>,
-    /// Jellyfin Web omits the play session from direct play URLs, so a redirect
-    /// can only be tied to its device and item.
-    sent: Cache<(Path, BackendItemId), Instant>,
-}
-
-impl Default for Redirects {
-    fn default() -> Self {
-        let idle = Duration::from_secs(3600);
-        Self {
-            plays: Cache::builder()
-                .max_capacity(4096)
-                .time_to_idle(idle)
-                .build(),
-            sent: Cache::builder()
-                .max_capacity(4096)
-                .time_to_idle(idle)
-                .build(),
-        }
-    }
-}
-
 impl BandwidthService {
+    /// Remembers the bitrates a player was offered, for its later reports.
     pub(crate) fn negotiated(
         &self,
         session: &AuthorizationSession,
         server: &Server,
         id: &PlaybackSessionId,
-        item: &BackendItemId,
         sources: &[MediaSource],
     ) {
-        if server.media_streaming_mode != MediaStreamingMode::Redirect {
-            return;
-        }
-        let sources = sources.iter().filter_map(Source::new).collect();
-        self.redirects.plays.insert(
-            (Path::new(session, server), id.clone()),
-            Arc::new(Mutex::new(Playback {
-                item: item.normalized(),
-                negotiated: Instant::now(),
-                sources,
+        if server.media_streaming_mode == MediaStreamingMode::Redirect {
+            let play = Playback {
+                sources: sources.iter().filter_map(Source::new).collect(),
                 window: Window::default(),
-            })),
-        );
+            };
+            self.plays
+                .insert(play_key(session, server, id.clone()), Arc::new(play.into()));
+        }
     }
 
-    pub(crate) fn redirected(
-        &self,
-        session: &AuthorizationSession,
-        server: &Server,
-        item: &BackendItemId,
-    ) {
-        self.redirects.sent.insert(
-            (Path::new(session, server), item.normalized()),
-            Instant::now(),
-        );
-    }
-
-    /// `body` is the playback report as the client sent it, received at `at`.
+    /// `body` is the playback report as the client sent it just now.
     pub(crate) fn progress(
         &self,
         session: &AuthorizationSession,
         server: &Server,
-        item: &BackendItemId,
         action: PlaybackSessionAction,
         body: &Value,
-        at: Instant,
     ) {
-        if server.media_streaming_mode != MediaStreamingMode::Redirect {
-            return;
-        }
         let Some(id) = field(body, "PlaySessionId").and_then(Value::as_str) else {
             return;
         };
-        let path = Path::new(session, server);
-        let key = (path.clone(), id.into());
-        let Some(play) = self.redirects.plays.get(&key) else {
+        let key = play_key(session, server, id.into());
+        if action == PlaybackSessionAction::Remove {
+            self.plays.invalidate(&key);
+            return;
+        }
+        let Some(play) = self.plays.get(&key) else {
             return;
         };
-        if action == PlaybackSessionAction::Remove {
-            self.redirects.plays.invalidate(&key);
-            return;
-        }
         let Ok(mut play) = play.lock() else { return };
-        let redirected = [play.item.clone(), item.normalized()]
-            .into_iter()
-            .filter_map(|item| self.redirects.sent.get(&(path.clone(), item)))
-            .any(|sent| sent >= play.negotiated);
-        if !redirected {
+        let Some(point) = Point::read(body, Instant::now(), &play.sources) else {
+            play.window = Window::default();
             return;
-        }
-        match Point::read(body, at, &play.sources) {
-            Some(point) => {
-                let transcoded = point.transcoded;
-                if let Some(reading) = play.window.push(point) {
-                    let (signal, bps) = match reading {
-                        Reading::Buffered(bps) => (Signal::BufferedPlayback, bps),
-                        Reading::Speed(bps) => (Signal::BufferGrowth, bps),
-                        Reading::AtLeast(bps) if transcoded => (Signal::TranscodeFloor, bps),
-                        Reading::AtLeast(bps) => (Signal::PlaybackFloor, bps),
-                    };
-                    self.record(session, Some(server), signal, bps);
-                }
-            }
-            None => play.window = Window::default(),
-        }
+        };
+        let transcoded = point.transcoded;
+        let (signal, bps) = match play.window.push(point) {
+            Some(Reading::Buffered(bps)) => (Signal::BufferedPlayback, bps),
+            Some(Reading::Speed(bps)) => (Signal::BufferGrowth, bps),
+            Some(Reading::AtLeast(bps)) if transcoded => (Signal::TranscodeFloor, bps),
+            Some(Reading::AtLeast(bps)) => (Signal::PlaybackFloor, bps),
+            None => return,
+        };
+        self.record(session, Some(server), signal, bps);
     }
+}
+
+fn play_key(
+    session: &AuthorizationSession,
+    server: &Server,
+    id: PlaybackSessionId,
+) -> (UserId, String, ServerId, PlaybackSessionId) {
+    let device = session.device.device_id.clone();
+    (session.user_id.clone(), device, server.id, id)
 }
 
 fn field<'a>(body: &'a Value, name: &str) -> Option<&'a Value> {
