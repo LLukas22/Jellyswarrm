@@ -181,6 +181,12 @@ fn next_id() -> u64 {
 }
 
 impl Snapshot {
+    fn is_current(&self, user_data_revision: u64) -> bool {
+        self.user_data_revision >= user_data_revision
+            && !self.baseline.as_ref().is_some_and(|b| b.dirty())
+            && *self.refresh_at.lock().unwrap() > Instant::now()
+    }
+
     fn new(
         listing: StoredListing,
         report: super::scan::CatalogReport,
@@ -712,7 +718,7 @@ impl CatalogSnapshots {
         user_data_revision: u64,
         current_user_data: bool,
         freshness: Freshness,
-        options: BuildOptions,
+        mut options: BuildOptions,
         build: impl std::future::Future<Output = Result<SnapshotResponse, ApplicationError>>
             + Send
             + 'static,
@@ -727,32 +733,15 @@ impl CatalogSnapshots {
                     .await;
             }
         }
-        if let Some(snapshot) = hit {
-            // A cached report can have failures only for unavailable servers.
-            // Keep the deadline expired until verification succeeds, so concurrent
-            // callers join the same refresh and failures cannot renew stale data.
-            if snapshot.report.failure_count() > 0 {
-                let due = *snapshot.refresh_at.lock().unwrap() <= Instant::now()
-                    || snapshot.baseline.as_ref().is_some_and(|b| b.dirty())
-                    || snapshot.user_data_revision < user_data_revision;
-                if !due {
-                    return Ok((snapshot, None));
-                }
-                return self
-                    .start_build(
-                        key,
-                        user_data_revision,
-                        freshness,
-                        BuildOptions {
-                            stale: Some(snapshot),
-                            ..options
-                        },
-                        build,
-                    )
-                    .await
-                    .map(|snapshot| (snapshot, None))
-                    .map_err(ApplicationError::Shared);
+        // A due outage listing must be verified before serving it. Leave its
+        // deadline expired so concurrent readers join the build and failures retry.
+        if let Some(snapshot) = hit.take_if(|s| s.report.failure_count() > 0) {
+            if snapshot.is_current(user_data_revision) {
+                return Ok((snapshot, None));
             }
+            options.stale = Some(snapshot);
+        }
+        if let Some(snapshot) = hit {
             // Serve the stale listing now. The rebuild replaces it for later
             // requests, and a failed or partial one leaves it alone.
             let refresh = Self::claim_refresh(&snapshot).then(|| {
@@ -1312,6 +1301,14 @@ fn depends_on_user_data(query: &super::query::CatalogQuery) -> bool {
         "Dislikes",
         "IsFavoriteOrLikes",
     ];
+    const SORTS: &[&str] = &[
+        "DatePlayed",
+        "SeriesDatePlayed",
+        "PlayCount",
+        "IsFavoriteOrLiked",
+        "IsPlayed",
+        "IsUnplayed",
+    ];
     let listed = |value: &str, names: &[&str]| {
         value.split(',').any(|value| {
             names
@@ -1321,7 +1318,7 @@ fn depends_on_user_data(query: &super::query::CatalogQuery) -> bool {
     };
     query.parameters().iter().any(|(key, value)| {
         (key.eq_ignore_ascii_case("Filters") && listed(value, FILTERS))
-            || (key.eq_ignore_ascii_case("SortBy") && listed(value, super::query::USER_DATA_SORTS))
+            || (key.eq_ignore_ascii_case("SortBy") && listed(value, SORTS))
             || ["IsPlayed", "IsFavorite", "IsLiked", "IsResumable"]
                 .iter()
                 .any(|name| key.eq_ignore_ascii_case(name))
@@ -1654,9 +1651,11 @@ impl SnapshotRequest {
         let key = hex::encode(hash.finalize());
         let reuse = if row {
             state.catalog_snapshots.cached(&key).filter(|snapshot| {
-                (!current_user_data || snapshot.user_data_revision >= revisions.user_data)
-                    && !snapshot.baseline.as_ref().is_some_and(|b| b.dirty())
-                    && *snapshot.refresh_at.lock().unwrap() > Instant::now()
+                snapshot.is_current(if current_user_data {
+                    revisions.user_data
+                } else {
+                    0
+                })
             })
         } else {
             None
@@ -2375,6 +2374,10 @@ mod materialization_tests {
     }
 
     fn result(outcome: FetchOutcome) -> SnapshotResponse {
+        reported(outcome, 0)
+    }
+
+    fn reported(outcome: FetchOutcome, unavailable: usize) -> SnapshotResponse {
         SnapshotResponse {
             response: serde_json::json!({"Items": [{"Id": "a", "Future": {"kept": true}}, {"Id": "b"}], "TotalRecordCount": 2, "FutureEnvelope": 42}).into(),
             report: crate::application::catalog::scan::CatalogReport::new(
@@ -2383,7 +2386,7 @@ mod materialization_tests {
                     parent_id: Some("library".into()),
                     outcome,
                 }],
-                0,
+                unavailable,
             ),
         }
     }
@@ -2505,16 +2508,12 @@ mod materialization_tests {
     #[tokio::test]
     async fn a_failed_outage_refresh_stays_due_until_a_successful_retry() {
         let cache = Arc::new(CatalogSnapshots::default());
-        let build = || async {
-            let mut response = result(FetchOutcome::Complete);
-            response.report =
-                super::super::scan::CatalogReport::new(response.report.outcomes().to_vec(), 1);
-            Ok(response)
+        let build = || {
+            cache.materialize("outage".into(), 0, async {
+                Ok(reported(FetchOutcome::Complete, 1))
+            })
         };
-        let old = cache
-            .materialize("outage".into(), 0, build())
-            .await
-            .unwrap();
+        let old = build().await.unwrap();
         cache.age();
         assert!(cache
             .materialize("outage".into(), 0, async {
@@ -2522,10 +2521,7 @@ mod materialization_tests {
             })
             .await
             .is_err());
-        let retry = cache
-            .materialize("outage".into(), 0, build())
-            .await
-            .unwrap();
+        let retry = build().await.unwrap();
         assert!(!Arc::ptr_eq(&old, &retry));
         let hit = cache
             .materialize("outage".into(), 0, async {

@@ -321,56 +321,6 @@ mod tests {
         assert!(racing.restore(1).await.is_none());
     }
 
-    #[tokio::test]
-    async fn a_directory_is_reused_only_under_an_unbroken_silent_stream() {
-        let signal = Arc::new(Signal::default());
-        let plan = |age| Plan {
-            started: Instant::now() - age,
-            inputs: vec![Input {
-                epoch: signal.read(),
-                signal: signal.clone(),
-                check: Check::Stream,
-                reuse: Default::default(),
-                scanned: Default::default(),
-            }],
-            per_source: 0,
-            client: reqwest::Client::new(),
-        };
-        let scanned = |age| {
-            let plan = plan(age);
-            plan.record(0, 1);
-            plan.baseline(0)
-        };
-        let unchanged = |old| async move { plan(Duration::ZERO).unchanged(&old).await };
-
-        // Without a stream nothing vouches for the list, and neither does a
-        // stream that connected only after the scan began.
-        let before = scanned(Duration::ZERO);
-        assert!(!unchanged(scanned(Duration::ZERO)).await);
-        signal.epoch.fetch_add(1, Ordering::Release);
-        assert!(!unchanged(before).await);
-
-        assert!(unchanged(scanned(Duration::ZERO)).await);
-        let nearly = super::super::RECONCILE_AFTER - Duration::from_secs(60);
-        assert!(unchanged(scanned(nearly)).await);
-        assert!(!unchanged(scanned(super::super::RECONCILE_AFTER)).await);
-
-        let old = scanned(Duration::ZERO);
-        signal.event(r#"{"MessageType":"UserDataChanged"}"#);
-        assert!(!old.dirty());
-        signal.event(r#"{"MessageType":"LibraryChanged"}"#);
-        assert!(old.dirty());
-        assert!(!unchanged(old).await);
-
-        // A gap may have hidden an event, even once the stream is back.
-        let old = scanned(Duration::ZERO);
-        signal.epoch.fetch_add(1, Ordering::Release);
-        assert!(old.dirty());
-        assert!(!unchanged(scanned(Duration::ZERO)).await);
-        signal.epoch.fetch_add(1, Ordering::Release);
-        assert!(!unchanged(old).await);
-    }
-
     #[test]
     fn keep_alive_follows_half_the_server_timeout() {
         let period = |text| keep_alive_period(text);
@@ -438,9 +388,44 @@ mod tests {
 
     #[tokio::test]
     async fn continuous_stream_skips_http_and_events_and_disconnects_trigger_refresh() {
+        check_stream(|| {
+            Check::Inventory(Probe {
+                base: "invalid".into(),
+                auth: String::new(),
+                params: vec![],
+            })
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_directory_is_reused_only_under_an_unbroken_silent_stream() {
+        check_stream(|| Check::Stream).await;
+    }
+
+    async fn check_stream(check: impl Fn() -> Check) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("ws://{}/jellyfin/socket", listener.local_addr().unwrap());
         let signal = Arc::new(Signal::default());
+        let make_plan = |age| {
+            let plan = Plan {
+                started: Instant::now() - age,
+                inputs: vec![Input {
+                    signal: signal.clone(),
+                    epoch: signal.read(),
+                    reuse: Default::default(),
+                    scanned: Default::default(),
+                    check: check(),
+                }],
+                per_source: 0,
+                client: reqwest::Client::new(),
+            };
+            plan.record(0, 1);
+            plan
+        };
+        let disconnected = make_plan(Duration::ZERO);
+        let before = disconnected.baseline(0);
+        assert!(!disconnected.unchanged(&before).await);
         let task = tokio::spawn(listen(
             base,
             "test-secret".into(),
@@ -461,29 +446,12 @@ mod tests {
             .await
             .unwrap();
         wait_until(|| signal.read() == 1).await;
-        let make_plan = |age| {
-            let plan = Plan {
-                started: Instant::now() - age,
-                inputs: vec![Input {
-                    signal: signal.clone(),
-                    epoch: signal.read(),
-                    reuse: Default::default(),
-                    scanned: Default::default(),
-                    check: Check::Inventory(Probe {
-                        base: "invalid".into(),
-                        auth: String::new(),
-                        params: vec![],
-                    }),
-                }],
-                per_source: 0,
-                client: reqwest::Client::new(),
-            };
-            plan.record(0, 1);
-            plan
-        };
         let plan = make_plan(Duration::ZERO);
+        assert!(!plan.unchanged(&before).await);
         let baseline = |age| make_plan(age).baseline(0);
         let old = baseline(Duration::ZERO);
+        let nearly = super::super::RECONCILE_AFTER - Duration::from_secs(60);
+        assert!(plan.unchanged(&baseline(nearly)).await);
         assert!(plan.unchanged(&old).await);
         assert!(
             !plan
@@ -512,5 +480,7 @@ mod tests {
             .unwrap();
         assert!(fresh.claim_change());
         assert!(!plan.unchanged(&fresh).await);
+        signal.epoch.fetch_add(1, Ordering::Release);
+        assert!(!make_plan(Duration::ZERO).unchanged(&fresh).await);
     }
 }

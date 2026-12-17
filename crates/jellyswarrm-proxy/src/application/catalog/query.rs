@@ -132,21 +132,23 @@ fn is_user_scoped(path: &str) -> bool {
 
 /// Only display and paging parameters: no ParentId, Recursive or filters.
 pub(super) fn has_only_presentation_parameters(url: &url::Url) -> bool {
-    url.query_pairs().all(|(key, _)| {
-        matches!(
-            key.to_ascii_lowercase().as_str(),
-            "userid"
-                | "fields"
-                | "startindex"
-                | "limit"
-                | "enableimages"
-                | "enableuserdata"
-                | "enableimagetypes"
-                | "imagetypelimit"
-                | "api_key"
-                | "apikey"
-        )
-    })
+    url.query_pairs().all(|(key, _)| presentation_key(&key))
+}
+
+fn presentation_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "userid"
+            | "fields"
+            | "startindex"
+            | "limit"
+            | "enableimages"
+            | "enableuserdata"
+            | "enableimagetypes"
+            | "imagetypelimit"
+            | "api_key"
+            | "apikey"
+    )
 }
 
 fn parent_path(path: &str) -> &str {
@@ -158,17 +160,6 @@ fn parent_path(path: &str) -> &str {
 fn last_segment(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
-
-/// `SortBy` values that order a listing by the viewer's watched, favorite or
-/// rating state.
-pub(super) const USER_DATA_SORTS: &[&str] = &[
-    "DatePlayed",
-    "SeriesDatePlayed",
-    "PlayCount",
-    "IsFavoriteOrLiked",
-    "IsPlayed",
-    "IsUnplayed",
-];
 
 /// Item types that change with the guide or a channel's own source, without a
 /// library event.
@@ -315,17 +306,7 @@ impl CatalogQuery {
         for (key, value) in &self.parameters {
             let mut values = value.split(',').map(str::trim);
             let known = match key.to_ascii_lowercase().as_str() {
-                "userid"
-                | "parentid"
-                | "fields"
-                | "sortorder"
-                | "enableimages"
-                | "enableimagetypes"
-                | "imagetypelimit"
-                | "enableuserdata"
-                | "enabletotalrecordcount"
-                | "api_key"
-                | "apikey" => true,
+                "parentid" | "sortorder" | "enabletotalrecordcount" => true,
                 "sortby" => values.all(|sort| {
                     [
                         "SortName",
@@ -358,7 +339,7 @@ impl CatalogQuery {
                     video = value.eq_ignore_ascii_case("Video");
                     !directory && video
                 }
-                _ => false,
+                _ => presentation_key(key),
             };
             if !known {
                 return false;

@@ -436,18 +436,32 @@ mod tests {
             "Years?",
             "Studios?",
         ] {
-            let original_request = reqwest::Request::new(reqwest::Method::GET,
-                format!("http://localhost/{path}&userId={}&fields=PrimaryImageAspectRatio&fields=CanDelete&fields=MediaSourceCount&imageTypeLimit=1&enableTotalRecordCount=false&limit=1&searchTerm=before",user.id).parse().unwrap());
-            let context = RequestContext::new(&original_request, Some(JellyfinAuthorization::XEmbyToken("client".into())),
-                Some(user.clone()),Some(sessions.clone()),Some(scope.clone()));
-            let result = get_catalog(&state,OperationRequest {original_request,context,body_analysis:None})
-                .await.unwrap().into_json().unwrap();
+            let url = format!("/{path}&userId={}&fields=PrimaryImageAspectRatio&fields=CanDelete&fields=MediaSourceCount&imageTypeLimit=1&enableTotalRecordCount=false&limit=1&searchTerm=before",user.id);
+            let input = client_request(&url, &user, &sessions, &scope);
+            let result = super::super::as_json::get_catalog(&state, input).await.unwrap();
             let expected = usize::from(!path.contains("LiveTvProgram"));
             assert_eq!(result["Items"].as_array().unwrap().len(),expected,"{path}");
         }
         for backend in upstreams {
             backend.verify().await;
         }
+    }
+
+    fn client_request(
+        path: &str,
+        user: &LocalUser,
+        sessions: &[(AuthorizationSession, crate::servers::Server)],
+        scope: &VirtualLibraryAccessScope,
+    ) -> OperationRequest {
+        let mut input = super::super::tests::request(path, sessions);
+        input.context = RequestContext::new(
+            &input.original_request,
+            Some(JellyfinAuthorization::XEmbyToken("client".into())),
+            Some(user.clone()),
+            Some(sessions.to_vec()),
+            Some(scope.clone()),
+        );
+        input
     }
 
     /// Paths requested per pass and server. The optional clock measures only
@@ -544,34 +558,14 @@ mod tests {
                 continue;
             }
             // Reused sources keep their names, labelled once.
-            let request = reqwest::Request::new(
-                reqwest::Method::GET,
-                format!("http://localhost/Persons?ExcludePersonTypes=Artist,AlbumArtist&userId={}&Fields=PrimaryImageAspectRatio,CanDelete,MediaSourceCount", user.id).parse().unwrap(),
-            );
-            let context = RequestContext::new(
-                &request,
-                Some(JellyfinAuthorization::XEmbyToken("client".into())),
-                Some(user.clone()),
-                Some(sessions.clone()),
-                Some(scope.clone()),
-            );
-            let input = OperationRequest {
-                original_request: request,
-                context,
-                body_analysis: None,
-            };
-            let page = get_catalog(&state, input)
+            let path = format!("/Persons?ExcludePersonTypes=Artist,AlbumArtist&userId={}&Fields=PrimaryImageAspectRatio,CanDelete,MediaSourceCount", user.id);
+            let input = client_request(&path, &user, &sessions, &scope);
+            let page = super::super::as_json::get_catalog(&state, input)
                 .await
-                .unwrap()
-                .into_json()
                 .unwrap();
-            let names: Vec<_> = page["Items"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|item| item["Name"].as_str().unwrap().to_owned())
-                .collect();
-            assert_eq!(names.len(), sockets.len() * person_count);
+            let items = page["Items"].as_array().unwrap();
+            assert_eq!(items.len(), sockets.len() * person_count);
+            let names: Vec<_> = items.iter().map(|item| item["Name"].clone()).collect();
             assert_eq!(people.get_or_insert(names.clone()), &names);
             if pass == 0 {
                 for _ in sockets.iter().filter(|works| **works) {

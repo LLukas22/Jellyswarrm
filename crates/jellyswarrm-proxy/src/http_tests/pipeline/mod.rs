@@ -343,6 +343,11 @@ async fn successful_mutations_refresh_cached_user_data_and_feeds_poll_when_due()
 async fn offline_authorized_sources_retain_sightings_and_recover_without_identity_changes() {
     let f = Fixture::new().await;
     f.state.config.write().await.deduplicate_media = true;
+    Mock::given(path("/System/Info/Public"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .mount(&f.upstreams[1])
+        .await;
     healthy(&f).await;
     let group = f
         .state
@@ -370,6 +375,15 @@ async fn offline_authorized_sources_retain_sightings_and_recover_without_identit
             .await;
     }
     let query = format!("/Items?ParentId={}&Recursive=true", group.virtual_id);
+    // Cache the first outage before either movie has a merged ID.
+    let alone = catalog(&f, &query).await;
+    assert_eq!(alone["TotalRecordCount"], 1);
+    assert!(alone["Items"][0]["Id"].is_string());
+    let reads = || async { f.upstreams[0].received_requests().await.unwrap().len() };
+    let before = reads().await;
+    assert_eq!(catalog(&f, &query).await, alone);
+    assert_eq!(reads().await, before);
+    f.state.server_storage.check_servers_health().await;
     let first = catalog(&f, &query).await;
     let id = first["Items"][0]["Id"].as_str().unwrap();
     assert_eq!(first["Items"][0]["MediaSourceCount"], 2);
@@ -502,66 +516,6 @@ async fn offline_root_and_search_are_cached_and_all_offline_returns_unavailable(
             .unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
-}
-
-#[tokio::test]
-async fn a_listing_from_an_earlier_outage_does_not_undo_a_merge() {
-    let f = Fixture::new().await;
-    f.state.config.write().await.deduplicate_media = true;
-    let group = f
-        .state
-        .virtual_library_service
-        .create_group("Movies")
-        .await
-        .unwrap();
-    for server in f.state.server_storage.list_servers().await.unwrap() {
-        f.state
-            .virtual_library_service
-            .add_member(&group.virtual_id, server.id, "library", "Movies", "movies")
-            .await
-            .unwrap();
-    }
-    let down = std::sync::Arc::new(AtomicBool::new(true));
-    let status = down.clone();
-    Mock::given(path("/System/Info/Public"))
-        .respond_with(move |_: &wiremock::Request| {
-            ResponseTemplate::new(if status.load(Ordering::SeqCst) {
-                503
-            } else {
-                200
-            })
-            .set_body_json(json!({"ServerName": "Backend"}))
-        })
-        .mount(&f.upstreams[1])
-        .await;
-    for upstream in &f.upstreams {
-        Mock::given(path("/Items"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "Items": [{"Id": "00000000000000000000000000000001", "Type": "Movie", "Name": "Movie", "ProviderIds": {"Tmdb": "42"}}],
-                "TotalRecordCount": 1, "StartIndex": 0
-            })))
-            .mount(upstream)
-            .await;
-    }
-    let query = format!("/Items?ParentId={}&Recursive=true", group.virtual_id);
-    let reads = || async { f.upstreams[0].received_requests().await.unwrap().len() };
-
-    healthy(&f).await;
-    let first = catalog(&f, &query).await;
-    let before = reads().await;
-    assert_eq!(catalog(&f, &query).await, first);
-    assert_eq!(reads().await, before, "reused during the outage");
-
-    down.store(false, Ordering::SeqCst);
-    f.state.server_storage.check_servers_health().await;
-    let merged = catalog(&f, &query).await;
-    assert_eq!(merged["Items"][0]["MediaSourceCount"], 2);
-
-    down.store(true, Ordering::SeqCst);
-    f.state.server_storage.check_servers_health().await;
-    let second = catalog(&f, &query).await;
-    assert_eq!(second["Items"][0]["Id"], merged["Items"][0]["Id"]);
-    assert_eq!(second["Items"][0]["MediaSourceCount"], 1);
 }
 
 #[tokio::test]

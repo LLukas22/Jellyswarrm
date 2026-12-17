@@ -1,7 +1,7 @@
 //! Federated handler regressions for incomplete results and backend failure handling.
 use super::as_json::{get_aggregate_show_items, get_catalog, get_virtual_library_items};
 use super::{
-    tests::{fixture_member_parent_ids, request, setup},
+    tests::{fixture_member_parent_ids, outage_request, request, setup},
     *,
 };
 use serde_json::json;
@@ -387,30 +387,6 @@ async fn listings_survive_a_restart_and_leave_with_the_viewers_inventory() {
         .is_err());
 }
 
-/// A request of a viewer mapped to every server of `sessions`, of which only
-/// the first `usable` can be used.
-fn outage_request(
-    path: &str,
-    sessions: &[(
-        crate::auth::service::AuthorizationSession,
-        crate::servers::Server,
-    )],
-    usable: usize,
-) -> super::OperationRequest {
-    let mut request = request(path, sessions);
-    request.context = crate::application::request::context::RequestContext::new(
-        &request.original_request,
-        None,
-        None,
-        Some(sessions[..usable].to_vec()),
-        Some(crate::libraries::service::VirtualLibraryAccessScope::new(
-            "viewer",
-            sessions.iter().map(|(_, server)| server.id),
-        )),
-    );
-    request
-}
-
 /// The same movie on every server, under one ID per server.
 fn shared_movie() -> ResponseTemplate {
     ResponseTemplate::new(200).set_body_json(json!({
@@ -553,41 +529,25 @@ async fn home_rows_use_the_feed_cache_during_an_outage_but_counts_do_not() {
             .respond_with(shared_movie())
             .mount(&upstreams[0])
             .await;
+        let fetch = |path: &str| get_catalog(&state.services, outage_request(path, &sessions, 1));
+        let reads = || async { upstreams[0].received_requests().await.unwrap().len() };
         // A complete index of the remaining server must not answer for both.
-        get_catalog(
-            &state.services,
-            outage_request(
-                "/Items?Recursive=true&Fields=DateCreated,Genres,Tags,MediaStreams",
-                &sessions,
-                1,
-            ),
-        )
-        .await
-        .unwrap();
+        fetch("/Items?Recursive=true&Fields=DateCreated,Genres,Tags,MediaStreams")
+            .await
+            .unwrap();
         for path in [
             "/Items/Latest?Limit=10",
             "/UserItems/Resume?Limit=10",
             "/Shows/NextUp?Limit=10",
         ] {
-            let mut requests = Vec::new();
-            for _ in 0..3 {
-                let before = upstreams[0].received_requests().await.unwrap().len();
-                get_catalog(&state.services, outage_request(path, &sessions, 1))
-                    .await
-                    .unwrap();
-                requests.push(upstreams[0].received_requests().await.unwrap().len() - before);
+            let before = reads().await;
+            for expected in [1, 1, 1, 2] {
+                if expected == 2 {
+                    state.catalog_snapshots.age();
+                }
+                fetch(path).await.unwrap();
+                assert_eq!(reads().await - before, expected, "{path}, merged: {merged}");
             }
-            assert_eq!(requests, [1, 0, 0], "{path}, merged: {merged}");
-            // An expired outage feed must finish refreshing before responding.
-            state.catalog_snapshots.age();
-            let before = upstreams[0].received_requests().await.unwrap().len();
-            get_catalog(&state.services, outage_request(path, &sessions, 1))
-                .await
-                .unwrap();
-            assert_eq!(
-                upstreams[0].received_requests().await.unwrap().len(),
-                before + 1
-            );
         }
         use super::derived::{read, Projection};
         let counts = outage_request("/Items/Counts", &sessions, 1);
