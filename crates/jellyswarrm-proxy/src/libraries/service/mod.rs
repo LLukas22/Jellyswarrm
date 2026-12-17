@@ -26,8 +26,8 @@ pub(crate) fn normalize_library_id(id: &str) -> String {
 }
 
 pub(crate) use super::models::{
-    AssignLibraryError, AutomaticVirtualLibrary, DiscoveredLibrary, LibraryGroup,
-    LibraryGroupMemberRecord, ResolvedVirtualLibrary, VirtualLibraryAccessScope,
+    collection_types_compatible, AssignLibraryError, AutomaticVirtualLibrary, DiscoveredLibrary,
+    LibraryGroup, LibraryGroupMemberRecord, ResolvedVirtualLibrary, VirtualLibraryAccessScope,
     VirtualLibraryResolution,
 };
 
@@ -41,6 +41,7 @@ pub(crate) fn automatic_library_key(kind: &str, name: &str) -> String {
 
 const GROUP_DOMAINS: &[&crate::persistence::epochs::Epoch] = &[
     &crate::persistence::epochs::LIBRARY_GROUPS,
+    &crate::persistence::epochs::LIBRARIES,
     &crate::persistence::epochs::SERVERS,
 ];
 
@@ -100,24 +101,6 @@ impl VirtualLibraryService {
     }
 }
 
-async fn reset_empty_group_type(
-    tx: &mut Transaction<'_, Sqlite>,
-    group_virtual_id: &str,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "UPDATE library_groups SET collection_type = NULL \
-         WHERE virtual_id = ? \
-           AND NOT EXISTS ( \
-               SELECT 1 FROM library_group_members WHERE group_virtual_id = ? \
-           )",
-    )
-    .bind(group_virtual_id)
-    .bind(group_virtual_id)
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
-}
-
 /// Record libraries a backend listed. Rows that would not change are left
 /// alone, so listing the same libraries again writes nothing. Returns whether
 /// any row was added or changed.
@@ -140,12 +123,10 @@ async fn upsert_discovered_libraries(
         query.push(
             " ON CONFLICT(server_id, original_library_id) DO UPDATE SET
                  name = excluded.name,
-                 collection_type = CASE WHEN TRIM(excluded.collection_type) = ''
-                     THEN discovered_libraries.collection_type ELSE excluded.collection_type END,
+                 collection_type = excluded.collection_type,
                  last_seen_at = CURRENT_TIMESTAMP
              WHERE discovered_libraries.name IS NOT excluded.name
-                OR (TRIM(excluded.collection_type) != ''
-                    AND discovered_libraries.collection_type IS NOT excluded.collection_type)",
+                OR discovered_libraries.collection_type IS NOT excluded.collection_type",
         );
         changed |= query.build().execute(&mut **tx).await?.rows_affected() > 0;
     }
@@ -154,6 +135,7 @@ async fn upsert_discovered_libraries(
 
 fn resolution(
     name: String,
+    mixed: bool,
     members: Vec<MappedMember>,
     catalog_scope_key: String,
 ) -> VirtualLibraryResolution {
@@ -162,6 +144,7 @@ fn resolution(
     } else {
         VirtualLibraryResolution::Resolved(ResolvedVirtualLibrary {
             name,
+            mixed,
             members,
             catalog_scope_key,
         })

@@ -495,6 +495,26 @@ mod tests {
     }
 
     #[test]
+    fn folder_sort_orders_mixed_libraries_across_servers() {
+        let url = url::Url::parse("http://localhost/Items?SortBy=IsFolder,SortName").unwrap();
+        let folder = |id: &str, name: &str| MediaItem {
+            is_folder: Some(true),
+            ..named_media_item(id, name)
+        };
+        let items = vec![
+            named_media_item("movie-b", "B"),
+            folder("show-z", "Z"),
+            named_media_item("movie-a", "A"),
+            folder("show-c", "C"),
+        ];
+        let result = FederatedItems::new(items).into_response(&url, ResponseShape::Bare);
+        assert_eq!(
+            item_ids(&result.into_items()),
+            vec!["show-c", "show-z", "movie-a", "movie-b"]
+        );
+    }
+
+    #[test]
     fn shared_request_policy_survives_upstream_pagination_rewrites() {
         use super::super::request_policy::{set_upstream_page, CatalogRequestPolicy};
         let mut url = url::Url::parse(

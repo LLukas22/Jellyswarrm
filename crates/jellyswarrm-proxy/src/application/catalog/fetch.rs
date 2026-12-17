@@ -1198,8 +1198,8 @@ async fn fetch_library_inventory(
     // must not make a partial inventory look authoritative.
     let libraries = discovered_libraries_from_response(server.id, &response);
     if let Some(generation) = generation {
-        // A folder without a usable name or type was skipped by discovery.
-        // Its absence from the typed list cannot justify removing a route.
+        // A folder without a usable name was skipped by discovery.
+        // Its absence from the list cannot justify removing a route.
         let complete = unfiltered
             && response
                 .items()

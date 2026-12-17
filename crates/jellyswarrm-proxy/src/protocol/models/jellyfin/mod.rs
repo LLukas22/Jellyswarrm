@@ -404,6 +404,7 @@ impl MediaItem {
             sort_by,
             SortName
                 | Name
+                | IsFolder
                 | AlbumArtist
                 | Album
                 | Artist
@@ -459,6 +460,8 @@ impl MediaItem {
                     .unwrap_or("")
                     .to_lowercase(),
             ),
+            // Jellyfin lists folders first in ascending order.
+            IsFolder => Integer(Some(i64::from(self.is_folder != Some(true)))),
             Name => Text(self.name.as_deref().unwrap_or("").to_lowercase()),
             AlbumArtist => Text(self.album_artist.as_deref().unwrap_or("").to_lowercase()),
             Album => Text(self.album.as_deref().unwrap_or("").to_lowercase()),
