@@ -138,6 +138,7 @@ pub(crate) fn ui_routes() -> axum::Router<AppState> {
             "/statistics",
             get(admin::statistics::page).post(admin::statistics::refresh),
         )
+        .route("/statistics/progress", get(admin::statistics::progress))
         .route("/statistics/titles", get(admin::statistics::titles))
         .route(
             "/statistics/titles/results",

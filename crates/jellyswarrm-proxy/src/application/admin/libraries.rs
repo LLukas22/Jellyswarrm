@@ -53,7 +53,7 @@ pub(crate) struct LibraryAdministration {
     views: LibraryViews,
     admin_key: HashedPassword,
     transport: reqwest::Client,
-    scan_lock: Arc<Mutex<()>>,
+    statistics_scan: statistics::progress::ScanProgress,
     checks: moka::sync::Cache<ServerId, LastDiscovery>,
 }
 
@@ -73,7 +73,7 @@ impl LibraryAdministration {
             views,
             admin_key,
             transport,
-            scan_lock: Default::default(),
+            statistics_scan: Default::default(),
             checks: moka::sync::Cache::new(1024),
         }
     }

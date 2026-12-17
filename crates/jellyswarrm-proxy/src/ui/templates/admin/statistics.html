@@ -1,12 +1,12 @@
 <section class="inventory-stats" aria-labelledby="stats-heading">
     <div class="stats-header">
         <h2 id="stats-heading">Library statistics</h2>
-        <button hx-post="/{{ ui_route }}/statistics" hx-target="#main-content" hx-disabled-elt="this" hx-indicator="#scan-progress">
-            <i class="fas fa-rotate" aria-hidden="true"></i> Scan hosts
+        <button hx-post="/{{ ui_route }}/statistics" hx-target="#main-content" hx-disabled-elt="this"{% if scan.is_some() %} disabled{% endif %}>
+            <i class="fas fa-rotate" aria-hidden="true"></i> {% if scan.is_some() %}Scanning…{% else %}Scan hosts{% endif %}
         </button>
     </div>
     {% let overview = true %}{% include "admin/statistics_nav.html" %}
-    <p id="scan-progress" class="htmx-indicator" role="status">Scanning libraries…</p>
+    {% if scan.is_some() %}{% include "admin/statistics_progress.html" %}{% endif %}
     <div class="stats-cards">
         <article><small>Connected hosts</small><strong>{{ connected }} <span>/ {{ hosts.len() }}</span></strong></article>
         <article><small>Libraries scanned</small><strong>{% if reports > 0 %}{{ libraries }}{% else %}—{% endif %}</strong></article>
@@ -22,7 +22,7 @@
             </tbody></table>
         </article>
     </div>
-    {% else if !hosts.is_empty() %}<p>Scan hosts to collect counts and sizes. Each host needs saved admin credentials.</p>{% endif %}
+    {% else if !hosts.is_empty() && scan.is_none() %}<p>Scan hosts to collect counts and sizes. Each host needs saved admin credentials.</p>{% endif %}
     <article>
         <h3>Hosts</h3>
         {% if reports > 0 %}<p>Totals use the last successful scan from {{ reports }} of {{ hosts.len() }} hosts.{% if missing != "0" %} Sources missing a size: {{ missing }}.{% endif %}</p>{% endif %}

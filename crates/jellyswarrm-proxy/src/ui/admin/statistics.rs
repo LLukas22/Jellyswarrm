@@ -1,5 +1,9 @@
 use crate::{
-    application::admin::libraries::statistics::{rankings::RankedTitle, HostReport, KINDS},
+    application::admin::libraries::statistics::{
+        progress::{HostProgress, HostStage},
+        rankings::RankedTitle,
+        HostReport, KINDS,
+    },
     domain::ids::ServerId,
     http::state::ManagementState,
     servers::storage::statistics::TitleIndex,
@@ -24,6 +28,7 @@ struct Statistics {
     storage_change: Option<String>,
     missing: String,
     counts: Vec<(&'static str, String, String)>,
+    scan: Option<ScanView>,
 }
 
 struct HostRow {
@@ -33,6 +38,73 @@ struct HostRow {
     size: String,
     change: String,
     libraries: Vec<(String, String, String)>,
+}
+
+/// Polls while a scan runs, then reloads the overview.
+#[derive(Template)]
+#[template(path = "admin/statistics_progress.html")]
+struct ScanProgressPanel {
+    ui_route: String,
+    scan: Option<ScanView>,
+}
+
+struct ScanView {
+    finished: usize,
+    hosts: Vec<ScanHost>,
+}
+
+struct ScanHost {
+    id: i64,
+    name: String,
+    state: &'static str,
+    icon: &'static str,
+    detail: String,
+    percent: usize,
+}
+
+impl From<Vec<HostProgress>> for ScanView {
+    fn from(hosts: Vec<HostProgress>) -> Self {
+        Self {
+            finished: hosts.iter().filter(|host| host.stage.finished()).count(),
+            hosts: hosts.into_iter().map(ScanHost::from).collect(),
+        }
+    }
+}
+
+impl From<HostProgress> for ScanHost {
+    fn from(host: HostProgress) -> Self {
+        let percent = host.stage.percent();
+        let (state, icon, detail) = match host.stage {
+            HostStage::Waiting => ("waiting", "fa-clock", "Waiting".into()),
+            HostStage::Connecting => ("active", "fa-rotate", "Connecting…".into()),
+            HostStage::Reading {
+                library, total: 0, ..
+            } => ("active", "fa-rotate", library),
+            HostStage::Reading {
+                library,
+                items,
+                total,
+                ..
+            } => {
+                let (items, total) = (number(items as u64), number(total as u64));
+                let detail = format!("{library} · {items} of {total}");
+                ("active", "fa-rotate", detail)
+            }
+            HostStage::Done { items } => {
+                let detail = format!("{} items", number(items));
+                ("done", "fa-circle-check", detail)
+            }
+            HostStage::Failed(issue) => ("failed", "fa-circle-exclamation", issue.into()),
+        };
+        Self {
+            id: host.id.as_i64(),
+            name: host.name,
+            state,
+            icon,
+            detail,
+            percent,
+        }
+    }
 }
 
 fn number(n: u64) -> String {
@@ -72,7 +144,12 @@ fn change(current: u64, previous: u64, fmt: fn(u64) -> String) -> String {
 }
 
 impl Statistics {
-    fn new(rows: Vec<HostReport>, connected: usize, ui_route: String) -> Self {
+    fn new(
+        rows: Vec<HostReport>,
+        connected: usize,
+        scan: Option<ScanView>,
+        ui_route: String,
+    ) -> Self {
         let mut totals = BTreeMap::<String, u64>::new();
         let mut previous = BTreeMap::<String, u64>::new();
         let mut hosts = Vec::new();
@@ -144,23 +221,38 @@ impl Statistics {
                 .then(|| change(bytes, previous_bytes, size)),
             missing: number(unknown),
             counts,
+            scan,
         }
     }
 }
 
 pub(crate) async fn refresh(State(state): State<ManagementState>) -> Response {
-    if let Err(error) = state.library_administration.refresh_statistics().await {
-        tracing::error!(%error, "Could not save library statistics");
+    if let Err(error) = state.library_administration.start_statistics_scan().await {
+        tracing::error!(%error, "Could not start the statistics scan");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
-            "Could not save inventory statistics.",
+            "Could not start the scan.",
         )
             .into_response();
     }
     page(State(state)).await
 }
 
+pub(crate) async fn progress(State(state): State<ManagementState>) -> Response {
+    crate::ui::render(ScanProgressPanel {
+        ui_route: state.paths.ui_route(),
+        scan: scan_view(&state),
+    })
+}
+
+fn scan_view(state: &ManagementState) -> Option<ScanView> {
+    let progress = state.library_administration.statistics_progress();
+    progress.map(ScanView::from)
+}
+
 pub(crate) async fn page(State(state): State<ManagementState>) -> Response {
+    // Read before the reports: a scan that ends in between still reloads the page.
+    let scan = scan_view(&state);
     match state.server_storage.statistics().await {
         Ok(rows) => {
             let mut connected = 0;
@@ -173,7 +265,12 @@ pub(crate) async fn page(State(state): State<ManagementState>) -> Response {
                         .is_healthy(),
                 );
             }
-            crate::ui::render(Statistics::new(rows, connected, state.paths.ui_route()))
+            crate::ui::render(Statistics::new(
+                rows,
+                connected,
+                scan,
+                state.paths.ui_route(),
+            ))
         }
         Err(error) => {
             tracing::error!(%error,"Could not load library statistics");

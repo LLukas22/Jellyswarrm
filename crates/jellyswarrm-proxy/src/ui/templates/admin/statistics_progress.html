@@ -1,0 +1,19 @@
+{% if let Some(scan) = scan %}
+<article id="scan-progress" class="scan-progress" aria-labelledby="scan-heading"
+         hx-get="/{{ ui_route }}/statistics/progress" hx-trigger="every 1s" hx-swap="outerHTML">
+    <h3 id="scan-heading">Scanning hosts <small>{{ scan.finished }} of {{ scan.hosts.len() }} finished</small></h3>
+    <ul>
+    {% for host in scan.hosts %}
+        <li class="scan-host scan-{{ host.state }}">
+            <span class="scan-name"><i class="fas {{ host.icon }}" aria-hidden="true"></i> {{ host.name }}</span>
+            <span class="scan-detail">{{ host.detail }}</span>
+            <div class="scan-track" role="progressbar" aria-label="{{ host.name }}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="{{ host.percent }}" aria-valuetext="{{ host.detail }}">
+                <div id="scan-bar-{{ host.id }}" style="width: {{ host.percent }}%"></div>
+            </div>
+        </li>
+    {% endfor %}
+    </ul>
+</article>
+{% else %}
+<div hx-get="/{{ ui_route }}/statistics" hx-trigger="load" hx-target="#main-content"></div>
+{% endif %}

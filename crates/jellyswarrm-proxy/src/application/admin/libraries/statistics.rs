@@ -1,5 +1,6 @@
 //! An explicit administrator scan collects size and coverage independently of viewer catalogs.
 use super::LibraryAdministration;
+pub(crate) mod progress;
 pub(crate) mod rankings;
 use crate::{domain::security::decrypt_password, servers::Server};
 use futures_util::{stream, StreamExt};
@@ -8,6 +9,7 @@ use jellyfin_api::{
     models::{BaseItem, IncludeBaseItemFields, IncludeItemTypes},
     JellyfinClient,
 };
+use progress::{HostProgress, HostStage, RunningScan};
 use rankings::Title;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -48,22 +50,53 @@ pub(crate) struct HostReport {
 }
 
 impl LibraryAdministration {
-    pub(crate) async fn refresh_statistics(&self) -> Result<(), sqlx::Error> {
-        let Ok(_guard) = self.scan_lock.try_lock() else {
-            // Share the result of the scan already in progress.
-            drop(self.scan_lock.lock().await);
-            return Ok(());
-        };
-        let servers = self.servers.list_servers().await?;
-        let results = stream::iter(servers)
-            .map(|server| async move { (server.id, self.scan_statistics(&server).await) })
-            .buffer_unordered(3)
-            .collect::<Vec<_>>()
-            .await;
-        self.servers.save_statistics(results).await
+    /// Hosts of the running scan, or `None` while no scan runs.
+    pub(crate) fn statistics_progress(&self) -> Option<Vec<HostProgress>> {
+        self.statistics_scan.snapshot()
     }
 
-    async fn scan_statistics(&self, server: &Server) -> Result<Report, &'static str> {
+    /// Starts a scan in the background, unless one is already running. It does
+    /// not depend on the request, so leaving the page does not cancel it.
+    pub(crate) async fn start_statistics_scan(&self) -> Result<(), sqlx::Error> {
+        let servers = self.servers.list_servers().await?;
+        if let Some(running) = self.statistics_scan.begin(&servers) {
+            let administration = self.clone();
+            tokio::spawn(async move {
+                administration.run_statistics_scan(&servers, &running).await;
+            });
+        }
+        Ok(())
+    }
+
+    /// Saves each host as it finishes, so a slow host does not hold back others.
+    async fn run_statistics_scan(&self, servers: &[Server], running: &RunningScan) {
+        stream::iter(servers)
+            .for_each_concurrent(3, |server| async move {
+                let report = |stage| running.set(server.id, stage);
+                report(HostStage::Connecting);
+                let result = self.scan_statistics(server, &report).await;
+                let outcome = match &result {
+                    Ok(saved) => HostStage::Done {
+                        items: saved.totals.counts.values().sum(),
+                    },
+                    Err(issue) => HostStage::Failed(issue),
+                };
+                match self.servers.save_statistics(server.id, result).await {
+                    Ok(()) => report(outcome),
+                    Err(error) => {
+                        tracing::error!(%error, server = %server.name, "Could not save library statistics");
+                        report(HostStage::Failed("Could not save results"));
+                    }
+                }
+            })
+            .await;
+    }
+
+    async fn scan_statistics(
+        &self,
+        server: &Server,
+        progress: &(impl Fn(HostStage) + Sync),
+    ) -> Result<Report, &'static str> {
         let admin = self
             .servers
             .get_server_admin(server.id)
@@ -86,7 +119,7 @@ impl LibraryAdministration {
             .await
             .map_err(|_| "Connection or sign-in failed")?;
         let result = if user.policy.is_some_and(|p| p.is_administrator) {
-            collect(&client, &user.id)
+            collect(&client, &user.id, progress)
                 .await
                 .map_err(|_| "Inventory incomplete")
         } else {
@@ -97,7 +130,11 @@ impl LibraryAdministration {
     }
 }
 
-async fn collect(client: &JellyfinClient, user_id: &str) -> anyhow::Result<Report> {
+async fn collect(
+    client: &JellyfinClient,
+    user_id: &str,
+    progress: &(impl Fn(HostStage) + Sync),
+) -> anyhow::Result<Report> {
     use IncludeItemTypes::*;
     let mut report = Report {
         catalog: Some(Vec::new()),
@@ -105,7 +142,19 @@ async fn collect(client: &JellyfinClient, user_id: &str) -> anyhow::Result<Repor
     };
     let mut seen_items = HashSet::new();
     let mut sources = HashSet::new();
-    for folder in client.get_media_folders(None).await? {
+    let folders = client.get_media_folders(None).await?;
+    let libraries = folders.len();
+    for (finished_libraries, folder) in folders.into_iter().enumerate() {
+        let reading = |items, total| {
+            progress(HostStage::Reading {
+                library: folder.name.clone(),
+                finished_libraries,
+                libraries,
+                items,
+                total,
+            });
+        };
+        reading(0, 0);
         let mut pages = LibraryPagination::default();
         let mut library_totals = Totals::default();
         let mut library_sources = HashSet::new();
@@ -141,6 +190,7 @@ async fn collect(client: &JellyfinClient, user_id: &str) -> anyhow::Result<Repor
                 pages.fetched_count() <= total,
                 "Inconsistent inventory count"
             );
+            reading(pages.fetched_count(), total);
             for item in page.items {
                 library_totals.observe_size(&item, &mut library_sources);
                 if seen_items.insert(item.id.clone()) {
@@ -227,5 +277,51 @@ mod tests {
         assert_eq!(report.catalog.unwrap().len(), 3);
         assert_eq!(report.totals.bytes, 1024);
         assert_eq!(report.totals.missing_sizes, 1);
+    }
+
+    #[tokio::test]
+    async fn collecting_reports_progress_per_library() {
+        use wiremock::{
+            matchers::{path_regex, query_param},
+            Mock, MockServer, ResponseTemplate,
+        };
+        let upstream = MockServer::start().await;
+        let reply = |body| ResponseTemplate::new(200).set_body_json(body);
+        Mock::given(path_regex("MediaFolders"))
+            .respond_with(reply(json!({"Items": [
+                {"Id": "films", "Name": "Films"}, {"Id": "empty", "Name": "Empty"}
+            ], "TotalRecordCount": 2})))
+            .mount(&upstream)
+            .await;
+        for (start, id) in [("0", "a"), ("1", "b")] {
+            Mock::given(query_param("ParentId", "films"))
+                .and(query_param("StartIndex", start))
+                .respond_with(reply(json!({
+                    "Items": [{"Id": id, "Name": id, "Type": "Movie"}], "TotalRecordCount": 2
+                })))
+                .mount(&upstream)
+                .await;
+        }
+        Mock::given(query_param("ParentId", "empty"))
+            .respond_with(reply(json!({"Items": [], "TotalRecordCount": 0})))
+            .mount(&upstream)
+            .await;
+
+        let client =
+            JellyfinClient::new(&upstream.uri(), crate::config::CLIENT_INFO.clone()).unwrap();
+        let stages = std::sync::Mutex::new(Vec::new());
+        let report = collect(&client, "user", &|stage: HostStage| {
+            stages.lock().unwrap().push(stage);
+        })
+        .await
+        .unwrap();
+        assert_eq!(report.totals.counts["Movie"], 2);
+        let percents: Vec<_> = stages
+            .lock()
+            .unwrap()
+            .iter()
+            .map(HostStage::percent)
+            .collect();
+        assert_eq!(percents, [0, 25, 50, 50, 50]);
     }
 }

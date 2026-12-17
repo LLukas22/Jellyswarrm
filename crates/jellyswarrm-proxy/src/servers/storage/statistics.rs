@@ -58,27 +58,31 @@ impl ServerStorageService {
         .await
     }
 
+    /// Saves one host's scan. A failed scan keeps the previous report.
     pub(crate) async fn save_statistics(
         &self,
-        results: Vec<(ServerId, Result<Report, &'static str>)>,
+        id: ServerId,
+        result: Result<Report, &'static str>,
     ) -> Result<(), sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
-        for (id, result) in results {
-            let (report, issue) = match result {
-                Ok(report) => (Some(sqlx::types::Json(report)), None),
-                Err(issue) => (None, Some(issue)),
-            };
-            // Include only servers still registered when the scan commits.
-            sqlx::query("INSERT INTO inventory_statistics(server_id, report, scanned_at, issue)
+        let (report, issue) = match result {
+            Ok(report) => (Some(sqlx::types::Json(report)), None),
+            Err(issue) => (None, Some(issue)),
+        };
+        // The server may have been deleted while it was scanned.
+        sqlx::query(
+            "INSERT INTO inventory_statistics(server_id, report, scanned_at, issue)
                 SELECT id, ?1, CASE WHEN ?1 IS NOT NULL THEN CURRENT_TIMESTAMP END, ?2 FROM servers WHERE id = ?3
                 ON CONFLICT(server_id) DO UPDATE SET
                     previous_totals = json_extract(inventory_statistics.report, '$.totals'),
                     report = COALESCE(excluded.report, inventory_statistics.report),
                     scanned_at = COALESCE(excluded.scanned_at, inventory_statistics.scanned_at),
-                    issue = excluded.issue")
-                .bind(report).bind(issue).bind(id.as_i64()).execute(&mut *tx).await?;
-        }
-        tx.commit().await?;
+                    issue = excluded.issue",
+        )
+        .bind(report)
+        .bind(issue)
+        .bind(id.as_i64())
+        .execute(&self.pool)
+        .await?;
         epochs::STATISTICS.bump();
         Ok(())
     }
@@ -105,19 +109,13 @@ mod tests {
             .unwrap();
         let mut report = Report::default();
         report.totals.bytes = 1024;
-        registry
-            .save_statistics(vec![(id, Ok(report))])
-            .await
-            .unwrap();
-        registry
-            .save_statistics(vec![(id, Err("Offline"))])
-            .await
-            .unwrap();
+        registry.save_statistics(id, Ok(report)).await.unwrap();
+        registry.save_statistics(id, Err("Offline")).await.unwrap();
         let stale = registry.statistics().await.unwrap().pop().unwrap();
         assert_eq!(stale.report.unwrap().totals.bytes, 1024);
         assert_eq!(stale.issue.as_deref(), Some("Offline"));
         registry
-            .save_statistics(vec![(id, Ok(Report::default()))])
+            .save_statistics(id, Ok(Report::default()))
             .await
             .unwrap();
         let empty = registry.statistics().await.unwrap().pop().unwrap();
@@ -149,7 +147,11 @@ mod tests {
             ..Report::default()
         };
         registry
-            .save_statistics(vec![(ids[0], Ok(report())), (ids[1], Err("Offline"))])
+            .save_statistics(ids[0], Ok(report()))
+            .await
+            .unwrap();
+        registry
+            .save_statistics(ids[1], Err("Offline"))
             .await
             .unwrap();
         let index = registry.title_index().await.unwrap();
@@ -157,7 +159,11 @@ mod tests {
         assert_eq!(index.missing, 1);
 
         registry
-            .save_statistics(vec![(ids[0], Err("Offline")), (ids[1], Ok(report()))])
+            .save_statistics(ids[0], Err("Offline"))
+            .await
+            .unwrap();
+        registry
+            .save_statistics(ids[1], Ok(report()))
             .await
             .unwrap();
         let index = registry.title_index().await.unwrap();
