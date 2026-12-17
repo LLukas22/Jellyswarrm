@@ -58,11 +58,18 @@ impl CatalogReport {
                 .filter(|source| matches!(source.outcome, FetchOutcome::Partial(_)))
                 .count()
     }
-    pub(crate) fn is_successful(&self) -> bool {
-        self.failure_count() == 0
+    /// Every source that was asked answered in full. Servers known to be
+    /// unavailable do not count against the result, whose key names the
+    /// servers it was built from, but at least one source must have answered.
+    pub(super) fn can_cache_window(&self) -> bool {
+        (self.unavailable_targets == 0 || !self.outcomes.is_empty())
+            && !self
+                .outcomes
+                .iter()
+                .any(|source| matches!(source.outcome, FetchOutcome::Partial(_)))
     }
     pub(super) fn can_cache_listing(&self) -> bool {
-        self.is_successful()
+        self.can_cache_window()
             && self
                 .outcomes
                 .iter()
@@ -241,22 +248,24 @@ mod tests {
             outcome,
         };
         let complete = CatalogReport::new(vec![source(FetchOutcome::Complete)], 0);
-        assert!(complete.is_successful());
+        assert_eq!(complete.failure_count(), 0);
         assert!(complete.can_cache_listing());
         let bounded = CatalogReport::new(vec![source(FetchOutcome::BoundedFeed)], 0);
-        assert!(bounded.is_successful());
+        assert!(bounded.can_cache_window());
         assert!(!bounded.can_cache_listing());
         let unavailable = CatalogReport::new(vec![source(FetchOutcome::Complete)], 2);
         assert_eq!(unavailable.failure_count(), 2);
-        assert!(!unavailable.is_successful());
-        assert!(!unavailable.can_cache_listing());
+        assert!(unavailable.can_cache_listing());
         let empty = CatalogReport::new(Vec::new(), 1);
+        assert!(!empty.can_cache_window());
         assert!(!empty.can_cache_listing());
         let partial = CatalogReport::new(
             vec![source(FetchOutcome::Partial(PartialReason::Deadline))],
             1,
         );
         assert_eq!(partial.failure_count(), 2);
+        assert!(!partial.can_cache_window());
+        assert!(!partial.can_cache_listing());
         assert_eq!(
             partial.outcomes()[0].outcome,
             FetchOutcome::Partial(PartialReason::Deadline)

@@ -21,7 +21,7 @@ macro_rules! text_value {
         impl<'q> Encode<'q, Sqlite> for $value {
             fn encode_by_ref(
                 &self,
-                buf: &mut <Sqlite as Database>::ArgumentBuffer<'q>,
+                buf: &mut <Sqlite as Database>::ArgumentBuffer,
             ) -> Result<sqlx::encode::IsNull, BoxDynError> {
                 <String as Encode<Sqlite>>::encode(self.as_str().to_owned(), buf)
             }

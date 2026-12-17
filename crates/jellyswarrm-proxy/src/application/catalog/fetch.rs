@@ -375,28 +375,53 @@ async fn fetch_compact_source(
             })
             .map(|items| (keys, items))
     };
-    let shape = scan_pages(
-        index,
-        &state,
-        request,
-        &target.session,
-        &target.server,
-        ScanPolicy::Items,
-        Box::new(prepare),
-        |(page_keys, items)| {
-            keys.extend(page_keys);
-            listing.extend_prepared(items);
-            Ok(())
-        },
-    )
-    .await?;
-    if let (Some(plan), ResponseShape::Counted) = (changes, &shape) {
-        plan.record(index, keys.len());
-    }
+    let cached = match &changes {
+        Some(plan) => plan.restore(index).await,
+        None => None,
+    };
+    let (shape, outcome) = if let Some(response) = cached {
+        let shape = ResponseShape::from_responses([&response]);
+        let (cached_keys, items) = tokio::task::spawn_blocking(move || prepare(response, None))
+            .await
+            .map_err(|e| ApplicationError::Internal(e.into()))??;
+        keys = cached_keys;
+        listing.extend_prepared(items);
+        (shape, FetchOutcome::Reused)
+    } else {
+        let shape = scan_pages(
+            index,
+            &state,
+            request,
+            &target.session,
+            &target.server,
+            ScanPolicy::Items,
+            Box::new(prepare),
+            |(page_keys, items)| {
+                keys.extend(page_keys);
+                listing.extend_prepared(items);
+                Ok(())
+            },
+        )
+        .await?;
+        let counted = shape == ResponseShape::Counted;
+        match changes {
+            Some(plan) if plan.keeps_directory(index) => {
+                listing = tokio::task::spawn_blocking(move || {
+                    plan.capture_listing(index, &listing, counted);
+                    listing
+                })
+                .await
+                .map_err(|e| ApplicationError::Internal(e.into()))?;
+            }
+            Some(plan) if counted => plan.record(index, keys.len()),
+            _ => {}
+        }
+        (shape, FetchOutcome::Complete)
+    };
     Ok((
         FetchedServerItems {
             server_items: CompactSource { listing, keys },
-            outcome: FetchOutcome::Complete,
+            outcome,
             source_parent_id: None,
         },
         shape,

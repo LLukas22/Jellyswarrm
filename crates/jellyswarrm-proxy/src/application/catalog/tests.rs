@@ -108,6 +108,14 @@ pub(crate) async fn fixture_member_parent_ids(
 }
 
 pub(crate) fn request(path: &str, sessions: &[(AuthorizationSession, Server)]) -> OperationRequest {
+    outage_request(path, sessions, sessions.len())
+}
+
+pub(super) fn outage_request(
+    path: &str,
+    sessions: &[(AuthorizationSession, Server)],
+    usable: usize,
+) -> OperationRequest {
     let original_request = reqwest::Request::new(
         reqwest::Method::GET,
         url::Url::parse(&format!("http://localhost{path}")).unwrap(),
@@ -116,7 +124,7 @@ pub(crate) fn request(path: &str, sessions: &[(AuthorizationSession, Server)]) -
         &original_request,
         None,
         None,
-        Some(sessions.to_vec()),
+        Some(sessions[..usable].to_vec()),
         Some(VirtualLibraryAccessScope::new(
             "viewer",
             sessions.iter().map(|(_, server)| server.id),

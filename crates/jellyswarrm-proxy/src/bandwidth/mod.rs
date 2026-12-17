@@ -193,7 +193,7 @@ impl BandwidthService {
     }
 
     /// In the background: a busy database must not stall playback.
-    fn save(&self, query: Query<'static, Sqlite, SqliteArguments<'static>>) -> JoinHandle<()> {
+    fn save(&self, query: Query<'static, Sqlite, SqliteArguments>) -> JoinHandle<()> {
         let pool = self.pool.clone();
         tokio::spawn(async move {
             if let Err(error) = query.execute(&pool).await {

@@ -117,11 +117,12 @@ async fn column_exists(
     table: &str,
     column: &str,
 ) -> Result<bool> {
-    let query = format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?");
-    let count = sqlx::query_scalar::<_, i64>(&query)
-        .bind(column)
-        .fetch_one(&mut **tx)
-        .await?;
+    let count =
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?")
+            .bind(table)
+            .bind(column)
+            .fetch_one(&mut **tx)
+            .await?;
 
     Ok(count > 0)
 }
@@ -325,15 +326,19 @@ async fn retire_duplicate_mapping_sessions(
         "1"
     };
     sqlx::query("CREATE TABLE IF NOT EXISTS retiring_duplicate_sessions(server_url TEXT NOT NULL, token TEXT NOT NULL, format TEXT NOT NULL)").execute(&mut **tx).await?;
-    let slots = placeholders(ids.len());
-    sqlx::query(&format!("INSERT INTO retiring_duplicate_sessions SELECT DISTINCT ?,a.jellyfin_token,{format} FROM authorization_sessions a JOIN server_mappings m ON m.id=a.mapping_id WHERE {owner} AND a.jellyfin_token IS NOT NULL AND m.id IN ({slots})"))
-        .bind(url).try_bind_all(ids)?.execute(&mut **tx).await?;
-    sqlx::query(&format!(
-        "DELETE FROM authorization_sessions WHERE mapping_id IN ({slots})"
-    ))
-    .try_bind_all(ids)?
-    .execute(&mut **tx)
-    .await?;
+    let mut insert = sqlx::QueryBuilder::<Sqlite>::new(
+        "INSERT INTO retiring_duplicate_sessions SELECT DISTINCT ",
+    );
+    insert.push_bind(url).push(format!(",a.jellyfin_token,{format} FROM authorization_sessions a JOIN server_mappings m ON m.id=a.mapping_id WHERE {owner} AND a.jellyfin_token IS NOT NULL AND m.id IN ("));
+    let delete =
+        sqlx::QueryBuilder::new("DELETE FROM authorization_sessions WHERE mapping_id IN (");
+    for mut statement in [insert, delete] {
+        let mut list = statement.separated(",");
+        for id in ids {
+            list.push_bind(*id);
+        }
+        statement.push(")").build().execute(&mut **tx).await?;
+    }
     Ok(())
 }
 
@@ -450,31 +455,6 @@ async fn merge_servers(tx: &mut Transaction<'_, Sqlite>, servers: &[LegacyServer
     }
 
     Ok(())
-}
-
-fn placeholders(count: usize) -> String {
-    std::iter::repeat_n("?", count)
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
-trait BindAll<'q> {
-    fn try_bind_all(
-        self,
-        values: &'q [i64],
-    ) -> Result<sqlx::query::Query<'q, Sqlite, sqlx::sqlite::SqliteArguments<'q>>>;
-}
-
-impl<'q> BindAll<'q> for sqlx::query::Query<'q, Sqlite, sqlx::sqlite::SqliteArguments<'q>> {
-    fn try_bind_all(
-        mut self,
-        values: &'q [i64],
-    ) -> Result<sqlx::query::Query<'q, Sqlite, sqlx::sqlite::SqliteArguments<'q>>> {
-        for value in values {
-            self = self.bind(*value);
-        }
-        Ok(self)
-    }
 }
 
 #[cfg(test)]

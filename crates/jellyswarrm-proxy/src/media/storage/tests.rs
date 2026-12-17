@@ -1103,30 +1103,34 @@ async fn detail_routes_require_equivalent_viewer_scopes() {
                 .is_none());
         }
         if phase == Phase::FirstViewerScope {
-            for column in ["ambiguous", "published"] {
-                let disabled = if column == "ambiguous" { 1 } else { 0 };
-                sqlx::query(&format!(
-                    "UPDATE movie_version_groups SET {column} = ? WHERE id = ?"
-                ))
-                .bind(disabled)
-                .bind(group.id)
-                .execute(&pool)
-                .await
-                .unwrap();
+            for (update, disabled) in [
+                (
+                    "UPDATE movie_version_groups SET ambiguous = ? WHERE id = ?",
+                    1,
+                ),
+                (
+                    "UPDATE movie_version_groups SET published = ? WHERE id = ?",
+                    0,
+                ),
+            ] {
+                sqlx::query(update)
+                    .bind(disabled)
+                    .bind(group.id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
                 crate::persistence::epochs::MEDIA_VERSIONS.bump();
                 assert!(service
                     .get_media_version_detail_route(&source.virtual_media_id, "viewer")
                     .await
                     .unwrap()
                     .is_none());
-                sqlx::query(&format!(
-                    "UPDATE movie_version_groups SET {column} = ? WHERE id = ?"
-                ))
-                .bind(1 - disabled)
-                .bind(group.id)
-                .execute(&pool)
-                .await
-                .unwrap();
+                sqlx::query(update)
+                    .bind(1 - disabled)
+                    .bind(group.id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
                 crate::persistence::epochs::MEDIA_VERSIONS.bump();
             }
         }

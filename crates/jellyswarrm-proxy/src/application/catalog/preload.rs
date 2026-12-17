@@ -456,17 +456,190 @@ mod tests {
             "Years?",
             "Studios?",
         ] {
-            let original_request = reqwest::Request::new(reqwest::Method::GET,
-                format!("http://localhost/{path}&userId={}&fields=PrimaryImageAspectRatio&fields=CanDelete&fields=MediaSourceCount&imageTypeLimit=1&enableTotalRecordCount=false&limit=1&searchTerm=before",user.id).parse().unwrap());
-            let context = RequestContext::new(&original_request, Some(JellyfinAuthorization::XEmbyToken("client".into())),
-                Some(user.clone()),Some(sessions.clone()),Some(scope.clone()));
-            let result = get_catalog(&state,OperationRequest {original_request,context,body_analysis:None})
-                .await.unwrap().into_json().unwrap();
+            let url = format!("/{path}&userId={}&fields=PrimaryImageAspectRatio&fields=CanDelete&fields=MediaSourceCount&imageTypeLimit=1&enableTotalRecordCount=false&limit=1&searchTerm=before",user.id);
+            let input = client_request(&url, &user, &sessions, &scope);
+            let result = super::super::as_json::get_catalog(&state, input).await.unwrap();
             let expected = usize::from(!path.contains("LiveTvProgram"));
             assert_eq!(result["Items"].as_array().unwrap().len(),expected,"{path}");
         }
         for backend in upstreams {
             backend.verify().await;
+        }
+    }
+
+    fn client_request(
+        path: &str,
+        user: &LocalUser,
+        sessions: &[(AuthorizationSession, crate::servers::Server)],
+        scope: &VirtualLibraryAccessScope,
+    ) -> OperationRequest {
+        let mut input = super::super::tests::request(path, sessions);
+        input.context = RequestContext::new(
+            &input.original_request,
+            Some(JellyfinAuthorization::XEmbyToken("client".into())),
+            Some(user.clone()),
+            Some(sessions.to_vec()),
+            Some(scope.clone()),
+        );
+        input
+    }
+
+    /// Paths requested per pass and server. The optional clock measures only
+    /// warm preload work, excluding fixture setup and foreground assertions.
+    async fn idle_passes(
+        sockets: &[bool],
+        offline_sibling: bool,
+        due: bool,
+        person_count: usize,
+        clock: Option<fn() -> Duration>,
+    ) -> Vec<Vec<Vec<String>>> {
+        use axum::{extract::ws::WebSocketUpgrade, http::StatusCode, routing::get, Json, Router};
+        use std::sync::{Arc, Mutex};
+        let (mut state, _, mut sessions, _mocks) = super::super::tests::setup().await;
+        state.services.catalog_snapshots =
+            Arc::new(super::super::snapshots::CatalogSnapshots::default().with_change_tracking());
+        state.config.write().await.include_server_name_in_media = true;
+        let auth = &state.user_authorization;
+        let user = auth.create_user("viewer", &"pw".into()).await.unwrap();
+        let mapped = sockets.len() + usize::from(offline_sibling);
+        let scope =
+            VirtualLibraryAccessScope::new(&user.id, sessions[..mapped].iter().map(|s| s.1.id));
+        sessions.truncate(sockets.len());
+
+        let mut requests = Vec::new();
+        let (live, mut connected) = tokio::sync::mpsc::unbounded_channel();
+        for ((session, server), works) in sessions.iter_mut().zip(sockets.iter().copied()) {
+            session.user_id = user.id.clone();
+            let paths = Arc::new(Mutex::new(Vec::new()));
+            requests.push(paths.clone());
+            let live = live.clone();
+            let socket = move |ws: WebSocketUpgrade| async move {
+                if !works {
+                    return axum::response::IntoResponse::into_response(StatusCode::NOT_FOUND);
+                }
+                ws.on_upgrade(move |mut socket| async move {
+                    // The first heartbeat follows the recorded connection.
+                    if let Some(Ok(_)) = socket.recv().await {
+                        let _ = live.send(());
+                    }
+                    while let Some(Ok(_)) = socket.recv().await {}
+                })
+            };
+            let app =
+                Router::new().route("/socket", get(socket)).fallback(
+                    move |uri: axum::http::Uri| {
+                        paths.lock().unwrap().push(uri.path().to_owned());
+                        let items = match uri.path() {
+                            "/Persons" => serde_json::Value::Array((0..person_count).map(|id| json!({"Id":format!("person{id}"),"Type":"Person","Name":format!("Ann {id}")})).collect()),
+                            _ => json!([]),
+                        };
+                        let total = items.as_array().unwrap().len();
+                        async move {
+                            Json(json!({"Items":items,"TotalRecordCount":total,"StartIndex":0}))
+                        }
+                    },
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            server.url = crate::servers::url::ServerUrl::parse(&url).unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        }
+
+        let mut passes = Vec::new();
+        let mut people = None;
+        let mut cpu = Duration::ZERO;
+        // Two passes establish the socket and a baseline under that socket.
+        for pass in 0..if clock.is_some() { 6 } else { 3 } {
+            if pass > 0 && due {
+                state
+                    .catalog_snapshots
+                    .age_sources(Duration::from_secs(300));
+            }
+            for paths in &requests {
+                paths.lock().unwrap().clear();
+            }
+            let start = clock.map(|now| now());
+            Indexer::warm(&state, &user, scope.clone(), sessions.clone())
+                .await
+                .unwrap();
+            state.catalog_snapshots.settle().await;
+            if let (Some(now), Some(start)) = (clock, start) {
+                if pass >= 2 {
+                    cpu += now() - start;
+                }
+            }
+            passes.push(
+                requests
+                    .iter()
+                    .map(|paths| paths.lock().unwrap().clone())
+                    .collect(),
+            );
+            if clock.is_some() && pass > 0 {
+                continue;
+            }
+            // Reused sources keep their names, labelled once.
+            let path = format!("/Persons?ExcludePersonTypes=Artist,AlbumArtist&userId={}&Fields=PrimaryImageAspectRatio,CanDelete,MediaSourceCount", user.id);
+            let input = client_request(&path, &user, &sessions, &scope);
+            let page = super::super::as_json::get_catalog(&state, input)
+                .await
+                .unwrap();
+            let items = page["Items"].as_array().unwrap();
+            assert_eq!(items.len(), sockets.len() * person_count);
+            let names: Vec<_> = items.iter().map(|item| item["Name"].clone()).collect();
+            assert_eq!(people.get_or_insert(names.clone()), &names);
+            if pass == 0 {
+                for _ in sockets.iter().filter(|works| **works) {
+                    connected.recv().await.unwrap();
+                }
+            }
+        }
+        if clock.is_some() {
+            eprintln!(
+                "sockets={sockets:?}, {person_count} people per server, CPU per warm pass: {:?}",
+                cpu / 4
+            );
+        }
+        passes
+    }
+
+    #[tokio::test]
+    async fn an_offline_server_does_not_make_every_pass_rescan_the_others() {
+        let passes = idle_passes(&[true], true, false, 1, None).await;
+        assert!(!passes[0][0].is_empty());
+        assert!(
+            passes[1..].iter().all(|pass| pass[0].is_empty()),
+            "{passes:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_due_pass_rescans_only_servers_without_an_event_stream() {
+        // At five minutes the two-minute UserViews check is due even with
+        // working sockets. The thirty-minute directory check is not.
+        let healthy = idle_passes(&[true, true], false, true, 1, None).await;
+        for paths in &healthy[2] {
+            assert_eq!(paths, &["/UserViews"]);
+        }
+        let mixed = idle_passes(&[true, false], false, true, 1, None).await;
+        assert_eq!(mixed[2][0], ["/UserViews"]);
+        assert!(mixed[2][1].iter().any(|path| path == "/Persons"));
+        let outage = idle_passes(&[true], true, true, 1, None).await;
+        assert_eq!(outage[2][0], ["/UserViews"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "process CPU benchmark, run alone with --ignored --nocapture"]
+    async fn idle_preload_cpu() {
+        fn cpu() -> Duration {
+            use rustix::time::{clock_gettime, ClockId};
+            clock_gettime(ClockId::ProcessCPUTime).try_into().unwrap()
+        }
+        for connected in [false, true] {
+            let passes = idle_passes(&[connected; 2], false, true, 400, Some(cpu)).await;
+            for paths in passes[2..].iter().flatten() {
+                assert_eq!(paths.iter().any(|path| path == "/Persons"), !connected);
+            }
         }
     }
 }

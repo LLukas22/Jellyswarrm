@@ -23,7 +23,6 @@ askama = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true, features = ["ws"] }
 axum-login = { workspace = true }
-axum-messages = { workspace = true }
 base64 = { workspace = true }
 chrono = { workspace = true }
 config = { workspace = true }
@@ -73,3 +72,6 @@ testcontainers = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 wiremock = { workspace = true }
 cap = { version = "0.1.2", features = ["stats"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "1.1.6", features = ["time"] }
