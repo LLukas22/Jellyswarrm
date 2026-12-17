@@ -42,9 +42,9 @@ After you add a server, you can optionally provide admin credentials. This allow
 
 ### Library statistics
 
-Open **Statistics** and choose **Scan hosts** to collect an inventory using each server’s saved administrator credentials. Opening the panel reads the saved report. Expand a host to see item counts and reported media size by library.
+Choose **Statistics → Scan hosts** to refresh counts and sizes using each host’s saved admin credentials. Expand a host for its library breakdown. If a scan fails, the last successful report stays visible.
 
-The inventory counts each item once per host. The redundancy table counts distinct hosts that share a movie or series provider ID. Reported size sums known source sizes across hosts, including redundant copies. A failed scan keeps that host’s last successful report and timestamp. A successful empty scan replaces it with zero.
+Counts include copies on each host. **Shared titles** matches movies and series by their first available TMDb, IMDb or TVDB ID. Storage includes copies with a reported size.
 
 ![Library statistics overview with sample data](./images/statistics.png)
 
