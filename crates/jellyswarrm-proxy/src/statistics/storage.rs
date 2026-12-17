@@ -53,7 +53,7 @@ impl StatisticsService {
     async fn load(&self) -> Result<Arc<Statistics>, sqlx::Error> {
         let rows: Vec<HostRow> = sqlx::query_as(
             "SELECT s.id, s.name, i.scanned_at, i.issue, i.report, i.previous_totals, i.files
-             FROM servers s LEFT JOIN inventory_statistics i ON i.server_id = s.id
+             FROM servers s LEFT JOIN statistics_scans i ON i.server_id = s.id
              ORDER BY s.name COLLATE NOCASE, s.id",
         )
         .fetch_all(&self.pool)
@@ -167,14 +167,14 @@ impl StatisticsService {
         };
         // The server may have been deleted while it was scanned.
         sqlx::query(
-            "INSERT INTO inventory_statistics(server_id, report, files, scanned_at, issue)
+            "INSERT INTO statistics_scans(server_id, report, files, scanned_at, issue)
                 SELECT id, ?1, ?2, CASE WHEN ?1 IS NOT NULL THEN CURRENT_TIMESTAMP END, ?3 FROM servers WHERE id = ?4
                 ON CONFLICT(server_id) DO UPDATE SET
-                    previous_totals = CASE WHEN excluded.report IS NULL THEN inventory_statistics.previous_totals
-                        ELSE json_extract(inventory_statistics.report, '$.totals') END,
-                    report = COALESCE(excluded.report, inventory_statistics.report),
-                    files = COALESCE(excluded.files, inventory_statistics.files),
-                    scanned_at = COALESCE(excluded.scanned_at, inventory_statistics.scanned_at),
+                    previous_totals = CASE WHEN excluded.report IS NULL THEN statistics_scans.previous_totals
+                        ELSE json_extract(statistics_scans.report, '$.totals') END,
+                    report = COALESCE(excluded.report, statistics_scans.report),
+                    files = COALESCE(excluded.files, statistics_scans.files),
+                    scanned_at = COALESCE(excluded.scanned_at, statistics_scans.scanned_at),
                     issue = excluded.issue",
         )
         .bind(report)
