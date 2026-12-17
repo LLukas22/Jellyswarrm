@@ -121,6 +121,9 @@ async fn prepare_report(
         .and_then(|body| body.as_bytes())
         .and_then(|bytes| serde_json::from_slice(bytes).ok())
         .ok_or_else(|| invalid("missing playback body"))?;
+    state
+        .bandwidth
+        .progress(&owner.session, &owner.server, action, &body);
     let mut rewritten = body.clone();
     if let Some(object) = rewritten.as_object_mut() {
         for (key, value) in object.iter_mut() {

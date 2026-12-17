@@ -116,8 +116,9 @@
         };
 
         const acceptsDraggedLibrary = (dropzone) => {
-            const groupType = dropzone.dataset.collectionType;
-            return !groupType || groupType === draggedLibrary?.dataset.collectionType;
+            // The server already lists every compatible group on the card.
+            const groups = draggedLibrary?.querySelector('[name="group_virtual_id"]')?.options ?? [];
+            return Array.from(groups).some((option) => option.value === dropzone.dataset.groupId);
         };
 
         const setLibraryCardDraggable = (card, enabled) => {

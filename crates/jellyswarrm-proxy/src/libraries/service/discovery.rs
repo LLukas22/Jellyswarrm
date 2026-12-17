@@ -86,7 +86,6 @@ impl VirtualLibraryService {
             .iter()
             .filter(|l| {
                 l.server_id == server
-                    && !l.collection_type.trim().is_empty()
                     && !l.name.trim().is_empty()
                     && !l.original_library_id.trim().is_empty()
             })
@@ -123,10 +122,14 @@ impl VirtualLibraryService {
         let data = libraries
             .iter()
             .map(|l| {
+                let kind = l.collection_type.trim().to_ascii_lowercase();
+                // Untyped libraries never start merging automatically, but a
+                // published route survives a response without the type.
+                let merge_key = (!kind.is_empty()).then(|| automatic_library_key(&kind, &l.name));
                 (
                     normalize_library_id(&l.original_library_id),
-                    l.collection_type.trim().to_ascii_lowercase(),
-                    automatic_library_key(&l.collection_type, &l.name),
+                    kind,
+                    merge_key,
                 )
             })
             .collect::<Vec<_>>();
@@ -144,8 +147,10 @@ impl VirtualLibraryService {
              SELECT ?, ?, json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]')
              FROM json_each(?) WHERE true
              ON CONFLICT(user_id, server_id, original_library_id) DO UPDATE SET
-                 collection_type = excluded.collection_type, merge_key = excluded.merge_key
-             WHERE collection_type IS NOT excluded.collection_type OR merge_key IS NOT excluded.merge_key",
+                 collection_type = excluded.collection_type,
+                 merge_key = coalesce(excluded.merge_key, merge_key)
+             WHERE collection_type IS NOT excluded.collection_type
+                OR merge_key IS NOT coalesce(excluded.merge_key, merge_key)",
         ).bind(user).bind(server.as_i64()).bind(&data).execute(&mut *tx).await?;
         tx.commit().await?;
         if changed || upsert.rows_affected() > 0 || (initial && complete) {
@@ -165,8 +170,6 @@ impl VirtualLibraryService {
             .filter(|library| library.server_id == server_id)
             .cloned()
             .collect::<Vec<_>>();
-        // Prune omitted libraries without deleting metadata for surviving rows:
-        // an inventory that omits CollectionType must not erase a known type.
         let ids = libraries
             .iter()
             .map(|library| normalize_library_id(&library.original_library_id))
