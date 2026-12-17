@@ -12,6 +12,24 @@
         <article><small>Reported media size</small><strong>{% if reports > 0 %}{{ storage }}{% else %}—{% endif %}</strong>{% if let Some(delta) = storage_change %}<small>{{ delta }} since last scan</small>{% endif %}</article>
     </div>
     {% if reports > 0 %}
+    <h3>Most widely available</h3>
+    {% if legacy_hosts > 0 %}<p>Scan hosts to include {{ legacy_hosts }} older inventories in the rankings.</p>{% endif %}
+    <div class="stats-grid">
+        <article>
+            <h4>Top 10 movies</h4>
+            {% if rankings.movies.is_empty() %}<p>No movies cataloged.</p>{% else %}
+            <div class="overflow-auto"><table><thead><tr><th>Title</th><th>Hosts</th><th>HD</th><th>4K</th><th>HDR</th></tr></thead><tbody>
+            {% for title in rankings.movies %}<tr><th scope="row">{{ title.name }}{% if let Some(year) = title.year %} ({{ year }}){% endif %}</th><td>{{ title.hosts }}</td><td>{{ title.hd }}</td><td>{{ title.uhd }}</td><td>{{ title.hdr }}</td></tr>{% endfor %}
+            </tbody></table></div>{% endif %}
+        </article>
+        <article>
+            <h4>Top 10 series &amp; anime</h4>
+            {% if rankings.series.is_empty() %}<p>No series cataloged.</p>{% else %}
+            <table><thead><tr><th>Title</th><th>Hosts</th></tr></thead><tbody>
+            {% for title in rankings.series %}<tr><th scope="row">{{ title.name }}{% if let Some(year) = title.year %} ({{ year }}){% endif %}</th><td>{{ title.hosts }}</td></tr>{% endfor %}
+            </tbody></table>{% endif %}
+        </article>
+    </div>
     <div class="stats-grid">
         <article>
             <h3>Media counts</h3>
@@ -19,13 +37,6 @@
             <table><thead><tr><th>Media</th><th>Items</th><th>Change</th></tr></thead><tbody>
             {% for (label, count, delta) in counts %}<tr><th scope="row">{{ label }}</th><td>{{ count }}</td><td>{{ delta }}</td></tr>{% endfor %}
             </tbody></table>
-        </article>
-        <article>
-            <h3>Shared titles</h3>
-            {% if redundancy.is_empty() %}<p>No titles matched across hosts.</p>{% else %}
-            <table><thead><tr><th title="Titles matched by TMDb, IMDb or TVDB ID">Hosts per title</th><th>Movies</th><th>Series</th></tr></thead><tbody>
-            {% for (n, values) in redundancy %}<tr><th scope="row">{{ n }} hosts</th><td>{{ values[0] }}</td><td>{{ values[1] }}</td></tr>{% endfor %}
-            </tbody></table>{% endif %}
         </article>
     </div>
     {% else if !hosts.is_empty() %}<p>Scan hosts to collect counts and sizes. Each host needs saved admin credentials.</p>{% endif %}

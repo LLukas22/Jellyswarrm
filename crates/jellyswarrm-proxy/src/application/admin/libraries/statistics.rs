@@ -1,5 +1,6 @@
 //! An explicit administrator scan collects size and coverage independently of viewer catalogs.
 use super::LibraryAdministration;
+pub(crate) mod rankings;
 use crate::{domain::security::decrypt_password, servers::Server};
 use futures_util::{stream, StreamExt};
 use jellyfin_api::{
@@ -7,8 +8,9 @@ use jellyfin_api::{
     models::{BaseItem, IncludeBaseItemFields, IncludeItemTypes},
     JellyfinClient,
 };
+use rankings::Title;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 pub(crate) const KINDS: [(&str, &str); 7] = [
     ("Movie", "Movies"),
@@ -31,8 +33,8 @@ pub(crate) struct Totals {
 pub(crate) struct Report {
     pub(crate) totals: Totals,
     pub(crate) libraries: Vec<(String, u64, u64)>,
-    // Each host contributes at most once to a matched title.
-    pub(crate) titles: BTreeMap<String, BTreeSet<String>>,
+    // Earlier snapshots contained only provider keys, without display titles.
+    pub(crate) catalog: Option<Vec<Title>>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -97,7 +99,10 @@ impl LibraryAdministration {
 
 async fn collect(client: &JellyfinClient, user_id: &str) -> anyhow::Result<Report> {
     use IncludeItemTypes::*;
-    let mut report = Report::default();
+    let mut report = Report {
+        catalog: Some(Vec::new()),
+        ..Report::default()
+    };
     let mut seen_items = HashSet::new();
     let mut sources = HashSet::new();
     for folder in client.get_media_folders(None).await? {
@@ -126,6 +131,7 @@ async fn collect(client: &JellyfinClient, user_id: &str) -> anyhow::Result<Repor
                     Some(vec![
                         IncludeBaseItemFields::ProviderIds,
                         IncludeBaseItemFields::MediaSources,
+                        IncludeBaseItemFields::MediaStreams,
                     ]),
                 )
                 .await?;
@@ -157,27 +163,8 @@ async fn collect(client: &JellyfinClient, user_id: &str) -> anyhow::Result<Repor
 impl Report {
     fn observe(&mut self, item: BaseItem, sources: &mut HashSet<String>) {
         *self.totals.counts.entry(item.type_.clone()).or_default() += 1;
-        if let Some(ids) = item
-            .extra
-            .get("ProviderIds")
-            .and_then(|v| v.as_object())
-            .filter(|_| matches!(item.type_.as_str(), "Movie" | "Series"))
-        {
-            for provider in ["tmdb", "imdb", "tvdb"] {
-                if let Some(id) = ids
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(provider))
-                    .and_then(|(_, v)| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    self.titles
-                        .entry(item.type_.clone())
-                        .or_default()
-                        .insert(format!("{provider}:{id}"));
-                    break;
-                }
-            }
+        if let Some(title) = Title::from_item(&item) {
+            self.catalog.get_or_insert_with(Vec::new).push(title);
         }
         self.totals.observe_size(&item, sources);
     }
@@ -221,7 +208,10 @@ mod tests {
 
     #[test]
     fn statistics_count_items_distinct_sources_and_host_title_matches() {
-        let mut report = Report::default();
+        let mut report = Report {
+            catalog: Some(Vec::new()),
+            ..Report::default()
+        };
         let mut sources = HashSet::new();
         for (id, kind) in [
             ("a", "Movie"),
@@ -234,8 +224,7 @@ mod tests {
             report.observe(item, &mut sources);
         }
         assert_eq!(report.totals.counts["Movie"], 2);
-        assert_eq!(report.titles["Movie"].len(), 1);
-        assert_eq!(report.titles["Series"].len(), 1);
+        assert_eq!(report.catalog.unwrap().len(), 3);
         assert_eq!(report.totals.bytes, 1024);
         assert_eq!(report.totals.missing_sizes, 1);
     }

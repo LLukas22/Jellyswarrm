@@ -1,5 +1,5 @@
 use crate::{
-    application::admin::libraries::statistics::{HostReport, KINDS},
+    application::admin::libraries::statistics::{rankings::Rankings, HostReport, KINDS},
     domain::ids::ServerId,
     http::state::ManagementState,
 };
@@ -23,7 +23,8 @@ struct Statistics {
     storage_change: Option<String>,
     missing: String,
     counts: Vec<(&'static str, String, String)>,
-    redundancy: BTreeMap<usize, [usize; 2]>,
+    rankings: Rankings,
+    legacy_hosts: usize,
 }
 
 struct HostRow {
@@ -75,7 +76,8 @@ impl Statistics {
     fn new(rows: Vec<HostReport>, connected: usize, ui_route: String) -> Self {
         let mut totals = BTreeMap::<String, u64>::new();
         let mut previous = BTreeMap::<String, u64>::new();
-        let mut matches = BTreeMap::<(String, String), usize>::new();
+        let mut catalog = Vec::new();
+        let mut legacy_hosts = 0;
         let mut hosts = Vec::new();
         let (mut bytes, mut unknown, mut libraries, mut reports) = (0, 0, 0, 0);
         let mut comparable = true;
@@ -96,7 +98,7 @@ impl Statistics {
                 change: "—".into(),
                 libraries: Vec::new(),
             };
-            if let Some(report) = row.report {
+            if let Some(mut report) = row.report {
                 reports += 1;
                 bytes += report.totals.bytes;
                 unknown += report.totals.missing_sizes;
@@ -119,19 +121,13 @@ impl Statistics {
                 } else {
                     comparable = false;
                 }
-                for (kind, keys) in &report.titles {
-                    for key in keys {
-                        *matches.entry((kind.clone(), key.clone())).or_default() += 1;
-                    }
+                if let Some(titles) = report.catalog.take() {
+                    catalog.extend(titles.into_iter().map(|title| (row.id, title)));
+                } else {
+                    legacy_hosts += 1;
                 }
             }
             hosts.push(host);
-        }
-        let mut redundancy = BTreeMap::<usize, [usize; 2]>::new();
-        for ((kind, _), n) in matches {
-            if n >= 2 {
-                redundancy.entry(n).or_default()[usize::from(kind == "Series")] += 1;
-            }
         }
         let counts = KINDS
             .iter()
@@ -156,7 +152,8 @@ impl Statistics {
                 .then(|| change(bytes, previous_bytes, size)),
             missing: number(unknown),
             counts,
-            redundancy,
+            rankings: Rankings::from_catalog(catalog),
+            legacy_hosts,
         }
     }
 }
