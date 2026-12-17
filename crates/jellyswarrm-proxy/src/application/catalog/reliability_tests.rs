@@ -387,6 +387,206 @@ async fn listings_survive_a_restart_and_leave_with_the_viewers_inventory() {
         .is_err());
 }
 
+/// A request of a viewer mapped to every server of `sessions`, of which only
+/// the first `usable` can be used.
+fn outage_request(
+    path: &str,
+    sessions: &[(
+        crate::auth::service::AuthorizationSession,
+        crate::servers::Server,
+    )],
+    usable: usize,
+) -> super::OperationRequest {
+    let mut request = request(path, sessions);
+    request.context = crate::application::request::context::RequestContext::new(
+        &request.original_request,
+        None,
+        None,
+        Some(sessions[..usable].to_vec()),
+        Some(crate::libraries::service::VirtualLibraryAccessScope::new(
+            "viewer",
+            sessions.iter().map(|(_, server)| server.id),
+        )),
+    );
+    request
+}
+
+/// The same movie on every server, under one ID per server.
+fn shared_movie() -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(json!({
+        "Items": [{"Id": "movie", "Type": "Movie", "Name": "Movie", "ProviderIds": {"Tmdb": "42"}}],
+        "TotalRecordCount": 1, "StartIndex": 0
+    }))
+}
+
+#[tokio::test]
+async fn a_listing_built_during_an_outage_is_never_restored_from_disk() {
+    let (mut state, _, sessions, upstreams) = setup().await;
+    state.config.write().await.merge_libraries = true;
+    for upstream in &upstreams {
+        Mock::given(path("/Items"))
+            .respond_with(shared_movie())
+            .mount(upstream)
+            .await;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let start = || {
+        std::sync::Arc::new(
+            super::snapshots::CatalogSnapshots::default().with_disk(dir.path().to_owned()),
+        )
+    };
+    let saved = || async {
+        for _ in 0..250 {
+            if saved_listings(dir.path()) > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        // Leave time for a write that should not happen.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        saved_listings(dir.path())
+    };
+    let query = "/Items?Recursive=true";
+    state.services.catalog_snapshots = start();
+    let alone = get_catalog(&state.services, outage_request(query, &sessions, 1))
+        .await
+        .unwrap();
+    let merged = get_catalog(&state.services, outage_request(query, &sessions, 2))
+        .await
+        .unwrap();
+    assert_eq!(merged["TotalRecordCount"], 1);
+    assert_ne!(alone["Items"][0]["Id"], merged["Items"][0]["Id"]);
+    assert_eq!(saved().await, 1, "only the complete listing is saved");
+    // Neither the next outage nor a restart brings the earlier ID back.
+    for restart in [false, true] {
+        if restart {
+            state.services.catalog_snapshots = start();
+        }
+        let again = get_catalog(&state.services, outage_request(query, &sessions, 1))
+            .await
+            .unwrap();
+        assert_eq!(again["Items"][0]["Id"], merged["Items"][0]["Id"]);
+    }
+}
+
+#[tokio::test]
+async fn a_full_build_that_outlives_its_server_replaces_listings_of_the_outage() {
+    let (state, _, sessions, upstreams) = setup().await;
+    state.config.write().await.merge_libraries = true;
+    Mock::given(path("/Items"))
+        .respond_with(shared_movie())
+        .mount(&upstreams[0])
+        .await;
+    Mock::given(path("/Items"))
+        .respond_with(shared_movie().set_delay(std::time::Duration::from_secs(1)))
+        .mount(&upstreams[1])
+        .await;
+    let query = "/Items?Recursive=true";
+    let read = |usable| get_catalog(&state.services, outage_request(query, &sessions, usable));
+    let reads = || async { upstreams[0].received_requests().await.unwrap().len() };
+    let outage = async {
+        // The full build is waiting for the second server when it is lost.
+        while upstreams[1].received_requests().await.unwrap().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        read(1).await.unwrap();
+        let before = reads().await;
+        read(1).await.unwrap();
+        assert_eq!(reads().await, before, "reused during the outage");
+        before
+    };
+    let (full, before) = tokio::join!(read(2), outage);
+    full.unwrap();
+    read(1).await.unwrap();
+    assert!(reads().await > before, "rebuilt after the full build ended");
+}
+
+#[tokio::test]
+async fn id_lookups_ignore_listings_of_an_earlier_outage() {
+    let (state, _, sessions, upstreams) = setup().await;
+    let named = |name: &str| {
+        ResponseTemplate::new(200).set_body_json(json!({
+            "Items": [{"Id": "movie", "Type": "Movie", "Name": name}],
+            "TotalRecordCount": 1, "StartIndex": 0
+        }))
+    };
+    Mock::given(path("/Items"))
+        .and(wiremock::matchers::query_param("Recursive", "true"))
+        .respond_with(named("Inventory"))
+        .mount(&upstreams[0])
+        .await;
+    Mock::given(path("/Items"))
+        .and(wiremock::matchers::query_param("Ids", "movie"))
+        .respond_with(named("Upstream"))
+        .mount(&upstreams[0])
+        .await;
+    let read = |path: String, usable| {
+        let request = outage_request(&path, &sessions, usable);
+        let state = &state;
+        async move { get_catalog(&state.services, request).await.unwrap() }
+    };
+    let listing = read("/Items?Recursive=true".into(), 1).await;
+    let lookup = format!("/Items?Ids={}", listing["Items"][0]["Id"].as_str().unwrap());
+    let name = |page: serde_json::Value| page["Items"][0]["Name"].as_str().unwrap().to_owned();
+    assert!(name(read(lookup.clone(), 1).await).starts_with("Inventory"));
+    // The second server returns and is lost again.
+    read(lookup.clone(), 2).await;
+    assert!(name(read(lookup, 1).await).starts_with("Upstream"));
+}
+
+#[tokio::test]
+async fn home_rows_use_the_feed_cache_during_an_outage_but_counts_do_not() {
+    for merged in [true, false] {
+        let (state, _, sessions, upstreams) = setup().await;
+        {
+            let mut config = state.config.write().await;
+            config.deduplicate_media = merged;
+            config.merge_libraries = merged;
+        }
+        Mock::given(path("/Items/Latest"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"Id": "movie", "Type": "Movie", "Name": "Movie"}
+            ])))
+            .mount(&upstreams[0])
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(shared_movie())
+            .mount(&upstreams[0])
+            .await;
+        // A complete index of the remaining server must not answer for both.
+        get_catalog(
+            &state.services,
+            outage_request(
+                "/Items?Recursive=true&Fields=DateCreated,Genres,Tags,MediaStreams",
+                &sessions,
+                1,
+            ),
+        )
+        .await
+        .unwrap();
+        for path in [
+            "/Items/Latest?Limit=10",
+            "/UserItems/Resume?Limit=10",
+            "/Shows/NextUp?Limit=10",
+        ] {
+            let mut requests = Vec::new();
+            for _ in 0..3 {
+                let before = upstreams[0].received_requests().await.unwrap().len();
+                get_catalog(&state.services, outage_request(path, &sessions, 1))
+                    .await
+                    .unwrap();
+                requests.push(upstreams[0].received_requests().await.unwrap().len() - before);
+            }
+            assert_eq!(requests, [1, 0, 0], "{path}, merged: {merged}");
+        }
+        use super::derived::{read, Projection};
+        let counts = outage_request("/Items/Counts", &sessions, 1);
+        assert!(read(&state.services, &counts, Projection::Counts)
+            .await
+            .is_none());
+    }
+}
+
 #[tokio::test]
 async fn incomplete_sources_are_discarded_without_caching_degraded_results_or_pruning_sightings() {
     use super::{as_json::get_virtual_library_items, library_resolution::CatalogFetchTarget};

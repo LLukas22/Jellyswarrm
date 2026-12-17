@@ -22,10 +22,10 @@ async fn a_mutation_fences_inflight_builds_without_invalidating_another_viewer()
     };
     let old = prepare("viewer");
     let (old, _) =
-        SnapshotRequest::prepare(&state, &old, old.catalog_query(), &[], "listing").await;
+        SnapshotRequest::prepare(&state, &old, old.catalog_query(), &[], 0, "listing").await;
     let other = prepare("other");
     let (other, _) =
-        SnapshotRequest::prepare(&state, &other, other.catalog_query(), &[], "listing").await;
+        SnapshotRequest::prepare(&state, &other, other.catalog_query(), &[], 0, "listing").await;
     let value = |name: &'static str| SnapshotResponse {
         response:
             serde_json::json!({"Items": [{"Id": name}], "TotalRecordCount": 1, "StartIndex": 0})
@@ -55,7 +55,7 @@ async fn a_mutation_fences_inflight_builds_without_invalidating_another_viewer()
     assert_eq!(old.unwrap().into_json().unwrap()["Items"][0]["Id"], "old");
     let fresh = prepare("viewer");
     let (fresh, _) =
-        SnapshotRequest::prepare(&state, &fresh, fresh.catalog_query(), &[], "listing").await;
+        SnapshotRequest::prepare(&state, &fresh, fresh.catalog_query(), &[], 0, "listing").await;
     assert_eq!(
         fresh
             .serve(&state, async move { Ok(value("new")) })
@@ -67,7 +67,7 @@ async fn a_mutation_fences_inflight_builds_without_invalidating_another_viewer()
     );
     let other = prepare("other");
     let (other, _) =
-        SnapshotRequest::prepare(&state, &other, other.catalog_query(), &[], "listing").await;
+        SnapshotRequest::prepare(&state, &other, other.catalog_query(), &[], 0, "listing").await;
     assert_eq!(
         other
             .serve(&state, async {

@@ -36,6 +36,11 @@
 //! item listings share one snapshot per query: small pages refresh their user
 //! data with batch lookups and remember the result, and larger pages wait for
 //! a rebuild that replaces the snapshot for everyone.
+//!
+//! A listing built while some of the viewer's servers are unavailable is
+//! cached in memory only. Its key also holds the viewer's outage revision, so
+//! it is never served in a later outage, after a fuller build may have merged
+//! its items under other IDs.
 use super::{
     changes,
     disk_cache::{DiskCache, PersistTarget},
@@ -48,6 +53,7 @@ use crate::application::error::ApplicationError;
 use crate::application::media_services::MediaServices;
 use crate::client_sessions::PageId;
 use crate::config::CatalogCacheSettings;
+use crate::domain::ids::ServerId;
 use crate::{
     application::request::input::OperationRequest, protocol::caller::JellyfinAuthorization,
 };
@@ -55,7 +61,7 @@ use futures_util::future::{BoxFuture, FutureExt, Shared};
 use hyper::body::Bytes;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -75,8 +81,8 @@ struct SourceDocument {
     playback: Option<(u64, u64)>,
 }
 
-/// Bounded, token/viewer/target-scoped materialized query results. Failed or
-/// incomplete builds are returned to their waiters but never cached.
+/// Bounded, token/viewer/target-scoped materialized query results. Builds in
+/// which a requested source failed are returned to their waiters but never cached.
 pub(crate) struct CatalogSnapshots {
     // At most 100 positions per query. Never hold item payloads, credentials
     // or a reference to the source listing after it is evicted.
@@ -121,8 +127,12 @@ struct Freshness {
     bounded: bool,
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 struct ViewerRevisions {
+    /// Servers usable at the viewer's latest catalog request.
+    usable: HashSet<ServerId>,
+    /// Fences listings built without all servers. See [`CatalogSnapshots::observe_servers`].
+    outage: u64,
     playback_event: u64,
     resume_scan: u64,
     inventory: u64,
@@ -894,7 +904,7 @@ impl CatalogSnapshots {
                 }) {
                 Ok((listing, report)) => {
                     let cacheable = if freshness.bounded {
-                        report.is_successful()
+                        report.can_cache_window()
                     } else {
                         report.can_cache_listing()
                     };
@@ -966,7 +976,31 @@ impl CatalogSnapshots {
             current.playback_event = event;
             current.user_data += 1;
         }
-        *current
+        current.clone()
+    }
+
+    /// Note the servers a request of the viewer can use, and return the
+    /// viewer's outage revision. A server that came back may merge items under
+    /// new IDs, so listings built without it must not outlive its return.
+    fn observe_servers(&self, viewer: &str, usable: HashSet<ServerId>) -> u64 {
+        let mut revisions = self.revisions.lock().expect("snapshot revisions poisoned");
+        let current = revisions.entry(viewer.to_owned()).or_default();
+        if !usable.is_subset(&current.usable) {
+            current.outage += 1;
+        }
+        current.usable = usable;
+        current.outage
+    }
+
+    /// A build that used `servers` ended. If one of them has become
+    /// unavailable since, listings built without it may already be cached and
+    /// predate the IDs this build merged.
+    fn build_ended(&self, viewer: &str, servers: &[ServerId]) {
+        let mut revisions = self.revisions.lock().expect("snapshot revisions poisoned");
+        let current = revisions.entry(viewer.to_owned()).or_default();
+        if servers.iter().any(|id| !current.usable.contains(id)) {
+            current.outage += 1;
+        }
     }
 
     /// The viewer's inventory or access changed. A revision also fences off
@@ -1051,6 +1085,32 @@ impl Drop for BuildSlot {
 #[cfg(test)]
 mod registry_invalidation_tests {
     use super::*;
+
+    #[test]
+    fn an_outage_revision_ends_with_a_recovery_or_a_fuller_build() {
+        let snapshots = CatalogSnapshots::default();
+        let [a, b] = [1, 2].map(ServerId::new);
+        let observe =
+            |ids: &[ServerId]| snapshots.observe_servers("viewer", ids.iter().copied().collect());
+        let complete = observe(&[a, b]);
+        // Losing a server and repeated requests during the outage keep it.
+        assert_eq!(observe(&[a]), complete);
+        assert_eq!(observe(&[a]), complete);
+        snapshots.build_ended("viewer", &[a]);
+        assert_eq!(observe(&[a]), complete);
+        // A build that still reached the lost server may have merged items.
+        snapshots.build_ended("viewer", &[a, b]);
+        let outage = observe(&[a]);
+        assert_ne!(outage, complete);
+        // So may any build after the server returned.
+        let recovered = observe(&[a, b]);
+        assert_ne!(recovered, outage);
+        assert_eq!(observe(&[a, b]), recovered);
+        // Viewers are independent.
+        snapshots.observe_servers("other", [a].into());
+        assert_eq!(observe(&[a]), recovered);
+    }
+
     #[test]
     fn registry_mutations_fence_all_registered_viewers_including_inflight_builds() {
         let snapshots = CatalogSnapshots::default();
@@ -1141,6 +1201,8 @@ pub(crate) struct SnapshotRequest {
     pagination: Pagination,
     token: Option<String>,
     viewer: String,
+    /// The servers the build reads.
+    servers: Vec<ServerId>,
     user_data_revision: u64,
     /// Refreshes the user data of a served page when the snapshot predates a
     /// watched or favorite change. `None` when the key already covers it or
@@ -1243,16 +1305,19 @@ impl SnapshotRequest {
         }
     }
 
+    /// `skipped` counts the sources missing from `targets` because their
+    /// server is unavailable.
     pub(super) async fn prepare(
         state: &MediaServices,
         request: &OperationRequest,
         query: super::query::CatalogQuery,
         targets: &[CatalogFetchTarget],
+        skipped: usize,
         scope: &str,
     ) -> (Self, super::CatalogRequestPolicy) {
         // Derive fetch policy before viewer normalization changes the cache key.
         let mut policy = query.policy();
-        let snapshot = Self::plan(state, request, query, &policy, targets, scope).await;
+        let snapshot = Self::plan(state, request, query, &policy, targets, skipped, scope).await;
         if snapshot.key.is_some() && !snapshot.windowed && snapshot.reuse.is_none() {
             policy.materialize();
         }
@@ -1273,6 +1338,7 @@ impl SnapshotRequest {
         query: super::query::CatalogQuery,
         policy: &super::CatalogRequestPolicy,
         targets: &[CatalogFetchTarget],
+        skipped: usize,
         scope: &str,
     ) -> Self {
         let token = request
@@ -1325,6 +1391,19 @@ impl SnapshotRequest {
         let revisions = state
             .catalog_snapshots
             .observe_playback(&viewer, changes.as_ref().map_or(0, |p| p.playback()));
+        let sessions = request.context.backends().sessions.as_deref();
+        let usable: HashSet<ServerId> = sessions
+            .unwrap_or_default()
+            .iter()
+            .map(|(_, server)| server.id)
+            .collect();
+        // An ID lookup covers all of the viewer's servers, so its key follows
+        // every outage, even one that does not touch this listing.
+        let missing_server = request
+            .context
+            .access_scope()
+            .is_some_and(|scope| scope.server_ids().iter().any(|id| !usable.contains(id)));
+        let outage = state.catalog_snapshots.observe_servers(&viewer, usable);
         // Playback cannot change folder membership. Keep the same root and
         // per-source baselines across progress writes and watched-state events.
         let user_data_revision = if endpoint.is_library_root() {
@@ -1338,6 +1417,7 @@ impl SnapshotRequest {
             pagination,
             token: token.clone(),
             viewer: viewer.clone(),
+            servers: targets.iter().map(|target| target.server.id).collect(),
             user_data_revision,
             hydration: None,
             current_user_data: false,
@@ -1469,6 +1549,9 @@ impl SnapshotRequest {
                     &format!("{}?{params}", query.path()),
                 );
                 h.update(revisions.inventory.to_le_bytes());
+                if skipped > 0 {
+                    h.update(format!("outage|{outage}|"));
+                }
                 h.update(&sources);
                 h.finalize().into()
             });
@@ -1484,7 +1567,10 @@ impl SnapshotRequest {
                 hash_request_identity(&mut h, request, "item-ids", token.is_some(), query.path());
                 h.update(&sources.as_bytes()[..config_len]);
                 h.update(revisions.inventory.to_le_bytes());
-                for (session, server) in request.context.backends().sessions.iter().flatten() {
+                if missing_server {
+                    h.update(format!("outage|{outage}|"));
+                }
+                for (session, server) in sessions.into_iter().flatten() {
                     h.update(format!(
                         "{:?}",
                         (
@@ -1523,6 +1609,9 @@ impl SnapshotRequest {
         if !patchable {
             hash.update(user_data_revision.to_le_bytes());
         }
+        if skipped > 0 {
+            hash.update(format!("outage|{outage}"));
+        }
         let key = hex::encode(hash.finalize());
         let reuse = if row {
             state.catalog_snapshots.cached(&key).filter(|snapshot| {
@@ -1548,7 +1637,8 @@ impl SnapshotRequest {
                 ..uncached
             };
         }
-        let persist = (patchable && !row).then(|| PersistTarget {
+        // The outage revision does not survive a restart.
+        let persist = (patchable && !row && skipped == 0).then(|| PersistTarget {
             viewer: viewer.clone(),
             key: identity,
             inventory: revisions.inventory,
@@ -1835,6 +1925,7 @@ impl SnapshotRequest {
             pagination,
             token,
             viewer,
+            servers,
             user_data_revision,
             hydration,
             current_user_data,
@@ -1845,6 +1936,19 @@ impl SnapshotRequest {
             changes,
         } = self;
         let token = token.as_deref();
+        // The build can contain an entire discovery and merge workflow.
+        // Keep it off the stack as it moves through refresh scheduling.
+        let build = {
+            let snapshots = Arc::clone(&state.catalog_snapshots);
+            let viewer = viewer.clone();
+            async move {
+                let result = build.await;
+                // Even a failed build may have merged some items.
+                snapshots.build_ended(&viewer, &servers);
+                result
+            }
+        }
+        .boxed();
         let serve_page = |key: String, snapshot: Arc<Snapshot>| async move {
             let snapshots = &state.catalog_snapshots;
             // Sample before rendering. An edit during assembly will also
@@ -1883,9 +1987,6 @@ impl SnapshotRequest {
             }
             page
         };
-        // The build can contain an entire discovery and merge workflow.
-        // Keep it off the stack as it moves through refresh scheduling.
-        let build = build.boxed();
         let Some(key) = key else {
             return serve_built(state, build, token).await;
         };

@@ -438,7 +438,10 @@ async fn offline_authorized_sources_retain_sightings_and_recover_without_identit
     );
     let before = f.upstreams[1].received_requests().await.unwrap().len();
     assert_eq!(catalog(&f, &query).await, degraded);
-    assert!(f.upstreams[1].received_requests().await.unwrap().len() > before);
+    assert_eq!(
+        f.upstreams[1].received_requests().await.unwrap().len(),
+        before
+    );
     f.state
         .user_authorization
         .bind_fixture_login(
@@ -457,7 +460,7 @@ async fn offline_authorized_sources_retain_sightings_and_recover_without_identit
 }
 
 #[tokio::test]
-async fn offline_root_and_search_are_not_cached_and_all_offline_returns_unavailable() {
+async fn offline_root_and_search_are_cached_and_all_offline_returns_unavailable() {
     let f = Fixture::new().await;
     f.state.config.write().await.deduplicate_media = true;
     healthy(&f).await;
@@ -475,8 +478,13 @@ async fn offline_root_and_search_are_not_cached_and_all_offline_returns_unavaila
         let first = catalog(&f, query).await;
         let before = f.upstreams[0].received_requests().await.unwrap().len();
         assert_eq!(catalog(&f, query).await, first);
-        assert!(f.upstreams[0].received_requests().await.unwrap().len() > before);
+        assert_eq!(
+            f.upstreams[0].received_requests().await.unwrap().len(),
+            before
+        );
     }
+    // Until a health check notices the outage, a cached listing is served.
+    f.state.catalog_snapshots.expire();
     f.upstreams[0].reset().await;
     Mock::given(method("GET"))
         .respond_with(ResponseTemplate::new(503))
@@ -494,6 +502,99 @@ async fn offline_root_and_search_are_not_cached_and_all_offline_returns_unavaila
             .unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
+}
+
+#[tokio::test]
+async fn a_listing_from_an_earlier_outage_does_not_undo_a_merge() {
+    let f = Fixture::new().await;
+    f.state.config.write().await.deduplicate_media = true;
+    let group = f
+        .state
+        .virtual_library_service
+        .create_group("Movies")
+        .await
+        .unwrap();
+    for server in f.state.server_storage.list_servers().await.unwrap() {
+        f.state
+            .virtual_library_service
+            .add_member(&group.virtual_id, server.id, "library", "Movies", "movies")
+            .await
+            .unwrap();
+    }
+    let down = std::sync::Arc::new(AtomicBool::new(true));
+    let status = down.clone();
+    Mock::given(path("/System/Info/Public"))
+        .respond_with(move |_: &wiremock::Request| {
+            ResponseTemplate::new(if status.load(Ordering::SeqCst) {
+                503
+            } else {
+                200
+            })
+            .set_body_json(json!({"ServerName": "Backend"}))
+        })
+        .mount(&f.upstreams[1])
+        .await;
+    for upstream in &f.upstreams {
+        Mock::given(path("/Items"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "Items": [{"Id": "00000000000000000000000000000001", "Type": "Movie", "Name": "Movie", "ProviderIds": {"Tmdb": "42"}}],
+                "TotalRecordCount": 1, "StartIndex": 0
+            })))
+            .mount(upstream)
+            .await;
+    }
+    let query = format!("/Items?ParentId={}&Recursive=true", group.virtual_id);
+    let reads = || async { f.upstreams[0].received_requests().await.unwrap().len() };
+
+    healthy(&f).await;
+    let first = catalog(&f, &query).await;
+    let before = reads().await;
+    assert_eq!(catalog(&f, &query).await, first);
+    assert_eq!(reads().await, before, "reused during the outage");
+
+    down.store(false, Ordering::SeqCst);
+    f.state.server_storage.check_servers_health().await;
+    let merged = catalog(&f, &query).await;
+    assert_eq!(merged["Items"][0]["MediaSourceCount"], 2);
+
+    down.store(true, Ordering::SeqCst);
+    f.state.server_storage.check_servers_health().await;
+    let second = catalog(&f, &query).await;
+    assert_eq!(second["Items"][0]["Id"], merged["Items"][0]["Id"]);
+    assert_eq!(second["Items"][0]["MediaSourceCount"], 1);
+}
+
+#[tokio::test]
+async fn counts_ask_the_backend_while_a_server_is_unavailable() {
+    let f = Fixture::new().await;
+    {
+        let mut config = f.state.config.write().await;
+        config.deduplicate_media = false;
+        config.merge_libraries = false;
+    }
+    Mock::given(path("/System/Info/Public"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&f.upstreams[1])
+        .await;
+    Mock::given(path("/Items"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "Items": [{"Id": "00000000000000000000000000000001", "Type": "Movie", "Name": "Movie"}],
+            "TotalRecordCount": 1, "StartIndex": 0
+        })))
+        .mount(&f.upstreams[0])
+        .await;
+    Mock::given(path("/Items/Counts"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"MovieCount": 7})))
+        .expect(2)
+        .mount(&f.upstreams[0])
+        .await;
+    healthy(&f).await;
+    let listing = catalog(&f, "/Items?Recursive=true").await;
+    assert_eq!(listing["TotalRecordCount"], 1);
+    for _ in 0..2 {
+        assert_eq!(catalog(&f, "/Items/Counts").await["MovieCount"], 7);
+    }
+    f.upstreams[0].verify().await;
 }
 
 #[tokio::test]

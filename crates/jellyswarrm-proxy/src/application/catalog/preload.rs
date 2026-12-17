@@ -566,6 +566,13 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_offline_server_does_not_make_every_pass_rescan_the_others() {
+        let passes = idle_passes(&[true], true, false).await;
+        assert!(passes[0][0] > 0);
+        assert_eq!(passes[1..], [[0], [0]], "{passes:?}");
+    }
+
+    #[tokio::test]
     async fn a_due_pass_rescans_only_servers_without_an_event_stream() {
         let healthy = idle_passes(&[true, true], false, true).await;
         assert!(healthy[0].iter().all(|n| *n > 0));

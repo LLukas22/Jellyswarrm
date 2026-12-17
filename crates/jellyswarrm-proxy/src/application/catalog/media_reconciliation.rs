@@ -89,6 +89,7 @@ async fn get_reconciled_catalog(
         &preprocessed,
         query,
         &targets,
+        skipped_targets,
         &catalog_scope_key,
     )
     .await;
