@@ -1,12 +1,13 @@
 //! An explicit administrator scan collects size and coverage independently of viewer catalogs.
 use super::LibraryAdministration;
+mod linked;
 pub(crate) mod progress;
 pub(crate) mod rankings;
 use crate::{domain::security::decrypt_password, servers::Server};
 use futures_util::{stream, StreamExt};
 use jellyfin_api::{
     library_pagination::LibraryPagination,
-    models::{BaseItem, IncludeBaseItemFields, IncludeItemTypes},
+    models::{BaseItem, IncludeBaseItemFields, IncludeItemTypes, MediaFolder},
     JellyfinClient,
 };
 use progress::{HostProgress, HostStage, RunningScan};
@@ -29,6 +30,9 @@ pub(crate) struct Totals {
     pub(crate) counts: BTreeMap<String, u64>,
     pub(crate) bytes: u64,
     pub(crate) missing_sizes: u64,
+    /// Read through linked users, who may not see every library.
+    #[serde(default)]
+    pub(crate) partial: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -78,6 +82,7 @@ impl LibraryAdministration {
                 let outcome = match &result {
                     Ok(saved) => HostStage::Done {
                         items: saved.totals.counts.values().sum(),
+                        partial: saved.totals.partial,
                     },
                     Err(issue) => HostStage::Failed(issue),
                 };
@@ -97,15 +102,14 @@ impl LibraryAdministration {
         server: &Server,
         progress: &(impl Fn(HostStage) + Sync),
     ) -> Result<Report, &'static str> {
-        let admin = self
-            .servers
-            .get_server_admin(server.id)
-            .await
-            .map_err(|_| "Credential lookup failed")?
-            .ok_or("Needs admin credentials")?;
-        let password = decrypt_password(&admin.password, &self.admin_key)
-            .map_err(|_| "Credentials unavailable")?;
-        let client = JellyfinClient::new_with_client(
+        match self.scan_as_admin(server, progress).await? {
+            Some(report) => Ok(report),
+            None => self.scan_linked(server, progress).await,
+        }
+    }
+
+    fn statistics_client(&self, server: &Server) -> Result<JellyfinClient, &'static str> {
+        JellyfinClient::new_with_client(
             server.url.as_str(),
             jellyfin_api::ClientInfo {
                 device_id: format!("jellyswarrm-stats-{}", uuid::Uuid::new_v4()),
@@ -113,43 +117,90 @@ impl LibraryAdministration {
             },
             self.transport.clone(),
         )
-        .map_err(|_| "Invalid server URL")?;
-        let user = client
+        .map_err(|_| "Invalid server URL")
+    }
+
+    /// `None` when the host has no saved account that is still an administrator.
+    async fn scan_as_admin(
+        &self,
+        server: &Server,
+        progress: &(impl Fn(HostStage) + Sync),
+    ) -> Result<Option<Report>, &'static str> {
+        let Some(admin) = self
+            .servers
+            .get_server_admin(server.id)
+            .await
+            .map_err(|_| "Credential lookup failed")?
+        else {
+            return Ok(None);
+        };
+        let Ok(password) = decrypt_password(&admin.password, &self.admin_key) else {
+            return Ok(None);
+        };
+        let client = self.statistics_client(server)?;
+        let user = match client
             .authenticate_by_name(&admin.username, password.as_str())
             .await
-            .map_err(|_| "Connection or sign-in failed")?;
+        {
+            Ok(user) => user,
+            Err(jellyfin_api::error::Error::AuthenticationFailed(_)) => return Ok(None),
+            Err(_) => return Err("Connection failed"),
+        };
         let result = if user.policy.is_some_and(|p| p.is_administrator) {
-            collect(&client, &user.id, progress)
-                .await
-                .map_err(|_| "Inventory incomplete")
+            async {
+                let folders = client.get_media_folders(None).await?;
+                let libraries = folders.into_iter().map(|folder| Library {
+                    client: &client,
+                    user_id: &user.id,
+                    folder,
+                });
+                collect(libraries.collect(), progress).await
+            }
+            .await
+            .map(Some)
+            .map_err(|_| "Inventory incomplete")
         } else {
-            Err("Needs administrator access")
+            Ok(None)
         };
         let _ = client.logout().await;
         result
     }
 }
 
+/// A library and the account that reads it.
+struct Library<'a> {
+    client: &'a JellyfinClient,
+    user_id: &'a str,
+    folder: MediaFolder,
+}
+
+fn item_types() -> Vec<IncludeItemTypes> {
+    use IncludeItemTypes::*;
+    vec![Movie, Series, Episode, MusicArtist, MusicAlbum, Audio, Book]
+}
+
 async fn collect(
-    client: &JellyfinClient,
-    user_id: &str,
+    libraries: Vec<Library<'_>>,
     progress: &(impl Fn(HostStage) + Sync),
 ) -> anyhow::Result<Report> {
-    use IncludeItemTypes::*;
     let mut report = Report {
         catalog: Some(Vec::new()),
         ..Report::default()
     };
     let mut seen_items = HashSet::new();
     let mut sources = HashSet::new();
-    let folders = client.get_media_folders(None).await?;
-    let libraries = folders.len();
-    for (finished_libraries, folder) in folders.into_iter().enumerate() {
+    let count = libraries.len();
+    for (finished_libraries, library) in libraries.into_iter().enumerate() {
+        let Library {
+            client,
+            user_id,
+            folder,
+        } = library;
         let reading = |items, total| {
             progress(HostStage::Reading {
                 library: folder.name.clone(),
                 finished_libraries,
-                libraries,
+                libraries: count,
                 items,
                 total,
             });
@@ -164,15 +215,7 @@ async fn collect(
                     user_id,
                     Some(&folder.id),
                     true,
-                    Some(vec![
-                        Movie,
-                        Series,
-                        Episode,
-                        MusicArtist,
-                        MusicAlbum,
-                        Audio,
-                        Book,
-                    ]),
+                    Some(item_types()),
                     Some(250),
                     Some(pages.fetched_count().try_into()?),
                     Some("SortName".into()),
@@ -310,7 +353,13 @@ mod tests {
         let client =
             JellyfinClient::new(&upstream.uri(), crate::config::CLIENT_INFO.clone()).unwrap();
         let stages = std::sync::Mutex::new(Vec::new());
-        let report = collect(&client, "user", &|stage: HostStage| {
+        let libraries = client.get_media_folders(None).await.unwrap();
+        let libraries = libraries.into_iter().map(|folder| Library {
+            client: &client,
+            user_id: "user",
+            folder,
+        });
+        let report = collect(libraries.collect(), &|stage: HostStage| {
             stages.lock().unwrap().push(stage);
         })
         .await

@@ -318,6 +318,16 @@ impl LibraryViews {
         result
     }
 
+    /// Sign in with the account `user` linked to `server`. Close it when done.
+    pub(super) async fn sign_in(
+        &self,
+        user: &str,
+        server: &Server,
+    ) -> Result<AuthenticatedMapping, ViewError> {
+        let (_, mapping) = self.authorize(user, server).await?;
+        self.login(server, &mapping).await
+    }
+
     async fn login(
         &self,
         server: &Server,
@@ -332,7 +342,10 @@ impl LibraryViews {
         self.authenticator
             .authenticate(&user, server, mapping)
             .await
-            .map_err(|_| ViewError::Access)
+            .map_err(|error| {
+                tracing::warn!(%error, server = %server.name, "Could not sign in with a linked account");
+                ViewError::Access
+            })
     }
 
     pub(crate) async fn page(

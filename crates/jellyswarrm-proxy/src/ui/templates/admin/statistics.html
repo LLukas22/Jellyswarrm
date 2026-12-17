@@ -22,10 +22,10 @@
             </tbody></table>
         </article>
     </div>
-    {% else if !hosts.is_empty() && scan.is_none() %}<p>Scan hosts to collect counts and sizes. Each host needs saved admin credentials.</p>{% endif %}
+    {% else if !hosts.is_empty() && scan.is_none() %}<p>Scan hosts to collect counts and sizes. Hosts are read with their saved admin account, or else with the accounts your users linked.</p>{% endif %}
     <article>
         <h3>Hosts</h3>
-        {% if reports > 0 %}<p>Totals use the last successful scan from {{ reports }} of {{ hosts.len() }} hosts.{% if missing != "0" %} Sources missing a size: {{ missing }}.{% endif %}</p>{% endif %}
+        {% if reports > 0 %}<p>Totals use the last successful scan from {{ reports }} of {{ hosts.len() }} hosts.{% if partial > 0 %} {{ partial }} {% if partial == 1 %}was{% else %}were{% endif %} read via linked users, so libraries they can’t see are missing.{% endif %}{% if missing != "0" %} Sources missing a size: {{ missing }}.{% endif %}</p>{% endif %}
         {% if hosts.is_empty() %}<p>Add a server to view statistics.</p>{% else %}
         <div class="overflow-auto"><table><thead><tr><th>Host</th><th>Scan status</th><th>Last success (UTC)</th><th>Media size</th><th>Change</th></tr></thead><tbody>
         {% for host in hosts %}<tr><th scope="row">{% if host.libraries.is_empty() %}{{ host.name }}{% else %}

@@ -16,6 +16,8 @@ pub(crate) enum HostStage {
     },
     Done {
         items: u64,
+        /// Read through linked users, who may not see every library.
+        partial: bool,
     },
     Failed(&'static str),
 }
@@ -122,7 +124,7 @@ mod tests {
         assert_eq!(reading(0, 500, 1000), 12);
         assert_eq!(reading(1, 0, 0), 25);
         assert_eq!(reading(3, 10, 10), 100);
-        assert_eq!(HostStage::Done { items: 0 }.percent(), 100);
+        assert_eq!(HostStage::Failed("Offline").percent(), 100);
     }
 
     #[test]

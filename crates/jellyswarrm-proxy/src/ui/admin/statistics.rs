@@ -23,6 +23,7 @@ struct Statistics {
     hosts: Vec<HostRow>,
     connected: usize,
     reports: usize,
+    partial: usize,
     libraries: usize,
     storage: String,
     storage_change: Option<String>,
@@ -90,8 +91,9 @@ impl From<HostProgress> for ScanHost {
                 let detail = format!("{library} · {items} of {total}");
                 ("active", "fa-rotate", detail)
             }
-            HostStage::Done { items } => {
-                let detail = format!("{} items", number(items));
+            HostStage::Done { items, partial } => {
+                let source = if partial { " · via linked users" } else { "" };
+                let detail = format!("{} items{source}", number(items));
                 ("done", "fa-circle-check", detail)
             }
             HostStage::Failed(issue) => ("failed", "fa-circle-exclamation", issue.into()),
@@ -153,17 +155,17 @@ impl Statistics {
         let mut totals = BTreeMap::<String, u64>::new();
         let mut previous = BTreeMap::<String, u64>::new();
         let mut hosts = Vec::new();
-        let (mut bytes, mut unknown, mut libraries, mut reports) = (0, 0, 0, 0);
+        let (mut bytes, mut unknown, mut libraries, mut reports, mut partial) = (0, 0, 0, 0, 0);
         let mut comparable = true;
         let mut previous_bytes = 0;
         for row in rows {
             let mut host = HostRow {
                 name: row.name,
                 status: row.issue.unwrap_or_else(|| {
-                    if row.report.is_some() {
-                        "Scanned"
-                    } else {
-                        "Awaiting scan"
+                    match &row.report {
+                        Some(report) if report.totals.partial => "Scanned via linked users",
+                        Some(_) => "Scanned",
+                        None => "Awaiting scan",
                     }
                     .into()
                 }),
@@ -174,6 +176,7 @@ impl Statistics {
             };
             if let Some(report) = row.report {
                 reports += 1;
+                partial += usize::from(report.totals.partial);
                 bytes += report.totals.bytes;
                 unknown += report.totals.missing_sizes;
                 libraries += report.libraries.len();
@@ -186,7 +189,11 @@ impl Statistics {
                 for (kind, count) in &report.totals.counts {
                     *totals.entry(kind.clone()).or_default() += count;
                 }
-                if let Some(prev) = row.previous_totals {
+                // A change of access is not a change of the library.
+                let previous_totals = row
+                    .previous_totals
+                    .filter(|prev| prev.partial == report.totals.partial);
+                if let Some(prev) = previous_totals {
                     previous_bytes += prev.bytes;
                     host.change = change(report.totals.bytes, prev.bytes, size);
                     for (kind, n) in &prev.counts {
@@ -215,6 +222,7 @@ impl Statistics {
             hosts,
             connected,
             reports,
+            partial,
             libraries,
             storage: size(bytes),
             storage_change: (comparable && reports > 0)
@@ -315,6 +323,7 @@ struct TitleResults<'a> {
     page: usize,
     pages: usize,
     missing: usize,
+    partial: usize,
 }
 
 impl<'a> TitleResults<'a> {
@@ -365,6 +374,7 @@ impl<'a> TitleResults<'a> {
             page,
             pages,
             missing: index.missing,
+            partial: index.partial,
         }
     }
 }
@@ -416,6 +426,7 @@ mod tests {
             rankings: Rankings { titles },
             names: [(1, "Beta".into()), (2, "Alpha".into())].into(),
             missing: 0,
+            partial: 0,
         };
         let find = |q: &str, kind: &str, format: &str, page| {
             let (q, kind, format) = (q.into(), kind.into(), format.into());

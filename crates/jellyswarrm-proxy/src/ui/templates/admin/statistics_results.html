@@ -1,4 +1,5 @@
-{% if missing > 0 %}<p>{{ missing }} host{% if missing != 1 %}s have{% else %} has{% endif %} no saved titles yet. Run <strong>Scan hosts</strong> on the Overview tab to include {% if missing != 1 %}them{% else %}it{% endif %}.</p>{% endif %}
+{% if missing > 0 %}<p>{{ missing }} host{% if missing != 1 %}s have{% else %} has{% endif %} no saved titles yet. The Overview tab shows why under <strong>Scan status</strong>.</p>{% endif %}
+{% if partial > 0 %}<p>{{ partial }} host{% if partial != 1 %}s were{% else %} was{% endif %} read via linked users, so titles they can’t see are missing.</p>{% endif %}
 {% if rows.is_empty() %}<p>No matching titles.</p>{% else %}
 <p>{{ total }} title{% if total != "1" %}s{% endif %}, ranked by {{ ranked_by }}hosts. Expand a title to see which.</p>
 <div class="overflow-auto"><table><thead><tr><th>Title</th><th>Type</th><th>Hosts</th><th>HD</th><th>4K</th><th>HDR</th></tr></thead>

@@ -15,9 +15,11 @@ pub(crate) struct TitleIndex {
     pub(crate) names: HashMap<i64, String>,
     /// Hosts without a saved title inventory.
     pub(crate) missing: usize,
+    /// Hosts read through linked users, who may not see every library.
+    pub(crate) partial: usize,
 }
 
-type TitleRow = (i64, String, Option<sqlx::types::Json<Vec<Title>>>);
+type TitleRow = (i64, String, Option<sqlx::types::Json<Vec<Title>>>, bool);
 
 impl ServerStorageService {
     pub(crate) async fn title_index(&self) -> Result<Arc<TitleIndex>, sqlx::Error> {
@@ -28,7 +30,8 @@ impl ServerStorageService {
 
     async fn load_title_index(&self) -> Result<Arc<TitleIndex>, sqlx::Error> {
         let rows: Vec<TitleRow> = sqlx::query_as(
-            "SELECT s.id, s.name, json_extract(i.report, '$.catalog')
+            "SELECT s.id, s.name, json_extract(i.report, '$.catalog'),
+                    COALESCE(json_extract(i.report, '$.totals.partial'), 0)
              FROM servers s LEFT JOIN inventory_statistics i ON i.server_id = s.id
              ORDER BY s.id",
         )
@@ -36,7 +39,8 @@ impl ServerStorageService {
         .await?;
         let mut index = TitleIndex::default();
         let mut catalog = Vec::new();
-        for (id, name, titles) in rows {
+        for (id, name, titles, partial) in rows {
+            index.partial += usize::from(partial);
             index.names.insert(id, name);
             match titles {
                 Some(titles) => catalog.extend(titles.0.into_iter().map(|title| (id, title))),

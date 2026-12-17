@@ -46,7 +46,11 @@ After you add a server, you can optionally provide admin credentials. This allow
 
 **Statistics → Titles** lists every movie and series (including anime), ranked by how many hosts have it. Search by name, filter by type, or pick HD, 4K or HDR to rank by the hosts offering that format. Expand a title to see its hosts. Several editions on one host count once.
 
-Both tabs read the last successful scan of each host from SQLite. Choose **Scan hosts** to refresh it using each host’s saved admin credentials. The scan is separate from the browsing cache, which holds only what each user may see and does not record file sizes. If a scan fails, the host’s previous report stays visible.
+Both tabs read the last successful scan of each host from SQLite. Choose **Scan hosts** to refresh it. The scan is separate from the browsing cache, which holds only what each user may see and does not record file sizes. If a scan fails, the host’s previous report stays visible.
+
+A host is read with its saved admin account. Without a working one, Jellyswarrm signs in with the accounts your users linked to that host and combines the libraries they can see. Such hosts show **Scanned via linked users**: libraries and titles hidden from all of those users are missing from the figures. If one linked account is an administrator on the host, the scan is complete.
+
+![Hosts read via linked users with sample data](./images/statistics-linked.png)
 
 While a scan runs, Overview shows a progress bar for each host with the library being read. The scan continues if you leave the page, and each host’s report is saved as soon as it finishes. Up to three hosts are scanned at a time.
 
