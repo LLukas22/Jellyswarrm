@@ -1799,13 +1799,11 @@ async fn repeat_inventory_writes_only_watermarks_and_changed_groups() {
         }
         let generation = service.begin_media_reconciliation().await.unwrap();
         let before = changes().fetch_one(&pool).await.unwrap();
-        let start = std::time::Instant::now();
         let groups = service
             .reconcile_media_catalog("scope", generation, std::slice::from_ref(&snapshot), true)
             .await
             .unwrap();
         let writes = changes().fetch_one(&pool).await.unwrap() - before;
-        eprintln!("pass {pass} took {:?}, {writes} changes", start.elapsed());
         assert_eq!(groups.len(), if pass == 2 { 500 } else { 501 });
         if pass > 0 {
             assert!(writes < 20, "refresh changed {writes} rows");
