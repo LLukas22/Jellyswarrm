@@ -69,7 +69,7 @@ On later requests the proxy [resolves the token or API key](src/application/requ
 to a viewer and their available backend accounts. A client-visible item ID
 alone never grants access.
 
-For a catalog read, the proxy checks whether a fresh listing covers the
+For a catalog read, the proxy checks whether a cached listing covers the
 requested library, item types, fields, filters and grouping rules. It can reuse a saved page for an
 identical request or [derive a new result](src/application/catalog/derived.rs)
 from a broader inventory. Filtering, grouping and sorting happen before
@@ -95,6 +95,15 @@ source of data. A missing index entry alone cannot establish that a library is e
   authorized servers and combine their results. A complete recursive
   listing can become a new index. A bounded home row, search result or
   partial scan cannot establish what else exists in the library.
+- **Home feeds** use the local index first where supported. For a limited
+  Continue Watching, Next Up or recommended programs request without a
+  total count, each backend supplies at most the offset plus the limit in
+  one request. With merged versions, the proxy then asks the other servers
+  about the known copies of the listed titles and shows. Those lookups are
+  skipped for a feed limited to one library or series. After five seconds
+  the reader gets the previous result, or a page of the sources that have
+  answered. Late answers are kept for the next read, and partial results are
+  not cached. Counted queries still need the complete result.
 - **Item details and ancestors** always come from the owner. Jellyfin
   returns its full DTO for `/Items/{id}` whatever `Fields` asks for, and
   translates physical folders into library roots that a listing never contains.
@@ -137,7 +146,9 @@ WebSocket message. The receiving client starts its own playback request.
 | Restart | Eligible [disk snapshots](src/application/catalog/disk_cache.rs) can serve their saved listings while the worker rebuilds the in-memory indexes. |
 
 A saved listing can still answer its original query while it refreshes,
-up to its maximum age. Deriving a new query requires a fresh index.
+up to its maximum age. A home feed can likewise read an index that is due
+for its background refresh and at most ten minutes old. Any other derived
+result requires a fresh index.
 A failed refresh leaves the previous complete listing intact.
 
 See [catalog settings](../../docs/config.md) for memory, disk and refresh

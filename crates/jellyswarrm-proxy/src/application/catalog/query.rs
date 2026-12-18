@@ -33,6 +33,8 @@ pub(crate) enum CatalogEndpoint {
     ShowEpisodes,
     /// `/LiveTv/Programs`
     LiveTvPrograms,
+    /// `/LiveTv/Programs/Recommended`
+    RecommendedPrograms,
     /// Artist and album-artist directories.
     Artists,
     /// Listings without endpoint-specific policy, such as `/Genres`.
@@ -60,6 +62,7 @@ impl CatalogEndpoint {
             [.., "shows", _, "seasons"] => Self::ShowSeasons,
             [.., "shows", _, "episodes"] => Self::ShowEpisodes,
             [.., "livetv", "programs"] => Self::LiveTvPrograms,
+            [.., "livetv", "programs", "recommended"] => Self::RecommendedPrograms,
             [.., "artists"] | [.., "artists", "albumartists"] => Self::Artists,
             [.., "items"] => Self::Items,
             _ => Self::Other,
@@ -78,7 +81,11 @@ impl CatalogEndpoint {
 
     /// Windowed feeds rather than listings of a stable collection.
     pub(super) fn is_feed(self) -> bool {
-        self.is_upstream_limited() || matches!(self, Self::Resume | Self::NextUp)
+        self.is_upstream_limited()
+            || matches!(
+                self,
+                Self::Resume | Self::NextUp | Self::RecommendedPrograms
+            )
     }
 
     /// The listing `Resume` filters, in the spelling and under the prefix of
@@ -397,8 +404,9 @@ impl CatalogQuery {
                 .any(|(key, _)| key.eq_ignore_ascii_case("Ids"))
     }
 
-    /// All pages of an uncounted item listing share a reconciliation scope.
-    pub(super) fn is_uncounted_item_listing(&self) -> bool {
+    /// The client sent `EnableTotalRecordCount=false`, so the result needs no
+    /// count of what lies beyond the requested window.
+    pub(super) fn declines_count(&self) -> bool {
         let mut count_declined = false;
         for (key, value) in &self.parameters {
             if key.eq_ignore_ascii_case("EnableTotalRecordCount") {
@@ -408,7 +416,12 @@ impl CatalogQuery {
                 count_declined = true;
             }
         }
-        self.endpoint == CatalogEndpoint::Items && count_declined && !self.is_batch_lookup()
+        count_declined
+    }
+
+    /// All pages of an uncounted item listing share a reconciliation scope.
+    pub(super) fn is_uncounted_item_listing(&self) -> bool {
+        self.endpoint == CatalogEndpoint::Items && self.declines_count() && !self.is_batch_lookup()
     }
 
     pub(crate) fn policy(&self) -> CatalogRequestPolicy {
@@ -574,7 +587,7 @@ mod tests {
             ("/Shows/s/Seasons", ShowSeasons),
             ("/Shows/s/Episodes", ShowEpisodes),
             ("/LiveTv/Programs", LiveTvPrograms),
-            ("/LiveTv/Programs/Recommended", Other),
+            ("/LiveTv/Programs/Recommended", RecommendedPrograms),
             ("/LiveTv/Channels", Other),
             ("/Items/Filters", Other),
             ("/Genres", Other),
@@ -622,6 +635,7 @@ mod tests {
             ("/Users/u/Items", false, false, false),
             ("/Shows/s/Episodes", false, false, false),
             ("/LiveTv/Programs", false, false, false),
+            ("/LiveTv/Programs/Recommended", false, false, true),
             ("/Genres", false, false, false),
         ] {
             let route = endpoint(path);

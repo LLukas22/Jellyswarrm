@@ -96,6 +96,11 @@ pub(crate) struct CatalogSnapshots {
     cache: Mutex<ListingCache>,
     builds: Arc<Mutex<HashMap<String, SharedBuild>>>,
     revisions: Mutex<HashMap<String, ViewerRevisions>>,
+    /// Answers to cold feeds by source. A read that gave up on a slow source
+    /// leaves its request running, and the next read uses all the answers.
+    /// They expire before the complete feed built from them.
+    pub(super) feed_sources:
+        moka::future::Cache<String, crate::protocol::models::ItemsResponseVariants>,
     /// Upstream scan pages in flight per backend, across all builds.
     scan_permits: Mutex<HashMap<crate::domain::ids::ServerId, Arc<tokio::sync::Semaphore>>>,
     /// Listings kept across restarts, if enabled.
@@ -116,6 +121,9 @@ const SCAN_PAGES_PER_BACKEND: usize = 2 * super::request_policy::UPSTREAM_SCAN_C
 /// Playback writes and backend events invalidate feeds immediately. Poll
 /// only as a fallback for changes we did not observe.
 const FEED_FRESH_FOR: Duration = Duration::from_secs(30);
+/// Wait for current playback before falling back to an earlier window, or to
+/// the sources that answered if there is none.
+pub(super) const FEED_WAIT: Duration = Duration::from_secs(5);
 /// Maximum age while a feed refresh runs.
 const FEED_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 
@@ -311,6 +319,10 @@ impl CatalogSnapshots {
             cache: Mutex::default(),
             builds: Arc::default(),
             revisions: Mutex::default(),
+            feed_sources: moka::future::Cache::builder()
+                .max_capacity(256)
+                .time_to_live(FEED_MAX_AGE.min(settings.max_age))
+                .build(),
             scan_permits: Mutex::default(),
             disk: None,
             restores: Arc::default(),
@@ -1143,6 +1155,7 @@ mod registry_invalidation_tests {
 impl CatalogSnapshots {
     pub(crate) fn expire(&self) {
         self.metadata.invalidate_all();
+        self.feed_sources.invalidate_all();
         let dropped = self.cache().take_all();
         release(dropped);
     }
@@ -1365,6 +1378,15 @@ impl SnapshotRequest {
                 .map(|s| s.scope.clone());
         }
         policy.changes = snapshot.changes.clone();
+        policy.cold_feed = snapshot
+            .key
+            .as_ref()
+            .filter(|key| {
+                snapshot.windowed
+                    && snapshot.current_user_data
+                    && state.catalog_snapshots.cached(key).is_none()
+            })
+            .map(|key| build_identity(key, snapshot.user_data_revision));
         (snapshot, policy)
     }
 
@@ -1463,12 +1485,8 @@ impl SnapshotRequest {
             persist: None,
             changes,
         };
-        // Resume and Next Up already scan all sources before merging. Share
-        // that work across devices requesting different page sizes.
         let feed = endpoint.is_feed() || endpoint.is_library_root();
-        // Views are always fully scanned before grouping. Slice the same
-        // complete result for every page and every alias of this viewer.
-        let windowed = endpoint.is_upstream_limited();
+        let windowed = feed && policy.is_upstream_window();
         let row = !feed && policy.is_bounded_row();
         // A random row can sample a complete index, but must never reuse
         // a rendered window. Unsupported tie-breakers still sample upstream.
@@ -1496,7 +1514,7 @@ impl SnapshotRequest {
             })
         })
         .flatten();
-        let current_user_data = patchable && hydration.is_none();
+        let current_user_data = windowed || (patchable && hydration.is_none());
         let query = if request.context.access_scope().is_some() {
             query.for_viewer(&viewer)
         } else {
@@ -1642,7 +1660,7 @@ impl SnapshotRequest {
         let mut hash = Sha256::new();
         hash.update(identity.as_bytes());
         hash.update(revisions.inventory.to_le_bytes());
-        if !patchable {
+        if !patchable && !windowed {
             hash.update(user_data_revision.to_le_bytes());
         }
         if skipped > 0 {
@@ -1749,8 +1767,9 @@ impl SnapshotRequest {
                         && (s.user_data_revision == self.user_data_revision
                             || (!by_id && self.hydration.is_some()))
                         && entry.inserted.elapsed() < entry.max_age
-                        && entry.verified.elapsed() < s.fresh_for
-                        && *s.refresh_at.lock().unwrap() > Instant::now()
+                        && ((search.home_key.is_some() && entry.inserted.elapsed() < FEED_MAX_AGE)
+                            || (entry.verified.elapsed() < s.fresh_for
+                                && *s.refresh_at.lock().unwrap() > Instant::now()))
                         && !s.baseline.as_ref().is_some_and(|b| b.dirty()))
                     .then(|| {
                         // An index hit keeps its backing listing in the LRU.
@@ -1968,7 +1987,7 @@ impl SnapshotRequest {
             hydration,
             current_user_data,
             reuse,
-            windowed: _,
+            windowed,
             freshness,
             persist,
             changes,
@@ -2031,21 +2050,33 @@ impl SnapshotRequest {
         let (snapshot, refresh) = match reuse {
             Some(snapshot) => (snapshot, None),
             None => {
-                state
-                    .catalog_snapshots
-                    .materialize_with(
-                        key.clone(),
-                        user_data_revision,
-                        current_user_data,
-                        freshness,
-                        BuildOptions {
-                            persist,
-                            changes,
-                            stale: None,
+                let snapshots = &state.catalog_snapshots;
+                let pending = snapshots.materialize_with(
+                    key.clone(),
+                    user_data_revision,
+                    current_user_data,
+                    freshness,
+                    BuildOptions {
+                        persist,
+                        changes,
+                        stale: None,
+                    },
+                    build,
+                );
+                // The shared build owns its task, so it goes on without this
+                // reader. A cold build gives up on slow sources by itself.
+                if windowed {
+                    tokio::pin!(pending);
+                    match tokio::time::timeout(FEED_WAIT, &mut pending).await {
+                        Ok(result) => result?,
+                        Err(_) => match snapshots.cached(&key) {
+                            Some(previous) => (previous, None),
+                            None => pending.await?,
                         },
-                        build,
-                    )
-                    .await?
+                    }
+                } else {
+                    pending.await?
+                }
             }
         };
         // The indexer uses Views to decide which folders to warm next. Join

@@ -143,6 +143,8 @@ struct SourceRequest {
     target: CatalogFetchTarget,
     pagination: Pagination,
     upstream_limited: bool,
+    /// Where a cold feed keeps this source's answer.
+    keep_as: Option<String>,
 }
 
 /// Raw folders and translated media use the same per-source decision. Keep
@@ -196,9 +198,11 @@ async fn fetch_server_items(
                 target,
                 pagination,
                 upstream_limited,
+                keep_as,
                 ..
             } = source;
             if upstream_limited {
+                let snapshots = Arc::clone(&state.catalog_snapshots);
                 let items = fetch_items_from_server(
                     index,
                     state,
@@ -206,9 +210,17 @@ async fn fetch_server_items(
                     target.session,
                     target.server,
                     pagination,
-                )
-                .await?;
-                Ok((items.response, FetchOutcome::BoundedFeed))
+                );
+                let response = async { Ok(items.await?.response) };
+                let response = match keep_as {
+                    Some(key) => snapshots
+                        .feed_sources
+                        .try_get_with(key, response)
+                        .await
+                        .map_err(ApplicationError::Shared)?,
+                    None => response.await?,
+                };
+                Ok((response, FetchOutcome::BoundedFeed))
             } else {
                 let response = scan_items(
                     index,
@@ -510,9 +522,9 @@ where
                     replace_aggregate_parent_id(request.url(), &parent.requested, &parent.member);
             }
         }
-        // A bounded row needs only each backend's first `Limit` items, in one
+        // A bounded row needs each backend's first `StartIndex + Limit` items in one
         // request that keeps the client's `EnableTotalRecordCount=false`.
-        let upstream_limited = policy.endpoint().is_upstream_limited() || policy.is_bounded_row();
+        let upstream_limited = policy.is_upstream_window();
         let pagination = policy.pagination;
         let fetch = fetch_source(SourceRequest {
             changes: policy.changes.clone(),
@@ -522,6 +534,10 @@ where
             target,
             pagination,
             upstream_limited,
+            keep_as: policy
+                .cold_feed
+                .as_ref()
+                .map(|feed| format!("{feed}|{index}")),
         });
         join_set.spawn(async move {
             let result = fetch.await.map(|(mut fetched, shape)| {
@@ -539,11 +555,17 @@ where
             report: CatalogReport::new(outcomes, unavailable_targets),
         });
     }
-    let (indexed_results, _) =
-        collect_federated_results(join_set, failures, &mut outcomes, |(items, _)| {
-            items.outcome
-        })
-        .await?;
+    let (indexed_results, _) = collect_federated_results(
+        join_set,
+        failures,
+        &mut outcomes,
+        policy
+            .cold_feed
+            .is_some()
+            .then_some(super::snapshots::FEED_WAIT),
+        |(items, _)| items.outcome,
+    )
+    .await?;
     let mut response_shape = ResponseShape::Bare;
     let server_items = indexed_results
         .into_iter()
@@ -562,15 +584,32 @@ where
     })
 }
 
+/// After `patience`, sources that have not answered count as failed if another
+/// one has. Their requests go on.
 async fn collect_federated_results<T: Send + 'static>(
     mut join_set: JoinSet<(usize, Result<T, ApplicationError>)>,
     mut failures: usize,
     outcomes: &mut [SourceOutcome],
+    patience: Option<Duration>,
     outcome: impl Fn(&T) -> FetchOutcome,
 ) -> Result<(Vec<(usize, T)>, usize), ApplicationError> {
     let mut indexed_results = Vec::new();
     let mut causes = Vec::new();
-    while let Some(result) = join_set.join_next().await {
+    let deadline = tokio::time::sleep(patience.unwrap_or_default());
+    tokio::pin!(deadline);
+    loop {
+        let result = tokio::select! {
+            biased;
+            result = join_set.join_next() => match result {
+                Some(result) => result,
+                None => break,
+            },
+            () = &mut deadline, if patience.is_some() && !indexed_results.is_empty() => {
+                failures += join_set.len();
+                join_set.detach_all();
+                break;
+            }
+        };
         match result {
             Ok((index, Ok(items))) => {
                 let result = outcome(&items);
@@ -635,7 +674,7 @@ pub(super) async fn fetch_inventory(
     .await
 }
 
-async fn fetch_items_from_server(
+pub(super) async fn fetch_items_from_server(
     index: usize,
     state: MediaServices,
     request: reqwest::Request,
@@ -1750,7 +1789,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let (visible, failures) =
-            collect_federated_results(tasks, 0, &mut outcomes, |outcome| *outcome)
+            collect_federated_results(tasks, 0, &mut outcomes, None, |outcome| *outcome)
                 .await
                 .unwrap();
         assert_eq!(visible, vec![(0, FetchOutcome::Complete)]);

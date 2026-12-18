@@ -317,6 +317,13 @@ impl ItemsResponseVariants {
         }
     }
 
+    pub(crate) fn items_mut(&mut self) -> &mut Vec<MediaItem> {
+        match self {
+            ItemsResponseVariants::WithCount(response) => &mut response.items,
+            ItemsResponseVariants::Bare(items) => items,
+        }
+    }
+
     /// Return number of items contained in either variant.
     pub(crate) fn len(&self) -> usize {
         match self {

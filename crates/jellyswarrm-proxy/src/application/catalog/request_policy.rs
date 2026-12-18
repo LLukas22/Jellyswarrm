@@ -22,6 +22,10 @@ pub(crate) struct CatalogRequestPolicy {
     /// A small first page fetched with one request
     /// per backend and never treated as inventory evidence.
     bounded_row: bool,
+    /// Each backend's first `StartIndex + Limit` items, in one request.
+    window: bool,
+    /// Identifies a home feed that has no earlier result to fall back on.
+    pub(super) cold_feed: Option<String>,
 }
 
 enum PlaybackFilter {
@@ -74,6 +78,11 @@ impl CatalogRequestPolicy {
                 .limit
                 .is_some_and(|limit| (1..=MAX_BOUNDED_ROW_LIMIT).contains(&limit))
             && playback_filters.is_empty();
+        // Each backend ranks its own feed, so its first items are enough.
+        // Counted pages share one full scan instead.
+        let window = endpoint.is_upstream_limited()
+            || bounded_row
+            || (endpoint.is_feed() && query.pagination.limit.is_some() && query.declines_count());
         Self {
             search: None,
             changes: None,
@@ -90,6 +99,8 @@ impl CatalogRequestPolicy {
             reconcile_playback: false,
             playback_filters,
             bounded_row,
+            window,
+            cold_feed: None,
         }
     }
 
@@ -100,6 +111,10 @@ impl CatalogRequestPolicy {
 
     pub(super) fn is_bounded_row(&self) -> bool {
         self.bounded_row
+    }
+
+    pub(super) fn is_upstream_window(&self) -> bool {
+        self.window
     }
 
     #[cfg(test)]
@@ -148,7 +163,13 @@ impl CatalogRequestPolicy {
                 .clear()
                 .extend_pairs(pairs)
                 .append_pair("EnableUserData", "true");
-            if let Some(path) = self.endpoint.resume_listing_path(url.path()) {
+            // A window asks each backend for its own resumable items. Only a
+            // full scan lists every copy.
+            if let Some(path) = self
+                .endpoint
+                .resume_listing_path(url.path())
+                .filter(|_| !self.window)
+            {
                 url.set_path(&path);
                 if !has_query_key(url, &["Recursive"]) {
                     url.query_pairs_mut().append_pair("Recursive", "true");
