@@ -6,6 +6,38 @@ use anyhow::Result;
 use crate::protocol::routes::{matches_case_insensitive, API_KEY_QUERY_TAGS, MEDIA_ID_QUERY_TAGS};
 use crate::{media::MediaStorageService, protocol::url::is_id_like, servers::Server};
 
+/// Only add credentials to ordinary Jellyfin media URLs. The issuer of a
+/// signed URL owns its entire query, including the original escaping.
+pub(super) fn direct_media_url(
+    mut url: url::Url,
+    server: &Server,
+    token: Option<&str>,
+) -> Result<String> {
+    let path = url
+        .path()
+        .strip_prefix(server.url.path())
+        .unwrap_or(url.path());
+    anyhow::ensure!(
+        matches!(url.scheme(), "http" | "https")
+            && url.origin() == server.url.origin()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && !path.contains('%'),
+        "invalid direct media URL"
+    );
+    let signed = url.query_pairs().any(|(key, value)| {
+        !value.is_empty()
+            && matches_case_insensitive(
+                &key,
+                &["signature", "sig", "x-amz-signature", "x-goog-signature"],
+            )
+    });
+    if let Some(token) = token.filter(|_| !signed) {
+        crate::protocol::media::set_backend_credential(&mut url, token);
+    }
+    Ok(url.into())
+}
+
 #[derive(Clone)]
 pub(crate) struct DeliveryUrlTranslator {
     media: Arc<MediaStorageService>,

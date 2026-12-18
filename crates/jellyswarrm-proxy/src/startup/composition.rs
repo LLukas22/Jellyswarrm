@@ -35,6 +35,7 @@ use std::sync::Arc;
 
 pub(super) struct HttpClients {
     pub(super) api: reqwest::Client,
+    pub(super) hls: reqwest::Client,
     pub(super) streaming: reqwest::Client,
 }
 
@@ -193,6 +194,7 @@ pub(super) fn adapter_state(
         application::media_services::MediaServiceHandles {
             mapping_authenticator,
             reqwest_client: clients.api,
+            hls_client: clients.hls,
             streaming_reqwest_client: clients.streaming,
             user_authorization,
             server_storage,

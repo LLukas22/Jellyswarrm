@@ -92,6 +92,21 @@ impl VirtualLibraryService {
             .cloned()
             .collect();
         let complete = unfiltered && libraries.len() == observed.len();
+        let data = libraries
+            .iter()
+            .map(|l| {
+                let kind = l.collection_type.trim().to_ascii_lowercase();
+                // Untyped libraries never start merging automatically, but a
+                // published route survives a response without the type.
+                let merge_key = (!kind.is_empty()).then(|| automatic_library_key(&kind, &l.name));
+                (
+                    normalize_library_id(&l.original_library_id),
+                    kind,
+                    merge_key,
+                )
+            })
+            .collect::<Vec<_>>();
+        let data = serde_json::json!(data).to_string();
         let mut tx = self.pool.begin().await?;
         let clock = generation.as_i64();
         // Generation zero keeps configured fallback routes available until
@@ -119,21 +134,6 @@ impl VirtualLibraryService {
                 return Ok(false);
             }
         }
-        let data = libraries
-            .iter()
-            .map(|l| {
-                let kind = l.collection_type.trim().to_ascii_lowercase();
-                // Untyped libraries never start merging automatically, but a
-                // published route survives a response without the type.
-                let merge_key = (!kind.is_empty()).then(|| automatic_library_key(&kind, &l.name));
-                (
-                    normalize_library_id(&l.original_library_id),
-                    kind,
-                    merge_key,
-                )
-            })
-            .collect::<Vec<_>>();
-        let data = serde_json::json!(data).to_string();
         let mut changed = upsert_discovered_libraries(&mut tx, &libraries).await?;
         if complete {
             let removed = sqlx::query(

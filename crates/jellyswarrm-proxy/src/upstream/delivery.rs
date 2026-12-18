@@ -1,4 +1,8 @@
 //! Redirect or stream media from a selected backend.
+//!
+//! Only progressive media is ever redirected. Apple's HLS authoring
+//! specification (§8.18) forbids redirects for HLS media requests, so playlists
+//! and every other HLS resource are answered with a 200/206 from here.
 
 use std::{io, pin::Pin};
 
@@ -6,6 +10,7 @@ use futures_util::{Stream, StreamExt};
 use hyper::{body::Bytes, header, HeaderMap, StatusCode};
 
 use super::hls;
+use crate::protocol::media::{is_playlist_path, set_backend_credential};
 use crate::upstream::headers::remove_hop_by_hop_headers;
 
 #[derive(thiserror::Error)]
@@ -54,28 +59,20 @@ pub(crate) struct DeliveryResponse {
 }
 
 /// Encode a backend-owned temporary redirect using already selected credentials.
+/// Used for progressive playback and file downloads, never playlist links.
 pub(crate) fn redirect(
     request: &reqwest::Request,
     backend_token: Option<&str>,
 ) -> Result<DeliveryResponse, DeliveryError> {
-    let mut url = request.url().clone();
-    // Redirects cannot carry the upstream Authorization header. Replace any
-    // existing query credential with Jellyfin's canonical query token.
+    redirect_url(request.url().clone(), backend_token)
+}
+
+pub(crate) fn redirect_url(
+    mut url: url::Url,
+    backend_token: Option<&str>,
+) -> Result<DeliveryResponse, DeliveryError> {
     if let Some(token) = backend_token {
-        let pairs = url
-            .query_pairs()
-            .filter(|(key, _)| {
-                !crate::protocol::routes::matches_case_insensitive(
-                    key,
-                    crate::protocol::routes::API_KEY_QUERY_TAGS,
-                )
-            })
-            .map(|(key, value)| (key.into_owned(), value.into_owned()))
-            .collect::<Vec<_>>();
-        url.query_pairs_mut()
-            .clear()
-            .extend_pairs(pairs)
-            .append_pair("ApiKey", token);
+        set_backend_credential(&mut url, token);
     }
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -93,13 +90,29 @@ pub(crate) fn redirect(
     })
 }
 
+/// Keep audio and video off generic response paths in Redirect mode.
+pub(crate) fn is_media_body(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            let mime = value
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            mime.starts_with("audio/") || mime.starts_with("video/") || mime == "application/mp4"
+        })
+}
+
 /// Execute a resolved request without selecting or changing its backend.
 /// Binary bodies are never collected; only HLS playlists are buffered.
 pub(crate) async fn proxy(
     context: &DeliveryContext<'_>,
     mut request: reqwest::Request,
 ) -> Result<DeliveryResponse, DeliveryError> {
-    let playlist_path = hls::is_playlist_path(request.url());
+    let playlist_path = is_playlist_path(request.url());
     let head = request.method() == reqwest::Method::HEAD;
     request.headers_mut().insert(
         header::ACCEPT_ENCODING,
@@ -122,6 +135,9 @@ pub(crate) async fn proxy(
         .await
         .map_err(|error| DeliveryError::Transport(error.without_url()))?;
 
+    if response.status().is_redirection() && response.status() != StatusCode::NOT_MODIFIED {
+        return Err(hls::HlsError::InvalidPayload("unexpected upstream media redirect").into());
+    }
     if playlist_path || hls::is_playlist_type(response.headers()) {
         let playlist = hls::response(&context.hls, response, head).await?;
         return Ok(DeliveryResponse {
@@ -152,6 +168,10 @@ pub(crate) async fn proxy(
 mod tests {
     use super::*;
 
+    fn url(value: &str) -> url::Url {
+        value.parse().unwrap()
+    }
+
     #[test]
     fn redirect_replaces_credentials_and_preserves_resource_query() {
         let request = reqwest::Client::new()
@@ -170,6 +190,16 @@ mod tests {
                 ("Static".into(), "true".into()),
                 ("ApiKey".into(), "backend-token".into()),
             ]
+        );
+    }
+
+    #[test]
+    fn credential_replacement_preserves_opaque_query_fields() {
+        let mut target = url("https://example.test/stream?x=a%20b&x=%2f&flag&Api%4Bey=stale");
+        set_backend_credential(&mut target, "new&token");
+        assert_eq!(
+            target.query(),
+            Some("x=a%20b&x=%2f&flag&ApiKey=new%26token")
         );
     }
 
