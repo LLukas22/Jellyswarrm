@@ -374,9 +374,6 @@ async fn redirect_live_reload_keeps_playlists_local_and_seeks_directly() {
             assert_eq!(response.bytes().await.unwrap().as_ref(), [4, 5, 6, 7]);
         }
     }
-    for request in f.upstreams[0].received_requests().await.unwrap() {
-        assert!(!request.url.as_str().contains("_jellyswarrm_hls"));
-    }
 }
 
 #[tokio::test]
@@ -462,5 +459,65 @@ async fn redirect_downloads_go_direct_and_unexpected_media_is_never_relayed() {
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
         assert!(response.bytes().await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn short_playlist_negotiates_gzip_on_the_wire() {
+    use std::io::Read;
+    let f = Fixture::new().await;
+    f.healthy().await;
+    let original = f.original(0).await;
+    const PLAYLIST: &str = "#EXTM3U\n#EXT-X-ENDLIST\n";
+    Mock::given(path(format!("/Videos/{original}/master.m3u8")))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(PLAYLIST, "application/vnd.apple.mpegurl"),
+        )
+        .mount(&f.upstreams[0])
+        .await;
+    let client = reqwest::Client::builder()
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd()
+        .build()
+        .unwrap();
+    for (accept, compressed) in [
+        ("gzip", true),
+        ("br, gzip;q=0.5", true),
+        ("x-gzip", true),
+        ("*", true),
+        ("*;q=0.7", true),
+        ("gzip;q=0", false),
+        ("gzip;q=0, *", false),
+        ("*, x-gzip;q=0", false),
+        ("*;q=0", false),
+        ("br, deflate", false),
+        ("identity", false),
+        ("", false),
+    ] {
+        let mut request = client
+            .get(format!("{}/Videos/{}/master.m3u8", f.url, f.items[0]))
+            .header("Authorization", auth(&f.user, "tv"));
+        if !accept.is_empty() {
+            request = request.header("Accept-Encoding", accept);
+        }
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let encoding = response
+            .headers()
+            .get("Content-Encoding")
+            .map(|v| v.to_str().unwrap());
+        assert_eq!(encoding, compressed.then_some("gzip"), "{accept}");
+        let bytes = response.bytes().await.unwrap();
+        if compressed {
+            let mut decoded = String::new();
+            flate2::read::GzDecoder::new(bytes.as_ref())
+                .read_to_string(&mut decoded)
+                .unwrap();
+            assert_eq!(decoded, PLAYLIST);
+        } else {
+            assert_eq!(bytes.as_ref(), PLAYLIST.as_bytes());
+        }
     }
 }

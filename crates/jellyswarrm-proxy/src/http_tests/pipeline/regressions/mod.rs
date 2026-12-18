@@ -266,7 +266,19 @@ async fn regression_redirect_mode_never_redirects_hls() {
         assert_eq!(response.status(), StatusCode::OK, "{accept}");
         let headers = response.headers().clone();
         assert_eq!(headers["Content-Type"], "application/vnd.apple.mpegurl");
-        assert_eq!(headers["Vary"], "Origin, Accept-Encoding");
+        let vary = headers
+            .get_all("vary")
+            .iter()
+            .flat_map(|h| h.to_str().unwrap().split(','))
+            .map(str::trim)
+            .collect::<Vec<_>>();
+        assert!(vary.contains(&"Origin"));
+        assert_eq!(
+            vary.iter()
+                .filter(|v| v.eq_ignore_ascii_case("accept-encoding"))
+                .count(),
+            1
+        );
         assert_eq!(headers["Cache-Control"], "private, no-store");
         let bytes = response.bytes().await.unwrap();
         let text = if accept.starts_with("gzip") {

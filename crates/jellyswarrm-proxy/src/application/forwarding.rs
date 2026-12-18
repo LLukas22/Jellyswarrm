@@ -21,6 +21,7 @@ use crate::{
             input::{routing_error, OperationRequest},
         },
     },
+    protocol::media::MediaResource,
     protocol::routes::PlaybackSessionAction,
     protocol::url::{decoded_path_segments, replace_path_id},
     translation::{
@@ -185,7 +186,7 @@ async fn send(
     let upstream = build_upstream_request(state, &prepared).await?;
     let server = prepared.target.server();
     let direct = server.media_streaming_mode == crate::config::MediaStreamingMode::Redirect;
-    if direct && crate::upstream::hls::media_path(server, upstream.url()) {
+    if direct && MediaResource::classify(&server.url, upstream.url()) == MediaResource::Segment {
         return Err(
             ApplicationError::InvalidInput("direct HLS segment required")
                 .at(FailureStage::ResourceLookup),

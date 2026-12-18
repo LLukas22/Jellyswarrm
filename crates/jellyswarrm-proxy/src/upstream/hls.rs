@@ -10,7 +10,8 @@ use hyper::StatusCode;
 use std::{sync::LazyLock, time::Duration};
 
 use crate::{
-    servers::Server, translation::url_processor::UrlProcessor,
+    servers::Server,
+    translation::url_processor::{HlsLink, UrlProcessor},
     upstream::headers::remove_hop_by_hop_headers,
 };
 
@@ -45,7 +46,7 @@ pub(crate) struct HlsContext<'a> {
     proxy_api_key: Option<&'a str>,
     viewer: Option<&'a str>,
     timeout: Duration,
-    backend_token: Option<&'a str>,
+    media: HlsLink<'a>,
 }
 
 impl<'a> HlsContext<'a> {
@@ -62,37 +63,32 @@ impl<'a> HlsContext<'a> {
             proxy_api_key,
             viewer,
             timeout: Duration::from_secs(timeout_seconds.clamp(1, 300)),
-            backend_token: None,
+            media: HlsLink::Proxy,
         }
     }
 
-    pub(crate) fn with_backend_token(mut self, token: Option<&'a str>) -> Self {
-        self.backend_token = token;
+    pub(crate) fn direct_media(mut self, backend_token: Option<&'a str>) -> Self {
+        self.media = HlsLink::Direct { backend_token };
         self
     }
-}
 
-/// What a playlist reference points at, which decides where it may be served.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Role {
-    /// Playlists, keys, rendition reports, session data: always proxied.
-    Control,
-    /// Media segments, partial segments and initialization maps.
-    Media,
-}
-
-impl Role {
-    fn of_tag(tag: &str, line: &str) -> Self {
-        match tag {
-            "#EXT-X-MAP" | "#EXT-X-PART" => Self::Media,
-            "#EXT-X-PRELOAD-HINT"
-                if line.starts_with("#EXT-X-PRELOAD-HINT:TYPE=PART,")
-                    || line.starts_with("#EXT-X-PRELOAD-HINT:TYPE=MAP,") =>
-            {
-                Self::Media
-            }
-            _ => Self::Control,
-        }
+    async fn translate(
+        &self,
+        playlist: &url::Url,
+        reference: &str,
+        link: HlsLink<'_>,
+    ) -> Result<String, HlsError> {
+        self.urls
+            .server_to_client_hls_url(
+                reference,
+                playlist,
+                self.server,
+                self.proxy_api_key,
+                link,
+                self.viewer,
+            )
+            .await
+            .map_err(HlsError::Translation)
     }
 }
 
@@ -107,10 +103,6 @@ const MAX_PLAYLIST_BYTES: usize = 8 * 1024 * 1024;
 // cannot be mistaken for a new attribute.
 static QUOTED_ATTRIBUTE: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r#"(?:^|[:,])\s*([A-Z0-9-]+)="([^"]*)""#).unwrap());
-
-pub(crate) fn is_playlist_path(url: &url::Url) -> bool {
-    url.path().to_ascii_lowercase().ends_with(".m3u8")
-}
 
 pub(crate) fn is_playlist_type(headers: &hyper::HeaderMap) -> bool {
     headers
@@ -173,20 +165,6 @@ pub(crate) async fn response(
         hyper::header::CONTENT_TYPE,
         hyper::header::HeaderValue::from_static("application/vnd.apple.mpegurl"),
     );
-    // The body is gzipped when the client accepts it.
-    let vary = headers
-        .get_all(hyper::header::VARY)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .map(str::trim)
-        .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("accept-encoding"))
-        .chain(["Accept-Encoding"])
-        .collect::<Vec<_>>()
-        .join(", ");
-    if let Ok(vary) = hyper::header::HeaderValue::from_str(&vary) {
-        headers.insert(hyper::header::VARY, vary);
-    }
     let body = if head {
         String::new()
     } else {
@@ -225,126 +203,41 @@ async fn rewrite(
     let mut variant_pending = false;
     for line in text.split_inclusive('\n') {
         let trimmed = line.trim();
-        let mut end = 0;
-        let (role, ranges) = if trimmed.starts_with("#EXT") {
+        if trimmed.starts_with("#EXT") {
             let tag = trimmed.split(':').next().unwrap_or(trimmed);
             if tag == "#EXT-X-STREAM-INF" {
                 variant_pending = true;
             }
-            let ranges = QUOTED_ATTRIBUTE
-                .captures_iter(line)
-                .filter(|capture| &capture[1] == "URI")
-                .map(|capture| {
-                    let uri = capture.get(2).unwrap();
-                    uri.start()..uri.end()
-                })
-                .collect::<Vec<_>>();
-            (Role::of_tag(tag, trimmed), ranges)
-        } else if !trimmed.is_empty() && !trimmed.starts_with('#') {
-            let start = line.len() - line.trim_start().len();
-            let role = if std::mem::take(&mut variant_pending) {
-                Role::Control
-            } else {
-                Role::Media
+            let link = match tag {
+                "#EXT-X-MAP" | "#EXT-X-PART" | "#EXT-X-PRELOAD-HINT" => context.media,
+                _ => HlsLink::Proxy,
             };
-            (
-                role,
-                std::iter::once(start..start + trimmed.len()).collect(),
-            )
-        } else {
-            (Role::Control, Vec::new())
-        };
-        for range in ranges {
-            output.push_str(&line[end..range.start]);
-            let reference = &line[range.clone()];
-            let direct = match role {
-                Role::Media
-                    if context.server.media_streaming_mode
-                        == crate::config::MediaStreamingMode::Redirect =>
-                {
-                    direct_media_url(context.server, playlist, reference, context.backend_token)?
+            let mut end = 0;
+            for attribute in QUOTED_ATTRIBUTE.captures_iter(line) {
+                if &attribute[1] != "URI" {
+                    continue;
                 }
-                _ => None,
-            };
-            match direct {
-                Some(url) => output.push_str(url.as_str()),
-                None => output.push_str(
-                    &context
-                        .urls
-                        .server_to_client_hls_url(
-                            reference,
-                            playlist,
-                            context.server,
-                            context.proxy_api_key,
-                            context.viewer,
-                        )
-                        .await
-                        .map_err(HlsError::Translation)?,
-                ),
+                let uri = attribute.get(2).expect("quoted attribute value");
+                output.push_str(&line[end..uri.start()]);
+                output.push_str(&context.translate(playlist, uri.as_str(), link).await?);
+                end = uri.end();
             }
-            end = range.end;
+            output.push_str(&line[end..]);
+        } else if trimmed.is_empty() || trimmed.starts_with('#') {
+            output.push_str(line);
+        } else {
+            let link = if std::mem::take(&mut variant_pending) {
+                HlsLink::Proxy
+            } else {
+                context.media
+            };
+            let start = line.len() - line.trim_start().len();
+            output.push_str(&line[..start]);
+            output.push_str(&context.translate(playlist, trimmed, link).await?);
+            output.push_str(&line[start + trimmed.len()..]);
         }
-        output.push_str(&line[end..]);
     }
     Ok(output)
-}
-
-/// Jellyfin HLS segments, partial segments and initialization files only.
-/// Match complete paths so keys, subtitle streams and arbitrary API routes
-/// cannot be treated as direct media by a playlist.
-pub(crate) fn media_path(server: &Server, url: &url::Url) -> bool {
-    static MEDIA: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(concat!(
-            r"(?i)^/(?:videos|audio)/[a-z0-9_-]+/",
-            r"(?:hls1?/[a-z0-9_-]+/(?:-1|[0-9]+(?:\.[0-9]+)?|init)|stream|init)",
-            r"\.(?:ts|mp4|m4s|aac|mp3|ac3|ec3|m4a)$"
-        ))
-        .unwrap()
-    });
-    url.path()
-        .strip_prefix(server.url.path().trim_end_matches('/'))
-        .is_some_and(|path| MEDIA.is_match(path))
-}
-
-/// Keep the original backend IDs and signed queries. Only add the selected
-/// credential to known Jellyfin media paths on that exact backend.
-fn direct_media_url(
-    server: &Server,
-    playlist: &url::Url,
-    reference: &str,
-    token: Option<&str>,
-) -> Result<Option<url::Url>, HlsError> {
-    let mut url = playlist
-        .join(reference)
-        .map_err(|_| HlsError::InvalidPayload("invalid HLS URI"))?;
-    if url.origin() != server.url.origin() || is_playlist_path(&url) {
-        // Translation leaves third-party references untouched.
-        return Ok(None);
-    }
-    let path = url.path().to_ascii_lowercase();
-    if path.ends_with(".vtt") || path.contains("/subtitles/") {
-        return Ok(None);
-    }
-    if !matches!(url.scheme(), "http" | "https")
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || !media_path(server, &url)
-    {
-        return Err(HlsError::InvalidPayload("unsupported direct media path"));
-    }
-    let signed = url.query_pairs().any(|(key, value)| {
-        !value.is_empty()
-            && matches!(
-                key.to_ascii_lowercase().as_str(),
-                "signature" | "sig" | "x-amz-signature" | "x-goog-signature"
-            )
-    });
-    if !signed {
-        if let Some(token) = token {
-            super::delivery::with_backend_credential(&mut url, token);
-        }
-    }
-    Ok(Some(url))
 }
 
 #[cfg(test)]
@@ -422,7 +315,7 @@ mod tests {
         server.url = crate::servers::url::ServerUrl::parse("https://backend.example/base").unwrap();
         server.media_streaming_mode = MediaStreamingMode::Redirect;
         let context = HlsContext::new(&processor, &server, Some("proxy-token"), Some("viewer"), 5)
-            .with_backend_token(Some("backend-token"));
+            .direct_media(Some("backend-token"));
         let playlist = "https://backend.example/base/Videos/item/main.m3u8?api_key=old"
             .parse()
             .unwrap();
@@ -476,24 +369,32 @@ mod tests {
         assert_eq!(lines[13], "https://cdn.example/segment.ts?signature=a%2Fb");
         for path in [
             "hls1/main/key.bin?sig=x",
+            "hls1/main/bad%2Fname.mp4",
+            "hls1/main/",
+            "hls1//segment.ts",
+            "/base/Audio/item/universal",
+            "/base/LiveTv/LiveStreamFiles/live/stream.ts",
             "https://backend.example/base2/Videos/item/hls1/main/0.ts?sig=x",
             "https://user@backend.example/base/Videos/item/hls1/main/0.ts?sig=x",
             "/base/System/Info",
         ] {
             assert!(
-                direct_media_url(&server, &playlist, path, Some("backend-token")).is_err(),
+                context
+                    .translate(&playlist, path, context.media)
+                    .await
+                    .is_err(),
                 "{path}"
             );
         }
-        let direct_audio = direct_media_url(
-            &server,
-            &playlist,
-            "/base/Audio/item/hls1/main/0.aac?ApiKey=stale&tag=a%20b",
-            Some("backend-token"),
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(direct_audio.as_str(),"https://backend.example/base/Audio/item/hls1/main/0.aac?tag=a%20b&ApiKey=backend-token");
+        let audio = context
+            .translate(
+                &playlist,
+                "/base/Audio/item/hls1/main/part-01.opus?ApiKey=stale&tag=a%20b",
+                context.media,
+            )
+            .await
+            .unwrap();
+        assert_eq!(audio, "https://backend.example/base/Audio/item/hls1/main/part-01.opus?tag=a%20b&ApiKey=backend-token");
         let ranges = rewrite(
             &context,
             &playlist,
