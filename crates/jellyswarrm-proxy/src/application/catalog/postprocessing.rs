@@ -241,6 +241,8 @@ impl SortPolicy {
                     fields.push(ItemSortBy::DatePlayed);
                     orders = vec![SortOrder::Descending];
                 }
+                // Each backend ranks its own recommendations.
+                CatalogEndpoint::RecommendedPrograms => return Self::PreserveUpstream,
                 _ => fields.push(ItemSortBy::SortName),
             }
         }

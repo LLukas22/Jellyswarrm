@@ -50,6 +50,14 @@ impl CatalogReport {
     pub(crate) fn outcomes(&self) -> &[SourceOutcome] {
         &self.outcomes
     }
+    pub(super) fn incomplete_source(&mut self, server: crate::domain::ids::ServerId) {
+        for source in &mut self.outcomes {
+            if source.server_id == server {
+                source.outcome = FetchOutcome::Partial(PartialReason::Failed);
+            }
+        }
+    }
+
     pub(crate) fn failure_count(&self) -> usize {
         self.unavailable_targets
             + self

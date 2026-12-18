@@ -2431,7 +2431,11 @@ async fn home_windows_follow_playback_and_keep_filters_and_offsets_separate() {
         .await
         .unwrap();
     let resume = "/UserItems/Resume?MediaTypes=Video&Limit=1";
-    for _ in 0..2 {
+    for aged in [false, true] {
+        // An aged inventory still answers while the preload worker refreshes it.
+        if aged {
+            state.catalog_snapshots.age();
+        }
         assert_eq!(
             read(resume).await.unwrap()["Items"][0]["Name"],
             "episode-1-2"
