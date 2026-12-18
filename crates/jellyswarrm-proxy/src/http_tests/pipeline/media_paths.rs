@@ -298,8 +298,13 @@ async fn media_path_contract(scenario: Scenario, media: Media, mode: MediaStream
 
     let mut played_owners = std::collections::BTreeSet::new();
     // reqwest otherwise copies the full query into cross-origin Referer headers,
-    // unlike a browser's strict-origin-when-cross-origin default.
-    let player = reqwest::Client::builder().referer(false).build().unwrap();
+    // unlike a browser's strict-origin-when-cross-origin default. Redirects
+    // are not followed: Apple players must never see one for HLS (§8.18).
+    let player = reqwest::Client::builder()
+        .referer(false)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
     for id in ids {
         let detail = catalog(
             &f,
@@ -375,23 +380,48 @@ async fn media_path_contract(scenario: Scenario, media: Media, mode: MediaStream
                 (Some("hls1/main/0.ts"), "application/vnd.apple.mpegurl"),
                 (None, "video/mp2t"),
             ] {
-                // Native video/Hls.js follows redirects and resolves child URIs
-                // against the final response URL. No Authorization or query repairs.
+                // Players resolve child URIs against the playlist URL. No
+                // Authorization or query repairs.
                 let response = player.get(url.clone()).send().await.unwrap();
                 assert_eq!(response.status(), StatusCode::OK, "{url}");
                 assert_eq!(response.headers()["Content-Type"], expected_type);
-                let base = response.url().clone();
-                let expected_origin = if mode == MediaStreamingMode::Proxy {
-                    &f.url
+                // Playlists always come from the proxy. In Redirect mode the
+                // media segment is linked straight to its backend instead.
+                let direct = next.is_none() && mode == MediaStreamingMode::Redirect;
+                let expected_origin = if direct {
+                    f.upstreams[owner].uri()
                 } else {
-                    &f.upstreams[owner].uri()
+                    f.url.clone()
                 };
-                assert!(base.as_str().starts_with(expected_origin));
+                assert_eq!(
+                    url.origin(),
+                    url::Url::parse(&expected_origin).unwrap().origin()
+                );
+                let base = response.url().clone();
+                assert_eq!(base, url, "no redirect was followed");
                 let bytes = response.bytes().await.unwrap();
                 if let Some(next) = next {
                     let manifest = std::str::from_utf8(&bytes).unwrap();
                     assert!(manifest.starts_with("#EXTM3U\n"));
-                    if mode == MediaStreamingMode::Proxy {
+                    for upstream in &f.upstreams {
+                        assert!(
+                            manifest
+                                .lines()
+                                .filter(|line| line.starts_with(&upstream.uri()))
+                                .all(|line| !line.contains(&f.user.fixture_token)),
+                            "proxy credential sent towards a backend: {manifest}"
+                        );
+                    }
+                    let links_media = mode == MediaStreamingMode::Redirect && next.ends_with(".ts");
+                    if links_media {
+                        // A direct link carries this backend's own credential.
+                        let other = format!("backend-token-{}", 1 - owner);
+                        assert!(
+                            manifest.contains(&format!("backend-token-{owner}")),
+                            "{manifest}"
+                        );
+                        assert!(!manifest.contains(&other), "{manifest}");
+                    } else {
                         assert!(
                             !manifest.contains("backend-token-"),
                             "backend credentials leaked: {manifest}"

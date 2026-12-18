@@ -34,6 +34,9 @@ use axum::{
 use hyper::{HeaderMap, StatusCode};
 use serde_json::Value;
 
+mod media;
+use media::media_get;
+
 #[cfg(test)]
 mod tests;
 
@@ -63,8 +66,8 @@ pub(crate) fn router() -> Router<AppState> {
                 .route("/Suggestions", get(catalog_read))
                 .route("/Latest", get(catalog_read))
                 .route("/{item_id}", item_detail_routes())
-                .route("/{item_id}/Download", get(download))
-                .route("/{item_id}/File", get(download))
+                .route("/{item_id}/Download", media_get(download))
+                .route("/{item_id}/File", media_get(download))
                 .route("/Filters", get(filters))
                 .route("/Filters2", get(filters))
                 .route("/{item_id}/Similar", get(item_list))
@@ -86,8 +89,8 @@ pub(crate) fn router() -> Router<AppState> {
                 .route("/Recordings", get(catalog_read))
                 .route("/Recordings/Folders", get(catalog_read))
                 .route("/Recordings/{item_id}", get(item))
-                .route("/LiveRecordings/{recordingId}/stream", get(stream))
-                .route("/LiveStreamFiles/{streamId}/stream.{container}", get(stream)))
+                .route("/LiveRecordings/{recordingId}/stream", media_get(stream))
+                .route("/LiveStreamFiles/{streamId}/stream.{container}", media_get(stream)))
             .route("/LiveStreams/Open", post(live_stream_open))
             .route("/LiveStreams/Close", post(live_stream_action))
             .route("/LiveStreams/MediaInfo", post(live_stream_action))
@@ -97,19 +100,19 @@ pub(crate) fn router() -> Router<AppState> {
             .nest("/Videos", Router::new()
                 .route("/{item_id}/AdditionalParts", get(item_list))
                 .route("/{stream_id}/Trickplay/{*path}", get(forwarding::forward))
-                .route("/{item_id}/stream", get(stream))
-                .route("/{item_id}/stream.mkv", get(stream))
-                .route("/{item_id}/stream.mp4", get(stream))
-                .route("/{item_id}/stream.mov", get(stream))
-                .route("/{stream_id}/{*path}", get(video_resource)))
+                .route("/{item_id}/stream", media_get(stream))
+                .route("/{item_id}/stream.mkv", media_get(stream))
+                .route("/{item_id}/stream.mp4", media_get(stream))
+                .route("/{item_id}/stream.mov", media_get(stream))
+                .route("/{stream_id}/{*path}", media_get(video_resource)))
             .nest("/Audio", Router::new()
-                .route("/{item_id}/universal", get(stream))
-                .route("/{item_id}/stream", get(stream))
-                .route("/{item_id}/stream.{container}", get(stream))
-                .route("/{item_id}/master.m3u8", get(video_resource))
-                .route("/{item_id}/main.m3u8", get(video_resource))
-                .route("/{item_id}/live.m3u8", get(video_resource))
-                .route("/{item_id}/hls1/{*path}", get(video_resource)))
+                .route("/{item_id}/universal", media_get(stream))
+                .route("/{item_id}/stream", media_get(stream))
+                .route("/{item_id}/stream.{container}", media_get(stream))
+                .route("/{item_id}/master.m3u8", media_get(video_resource))
+                .route("/{item_id}/main.m3u8", media_get(video_resource))
+                .route("/{item_id}/live.m3u8", media_get(video_resource))
+                .route("/{item_id}/hls1/{*path}", media_get(video_resource)))
             .nest("/Persons", Router::new().route("/", get(catalog_read)))
             .nest("/Artists", Router::new().route("/", get(catalog_read)).route("/AlbumArtists", get(catalog_read)))
     }

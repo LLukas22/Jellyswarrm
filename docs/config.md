@@ -69,7 +69,11 @@ The benchmark simulates five-minute intervals for one viewer with two mock serve
 
 ### Notes
 - The `session_key` is generated as a secure 64-byte key if not specified, and is stored in the config file for reuse.  
-- Each server now has its own streaming mode (`Redirect` or `Proxy`). For preconfigured servers, omit `media_streaming_mode` to use the default `Redirect`.
+- Each server has its own streaming mode (`Redirect` or `Proxy`). For preconfigured servers, omitting `media_streaming_mode` selects `Proxy`. The admin form preselects `Redirect` for servers added there.
+- In `Redirect` mode, players fetch audio and video directly from Jellyfin. Progressive playback, `File` and `Download` use a 307. HLS playlists point directly to the media, including initialization files, partial segments and byte ranges. Jellyswarrm serves playlists, keys and subtitles. Unsupported media links fail instead of falling back to proxy delivery.
+- Configure a client-reachable HTTPS backend. Ordinary direct links carry the same reusable Jellyfin API key as progressive redirects, including on HTTP if you configure it. Keep URLs, playlists and access logs private. Jellyswarrm only adds credentials to recognized media paths on the selected backend. Signed media queries and external CDN URLs stay intact.
+- Both modes reject upstream HLS redirects. Use `Proxy` when clients cannot reach Jellyfin directly or should not receive its token.
+- Rewritten playlists are gzip-encoded for clients that accept it (§10.1) and served as `application/vnd.apple.mpegurl`.
 - An environment variable overrides the top-level key of the same name, e.g. `JELLYSWARRM_SERVER_BACKGROUND_CHECK_INTERVAL_SECS`. A double underscore reaches a nested key, e.g. `JELLYSWARRM_DEBUG_USER__USERNAME`.
 - Configuration files are resolved from the data directory (`./data` by default), which can be overridden with `JELLYSWARRM_DATA_DIR`.
 

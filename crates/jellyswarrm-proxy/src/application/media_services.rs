@@ -56,6 +56,7 @@ impl std::ops::DerefMut for MediaServices {
 pub(crate) struct MediaServiceHandles {
     pub(crate) mapping_authenticator: crate::auth::mapping_authentication::MappingAuthenticator,
     pub(crate) reqwest_client: reqwest::Client,
+    pub(crate) hls_client: reqwest::Client,
     pub(crate) streaming_reqwest_client: reqwest::Client,
     pub(crate) user_authorization: Arc<UserAuthorizationService>,
     pub(crate) server_storage: Arc<ServerStorageService>,
