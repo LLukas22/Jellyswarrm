@@ -52,7 +52,10 @@ impl Drop for UncommittedLogin {
         let id = self.retirement_id;
         tokio::spawn(async move {
             if let Err(error) = authorization.release_retirement(id).await {
-                tracing::error!(%error,"Could not advance pending logout");
+                tracing::error!(
+                    error = &error as &dyn std::error::Error,
+                    "Could not advance pending logout"
+                );
             }
         });
     }
@@ -87,7 +90,10 @@ impl AuthenticatedMapping {
     pub(crate) async fn close(self) {
         if matches!(self.credential_owner, CredentialOwner::TemporarySession) {
             if let Err(error) = self.client.logout().await {
-                tracing::debug!(%error, "Could not close temporary backend session");
+                tracing::debug!(
+                    error = &error as &dyn std::error::Error,
+                    "Could not close temporary backend session"
+                );
             }
         }
     }
@@ -158,7 +164,10 @@ impl MappingAuthenticator {
                 .authenticate_by_name(mapping.auth.username(), password.as_str())
                 .await?;
             if let Err(error) = client.logout().await {
-                tracing::debug!(%error, "Could not close temporary credential-validation session");
+                tracing::debug!(
+                    error = &error as &dyn std::error::Error,
+                    "Could not close temporary credential-validation session"
+                );
             }
             self.authorization
                 .upgrade_validated_password_mapping(&mapping, &password)
@@ -235,7 +244,10 @@ impl MappingAuthenticator {
         loop {
             tokio::select! {_=tick.tick()=>{},_=changed.changed()=>{}}
             if let Err(error) = self.drain_logouts().await {
-                tracing::warn!(%error,"Failed to process upstream logouts");
+                tracing::warn!(
+                    error = &error as &dyn std::error::Error,
+                    "Failed to process upstream logouts"
+                );
             }
         }
     }
@@ -304,7 +316,10 @@ impl MappingAuthenticator {
                         .execute(pool)
                         .await?;
                 }
-                Err(_) => tracing::warn!(logout_id = id, "Will retry upstream logout"),
+                Err(error) => {
+                    let error = &error as &dyn std::error::Error;
+                    tracing::warn!(logout_id = id, url, error, "Will retry upstream logout")
+                }
             }
         }
         Ok(())
@@ -381,7 +396,11 @@ impl MappingAuthenticator {
                     .bind_mapping(&user, login_id, mapping_id)
                     .await
                     .inspect_err(|error| {
-                        tracing::warn!(%error, mapping_id, "Failed to bind mapped server");
+                        tracing::warn!(
+                            error = error as &dyn std::error::Error,
+                            mapping_id,
+                            "Failed to bind mapped server"
+                        );
                     })
             });
             if !usable {

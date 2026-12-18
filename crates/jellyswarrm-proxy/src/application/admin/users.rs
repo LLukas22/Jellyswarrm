@@ -121,7 +121,10 @@ impl UserAdministration {
         };
 
         if let Err(error) = client.logout().await {
-            tracing::debug!(%error, "Could not close account discovery session");
+            tracing::debug!(
+                error = &error as &dyn std::error::Error,
+                "Could not close account discovery session"
+            );
         }
         users
     }

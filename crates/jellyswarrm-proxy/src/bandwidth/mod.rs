@@ -197,7 +197,10 @@ impl BandwidthService {
         let pool = self.pool.clone();
         tokio::spawn(async move {
             if let Err(error) = query.execute(&pool).await {
-                tracing::warn!(%error, "Could not save bandwidth observation");
+                tracing::warn!(
+                    error = &error as &dyn std::error::Error,
+                    "Could not save bandwidth observation"
+                );
             }
         })
     }

@@ -92,9 +92,14 @@ impl From<HostProgress> for ScanHost {
                 let detail = format!("{library} · {items} of {total}");
                 ("active", "fa-rotate", detail)
             }
-            HostStage::Done { items, partial } => {
+            HostStage::Done {
+                items,
+                partial,
+                note,
+            } => {
                 let source = if partial { " · via linked users" } else { "" };
-                let detail = format!("{} items{source}", number(items));
+                let note = note.map(|note| format!(" · {note}")).unwrap_or_default();
+                let detail = format!("{} items{source}{note}", number(items));
                 ("done", "fa-circle-check", detail)
             }
             HostStage::Failed(issue) => ("failed", "fa-circle-exclamation", issue.into()),
@@ -244,7 +249,10 @@ impl Overview {
 
 pub(crate) async fn refresh(State(state): State<ManagementState>) -> Response {
     if let Err(error) = state.statistics_administration.start_scan().await {
-        tracing::error!(%error, "Could not start the statistics scan");
+        tracing::error!(
+            error = &error as &dyn std::error::Error,
+            "Could not start the statistics scan"
+        );
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             "Could not start the scan.",
@@ -298,7 +306,10 @@ pub(crate) async fn page(State(state): State<ManagementState>) -> Response {
 }
 
 fn unavailable(error: &sqlx::Error) -> Response {
-    tracing::error!(%error, "Could not load library statistics");
+    tracing::error!(
+        error = error as &dyn std::error::Error,
+        "Could not load library statistics"
+    );
     (
         StatusCode::INTERNAL_SERVER_ERROR,
         "Could not load library statistics.",

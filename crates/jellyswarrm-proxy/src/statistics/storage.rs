@@ -152,6 +152,7 @@ impl StatisticsService {
     ) -> Result<(), sqlx::Error> {
         let (report, files, issue) = match result {
             Ok(scan) => {
+                let note = scan.note;
                 let index = self.index(id).await?;
                 let (report, files) = blocking(move || {
                     let files = pack(&scan.items)?;
@@ -161,7 +162,7 @@ impl StatisticsService {
                     Ok((Report { totals, libraries }, files))
                 })
                 .await?;
-                (Some(Json(report)), Some(files), None)
+                (Some(Json(report)), Some(files), note)
             }
             Err(issue) => (None, None, Some(issue)),
         };
@@ -287,6 +288,13 @@ mod tests {
         let statistics = service.current().await.unwrap();
         assert_eq!(statistics.hosts[0].totals.bytes, 0);
         assert!(statistics.hosts[0].issue.is_none());
+
+        // A finished scan with a note keeps its report and shows the note.
+        let note = Some("Library changed during scan");
+        let noted = Scan { note, ..scan(40) };
+        service.save_scan(ids[0], Ok(noted)).await.unwrap();
+        let host = &service.current().await.unwrap().hosts[0];
+        assert_eq!((host.totals.bytes, host.issue.as_deref()), (40, note));
     }
 
     #[tokio::test]

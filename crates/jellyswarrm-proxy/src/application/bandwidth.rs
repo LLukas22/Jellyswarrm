@@ -108,7 +108,7 @@ impl ConnectionSpeeds {
                 // Avoid competing for Jellyswarrm's own connection.
                 for id in due {
                     let result = speeds.test(id).await.unwrap_or_else(|error| {
-                        tracing::debug!(server_id = %id, %error, "Backend speed test failed");
+                        tracing::debug!(server_id = %id, error = AsRef::<dyn std::error::Error>::as_ref(&error), "Backend speed test failed");
                         BackendTest::Failed
                     });
                     speeds.tests.insert(id, result);

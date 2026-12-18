@@ -867,7 +867,7 @@ async fn scan_pages<P: Send + 'static>(
             .statistics
             .save_index(server.id, &session.user_id, indexed);
         if let Err(error) = saved.await {
-            warn!(%error, server = %server.name, "Could not update library statistics");
+            warn!(error = &error as &dyn std::error::Error, server = %server.name, "Could not update library statistics");
         }
     }
     Ok(if counted {

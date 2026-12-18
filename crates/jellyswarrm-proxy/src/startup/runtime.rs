@@ -39,7 +39,10 @@ impl ApplicationRuntime {
                 .continuously_delete_expired(std::time::Duration::from_secs(60))
                 .await
             {
-                tracing::error!(%error, "Expired HTTP session cleanup stopped");
+                tracing::error!(
+                    error = &error as &dyn std::error::Error,
+                    "Expired HTTP session cleanup stopped"
+                );
             }
         });
         Self { tasks }

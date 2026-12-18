@@ -240,7 +240,10 @@ async fn graph(
     match load.await {
         Ok(graph) => crate::ui::render(graph),
         Err(error) => {
-            tracing::error!(%error, "Could not load connection speeds");
+            tracing::error!(
+                error = &error as &dyn std::error::Error,
+                "Could not load connection speeds"
+            );
             Html("<small>Connection speeds are temporarily unavailable.</small>").into_response()
         }
     }

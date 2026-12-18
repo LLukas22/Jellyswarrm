@@ -84,6 +84,9 @@ pub(crate) struct Scan {
     pub(crate) items: Vec<ScannedItem>,
     /// Read through linked users, who may not see every library.
     pub(crate) partial: bool,
+    /// Why the result may be slightly off although the scan finished, such
+    /// as a library that changed while it was read.
+    pub(crate) note: Option<&'static str>,
 }
 
 impl Scan {

@@ -1,7 +1,9 @@
 //! Read a host through the accounts users linked to it, for hosts without a
 //! usable administrator account. Together the users may see every library or
 //! only some, so these reports are marked partial.
-use super::{collect, file_types, item_types, HostStage, Library, Scan, StatisticsAdministration};
+use super::{
+    collect, failed, file_types, item_types, HostStage, Library, Scan, StatisticsAdministration,
+};
 use crate::{
     auth::mapping_authentication::AuthenticatedMapping, libraries::service::normalize_library_id,
     servers::Server,
@@ -29,7 +31,7 @@ impl StatisticsAdministration {
         self.client(server)?
             .get_public_system_info()
             .await
-            .map_err(|_| "Connection failed")?;
+            .map_err(|error| failed(error.into()))?;
         let sign_ins = users
             .iter()
             .map(|user| self.views.sign_in(&user.id, server));
@@ -38,9 +40,9 @@ impl StatisticsAdministration {
         let result = if logins.is_empty() {
             Err("No linked user could sign in")
         } else {
-            scan_as(&logins, indexed, progress)
+            scan_as(&logins, indexed, progress, self.page_timeout)
                 .await
-                .map_err(|_| "Inventory incomplete")
+                .map_err(failed)
         };
         for login in logins {
             login.close().await;
@@ -53,6 +55,7 @@ async fn scan_as(
     logins: &[AuthenticatedMapping],
     indexed: &HashSet<String>,
     progress: &(impl Fn(HostStage) + Sync),
+    timeout: std::time::Duration,
 ) -> anyhow::Result<Scan> {
     // A linked administrator sees everything on their own.
     if let Some(admin) = logins.iter().find(|login| {
@@ -61,7 +64,8 @@ async fn scan_as(
     }) {
         let folders = admin.client.get_media_folders(None).await?;
         let libraries = folders.into_iter().map(|folder| library(admin, folder));
-        return collect(libraries.collect(), &item_types(), indexed, progress).await;
+        let types = item_types();
+        return collect(libraries.collect(), &types, indexed, progress, timeout).await;
     }
 
     let views = logins.iter().map(|login| async move {
@@ -105,7 +109,7 @@ async fn scan_as(
     } else {
         file_types()
     };
-    let mut scan = collect(libraries, &types, indexed, progress).await?;
+    let mut scan = collect(libraries, &types, indexed, progress, timeout).await?;
     scan.partial = true;
     Ok(scan)
 }
@@ -153,6 +157,7 @@ async fn widest<'a>(
             None,
             None,
             Some(false),
+            None,
         );
         items.await.map_or(-1, |page| page.total_record_count)
     });
@@ -238,6 +243,7 @@ mod tests {
             Arc::new(StatisticsService::new(pool)),
             key.clone(),
             reqwest::Client::new(),
+            std::time::Duration::from_secs(5),
         );
         let id = servers
             .add_server("Host", &upstream.uri(), 1, MediaStreamingMode::Proxy)
