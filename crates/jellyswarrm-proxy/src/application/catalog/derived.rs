@@ -3,8 +3,9 @@
 mod lookup;
 use super::search::Selection;
 use super::{
-    library_resolution::resolve_plan, snapshots::SnapshotRequest, CatalogPlan, MediaServices,
-    OperationRequest,
+    library_resolution::{resolve_plan, unavailable_source_count},
+    snapshots::SnapshotRequest,
+    CatalogPlan, MediaServices, OperationRequest,
 };
 use crate::domain::ids::normalize_media_id;
 pub(crate) use lookup::try_read;
@@ -315,6 +316,10 @@ async fn inventory_snapshot(
             skipped_targets: 0,
         } => (targets, catalog_scope_key),
         CatalogPlan::Interleaved(targets) => {
+            let one_library = matches!(targets.as_slice(), [target] if target.parent.is_some());
+            if !one_library && unavailable_source_count(&probe, &targets) > 0 {
+                return None;
+            }
             let scope = if targets.iter().any(|t| t.parent.is_some()) {
                 "owner-library"
             } else {
@@ -325,7 +330,7 @@ async fn inventory_snapshot(
         _ => return None,
     };
     let scope = lookup_scope.unwrap_or(&scope);
-    let (snapshot, _) = SnapshotRequest::prepare(state, &probe, query, &targets, scope).await;
+    let (snapshot, _) = SnapshotRequest::prepare(state, &probe, query, &targets, 0, scope).await;
     Some(snapshot)
 }
 

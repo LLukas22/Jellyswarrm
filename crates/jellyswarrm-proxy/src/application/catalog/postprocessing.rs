@@ -241,6 +241,8 @@ impl SortPolicy {
                     fields.push(ItemSortBy::DatePlayed);
                     orders = vec![SortOrder::Descending];
                 }
+                // Each backend ranks its own recommendations.
+                CatalogEndpoint::RecommendedPrograms => return Self::PreserveUpstream,
                 _ => fields.push(ItemSortBy::SortName),
             }
         }
@@ -492,6 +494,26 @@ mod tests {
             let result = FederatedItems::new(items).into_response(&url, ResponseShape::Bare);
             assert_eq!(item_ids(&result.into_items()), vec!["z", "a"]);
         }
+    }
+
+    #[test]
+    fn folder_sort_orders_mixed_libraries_across_servers() {
+        let url = url::Url::parse("http://localhost/Items?SortBy=IsFolder,SortName").unwrap();
+        let folder = |id: &str, name: &str| MediaItem {
+            is_folder: Some(true),
+            ..named_media_item(id, name)
+        };
+        let items = vec![
+            named_media_item("movie-b", "B"),
+            folder("show-z", "Z"),
+            named_media_item("movie-a", "A"),
+            folder("show-c", "C"),
+        ];
+        let result = FederatedItems::new(items).into_response(&url, ResponseShape::Bare);
+        assert_eq!(
+            item_ids(&result.into_items()),
+            vec!["show-c", "show-z", "movie-a", "movie-b"]
+        );
     }
 
     #[test]

@@ -403,6 +403,8 @@ impl JellyfinClient {
         sort_by: Option<String>,
         sort_order: Option<String>,
         include_fields: Option<Vec<IncludeBaseItemFields>>,
+        collapse_box_sets: Option<bool>,
+        timeout: Option<std::time::Duration>,
     ) -> Result<crate::models::ItemsResponse, Error> {
         let mut query = vec![
             ("Recursive", recursive.to_string()),
@@ -416,6 +418,10 @@ impl JellyfinClient {
                 .collect::<Vec<String>>()
                 .join(",");
             query.push(("Fields", fields_str));
+        }
+
+        if let Some(collapse) = collapse_box_sets {
+            query.push(("CollapseBoxSetItems", collapse.to_string()));
         }
 
         if let Some(pid) = parent_id {
@@ -450,12 +456,15 @@ impl JellyfinClient {
         }
 
         let path = format!("Users/{}/Items", user_id);
-        let response = self
+        let mut request = self
             .request_builder(reqwest::Method::GET, &path)
             .await?
-            .query(&query)
-            .send()
-            .await?;
+            .query(&query);
+        // Overrides the transport's own timeout for this request only.
+        if let Some(timeout) = timeout {
+            request = request.timeout(timeout);
+        }
+        let response = request.send().await?;
 
         Self::parse_response(response).await
     }

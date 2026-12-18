@@ -52,7 +52,10 @@ impl Drop for UncommittedLogin {
         let id = self.retirement_id;
         tokio::spawn(async move {
             if let Err(error) = authorization.release_retirement(id).await {
-                tracing::error!(%error,"Could not advance pending logout");
+                tracing::error!(
+                    error = &error as &dyn std::error::Error,
+                    "Could not advance pending logout"
+                );
             }
         });
     }
@@ -87,7 +90,10 @@ impl AuthenticatedMapping {
     pub(crate) async fn close(self) {
         if matches!(self.credential_owner, CredentialOwner::TemporarySession) {
             if let Err(error) = self.client.logout().await {
-                tracing::debug!(%error, "Could not close temporary backend session");
+                tracing::debug!(
+                    error = &error as &dyn std::error::Error,
+                    "Could not close temporary backend session"
+                );
             }
         }
     }
@@ -158,7 +164,10 @@ impl MappingAuthenticator {
                 .authenticate_by_name(mapping.auth.username(), password.as_str())
                 .await?;
             if let Err(error) = client.logout().await {
-                tracing::debug!(%error, "Could not close temporary credential-validation session");
+                tracing::debug!(
+                    error = &error as &dyn std::error::Error,
+                    "Could not close temporary credential-validation session"
+                );
             }
             self.authorization
                 .upgrade_validated_password_mapping(&mapping, &password)
@@ -235,19 +244,37 @@ impl MappingAuthenticator {
         loop {
             tokio::select! {_=tick.tick()=>{},_=changed.changed()=>{}}
             if let Err(error) = self.drain_logouts().await {
-                tracing::warn!(%error,"Failed to process upstream logouts");
+                tracing::warn!(
+                    error = &error as &dyn std::error::Error,
+                    "Failed to process upstream logouts"
+                );
             }
         }
     }
 
     pub(crate) async fn drain_logouts(&self) -> Result<(), sqlx::Error> {
         let pool = &self.authorization.pool;
-        sqlx::query(
-            "DELETE FROM pending_upstream_logouts WHERE created_at < unixepoch()-604800
-             OR NOT EXISTS (SELECT 1 FROM servers WHERE url=server_url)",
+        // Even a zero-row DELETE or UPDATE competes for SQLite's writer slot.
+        // Leave an empty queue or a queue in backoff entirely read-only.
+        let (cleanup, due): (bool, bool) = sqlx::query_as(
+            "SELECT EXISTS(SELECT 1 FROM pending_upstream_logouts
+                    WHERE created_at < unixepoch()-604800
+                       OR NOT EXISTS (SELECT 1 FROM servers WHERE url=server_url)),
+                    EXISTS(SELECT 1 FROM pending_upstream_logouts WHERE next_attempt<=unixepoch())",
         )
-        .execute(pool)
+        .fetch_one(pool)
         .await?;
+        if cleanup {
+            sqlx::query(
+                "DELETE FROM pending_upstream_logouts WHERE created_at < unixepoch()-604800
+                 OR NOT EXISTS (SELECT 1 FROM servers WHERE url=server_url)",
+            )
+            .execute(pool)
+            .await?;
+        }
+        if !due {
+            return Ok(());
+        }
         loop {
             // Claim the entry before network I/O. A lost acknowledgement or a
             // stopped worker leaves it eligible for another idempotent attempt.
@@ -289,7 +316,10 @@ impl MappingAuthenticator {
                         .execute(pool)
                         .await?;
                 }
-                Err(_) => tracing::warn!(logout_id = id, "Will retry upstream logout"),
+                Err(error) => {
+                    let error = &error as &dyn std::error::Error;
+                    tracing::warn!(logout_id = id, url, error, "Will retry upstream logout")
+                }
             }
         }
         Ok(())
@@ -366,7 +396,11 @@ impl MappingAuthenticator {
                     .bind_mapping(&user, login_id, mapping_id)
                     .await
                     .inspect_err(|error| {
-                        tracing::warn!(%error, mapping_id, "Failed to bind mapped server");
+                        tracing::warn!(
+                            error = error as &dyn std::error::Error,
+                            mapping_id,
+                            "Failed to bind mapped server"
+                        );
                     })
             });
             if !usable {
@@ -743,6 +777,51 @@ mod tests {
         matchers::{header_regex, method, path},
         Mock, MockServer, ResponseTemplate,
     };
+
+    #[tokio::test]
+    async fn logout_backoff_needs_no_writer_and_still_retires_expired_entries() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        MIGRATOR.run(&pool).await.unwrap();
+        let auth = MappingAuthenticator::new(
+            Arc::new(UserAuthorizationService::new(pool.clone())),
+            reqwest::Client::new(),
+            AppConfig::default().password,
+        );
+        sqlx::query("INSERT INTO servers(name,url) VALUES('Backend','http://example.test')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO pending_upstream_logouts(server_url, encrypted_token, next_attempt)
+            VALUES('http://example.test','token',unixepoch()+3600)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("PRAGMA query_only=ON")
+            .execute(&pool)
+            .await
+            .unwrap();
+        auth.drain_logouts().await.unwrap();
+        sqlx::query("PRAGMA query_only=OFF")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE pending_upstream_logouts SET created_at=0")
+            .execute(&pool)
+            .await
+            .unwrap();
+        auth.drain_logouts().await.unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pending_upstream_logouts")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+    }
 
     #[tokio::test]
     async fn client_login_accepts_verified_legacy_password_without_registering_a_session() {

@@ -2,7 +2,8 @@
 #[cfg(debug_assertions)]
 use super::debug_initialization;
 use crate::{
-    libraries::VirtualLibraryService, media::MediaStorageService, servers::ServerStorageService,
+    bandwidth::BandwidthService, libraries::VirtualLibraryService, media::MediaStorageService,
+    servers::ServerStorageService, statistics::StatisticsService,
 };
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tower_sessions_sqlx_store::SqliteStore;
@@ -34,22 +35,32 @@ pub(crate) async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Create a dedicated client for proxied media streams.
     // Avoid a global request timeout on long-lived responses and disable automatic
     // response decompression so we forward bytes as-is with less CPU overhead.
-    let streaming_reqwest_client = reqwest::Client::builder()
-        .user_agent(concat!(
-            "Jellyswarrm API Client/",
-            env!("CARGO_PKG_VERSION")
-        ))
-        .connect_timeout(Duration::from_secs(startup.timeout))
-        .tcp_nodelay(true)
-        .no_gzip()
-        .no_brotli()
-        .no_deflate()
-        .no_zstd()
+    let streaming_builder = || {
+        reqwest::Client::builder()
+            .user_agent(concat!(
+                "Jellyswarrm API Client/",
+                env!("CARGO_PKG_VERSION")
+            ))
+            .connect_timeout(Duration::from_secs(startup.timeout))
+            .tcp_nodelay(true)
+            .no_gzip()
+            .no_brotli()
+            .no_deflate()
+            .no_zstd()
+    };
+    // Reject redirects before reqwest can send a second request. Downloads
+    // and progressive streams retain their existing redirect behavior.
+    let hls_client = streaming_builder()
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap_or_else(|e| {
-            error!("Failed to create streaming reqwest client: {}", e);
+            error!("Failed to create HLS client: {}", e);
             std::process::exit(1);
         });
+    let streaming_reqwest_client = streaming_builder().build().unwrap_or_else(|e| {
+        error!("Failed to create streaming reqwest client: {}", e);
+        std::process::exit(1);
+    });
 
     // Initialize user authorization service
     let user_authorization =
@@ -137,6 +148,7 @@ pub(crate) async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let app_state = super::composition::adapter_state(
         super::composition::HttpClients {
             api: reqwest_client,
+            hls: hls_client,
             streaming: streaming_reqwest_client,
         },
         loaded_config.clone(),
@@ -145,6 +157,8 @@ pub(crate) async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Arc::new(server_storage.clone()),
         Arc::new(media_storage),
         Arc::new(virtual_library_service),
+        Arc::new(StatisticsService::new(pool.clone())),
+        Arc::new(BandwidthService::new(pool.clone())),
     );
 
     let session_store = SqliteStore::new(pool.clone());

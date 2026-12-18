@@ -400,10 +400,14 @@ pub(super) fn is_library_folder(item: &MediaItem) -> bool {
 }
 
 /// Discovery and grouping must agree on which folders can back a virtual ID.
+/// Jellyfin omits the type of mixed libraries, reported here as an empty kind.
 pub(super) fn library_metadata(item: &MediaItem) -> Option<(&str, &str)> {
-    let kind = item.collection_type.as_ref()?.as_str().trim();
+    let kind = item
+        .collection_type
+        .as_ref()
+        .map_or("", |kind| kind.as_str().trim());
     let name = item.name.as_deref()?.trim();
-    (is_library_folder(item) && !item.id.trim().is_empty() && !kind.is_empty() && !name.is_empty())
+    (is_library_folder(item) && !item.id.trim().is_empty() && !name.is_empty())
         .then_some((kind, name))
 }
 

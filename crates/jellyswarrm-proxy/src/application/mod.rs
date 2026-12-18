@@ -2,6 +2,7 @@
 //! See [the architecture map](../../ARCHITECTURE.md) for ownership and request paths.
 pub(crate) mod accounts;
 pub(crate) mod admin;
+pub(crate) mod bandwidth;
 pub(crate) mod catalog;
 pub(crate) mod client_sessions;
 pub(crate) mod details;

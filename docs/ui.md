@@ -23,7 +23,7 @@ To connect your Jellyfin servers to Jellyswarrm, follow these steps:
    - **Server Name** – A friendly display name for the server.  
    - **Jellyfin URL** – The full URL to your Jellyfin server (e.g. `http://jellyfin.example.com`).  
    - **Priority** – A number from 1 to 999; **higher numbers win** (a server with 50 is preferred over one with 2). When several servers could answer, Jellyswarrm prefers the one with the highest priority: it is tried first when a user signs in (including Quick Connect), it answers requests the proxy does not handle itself (such as branding and theming), and for media found on several servers it decides whose metadata is shown and which version is listed first and played by default. Servers with the same priority are ordered by name.  
-   - **Streaming** – Choose `Redirect` when clients can reach that Jellyfin server directly, or `Proxy` when the stream must pass through Jellyswarrm.  
+   - **Streaming** – Choose `Redirect` for direct audio, video and file downloads. Jellyswarrm rewrites HLS playlists with direct media URLs carrying the Jellyfin token. Clients must reach the server directly. Choose `Proxy` to relay media through Jellyswarrm.
 
 5. Click **Add** to save the server.  
 
@@ -39,6 +39,54 @@ You can change the streaming mode for an existing server directly from the serve
 After you add a server, you can optionally provide admin credentials. This allows Jellyswarrm to create and manage user accounts on that server automatically when using the federation features. Simply press the admin icon next to the server entry and enter the admin username and password for that Jellyfin instance.
 
 
+
+### Connection speeds
+
+Expand **Connection speeds** below the server list to see how fast Jellyswarrm reaches each backend. Pick a user to add their recent devices. Signed-in users get the same graph on their own **Servers** page, limited to their own devices and connected servers.
+
+<p align="center">
+  <img src="./images/connection_speeds.png" alt="Connection speeds for one user" width="90%">
+</p>
+
+| Connection | Where the speed comes from |
+|---|---|
+| Device to Jellyswarrm | The client's own speed test, or else a proxied stream, which the backend can slow down too. |
+| Jellyswarrm to backend | Proxied streams, unless the client was what slowed them down. Opening the graph also tests backends without a rate from the last 15 minutes, using the latest user login there. |
+| Dashed line from device to backend | An estimate from playback reports for direct connections in Redirect mode. |
+
+Hover over a rate to see its source and age. Rates older than 24 hours disappear. They are estimates: latency, buffers and transcoding all affect them. The graph does not change quality or routing.
+
+For direct connections, Jellyswarrm multiplies the seconds of media a player receives per second by the stream's bitrate. This takes about 30 seconds of playback without pauses or seeks.
+
+| Shown as | Meaning |
+|---|---|
+| `28.5 Mbps` | The connection set the pace: the player was still filling its buffer, or stalled waiting for data. Needs a client that reports its buffer, such as Jellyfin Web. |
+| `≥ 8.0 Mbps` | Playback kept up, so the connection carries at least this much. Always used for transcodes, which the backend's encoder can hold back. |
+| `8.0 Mbps played` | The file was already buffered. This is its playback rate, as the speed is unknown. |
+
+### Library statistics
+
+**Statistics → Overview** shows item counts per host, media size and changes since the previous scan. Expand a scanned host for its library breakdown.
+
+**Statistics → Titles** lists every movie and series (including anime), ranked by how many hosts have it. Search by name, filter by type, or pick HD, 4K or HDR to rank by the hosts offering that format. Expand a title to see its hosts. Several editions on one host count once.
+
+Counts and titles come from the local index, so they need no scan. Whenever Jellyswarrm indexes the library of a linked user, it records which items that host has. A host combines everything its linked users can see. New and removed media show up with the next index refresh.
+
+![Counts from the local index, before any scan, with sample data](./images/statistics-index.png)
+
+The index does not hold file sizes or video formats. Choose **Scan hosts** to read them. They are stored only for these pages. Media added since the last scan counts as a file without a size until the next one. If a scan fails, the previous one stays visible. A page that does not arrive in time is asked for again in smaller parts. A library that changes while it is read is still counted, each item once, and the host shows **Library changed during scan**; scan again for exact figures.
+
+A scan signs in with the host’s saved admin account, or else with the accounts your users linked to that host. Without an admin account, libraries hidden from all linked users are missing from the figures, and the host shows **Scanned via linked users**. An admin scan adds those libraries too. A host with an admin account but no linked user is filled in by the scan alone, as is every host when the catalog cache is turned off.
+
+While a scan runs, Overview shows a progress bar for each host with the library being read. The scan continues if you leave the page, and each host’s results are saved as soon as it finishes. Up to three hosts are scanned at a time.
+
+![Scan progress for each host with sample data](./images/statistics-scan.png)
+
+Titles match across shared TMDb, IMDb or TVDB IDs. Entries without provider IDs match by title and year.
+
+![Library statistics overview with sample data](./images/statistics.png)
+
+![Searchable title list with sample data](./images/statistics-titles.png)
 
 ### User Management & Federation
 

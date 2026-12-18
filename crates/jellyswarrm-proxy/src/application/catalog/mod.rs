@@ -455,8 +455,16 @@ async fn get_interleaved_root(
         (true, false) => "library-root",
         _ => "listing",
     };
+    // The one owner is the full source set. Don't count unrelated viewer
+    // accounts as missing inputs.
+    let skipped = if singleton {
+        0
+    } else {
+        library_resolution::unavailable_source_count(&preprocessed, &targets)
+    };
     let (snapshot, policy) =
-        snapshots::SnapshotRequest::prepare(state, &preprocessed, query, &targets, scope).await;
+        snapshots::SnapshotRequest::prepare(state, &preprocessed, query, &targets, skipped, scope)
+            .await;
     let preprocessed = snapshot.build_request(preprocessed);
     let compact = snapshot.is_materialized() && policy.episode_start_id.is_none();
     let build_state = state.clone();
@@ -466,15 +474,11 @@ async fn get_interleaved_root(
                 return library_root::build(&build_state, preprocessed, targets, policy, automatic)
                     .await;
             }
-            // The one owner is the full source set. Keep its original names
-            // and don't count unrelated viewer accounts as missing inputs.
-            let (skipped, names) = if singleton {
-                (0, crate::media::presentation::ItemNamePolicy::Preserve)
+            // A single library keeps its original names.
+            let names = if singleton {
+                crate::media::presentation::ItemNamePolicy::Preserve
             } else {
-                (
-                    library_resolution::unavailable_source_count(&preprocessed, &targets),
-                    catalog_name_policy(&build_state).await,
-                )
+                catalog_name_policy(&build_state).await
             };
             if compact {
                 build_compact_listing(&build_state, preprocessed, targets, policy, skipped, names)

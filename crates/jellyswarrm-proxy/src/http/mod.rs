@@ -1,6 +1,7 @@
 //! Incoming HTTP adapters: routing, extraction, middleware, assets, and the catch-all forwarding handler.
 pub(crate) mod assets;
 pub(crate) mod auth_keys;
+pub(crate) mod bandwidth;
 pub(crate) mod branding;
 pub(crate) mod client_routes;
 pub(crate) mod client_sessions;

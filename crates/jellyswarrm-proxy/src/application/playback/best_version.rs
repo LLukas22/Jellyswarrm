@@ -75,6 +75,9 @@ pub(crate) async fn remember_choice(
                 .await;
         }
         Ok(None) => {}
-        Err(error) => warn!(%error, "Could not remember the chosen media version"),
+        Err(error) => warn!(
+            error = &error as &dyn std::error::Error,
+            "Could not remember the chosen media version"
+        ),
     }
 }

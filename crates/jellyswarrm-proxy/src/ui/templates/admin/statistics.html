@@ -1,0 +1,37 @@
+<section class="inventory-stats" aria-labelledby="stats-heading"
+         hx-get="/{{ ui_route }}/statistics" hx-trigger="scan-finished" hx-target="#main-content">
+    <div class="stats-header">
+        <h2 id="stats-heading">Library statistics</h2>
+        <button hx-post="/{{ ui_route }}/statistics" hx-target="#main-content" hx-disabled-elt="this"{% if scan.is_some() %} disabled{% endif %}>
+            <i class="fas fa-rotate" aria-hidden="true"></i> {% if scan.is_some() %}Scanning…{% else %}Scan hosts{% endif %}
+        </button>
+    </div>
+    {% let overview = true %}{% include "admin/statistics_nav.html" %}
+    {% if let Some(scan) = scan %}{% include "admin/statistics_progress.html" %}{% endif %}
+    <div class="stats-cards">
+        <article><small>Connected hosts</small><strong>{{ connected }} <span>/ {{ hosts.len() }}</span></strong></article>
+        <article><small>Media items</small><strong>{% if reports > 0 %}{{ items }}{% else %}—{% endif %}</strong></article>
+        <article><small>Reported media size</small><strong>{% if scanned > 0 %}{{ storage }}{% else %}—{% endif %}</strong>{% if let Some(delta) = storage_change %}<small>{{ delta }} since last scan</small>{% endif %}</article>
+    </div>
+    {% if reports > 0 %}
+    <div class="stats-grid">
+        <article>
+            <h3>Media counts</h3>
+            <p>Counted once per host.</p>
+            <table><thead><tr><th>Media</th><th>Items</th><th>Change</th></tr></thead><tbody>
+            {% for (label, count, delta) in counts %}<tr><th scope="row">{{ label }}</th><td>{{ count }}</td><td>{{ delta }}</td></tr>{% endfor %}
+            </tbody></table>
+        </article>
+    </div>
+    {% endif %}
+    <article>
+        <h3>Hosts</h3>
+        {% if !hosts.is_empty() %}<p>Counts and titles come from the local index of your linked users. Scan hosts to add file sizes and video quality.{% if partial > 0 %} {{ partial }} host{% if partial == 1 %} is{% else %}s are{% endif %} known only through linked users, so libraries they can’t see are missing.{% endif %}{% if let Some(missing) = missing %} Files without a size: {{ missing }}.{% endif %}</p>{% endif %}
+        {% if hosts.is_empty() %}<p>Add a server to view statistics.</p>{% else %}
+        <div class="overflow-auto"><table><thead><tr><th>Host</th><th>Items</th><th>Media size</th><th>Change</th><th>Last scan (UTC)</th><th>Scan status</th></tr></thead><tbody>
+        {% for host in hosts %}<tr><th scope="row">{% if host.libraries.is_empty() %}{{ host.name }}{% else %}
+        <details><summary>{{ host.name }}</summary><ul>{% for (name, count, size) in host.libraries %}<li>{{ name }} · {{ count }} files · {{ size }}</li>{% endfor %}</ul></details>{% endif %}</th>
+        <td>{{ host.items }}</td><td>{{ host.size }}</td><td>{{ host.change }}</td><td>{{ host.scanned }}</td><td>{{ host.status }}</td></tr>{% endfor %}
+        </tbody></table></div>{% endif %}
+    </article>
+</section>

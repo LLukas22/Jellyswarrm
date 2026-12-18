@@ -57,7 +57,15 @@ impl VirtualLibraryAccessScope {
 pub(crate) struct LibraryGroup {
     pub(crate) virtual_id: String,
     pub(crate) name: String,
+    /// Shared type of the assigned libraries, `mixed`, or `None` when unknown.
     pub(crate) collection_type: Option<String>,
+}
+
+/// Guards new assignments only. Movies, shows and untyped (mixed) libraries
+/// combine freely, anything else needs the same type.
+pub(crate) fn collection_types_compatible(group_type: Option<&str>, library_type: &str) -> bool {
+    let video = |kind| matches!(kind, "" | "mixed" | "movies" | "tvshows");
+    group_type.is_none_or(|group| group == library_type || (video(group) && video(library_type)))
 }
 
 #[derive(Debug, Clone)]
@@ -73,8 +81,6 @@ pub(crate) enum AssignLibraryError {
     Database(#[from] sqlx::Error),
     #[error("virtual library not found")]
     GroupNotFound,
-    #[error("library collection type is required")]
-    MissingCollectionType,
     #[error("virtual library accepts {group_type}, not {library_type}")]
     CollectionTypeMismatch {
         group_type: String,
@@ -93,6 +99,8 @@ pub(crate) struct DiscoveredLibrary {
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedVirtualLibrary {
     pub(crate) name: String,
+    /// Accessible members report different types, so clients must not see one.
+    pub(crate) mixed: bool,
     pub(crate) members: Vec<MappedMember>,
     pub(crate) catalog_scope_key: String,
 }

@@ -6,6 +6,7 @@ pub(crate) mod alloc;
 use crate::{
     application::{self, media_services::MediaServices},
     auth::UserAuthorizationService,
+    bandwidth::BandwidthService,
     client_sessions::{connections::ConnectionHub, ClientSessionService},
     config::{AppConfig, SettingsView},
     domain::ids::ServerId,
@@ -15,6 +16,7 @@ use crate::{
         LiveStreamBinding, PlaybackRegistry, PreparedLiveStream, RevisionedPlaybackSession,
     },
     servers::ServerStorageService,
+    statistics::StatisticsService,
     syncplay::SyncPlayService,
     translation::{
         request_analyzer::RequestAnalyzer, request_processor::RequestProcessor,
@@ -45,6 +47,8 @@ impl MediaFixture {
     ) -> Self {
         let server_storage = Arc::new(ServerStorageService::new(pool.clone()));
         let media_storage = Arc::new(MediaStorageService::new(pool.clone()));
+        let statistics = Arc::new(StatisticsService::new(pool.clone()));
+        let bandwidth = Arc::new(BandwidthService::new(pool.clone()));
         let virtual_library_service = Arc::new(VirtualLibraryService::new(
             pool,
             (*server_storage).clone(),
@@ -86,11 +90,21 @@ impl MediaFixture {
         let services = MediaServices::from(application::media_services::MediaServiceHandles {
             mapping_authenticator,
             reqwest_client: reqwest::Client::new(),
+            hls_client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_gzip()
+                .no_brotli()
+                .no_deflate()
+                .no_zstd()
+                .build()
+                .unwrap(),
             streaming_reqwest_client: reqwest::Client::new(),
             user_authorization,
             server_storage,
             media_storage,
             virtual_library_service,
+            statistics,
+            bandwidth,
             playback_registry,
             config: settings,
             url_selection,

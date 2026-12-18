@@ -43,6 +43,7 @@ Jellyswarrm is a reverse proxy that lets you combine multiple Jellyfin servers i
 * **API Compatibility** – Appears as a normal Jellyfin server, so existing apps and tools still work.
 * **Server Federation** – Automatically sync users across connected servers.
 * **User Page** – Personal dashboard for managing credentials and libraries. 
+* **[Bandwidth diagnostics](docs/ui.md#connection-speeds)** – See estimated transfer rates between devices, Jellyswarrm and backend servers on the admin Servers page.
 * **QuickConnect** – Sign in on one device by approving the code from another authenticated device.
 * **Websocket Support** – Needed for real-time features like SyncPlay 
 

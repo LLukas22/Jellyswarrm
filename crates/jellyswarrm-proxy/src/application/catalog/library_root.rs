@@ -125,8 +125,11 @@ pub(super) async fn build(
                     return None;
                 }
                 let (kind, name) = library_metadata(item)?;
-                if let Some(position) = index.compatible_position(server.id, &item.id, kind) {
+                if let Some(position) = index.position(server.id, &item.id) {
                     return Some(FolderGroup::Configured(position));
+                }
+                if kind.is_empty() {
+                    return None;
                 }
                 let key = if automatic {
                     automatic_library_key(kind, name)
@@ -230,7 +233,13 @@ pub(super) fn merge_virtual_library_items(
         )
     });
     let total_child_count = group.iter().filter_map(|m| m.item.child_count).sum();
+    let mixed = group
+        .iter()
+        .any(|source| source.item.collection_type != group[preferred].item.collection_type);
     let mut item = group.swap_remove(preferred).item;
+    if mixed {
+        item.collection_type = None;
+    }
     item.id = virtual_id.clone();
     item.display_preferences_id = Some(virtual_id);
     item.name = Some(display_name.clone());

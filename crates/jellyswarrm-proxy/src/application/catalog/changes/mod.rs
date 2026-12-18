@@ -44,6 +44,13 @@ pub(super) struct Baseline {
 }
 
 impl Baseline {
+    #[cfg(test)]
+    pub(super) fn age_sources(&mut self, elapsed: Duration) {
+        for scan in self.marks.iter_mut().filter_map(|mark| mark.scan.as_mut()) {
+            scan.started -= elapsed;
+        }
+    }
+
     pub(super) fn bytes(&self) -> usize {
         self.bytes
     }
@@ -70,9 +77,22 @@ impl Baseline {
 // trust a continuous stream for a short interval, then verify by reading.
 const WINDOW_RECHECK: Duration = Duration::from_secs(120);
 
+/// What can show that a listing is unchanged, decided from its query.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Tracking {
+    None,
+    Inventory,
+    Window,
+    Stream,
+}
+
 enum Check {
     AlwaysFetch,
+    /// A home window or library root, trusted for [`WINDOW_RECHECK`].
     Events,
+    /// A directory without a timestamp probe. Only a stream that stayed
+    /// connected without a library event vouches for it.
+    Stream,
     Inventory(Probe),
 }
 
@@ -99,8 +119,7 @@ impl Plan {
         client: &reqwest::Client,
         targets: &[CatalogFetchTarget],
         query: &CatalogQuery,
-        inventory: bool,
-        window: bool,
+        tracking: Tracking,
         budget: u64,
     ) -> Arc<Self> {
         let has_parent = query
@@ -111,15 +130,18 @@ impl Plan {
             .iter()
             .map(|target| {
                 let signal = monitors.watch(target);
-                let check = if inventory && (!has_parent || target.parent.is_some()) {
-                    Check::Inventory(Probe::new(target, query))
-                } else if window {
-                    Check::Events
-                } else {
-                    Check::AlwaysFetch
+                let epoch = signal.read();
+                let resolved = !has_parent || target.parent.is_some();
+                let check = match tracking {
+                    Tracking::Inventory if resolved => Check::Inventory(Probe::new(target, query)),
+                    Tracking::Window => Check::Events,
+                    // A directory scan started without a connected socket can
+                    // never be verified later. Skip retaining and compressing it.
+                    Tracking::Stream if resolved && epoch % 2 == 1 => Check::Stream,
+                    _ => Check::AlwaysFetch,
                 };
                 Input {
-                    epoch: signal.read(),
+                    epoch,
                     signal,
                     check,
                     reuse: OnceLock::new(),
@@ -146,6 +168,12 @@ impl Plan {
             .map(|i| i.signal.playback.load(Ordering::Acquire))
             .max()
             .unwrap_or_default()
+    }
+
+    /// Whether a directory source is kept so that another server's change
+    /// does not scan it again.
+    pub(super) fn keeps_directory(&self, index: usize) -> bool {
+        matches!(self.inputs[index].check, Check::Stream)
     }
 
     pub(super) fn record(&self, index: usize, count: usize) {
@@ -285,7 +313,7 @@ impl Input {
         let max_age = match self.check {
             Check::AlwaysFetch => return false,
             Check::Events => WINDOW_RECHECK,
-            Check::Inventory(_) => RECONCILE_AFTER,
+            Check::Stream | Check::Inventory(_) => RECONCILE_AFTER,
         };
         if scan.started.elapsed() >= max_age {
             return false;
@@ -351,6 +379,14 @@ impl Probe {
                 .filter(|(k, _)| k.eq_ignore_ascii_case("IncludeItemTypes"))
                 .cloned(),
         );
+        // Count what the scan of a whole library counts.
+        if !params
+            .iter()
+            .any(|(key, _)| super::request_policy::narrows_library(key))
+        {
+            let (key, value) = super::request_policy::UNGROUPED;
+            params.push((key.into(), value.into()));
+        }
         Self {
             base: target.server.url.as_str().trim_end_matches('/').to_owned(),
             auth: target.session.to_authorization().to_header_value(),
