@@ -21,7 +21,7 @@ use crate::{
     protocol::models::{
         AuthenticateRequest, PlaybackResponse, PublicServerInfo, PublicUser, ServerInfo, User,
     },
-    upstream::delivery::{DeliveryBody, DeliveryResponse},
+    upstream::delivery::{self, DeliveryBody, DeliveryResponse},
 };
 use axum::{
     body::{to_bytes, Body},
@@ -320,23 +320,32 @@ async fn playback_info(
 
 async fn download(
     State(state): State<MediaServices>,
+    headers: HeaderMap,
     OperationInput(input): OperationInput,
 ) -> Result<DeliveryResponse, ApplicationError> {
-    resources::get_download(&state, input).await
+    resources::get_download(&state, input)
+        .await
+        .map(|response| delivery::negotiate_encoding(response, &headers))
 }
 
 async fn video_resource(
     State(state): State<MediaServices>,
+    headers: HeaderMap,
     OperationInput(input): OperationInput,
 ) -> Result<DeliveryResponse, ApplicationError> {
-    resources::get_video_resource(&state, input).await
+    resources::get_video_resource(&state, input)
+        .await
+        .map(|response| delivery::negotiate_encoding(response, &headers))
 }
 
 async fn stream(
     State(state): State<MediaServices>,
+    headers: HeaderMap,
     OperationInput(input): OperationInput,
 ) -> Result<DeliveryResponse, ApplicationError> {
-    resources::get_stream(&state, input).await
+    resources::get_stream(&state, input)
+        .await
+        .map(|response| delivery::negotiate_encoding(response, &headers))
 }
 
 async fn live_stream_open(
@@ -359,6 +368,7 @@ impl IntoResponse for DeliveryResponse {
             DeliveryBody::Empty => Body::empty(),
             DeliveryBody::Stream(stream) => Body::from_stream(stream),
             DeliveryBody::Playlist(text) => Body::from(text),
+            DeliveryBody::Encoded(bytes) => Body::from(bytes),
         };
         let mut response = Response::new(body);
         *response.status_mut() = self.status;

@@ -1,6 +1,10 @@
 //! Redirect or stream media from a selected backend.
+//!
+//! Only progressive media is ever redirected. Apple's HLS authoring
+//! specification (§8.18) forbids redirects for HLS media requests, so playlists
+//! and every other HLS resource are answered with a 200/206 from here.
 
-use std::{io, pin::Pin};
+use std::{io, io::Write, pin::Pin};
 
 use futures_util::{Stream, StreamExt};
 use hyper::{body::Bytes, header, HeaderMap, StatusCode};
@@ -45,6 +49,8 @@ pub(crate) enum DeliveryBody {
     Empty,
     Stream(ByteStream),
     Playlist(String),
+    /// A playlist already encoded for the client, e.g. gzip.
+    Encoded(Bytes),
 }
 
 pub(crate) struct DeliveryResponse {
@@ -53,29 +59,92 @@ pub(crate) struct DeliveryResponse {
     pub(crate) body: DeliveryBody,
 }
 
+/// How a Redirect-mode server delivers a resource.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MediaResource {
+    /// A whole progressive file or stream: a 307 to the backend is allowed.
+    Progressive,
+    /// A playlist, segment, subtitle, key or other HLS-reachable resource,
+    /// or a response that may turn out to be a playlist: never redirected.
+    Hls,
+}
+
+impl MediaResource {
+    /// Classify a backend-bound request URL. Unknown shapes count as HLS so
+    /// that nothing a playlist can reference is ever answered with a 3xx.
+    pub(crate) fn of(url: &url::Url) -> Self {
+        if hls::is_playlist_path(url) {
+            return Self::Hls;
+        }
+        let segments = url.path_segments().into_iter().flatten();
+        // Ignore a configured backend path prefix: only the API path counts.
+        let api = segments
+            .skip_while(|segment| {
+                !["Videos", "Audio", "LiveTv"]
+                    .iter()
+                    .any(|tag| segment.eq_ignore_ascii_case(tag))
+            })
+            .collect::<Vec<_>>();
+        // Segments, and side files a playlist may reference (subtitles are
+        // served as `.../Subtitles/<n>/<ticks>/Stream.vtt`).
+        if api.iter().any(|segment| {
+            ["hls", "hls1", "Subtitles", "Attachments"]
+                .iter()
+                .any(|tag| segment.eq_ignore_ascii_case(tag))
+        }) {
+            return Self::Hls;
+        }
+        let stem = api.last().map(|last| {
+            last.split('.')
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+        });
+        match stem.as_deref() {
+            Some("stream") => Self::Progressive,
+            // Jellyfin answers universal audio with a master playlist when the
+            // client asked for HLS transcoding.
+            Some("universal") if !requests_hls(url) => Self::Progressive,
+            _ => Self::Hls,
+        }
+    }
+}
+
+fn requests_hls(url: &url::Url) -> bool {
+    url.query_pairs().any(|(key, value)| {
+        key.eq_ignore_ascii_case("TranscodingProtocol") && value.eq_ignore_ascii_case("hls")
+    })
+}
+
+/// Give a backend URL the backend credential as Jellyfin's canonical query
+/// token, replacing any other query credential. Clients following a redirect
+/// or a playlist link cannot attach the upstream Authorization header.
+pub(crate) fn with_backend_credential(url: &mut url::Url, token: &str) {
+    let pairs = url
+        .query_pairs()
+        .filter(|(key, _)| {
+            !crate::protocol::routes::matches_case_insensitive(
+                key,
+                crate::protocol::routes::API_KEY_QUERY_TAGS,
+            )
+        })
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect::<Vec<_>>();
+    url.query_pairs_mut()
+        .clear()
+        .extend_pairs(pairs)
+        .append_pair("ApiKey", token);
+}
+
 /// Encode a backend-owned temporary redirect using already selected credentials.
+/// Callers must only redirect [`MediaResource::Progressive`] requests.
 pub(crate) fn redirect(
     request: &reqwest::Request,
     backend_token: Option<&str>,
 ) -> Result<DeliveryResponse, DeliveryError> {
     let mut url = request.url().clone();
-    // Redirects cannot carry the upstream Authorization header. Replace any
-    // existing query credential with Jellyfin's canonical query token.
     if let Some(token) = backend_token {
-        let pairs = url
-            .query_pairs()
-            .filter(|(key, _)| {
-                !crate::protocol::routes::matches_case_insensitive(
-                    key,
-                    crate::protocol::routes::API_KEY_QUERY_TAGS,
-                )
-            })
-            .map(|(key, value)| (key.into_owned(), value.into_owned()))
-            .collect::<Vec<_>>();
-        url.query_pairs_mut()
-            .clear()
-            .extend_pairs(pairs)
-            .append_pair("ApiKey", token);
+        with_backend_credential(&mut url, token);
     }
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -148,9 +217,171 @@ pub(crate) async fn proxy(
     })
 }
 
+/// Smallest playlist worth compressing; tiny bodies only grow with gzip.
+const MIN_GZIP_BYTES: usize = 256;
+
+/// Apple's HLS authoring specification (§10.1) requires gzip for playlists.
+/// Compress a rewritten playlist when the client accepts gzip. Media bytes
+/// are never touched.
+pub(crate) fn negotiate_encoding(
+    mut response: DeliveryResponse,
+    request_headers: &HeaderMap,
+) -> DeliveryResponse {
+    let DeliveryBody::Playlist(text) = &response.body else {
+        return response;
+    };
+    if text.len() < MIN_GZIP_BYTES || !accepts_gzip(request_headers) {
+        return response;
+    }
+    let mut encoder = flate2::write::GzEncoder::new(
+        Vec::with_capacity(text.len() / 4),
+        flate2::Compression::default(),
+    );
+    let Ok(encoded) = encoder
+        .write_all(text.as_bytes())
+        .and_then(|()| encoder.finish())
+    else {
+        return response;
+    };
+    response.headers.insert(
+        header::CONTENT_ENCODING,
+        header::HeaderValue::from_static("gzip"),
+    );
+    response.headers.remove(header::CONTENT_LENGTH);
+    response.body = DeliveryBody::Encoded(Bytes::from(encoded));
+    response
+}
+
+/// RFC 9110 content negotiation for gzip: an explicit `gzip` (or `x-gzip`)
+/// entry wins over `*`; `q=0` refuses it.
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    let (mut gzip, mut any) = (None, None);
+    for value in headers.get_all(header::ACCEPT_ENCODING) {
+        let Ok(value) = value.to_str() else { continue };
+        for entry in value.split(',') {
+            let mut parts = entry.split(';');
+            let coding = parts.next().unwrap_or_default().trim().to_ascii_lowercase();
+            let quality = parts
+                .find_map(|parameter| {
+                    let (name, value) = parameter.split_once('=')?;
+                    name.trim()
+                        .eq_ignore_ascii_case("q")
+                        .then(|| value.trim().parse::<f32>().ok())?
+                })
+                .unwrap_or(1.0);
+            match coding.as_str() {
+                "gzip" | "x-gzip" => gzip = Some(quality),
+                "*" => any = Some(quality),
+                _ => {}
+            }
+        }
+    }
+    gzip.or(any).is_some_and(|quality| quality > 0.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn url(value: &str) -> url::Url {
+        value.parse().unwrap()
+    }
+
+    #[test]
+    fn only_progressive_media_may_redirect() {
+        for progressive in [
+            "http://backend/Videos/item/stream",
+            "http://backend/Videos/item/stream.mkv?Static=true",
+            "http://backend/videos/item/STREAM.webm",
+            "http://backend/base/hls1/Audio/item/stream.flac",
+            "http://backend/Audio/item/universal?Container=flac",
+            "http://backend/Audio/item/universal?TranscodingProtocol=http",
+            "http://backend/LiveTv/LiveRecordings/rec/stream",
+            "http://backend/LiveTv/LiveStreamFiles/live/stream.ts",
+        ] {
+            assert_eq!(
+                MediaResource::of(&url(progressive)),
+                MediaResource::Progressive,
+                "{progressive}"
+            );
+        }
+        for hls in [
+            "http://backend/Videos/item/master.m3u8",
+            "http://backend/Videos/item/main.M3U8?x=1",
+            "http://backend/Videos/item/hls1/main/0.ts",
+            "http://backend/Videos/item/hls1/main/-1.mp4",
+            "http://backend/Videos/item/hls/playlist/stream.ts",
+            "http://backend/Audio/item/hls1/main/0.aac",
+            "http://backend/Audio/item/universal?transcodingprotocol=HLS",
+            "http://backend/Videos/item/source/Subtitles/2/0/Stream.vtt",
+            "http://backend/Videos/item/source/Subtitles/2/subtitles.m3u8",
+            "http://backend/Videos/item/source/Attachments/1",
+            "http://backend/LiveTv/LiveStreamFiles/live/stream.m3u8",
+        ] {
+            assert_eq!(MediaResource::of(&url(hls)), MediaResource::Hls, "{hls}");
+        }
+    }
+
+    fn playlist_response(body: &str) -> DeliveryResponse {
+        DeliveryResponse {
+            status: StatusCode::OK,
+            headers: HeaderMap::new(),
+            body: DeliveryBody::Playlist(body.into()),
+        }
+    }
+
+    fn accept(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ACCEPT_ENCODING, value.parse().unwrap());
+        headers
+    }
+
+    #[test]
+    fn playlists_are_gzipped_only_when_accepted() {
+        use std::io::Read;
+        let playlist = format!("#EXTM3U\n{}", "#EXTINF:4.0,\nhls1/main/0.ts\n".repeat(32));
+        for (accept_encoding, gzip) in [
+            ("gzip", true),
+            ("br, gzip;q=0.5", true),
+            ("x-gzip", true),
+            ("*", true),
+            ("gzip;q=0", false),
+            ("gzip;q=0, *", false),
+            ("*;q=0", false),
+            ("br, deflate", false),
+            ("identity", false),
+        ] {
+            let response =
+                negotiate_encoding(playlist_response(&playlist), &accept(accept_encoding));
+            match response.body {
+                DeliveryBody::Encoded(bytes) => {
+                    assert!(gzip, "{accept_encoding}");
+                    assert_eq!(response.headers[header::CONTENT_ENCODING], "gzip");
+                    let mut decoded = String::new();
+                    flate2::read::GzDecoder::new(bytes.as_ref())
+                        .read_to_string(&mut decoded)
+                        .unwrap();
+                    assert_eq!(decoded, playlist);
+                }
+                DeliveryBody::Playlist(text) => {
+                    assert!(!gzip, "{accept_encoding}");
+                    assert_eq!(text, playlist);
+                    assert!(!response.headers.contains_key(header::CONTENT_ENCODING));
+                }
+                _ => panic!("unexpected body"),
+            }
+        }
+        // No header at all means no negotiation.
+        assert!(matches!(
+            negotiate_encoding(playlist_response(&playlist), &HeaderMap::new()).body,
+            DeliveryBody::Playlist(_)
+        ));
+        // Tiny playlists are not worth compressing.
+        assert!(matches!(
+            negotiate_encoding(playlist_response("#EXTM3U\n"), &accept("gzip")).body,
+            DeliveryBody::Playlist(_)
+        ));
+    }
 
     #[test]
     fn redirect_replaces_credentials_and_preserves_resource_query() {

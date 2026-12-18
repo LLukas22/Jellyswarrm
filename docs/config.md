@@ -69,7 +69,9 @@ The benchmark simulates five-minute intervals for one viewer with two mock serve
 
 ### Notes
 - The `session_key` is generated as a secure 64-byte key if not specified, and is stored in the config file for reuse.  
-- Each server now has its own streaming mode (`Redirect` or `Proxy`). For preconfigured servers, omit `media_streaming_mode` to use the default `Redirect`.
+- Each server has its own streaming mode (`Redirect` or `Proxy`). For preconfigured servers, omitting `media_streaming_mode` selects `Proxy`. The admin form preselects `Redirect` for servers added there.
+- `Redirect` is hybrid. Progressive files (`/stream`, `/stream.<container>`, non-HLS `/universal`) get a `307` to the backend. HLS is never redirected, as [Apple's HLS authoring specification](https://developer.apple.com/streaming/hls-authoring-specification-for-apple-devices.html) (§8.18) requires. Jellyswarrm serves and rewrites every playlist itself. Media segments and initialization maps in those playlists link straight to the backend with its own token, the same token a `307` already carries. Players therefore still need to reach the backend directly. Keys, subtitles, attachments and anything that cannot be linked safely are streamed through Jellyswarrm.
+- Rewritten playlists are gzip-encoded for clients that accept it (§10.1) and served as `application/vnd.apple.mpegurl`.
 - An environment variable overrides the top-level key of the same name, e.g. `JELLYSWARRM_SERVER_BACKGROUND_CHECK_INTERVAL_SECS`. A double underscore reaches a nested key, e.g. `JELLYSWARRM_DEBUG_USER__USERNAME`.
 - Configuration files are resolved from the data directory (`./data` by default), which can be overridden with `JELLYSWARRM_DATA_DIR`.
 

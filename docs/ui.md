@@ -23,7 +23,7 @@ To connect your Jellyfin servers to Jellyswarrm, follow these steps:
    - **Server Name** – A friendly display name for the server.  
    - **Jellyfin URL** – The full URL to your Jellyfin server (e.g. `http://jellyfin.example.com`).  
    - **Priority** – A number from 1 to 999; **higher numbers win** (a server with 50 is preferred over one with 2). When several servers could answer, Jellyswarrm prefers the one with the highest priority: it is tried first when a user signs in (including Quick Connect), it answers requests the proxy does not handle itself (such as branding and theming), and for media found on several servers it decides whose metadata is shown and which version is listed first and played by default. Servers with the same priority are ordered by name.  
-   - **Streaming** – Choose `Redirect` when clients can reach that Jellyfin server directly, or `Proxy` when the stream must pass through Jellyswarrm.  
+   - **Streaming** – Choose `Redirect` when clients can reach that Jellyfin server directly, or `Proxy` when the stream must pass through Jellyswarrm. `Redirect` still serves HLS playlists (small text files) through Jellyswarrm and links their segments to the backend, so Apple players never see an HLS redirect.  
 
 5. Click **Add** to save the server.  
 
@@ -52,7 +52,7 @@ Expand **Connection speeds** below the server list to see how fast Jellyswarrm r
 |---|---|
 | Device to Jellyswarrm | The client's own speed test, or else a proxied stream, which the backend can slow down too. |
 | Jellyswarrm to backend | Proxied streams, unless the client was what slowed them down. Opening the graph also tests backends without a rate from the last 15 minutes, using the latest user login there. |
-| Dashed line from device to backend | An estimate for backends in Redirect mode. Jellyswarrm never sees that traffic and works it out from playback reports. |
+| Dashed line from device to backend | An estimate for backends in Redirect mode. Jellyswarrm never sees the media bytes (only HLS playlists) and works it out from playback reports. |
 
 Hover over a rate to see its source and age. Rates older than 24 hours disappear. They are estimates: latency, buffers and transcoding all affect them. The graph does not change quality or routing.
 

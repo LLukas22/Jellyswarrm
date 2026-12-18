@@ -15,7 +15,7 @@ use crate::{
     playback::PlaybackSession,
     protocol::caller::JellyfinAuthorization,
     upstream::{
-        delivery::{self, DeliveryBody, DeliveryResponse},
+        delivery::{self, DeliveryBody, DeliveryResponse, MediaResource},
         hls::HlsContext,
     },
 };
@@ -130,50 +130,61 @@ async fn forward_media_request(
 ) -> Result<DeliveryResponse, ApplicationError> {
     let server = target.server();
     let url = request.url().clone();
-
-    match server.media_streaming_mode {
-        MediaStreamingMode::Redirect => {
-            // Debug, not info: this runs for every segment and range request.
-            debug!(
-                "Redirecting {} via {}: {}",
-                log_label,
-                server.name,
-                url.path()
-            );
-            let token = JellyfinAuthorization::from_headers_url(request.headers(), request.url())
-                .and_then(|auth| auth.token());
-            delivery::redirect(&request, token.as_deref()).map_err(ApplicationError::from)
-        }
-        MediaStreamingMode::Proxy => {
-            debug!(
-                "Proxying {} from {}: {}",
-                log_label,
-                server.name,
-                url.path()
-            );
-            let timeout = state.config.read().await.timeout;
-            let context = delivery::DeliveryContext::new(
-                &state.streaming_reqwest_client,
-                HlsContext::new(
-                    &state.translation.url_processor,
-                    server,
-                    proxy_api_key,
-                    viewer,
-                    timeout,
-                ),
-            );
-            let mut response = delivery::proxy(&context, request).await?;
-            if let Some(session) = target.session().filter(|_| response.status.is_success()) {
-                if let DeliveryBody::Stream(body) = response.body {
-                    let length = response.headers.get(hyper::header::CONTENT_LENGTH);
-                    let length = length.and_then(|length| length.to_str().ok()?.parse().ok());
-                    let body = state.bandwidth.metered(session, server, length, body);
-                    response.body = DeliveryBody::Stream(Box::pin(body));
-                }
+    let mode = server.media_streaming_mode;
+    // Redirect mode is hybrid: progressive files still get a 307, but HLS
+    // never does (Apple HLS authoring spec §8.18). Playlists are rewritten
+    // here so their media segments link straight to the backend instead.
+    let backend_token = (mode == MediaStreamingMode::Redirect)
+        .then(|| {
+            JellyfinAuthorization::from_headers_url(request.headers(), request.url())
+                .and_then(|auth| auth.token())
+        })
+        .flatten();
+    if mode == MediaStreamingMode::Redirect && MediaResource::of(&url) == MediaResource::Progressive
+    {
+        // Debug, not info: this runs for every range request.
+        debug!(
+            "Redirecting {} via {}: {}",
+            log_label,
+            server.name,
+            url.path()
+        );
+        return delivery::redirect(&request, backend_token.as_deref())
+            .map_err(ApplicationError::from);
+    }
+    debug!(
+        "Proxying {} from {} ({:?}): {}",
+        log_label,
+        server.name,
+        mode,
+        url.path()
+    );
+    let timeout = state.config.read().await.timeout;
+    let context = delivery::DeliveryContext::new(
+        &state.streaming_reqwest_client,
+        HlsContext::new(
+            &state.translation.url_processor,
+            server,
+            proxy_api_key,
+            viewer,
+            timeout,
+        )
+        .with_direct_media(backend_token.as_deref()),
+    );
+    let mut response = delivery::proxy(&context, request).await?;
+    // Redirect-mode speeds are estimated from playback reports; measuring the
+    // few bytes proxied for them here would mix two different links.
+    if mode == MediaStreamingMode::Proxy {
+        if let Some(session) = target.session().filter(|_| response.status.is_success()) {
+            if let DeliveryBody::Stream(body) = response.body {
+                let length = response.headers.get(hyper::header::CONTENT_LENGTH);
+                let length = length.and_then(|length| length.to_str().ok()?.parse().ok());
+                let body = state.bandwidth.metered(session, server, length, body);
+                response.body = DeliveryBody::Stream(Box::pin(body));
             }
-            Ok(response)
         }
     }
+    Ok(response)
 }
 
 fn proxy_api_key(context: &RequestContext) -> Option<String> {
@@ -544,6 +555,51 @@ mod tests {
             Some("upstream-item")
         );
         assert!(upstream.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn redirect_mode_proxies_hls_universal_audio_instead_of_redirecting() {
+        let (state, server, context, item, upstream) =
+            direct_fixture(MediaStreamingMode::Redirect).await;
+        wiremock::Mock::given(wiremock::matchers::path("/Audio/upstream-item/universal"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_raw(
+                "#EXTM3U\n#EXTINF:4.0,\nhls1/main/0.aac?PlaySessionId=hls\n",
+                "application/x-mpegURL",
+            ))
+            .expect(1)
+            .mount(&upstream)
+            .await;
+        let response = get_stream(&state, OperationRequest {
+            original_request: reqwest::Request::new(reqwest::Method::GET,
+                format!("http://proxy.example/Audio/{item}/universal?PlaySessionId=hls&TranscodingProtocol=hls").parse().unwrap()),
+            context, body_analysis: None,
+        }).await.unwrap();
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(
+            response.headers[hyper::header::CONTENT_TYPE],
+            "application/vnd.apple.mpegurl"
+        );
+        let delivery::DeliveryBody::Playlist(text) = response.body else {
+            panic!("expected a rewritten playlist");
+        };
+        // Without a backend credential the segment cannot be linked directly,
+        // so it falls back to the proxy rather than leaking an unusable URL.
+        let segment = text.lines().nth(2).unwrap();
+        assert!(segment.starts_with("/Audio/"), "{segment}");
+        assert!(
+            segment.contains("/hls1/main/0.aac?PlaySessionId=hls"),
+            "{segment}"
+        );
+        // The universal request was answered once, and bound like a redirect.
+        upstream.verify().await;
+        let (binding, _) = state
+            .playback_registry
+            .resolve_report_session("hls", "viewer")
+            .await
+            .unwrap()
+            .unwrap()
+            .into_parts();
+        assert_eq!(binding.server_id, server.id);
     }
 
     fn playback_session(session_id: &str, user_id: &str, server_id: i64) -> PlaybackSession {

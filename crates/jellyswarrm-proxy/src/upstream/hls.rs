@@ -1,4 +1,10 @@
 //! Only playlists are buffered; media segments retain the streaming byte path.
+//!
+//! Every playlist reference is rewritten by role. Playlists, keys and other
+//! control resources always point back at the proxy. Media segments and
+//! initialization maps point back at the proxy too, unless the caller allowed
+//! direct backend links (Redirect mode). Then they go straight to the selected
+//! backend, so heavy traffic bypasses the proxy without any HTTP redirect.
 use futures_util::StreamExt;
 use hyper::StatusCode;
 use std::{sync::LazyLock, time::Duration};
@@ -39,6 +45,8 @@ pub(crate) struct HlsContext<'a> {
     proxy_api_key: Option<&'a str>,
     viewer: Option<&'a str>,
     timeout: Duration,
+    /// Backend credential for direct media links; `None` proxies everything.
+    direct_media_token: Option<&'a str>,
 }
 
 impl<'a> HlsContext<'a> {
@@ -55,6 +63,33 @@ impl<'a> HlsContext<'a> {
             proxy_api_key,
             viewer,
             timeout: Duration::from_secs(timeout_seconds.clamp(1, 300)),
+            direct_media_token: None,
+        }
+    }
+
+    /// Link media segments and maps straight to the selected backend, with
+    /// its credential in the query. A reference that cannot be linked safely
+    /// stays on the proxy.
+    pub(crate) fn with_direct_media(mut self, backend_token: Option<&'a str>) -> Self {
+        self.direct_media_token = backend_token;
+        self
+    }
+}
+
+/// What a playlist reference points at, which decides where it may be served.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    /// Playlists, keys, rendition reports, session data: always proxied.
+    Control,
+    /// Media segments, partial segments and initialization maps.
+    Media,
+}
+
+impl Role {
+    fn of_tag(tag: &str) -> Self {
+        match tag {
+            "#EXT-X-MAP" | "#EXT-X-PART" | "#EXT-X-PRELOAD-HINT" => Self::Media,
+            _ => Self::Control,
         }
     }
 }
@@ -131,6 +166,25 @@ pub(crate) async fn response(
         hyper::header::CACHE_CONTROL,
         hyper::header::HeaderValue::from_static("private, no-store"),
     );
+    // Apple §10.4: one canonical type, whichever alias the backend used.
+    headers.insert(
+        hyper::header::CONTENT_TYPE,
+        hyper::header::HeaderValue::from_static("application/vnd.apple.mpegurl"),
+    );
+    // The body is gzipped when the client accepts it.
+    let vary = headers
+        .get_all(hyper::header::VARY)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("accept-encoding"))
+        .chain(["Accept-Encoding"])
+        .collect::<Vec<_>>()
+        .join(", ");
+    if let Ok(vary) = hyper::header::HeaderValue::from_str(&vary) {
+        headers.insert(hyper::header::VARY, vary);
+    }
     let body = if head {
         String::new()
     } else {
@@ -164,44 +218,104 @@ async fn rewrite(
         return Err(HlsError::InvalidPayload("invalid HLS playlist signature"));
     }
     let mut output = String::with_capacity(text.len());
+    // A URI line after EXT-X-STREAM-INF names a variant playlist, otherwise a
+    // media segment. Tags and comments in between do not change that.
+    let mut variant_pending = false;
     for line in text.split_inclusive('\n') {
         let trimmed = line.trim();
         let mut end = 0;
-        let ranges = if trimmed.starts_with("#EXT") {
-            QUOTED_ATTRIBUTE
+        let (role, ranges) = if trimmed.starts_with("#EXT") {
+            let tag = trimmed.split(':').next().unwrap_or(trimmed);
+            if tag == "#EXT-X-STREAM-INF" {
+                variant_pending = true;
+            }
+            let ranges = QUOTED_ATTRIBUTE
                 .captures_iter(line)
                 .filter(|capture| &capture[1] == "URI")
                 .map(|capture| {
                     let uri = capture.get(2).unwrap();
                     uri.start()..uri.end()
                 })
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            (Role::of_tag(tag), ranges)
         } else if !trimmed.is_empty() && !trimmed.starts_with('#') {
             let start = line.len() - line.trim_start().len();
-            std::iter::once(start..start + trimmed.len()).collect()
+            let role = if std::mem::take(&mut variant_pending) {
+                Role::Control
+            } else {
+                Role::Media
+            };
+            (
+                role,
+                std::iter::once(start..start + trimmed.len()).collect(),
+            )
         } else {
-            Vec::new()
+            (Role::Control, Vec::new())
         };
         for range in ranges {
             output.push_str(&line[end..range.start]);
-            output.push_str(
-                &context
-                    .urls
-                    .server_to_client_hls_url(
-                        &line[range.clone()],
-                        playlist,
-                        context.server,
-                        context.proxy_api_key,
-                        context.viewer,
-                    )
-                    .await
-                    .map_err(HlsError::Translation)?,
-            );
+            let reference = &line[range.clone()];
+            let direct = match (role, context.direct_media_token) {
+                (Role::Media, Some(token)) => {
+                    direct_media_url(context.server, playlist, reference, token)
+                }
+                _ => None,
+            };
+            match direct {
+                Some(url) => output.push_str(url.as_str()),
+                None => output.push_str(
+                    &context
+                        .urls
+                        .server_to_client_hls_url(
+                            reference,
+                            playlist,
+                            context.server,
+                            context.proxy_api_key,
+                            context.viewer,
+                        )
+                        .await
+                        .map_err(HlsError::Translation)?,
+                ),
+            }
             end = range.end;
         }
         output.push_str(&line[end..]);
     }
     Ok(output)
+}
+
+/// An absolute backend URL for a media reference, or `None` when it must stay
+/// on the proxy. Only plain media resources of the selected backend qualify:
+/// same scheme, host and port, inside its configured path prefix, without
+/// userinfo. External URLs keep their own (possibly signed) form untouched,
+/// and the backend credential is never added to them.
+fn direct_media_url(
+    server: &Server,
+    playlist: &url::Url,
+    reference: &str,
+    token: &str,
+) -> Option<url::Url> {
+    let mut url = playlist.join(reference).ok()?;
+    let backend = &server.url;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.origin() != backend.origin()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || is_playlist_path(&url)
+    {
+        return None;
+    }
+    let prefix = backend.path().trim_end_matches('/');
+    let api = url
+        .path()
+        .strip_prefix(prefix)
+        .filter(|path| path.starts_with('/'))?;
+    let tag = api.trim_start_matches('/').split('/').next()?;
+    if !(tag.eq_ignore_ascii_case("Videos") || tag.eq_ignore_ascii_case("Audio")) {
+        return None;
+    }
+    super::delivery::with_backend_credential(&mut url, token);
+    Some(url)
 }
 
 #[cfg(test)]
@@ -271,6 +385,94 @@ mod tests {
         ));
         assert!(output.contains("  /hls/segment.ts?value=x+y&ApiKey=proxy-token  \r\n"));
         assert!(output.ends_with("https://external.example/segment.ts?api_key=external\n"));
+    }
+
+    #[tokio::test]
+    async fn direct_media_links_bypass_the_proxy_only_for_media_roles() {
+        let (processor, mut server) = dependencies().await;
+        server.media_streaming_mode = MediaStreamingMode::Redirect;
+        let context = HlsContext::new(&processor, &server, Some("proxy-token"), Some("viewer"), 5)
+            .with_direct_media(Some("backend-token"));
+        let playlist = "http://backend.example/base/Videos/item/main.m3u8?api_key=old"
+            .parse()
+            .unwrap();
+        let input = concat!(
+            "#EXTM3U\n",
+            "#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n",
+            "#EXT-X-MAP:URI=\"hls1/main/-1.mp4?x=1\",BYTERANGE=\"4@0\"\n",
+            "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",URI=\"audio.m3u8\"\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=1\n",
+            "# comment between tag and URI\n",
+            "variant/hls1/main/0.ts\n",
+            "#EXTINF:4.0,\n",
+            "  hls1/main/0.ts?Tag=a%26b&ApiKey=stale  \r\n",
+            "#EXT-X-PART:DURATION=1,URI=\"hls1/main/1.0.mp4\"\n",
+            "#EXT-X-PRELOAD-HINT:TYPE=PART,URI=\"hls1/main/1.1.mp4\"\n",
+            "#EXT-X-RENDITION-REPORT:URI=\"other.m3u8\"\n",
+            "#EXTINF:4.0,\n",
+            "https://cdn.example/segment.ts?signature=a%2Fb\n",
+            "#EXTINF:4.0,\n",
+            "http://backend.example/elsewhere/Videos/item/1.ts\n",
+            "#EXTINF:4.0,\n",
+            "http://user@backend.example/base/Videos/item/2.ts\n",
+            "#EXTINF:4.0,\n",
+            "/base/System/Info\n",
+            "#EXTINF:4.0,\n",
+            "next.m3u8\n",
+        );
+        let output = rewrite(&context, &playlist, input).await.unwrap();
+        assert!(
+            output.contains("backend-token  \r\n"),
+            "line endings preserved"
+        );
+        let lines = output.lines().collect::<Vec<_>>();
+        let direct = "http://backend.example/base/Videos/item";
+        // Control references stay on the proxy.
+        assert_eq!(
+            lines[1],
+            "#EXT-X-KEY:METHOD=AES-128,URI=\"/Videos/item/key.bin?ApiKey=proxy-token\""
+        );
+        assert!(lines[3].ends_with("URI=\"/Videos/item/audio.m3u8?ApiKey=proxy-token\""));
+        assert_eq!(
+            lines[6],
+            "/Videos/item/variant/hls1/main/0.ts?ApiKey=proxy-token"
+        );
+        assert!(lines[11].ends_with("URI=\"/Videos/item/other.m3u8?ApiKey=proxy-token\""));
+        assert_eq!(lines[21], "/Videos/item/next.m3u8?ApiKey=proxy-token");
+        // Media goes straight to the backend with the backend credential only.
+        assert_eq!(
+            lines[2],
+            format!("#EXT-X-MAP:URI=\"{direct}/hls1/main/-1.mp4?x=1&ApiKey=backend-token\",BYTERANGE=\"4@0\"")
+        );
+        assert_eq!(
+            lines[8],
+            format!("  {direct}/hls1/main/0.ts?Tag=a%26b&ApiKey=backend-token  ")
+        );
+        assert!(lines[9].contains(&format!(
+            "URI=\"{direct}/hls1/main/1.0.mp4?ApiKey=backend-token\""
+        )));
+        assert!(lines[10].contains(&format!(
+            "URI=\"{direct}/hls1/main/1.1.mp4?ApiKey=backend-token\""
+        )));
+        // External, out-of-prefix, userinfo and non-media references never
+        // receive the backend credential.
+        assert_eq!(lines[13], "https://cdn.example/segment.ts?signature=a%2Fb");
+        for fallback in [lines[15], lines[17]] {
+            assert!(!fallback.contains("backend-token"), "{fallback}");
+            assert!(!fallback.starts_with("http://"), "{fallback}");
+        }
+        assert_eq!(lines[19], "/System/Info?ApiKey=proxy-token");
+        assert_eq!(output.matches("backend-token").count(), 4);
+        assert!(!output.contains("stale"));
+
+        // Without a backend credential everything stays on the proxy.
+        let proxied = HlsContext::new(&processor, &server, Some("proxy-token"), None, 5)
+            .with_direct_media(None);
+        let output = rewrite(&proxied, &playlist, input).await.unwrap();
+        assert!(!output.contains("backend-token"));
+        assert!(
+            output.contains("\n  /Videos/item/hls1/main/0.ts?Tag=a%26b&ApiKey=proxy-token  \r\n")
+        );
     }
 
     #[tokio::test]

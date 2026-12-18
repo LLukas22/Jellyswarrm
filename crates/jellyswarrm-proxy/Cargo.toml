@@ -63,10 +63,10 @@ tracing-subscriber = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
 zstd = "0.13"
+flate2 = "1.1.2"
 mimalloc = { version = "0.1", default-features = false }
 
 [dev-dependencies]
-flate2 = "1.1.2"
 tempfile = { workspace = true }
 testcontainers = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
