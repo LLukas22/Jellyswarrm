@@ -2,6 +2,7 @@
 //! client starts playback without naming a version. Explicit sources, playback
 //! bindings and episode continuity remain authoritative, and a version the
 //! viewer chose earlier wins over the best one.
+use crate::error_report::ErrorReport;
 use crate::{
     application::{
         error::ApplicationError,
@@ -75,6 +76,6 @@ pub(crate) async fn remember_choice(
                 .await;
         }
         Ok(None) => {}
-        Err(error) => warn!(%error, "Could not remember the chosen media version"),
+        Err(error) => warn!(error = %error.report(), "Could not remember the chosen media version"),
     }
 }

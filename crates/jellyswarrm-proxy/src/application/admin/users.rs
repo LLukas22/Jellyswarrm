@@ -1,4 +1,5 @@
 //! Query backend Jellyfin user directories using stored server administrator credentials.
+use crate::error_report::ErrorReport;
 use std::{collections::HashMap, sync::Arc};
 
 use crate::{
@@ -121,7 +122,7 @@ impl UserAdministration {
         };
 
         if let Err(error) = client.logout().await {
-            tracing::debug!(%error, "Could not close account discovery session");
+            tracing::debug!(error = %error.report(), "Could not close account discovery session");
         }
         users
     }

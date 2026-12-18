@@ -18,6 +18,9 @@ pub(crate) enum HostStage {
         items: u64,
         /// Read through linked users, who may not see every library.
         partial: bool,
+        /// Why the result may be slightly off, such as a library that
+        /// changed while it was read.
+        note: Option<&'static str>,
     },
     Failed(&'static str),
 }

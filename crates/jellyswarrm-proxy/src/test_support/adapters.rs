@@ -114,6 +114,7 @@ impl AdapterFixture {
                 media.statistics.clone(),
                 (&credentials.password()).into(),
                 client.clone(),
+                std::time::Duration::from_secs(30),
             ),
             user_administration: crate::application::admin::users::UserAdministration::new(
                 media.server_storage.clone(),

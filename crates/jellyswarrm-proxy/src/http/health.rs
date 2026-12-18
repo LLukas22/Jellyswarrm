@@ -1,4 +1,5 @@
 //! Root-level monitoring routes that need no authentication.
+use crate::error_report::ErrorReport;
 use axum::{extract::State, http::StatusCode, routing::get, Router};
 use sqlx::SqlitePool;
 use std::time::Duration;
@@ -25,7 +26,7 @@ async fn ready(State(pool): State<SqlitePool>) -> (StatusCode, &'static str) {
     {
         Ok(Ok(_)) => (StatusCode::OK, "ready"),
         Ok(Err(error)) => {
-            tracing::warn!(%error, "Readiness database check failed");
+            tracing::warn!(error = %error.report(), "Readiness database check failed");
             (StatusCode::SERVICE_UNAVAILABLE, "not ready")
         }
         Err(_) => {

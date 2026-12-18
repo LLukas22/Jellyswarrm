@@ -1,5 +1,6 @@
 //! Own permanent background tasks. Dropping the runtime aborts them on
 //! startup/serve errors.
+use crate::error_report::ErrorReport;
 use tokio::task::JoinSet;
 use tower_sessions::ExpiredDeletion;
 use tower_sessions_sqlx_store::SqliteStore;
@@ -39,7 +40,7 @@ impl ApplicationRuntime {
                 .continuously_delete_expired(std::time::Duration::from_secs(60))
                 .await
             {
-                tracing::error!(%error, "Expired HTTP session cleanup stopped");
+                tracing::error!(error = %error.report(), "Expired HTTP session cleanup stopped");
             }
         });
         Self { tasks }

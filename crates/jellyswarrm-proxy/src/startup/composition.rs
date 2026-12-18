@@ -167,6 +167,8 @@ pub(super) fn adapter_state(
             statistics.clone(),
             (&credentials.password()).into(),
             clients.api.clone(),
+            // A statistics page lists every file of its items: allow more time.
+            std::time::Duration::from_secs(startup.timeout.saturating_mul(6).clamp(120, 600)),
         ),
         user_administration: UserAdministration::new(
             server_storage.clone(),

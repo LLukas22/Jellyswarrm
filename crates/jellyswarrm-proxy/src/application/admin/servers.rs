@@ -1,5 +1,6 @@
 //! Registry mutations and their dependent effects. SQL commits first; later
 //! requests resolve fresh server settings and cannot reuse earlier catalog keys.
+use crate::error_report::ErrorReport;
 use std::sync::Arc;
 
 use crate::{
@@ -76,7 +77,7 @@ impl ServerCredentials {
         // This login is only proof of credentials/role, not a saved credential.
         // Close it on both role rejection and later encryption/storage failure.
         if let Err(error) = client.logout().await {
-            tracing::debug!(%error, "Could not close administrator verification session");
+            tracing::debug!(error = %error.report(), "Could not close administrator verification session");
         }
         if !user.policy.is_some_and(|policy| policy.is_administrator) {
             return Err(ServerCredentialError::NotAdministrator);

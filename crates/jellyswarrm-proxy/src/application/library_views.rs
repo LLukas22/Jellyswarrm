@@ -8,6 +8,7 @@ use crate::{
         UserAuthorizationService,
     },
     domain::ids::ServerId,
+    error_report::ErrorReport,
     libraries::{
         service::{normalize_library_id, DiscoveredLibrary},
         VirtualLibraryService,
@@ -343,7 +344,8 @@ impl LibraryViews {
             .authenticate(&user, server, mapping)
             .await
             .map_err(|error| {
-                tracing::warn!(%error, server = %server.name, "Could not sign in with a linked account");
+                let user = mapping.auth.username();
+                tracing::warn!(error = %error.report(), server = %server.name, user, "Could not sign in with a linked account");
                 ViewError::Access
             })
     }
@@ -389,6 +391,7 @@ async fn items(
             offset,
             offset.map(|_| "DateCreated".into()),
             offset.map(|_| "Descending".into()),
+            None,
             None,
             None,
         )

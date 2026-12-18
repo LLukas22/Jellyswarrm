@@ -1,6 +1,7 @@
 //! Prepare the same viewer-scoped snapshots used by ordinary catalog requests.
 //! Keep only temporary backend credentials here. The catalog owns all item data.
 use super::{get_catalog, snapshots::SHARED_TOKEN, MediaServices, OperationRequest};
+use crate::error_report::ErrorReport;
 use crate::{
     application::request::context::RequestContext,
     auth::{
@@ -58,7 +59,7 @@ pub(crate) async fn run(state: MediaServices) {
         if sources != previous || Instant::now() >= due {
             previous = sources;
             if let Err(error) = indexer.pass(&state).await {
-                tracing::warn!(%error, "Could not enumerate catalog viewers");
+                tracing::warn!(error = %error.report(), "Could not enumerate catalog viewers");
             }
             due = Instant::now() + state.catalog_snapshots.preload_interval();
         }
@@ -80,7 +81,7 @@ impl Indexer {
         // per-server page limits and coalescing with foreground requests.
         for user in users {
             if let Err(error) = self.viewer(state, user, &mut previous).await {
-                tracing::warn!(%error, "Could not prepare viewer catalog");
+                tracing::warn!(error = %error.report(), "Could not prepare viewer catalog");
             }
         }
         Ok(())
@@ -223,13 +224,13 @@ impl Indexer {
             if let Err(error) =
                 super::get_listing(state, inventory, query, path.starts_with("Items?")).await
             {
-                tracing::warn!(%error, path, "Could not preload media inventory");
+                tracing::warn!(error = %error.report(), path, "Could not preload media inventory");
             }
         }
         let views = match views {
             Ok(views) => views,
             Err(error) => {
-                tracing::warn!(%error, "Could not preload library views");
+                tracing::warn!(error = %error.report(), "Could not preload library views");
                 return Ok(());
             }
         };
@@ -261,17 +262,17 @@ impl Indexer {
                 format!("Studios?{params}&fields=DateCreated&fields=PrimaryImageAspectRatio&enableImageTypes=Thumb&enableTotalRecordCount=false"),
             ] {
                 if let Err(error) = get_catalog(state, request(&path)).await {
-                    tracing::warn!(%error,kind,"Could not preload merged library");
+                    tracing::warn!(error = %error.report(), kind, "Could not preload merged library");
                 }
             }
             let folder = request(&format!("Items/{id}?userId={}", user.id));
             if let Err(error) = super::get_item_detail(state, folder, true).await {
-                tracing::warn!(%error, kind, "Could not preload library details");
+                tracing::warn!(error = %error.report(), kind, "Could not preload library details");
             }
             for endpoint in ["Filters", "Filters2"] {
                 let input = request(&format!("Items/{endpoint}?{params}"));
                 if let Err(error) = super::filters::get_filters(state, input).await {
-                    tracing::warn!(%error,kind,endpoint,"Could not preload library filters");
+                    tracing::warn!(error = %error.report(), kind, endpoint, "Could not preload library filters");
                 }
             }
         }

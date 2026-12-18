@@ -1,4 +1,5 @@
 //! Client-session authentication, revocation, discovery and remote-control orchestration.
+use crate::error_report::ErrorReport;
 pub(crate) mod access;
 #[cfg(test)]
 mod tests;
@@ -133,7 +134,7 @@ impl SessionOperations {
                 .ensure_sessions(&user, id, &servers, true)
                 .await
             {
-                tracing::warn!(%error, "Could not refresh mapped sessions");
+                tracing::warn!(error = %error.report(), "Could not refresh mapped sessions");
             }
         });
     }
@@ -169,14 +170,14 @@ impl SessionOperations {
             tokio::select! {
                 _=hourly.tick()=>{
                     if let Err(error)=self.authorization.expire_idle_logins(expiry_days).await {
-                        tracing::error!(%error,"Failed to expire idle logins");
+                        tracing::error!(error = %error.report(), "Failed to expire idle logins");
                     }
                 }
                 _=changed.changed()=>{}
             }
             for player in self.sessions.players().await {
                 if let Err(error) = self.valid_session(&player).await {
-                    tracing::warn!(%error,"Failed to validate player");
+                    tracing::warn!(error = %error.report(), "Failed to validate player");
                 }
             }
         }

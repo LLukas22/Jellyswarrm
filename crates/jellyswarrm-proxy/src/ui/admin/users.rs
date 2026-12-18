@@ -1,4 +1,5 @@
 //! Manage local users and backend federation from the administrative UI.
+use crate::error_report::ErrorReport;
 use askama::Template;
 use axum::{
     extract::{Path, State},
@@ -81,7 +82,7 @@ async fn discovery_servers(state: &ManagementState) -> Vec<ServerId> {
         .server_ids_with_admin()
         .await
         .unwrap_or_else(|e| {
-            error!(%e, "Failed to check server admin configuration");
+            error!(error = %e.report(), "Failed to check server admin configuration");
             Vec::new()
         })
 }
@@ -156,7 +157,7 @@ pub(crate) async fn users_page(State(state): State<ManagementState>) -> impl Int
     let servers = match state.server_storage.list_servers().await {
         Ok(servers) => servers,
         Err(e) => {
-            error!(%e, "Failed to list servers for account discovery");
+            error!(error = %e.report(), "Failed to list servers for account discovery");
             return (StatusCode::INTERNAL_SERVER_ERROR, "Database error").into_response();
         }
     };
