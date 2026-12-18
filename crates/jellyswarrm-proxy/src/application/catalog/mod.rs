@@ -7,7 +7,10 @@ use crate::application::details::get_item_detail;
 use crate::application::error::{ApplicationError, FailureStage};
 use tracing::debug;
 
-use crate::application::{media_services::MediaServices, request::input::OperationRequest};
+use crate::application::{
+    media_services::MediaServices,
+    request::{context::RequestContext, input::OperationRequest},
+};
 
 mod query;
 mod search;
@@ -66,6 +69,62 @@ impl From<serde_json::Value> for CatalogResponse {
     fn from(value: serde_json::Value) -> Self {
         Self::Json(value)
     }
+}
+
+/// How long a server may take to confirm that it rejects the caller's login.
+const LOGIN_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Answer 401 instead of 503 when no server of the caller accepts their login
+/// any more, so that clients ask for a new sign-in instead of retrying.
+///
+/// The failed request may have asked only some of the caller's servers. Ask all
+/// of them: one that still works, or is unavailable, keeps the original error.
+async fn report_rejected_login<T>(
+    state: &MediaServices,
+    context: &RequestContext,
+    result: Result<T, ApplicationError>,
+) -> Result<T, ApplicationError> {
+    let error = match result {
+        Err(error) if error.sources_rejected_login() => error,
+        result => return result,
+    };
+    let servers = context
+        .access_scope()
+        .map(|scope| scope.server_ids())
+        .unwrap_or_default();
+    let checks = servers.iter().map(|id| async move {
+        // Offline servers and servers without a session have no target.
+        let target = context.target(*id).ok()?;
+        // Always send the session's own credentials. A request without any
+        // would be answered with 401 by every server.
+        let request = state
+            .reqwest_client
+            .get(crate::protocol::url::join_server_url(
+                &target.server().url,
+                "/Users/Me",
+            ))
+            .header(
+                reqwest::header::AUTHORIZATION,
+                target.session()?.to_authorization().to_header_value(),
+            )
+            .build()
+            .ok()?;
+        let status = crate::upstream::json::execute_status(&state.reqwest_client, request);
+        tokio::time::timeout(LOGIN_CHECK_TIMEOUT, status)
+            .await
+            .ok()?
+            .ok()
+    });
+    let statuses = futures_util::future::join_all(checks).await;
+    if !statuses.is_empty()
+        && statuses
+            .iter()
+            .all(|status| *status == Some(hyper::StatusCode::UNAUTHORIZED))
+    {
+        debug!("Every server of the caller rejects their login");
+        return Err(error.at(FailureStage::CallerAuthentication));
+    }
+    Err(error)
 }
 
 /// The entry points as JSON trees, for tests that inspect responses.
@@ -159,6 +218,15 @@ pub(crate) async fn get_live_tv_programs(
 /// Read seasons and episodes locally when covered. Web playback queues
 /// require a complete ordered list before selecting the anchor window.
 pub(crate) async fn get_show_children(
+    state: &MediaServices,
+    preprocessed: OperationRequest,
+) -> Result<CatalogResponse, ApplicationError> {
+    let context = preprocessed.context.clone();
+    let result = read_show_children(state, preprocessed).await;
+    report_rejected_login(state, &context, result).await
+}
+
+async fn read_show_children(
     state: &MediaServices,
     mut preprocessed: OperationRequest,
 ) -> Result<CatalogResponse, ApplicationError> {
@@ -257,6 +325,15 @@ pub(crate) async fn get_media_folders(
 /// Cause-preserving catalog service boundary. Only HTTP adapters reduce errors
 /// to the endpoint's established status contract.
 pub(crate) async fn get_catalog(
+    state: &MediaServices,
+    preprocessed: OperationRequest,
+) -> Result<CatalogResponse, ApplicationError> {
+    let context = preprocessed.context.clone();
+    let result = read_catalog(state, preprocessed).await;
+    report_rejected_login(state, &context, result).await
+}
+
+async fn read_catalog(
     state: &MediaServices,
     mut preprocessed: OperationRequest,
 ) -> Result<CatalogResponse, ApplicationError> {

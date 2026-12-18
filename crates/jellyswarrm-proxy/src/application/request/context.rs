@@ -1,6 +1,8 @@
 //! Caller identity, device, access scope and available backend sessions.
 //!
 //! Credentials deliberately have no derived Debug/Serialize implementation.
+use std::sync::Arc;
+
 use crate::{
     auth::service::{AuthorizationSession, LocalUser},
     domain::ids::ServerId,
@@ -23,8 +25,11 @@ pub(crate) struct BackendAccessSnapshot {
     pub(crate) sessions: Option<Vec<(AuthorizationSession, Server)>>,
 }
 
+/// Immutable once collected, so workflows and cache builds share one copy.
 #[derive(Clone)]
-pub(crate) struct RequestContext {
+pub(crate) struct RequestContext(Arc<ContextData>);
+
+struct ContextData {
     identity: CallerIdentity,
     /// Anonymous requests can retain legacy user metadata without authenticating.
     legacy_user: Option<LocalUser>,
@@ -67,17 +72,17 @@ impl RequestContext {
             }
             (None, user) => (CallerIdentity::Anonymous, user),
         };
-        Self {
+        Self(Arc::new(ContextData {
             identity,
             legacy_user,
             device,
             access_scope,
             backends: BackendAccessSnapshot { sessions },
-        }
+        }))
     }
 
     pub(crate) fn principal(&self) -> Principal {
-        match self.identity {
+        match self.0.identity {
             CallerIdentity::Anonymous => Principal::Anonymous,
             CallerIdentity::BackendPassthrough { .. } => Principal::BackendPassthrough,
             CallerIdentity::ProxyUser { .. } => Principal::ProxyUser,
@@ -87,14 +92,14 @@ impl RequestContext {
     /// Includes legacy metadata. Use principal()/authorization() to establish
     /// authentication, never the presence of this metadata alone.
     pub(crate) fn user(&self) -> Option<&LocalUser> {
-        match &self.identity {
+        match &self.0.identity {
             CallerIdentity::ProxyUser { user, .. } => Some(user),
-            _ => self.legacy_user.as_ref(),
+            _ => self.0.legacy_user.as_ref(),
         }
     }
 
     pub(crate) fn authorization(&self) -> Option<&JellyfinAuthorization> {
-        match &self.identity {
+        match &self.0.identity {
             CallerIdentity::Anonymous => None,
             CallerIdentity::BackendPassthrough { authorization }
             | CallerIdentity::ProxyUser { authorization, .. } => Some(authorization),
@@ -102,27 +107,26 @@ impl RequestContext {
     }
 
     pub(crate) fn device(&self) -> Option<&Device> {
-        self.device.as_ref()
+        self.0.device.as_ref()
     }
     pub(crate) fn access_scope(&self) -> Option<&VirtualLibraryAccessScope> {
-        self.access_scope.as_ref()
+        self.0.access_scope.as_ref()
     }
     pub(crate) fn backends(&self) -> &BackendAccessSnapshot {
-        &self.backends
+        &self.0.backends
     }
 
     /// Resolve exactly the requested owner. Missing availability never changes
     /// authorization and never selects an authorized sibling.
     pub(crate) fn target(&self, server_id: ServerId) -> Result<AuthorizedTarget, TargetError> {
         if self
-            .access_scope
-            .as_ref()
+            .access_scope()
             .is_some_and(|scope| !scope.allows(server_id))
         {
             return Err(TargetError::AccessDenied);
         }
         let (session, server) = self
-            .backends
+            .backends()
             .sessions
             .as_ref()
             .and_then(|sessions| sessions.iter().find(|(_, server)| server.id == server_id))
@@ -131,7 +135,7 @@ impl RequestContext {
             server.clone(),
             Some(session.clone()),
             super::remap_authorization(self.authorization(), Some(session)),
-            self.access_scope.clone(),
+            self.access_scope().cloned(),
         )
     }
 }
@@ -299,11 +303,7 @@ mod tests {
             context.target(ServerId::new(1)),
             Err(TargetError::UnavailableOwner)
         ));
-        assert!(context
-            .access_scope
-            .as_ref()
-            .unwrap()
-            .allows(ServerId::new(1)));
+        assert!(context.access_scope().unwrap().allows(ServerId::new(1)));
         assert_eq!(
             context.target(ServerId::new(2)).unwrap().server().id,
             ServerId::new(2)

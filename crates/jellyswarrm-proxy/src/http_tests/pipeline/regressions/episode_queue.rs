@@ -345,3 +345,27 @@ async fn web_episode_browsing_is_not_mistaken_for_a_playback_queue() {
             .query_pairs()
             .any(|(key, _)| key.eq_ignore_ascii_case("StartItemId"))));
 }
+
+#[tokio::test]
+async fn rejected_queue_asks_for_a_new_login_only_when_every_server_rejects_it() {
+    for (main, expected) in [
+        (401, StatusCode::UNAUTHORIZED),
+        (200, StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let (f, series, ids) = secondary_show(3).await;
+        for (upstream, status) in f.upstreams.iter().zip([main, 401]) {
+            upstream.reset().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(status).set_body_json(json!({})))
+                .mount(upstream)
+                .await;
+        }
+        let response = reqwest::Client::new()
+            .get(format!("{}{}", f.url, queue_url(&series, &ids[1])))
+            .header("Authorization", web_auth(&f).to_header_value())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected, "main server answers {main}");
+    }
+}
