@@ -6,10 +6,7 @@ use crate::{
         servers::{ServerAdministration, ServerCredentials},
         statistics::StatisticsAdministration,
     },
-    auth::{
-        federation::FederatedUserService, mapping_authentication::MappingAuthenticator,
-        quick_connect::QuickConnectStorage,
-    },
+    auth::{federation::FederatedUserService, quick_connect::QuickConnectStorage},
     http::state::{AdapterPaths, AppState, ManagementState, SettingsState},
 };
 
@@ -47,11 +44,8 @@ impl AdapterFixture {
             media.media_storage.clone(),
             media.url_selection.clone(),
         );
-        let mapping_authenticator = MappingAuthenticator::new(
-            media.user_authorization.clone(),
-            client.clone(),
-            credentials.password(),
-        );
+        // Like production, everything shares one set of mapping locks and failures.
+        let mapping_authenticator = media.mapping_authenticator.clone();
         let sessions = application::client_sessions::SessionOperations::new(
             media.user_authorization.clone(),
             media.client_sessions.clone(),

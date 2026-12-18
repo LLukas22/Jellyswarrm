@@ -10,6 +10,17 @@ use wiremock::{
     Mock, ResponseTemplate,
 };
 
+/// Tests that replace the authorization service must also replace the shared
+/// authenticator that was built from the previous one.
+async fn share_authorization(media: &mut crate::test_support::MediaFixture) {
+    media.services.mapping_authenticator =
+        crate::auth::mapping_authentication::MappingAuthenticator::new(
+            media.user_authorization.clone(),
+            media.reqwest_client.clone(),
+            media.config.read().await.password.clone(),
+        );
+}
+
 #[tokio::test]
 async fn routing_storage_failure_returns_internal_error_without_contacting_a_backend() {
     let fixture = super::support::Fixture::new().await;
@@ -256,6 +267,7 @@ async fn admin_library_page_discovers_mapped_users_without_prior_catalog_request
         crate::domain::security::MappingEncryptionKey::from_session_key(&[7; 64]).unwrap(),
         (&state.config.read().await.password).into(),
     ));
+    share_authorization(&mut state).await;
     let server = &sessions[0].1;
     Mock::given(method("GET"))
         .and(path("/System/Info/Public"))
@@ -636,6 +648,7 @@ async fn management_library_views_share_reads_and_recheck_mapping_access() {
         crate::domain::security::MappingEncryptionKey::from_session_key(&[7; 64]).unwrap(),
         (&media.config.read().await.password).into(),
     ));
+    share_authorization(&mut media).await;
     let state = crate::test_support::adapters::AdapterFixture::from_media(media)
         .await
         .management;

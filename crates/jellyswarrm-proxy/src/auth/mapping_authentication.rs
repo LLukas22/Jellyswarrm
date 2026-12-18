@@ -225,6 +225,23 @@ impl MappingAuthenticator {
         }
     }
 
+    /// The lock that serializes password attempts for one mapping.
+    async fn mapping_lock(&self, mapping_id: i64) -> Arc<tokio::sync::Mutex<()>> {
+        self.mapping_locks
+            .get_with(mapping_id, async { Default::default() })
+            .await
+    }
+
+    /// Let automatic logins wait for an explicit sign-in on this mapping. A
+    /// sign-in itself never waits here: the holder may be another device whose
+    /// login hangs.
+    pub(crate) async fn try_lock_mapping(
+        &self,
+        mapping_id: i64,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        self.mapping_lock(mapping_id).await.try_lock_owned().ok()
+    }
+
     pub(crate) async fn logout_login(&self, token: &str) -> Result<(), sqlx::Error> {
         self.authorization.revoke_login(token).await
     }
@@ -356,10 +373,7 @@ impl MappingAuthenticator {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
         for mapping_id in missing {
             // Serialize password attempts across logins for this mapping.
-            let lock = self
-                .mapping_locks
-                .get_with(mapping_id, async { Arc::new(tokio::sync::Mutex::new(())) })
-                .await;
+            let lock = self.mapping_lock(mapping_id).await;
             let guard = if usable && !library_request {
                 let Ok(guard) = lock.clone().try_lock_owned() else {
                     continue;
@@ -542,10 +556,7 @@ impl MappingAuthenticator {
         )>,
         sqlx::Error,
     > {
-        let lock = self
-            .mapping_locks
-            .get_with(mapping.id, async { Arc::new(tokio::sync::Mutex::new(())) })
-            .await;
+        let lock = self.mapping_lock(mapping.id).await;
         let _guard = lock.lock().await;
         let current = sqlx::query_as::<_, ServerMapping>(
             "SELECT m.* FROM server_mappings m JOIN servers s ON s.id=m.server_id
