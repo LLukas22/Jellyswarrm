@@ -195,7 +195,7 @@ impl MediaStorageService {
             .collect::<Vec<_>>();
         let now = chrono::Utc::now();
         let mut transaction = self.pool.begin().await?;
-        let mut inserted = BTreeSet::new();
+        let mut created = PageMappings::new();
         for chunk in ids.chunks(MAPPING_BATCH) {
             let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
                 "INSERT INTO media_mappings \
@@ -209,11 +209,11 @@ impl MediaStorageService {
                     .push_bind(now);
             });
             query.push(
-                " ON CONFLICT(original_media_id, server_id) DO NOTHING RETURNING original_media_id",
+                " ON CONFLICT(original_media_id, server_id) DO NOTHING RETURNING original_media_id, virtual_media_id",
             );
-            inserted.extend(
+            created.extend(
                 query
-                    .build_query_scalar::<String>()
+                    .build_query_as::<(String, String)>()
                     .persistent(chunk.len() == MAPPING_BATCH)
                     .fetch_all(&mut *transaction)
                     .await?,
@@ -225,9 +225,12 @@ impl MediaStorageService {
             server = %server.url,
             "Created media mappings in one batch"
         );
+        // RETURNING already supplied every new ID. Only conflicts need a lookup.
+        let inserted = created.keys().cloned().collect::<BTreeSet<_>>();
+        known.extend(created);
         self.lookup_media_mappings(ids.iter().map(String::as_str), server, known)
-            .await
-            .map(|_| inserted)
+            .await?;
+        Ok(inserted)
     }
 
     /// Canonical form of a wire ID that has not entered a typed namespace yet.
