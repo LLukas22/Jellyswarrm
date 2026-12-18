@@ -139,7 +139,7 @@ fn requests_hls(url: &url::Url) -> bool {
 /// Give a backend URL the backend credential as Jellyfin's canonical query
 /// token, replacing any other query credential. Clients following a redirect
 /// cannot attach the upstream Authorization header.
-fn with_backend_credential(url: &mut url::Url, token: &str) {
+pub(super) fn with_backend_credential(url: &mut url::Url, token: &str) {
     // Filter by decoded name, but keep the exact bytes of all other fields.
     let mut pairs = url
         .query()
@@ -148,7 +148,10 @@ fn with_backend_credential(url: &mut url::Url, token: &str) {
         .filter(|field| !field.is_empty())
         .filter(|field| {
             !url::form_urlencoded::parse(field.as_bytes()).any(|(key, _)| {
-                crate::protocol::routes::matches_case_insensitive(
+                matches!(
+                    key.to_ascii_lowercase().as_str(),
+                    "token" | "access_token" | "x-emby-token" | "x-mediabrowser-token"
+                ) || crate::protocol::routes::matches_case_insensitive(
                     &key,
                     crate::protocol::routes::API_KEY_QUERY_TAGS,
                 )
@@ -168,12 +171,18 @@ fn with_backend_credential(url: &mut url::Url, token: &str) {
 }
 
 /// Encode a backend-owned temporary redirect using already selected credentials.
-/// Callers must only redirect [`MediaResource::Progressive`] requests.
+/// Used for progressive playback and file downloads, never playlist links.
 pub(crate) fn redirect(
     request: &reqwest::Request,
     backend_token: Option<&str>,
 ) -> Result<DeliveryResponse, DeliveryError> {
-    let mut url = request.url().clone();
+    redirect_url(request.url().clone(), backend_token)
+}
+
+pub(crate) fn redirect_url(
+    mut url: url::Url,
+    backend_token: Option<&str>,
+) -> Result<DeliveryResponse, DeliveryError> {
     if let Some(token) = backend_token {
         with_backend_credential(&mut url, token);
     }
@@ -191,6 +200,22 @@ pub(crate) fn redirect(
         headers,
         body: DeliveryBody::Empty,
     })
+}
+
+/// Keep audio and video off generic response paths in Redirect mode.
+pub(crate) fn is_media_body(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            let mime = value
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            mime.starts_with("audio/") || mime.starts_with("video/") || mime == "application/mp4"
+        })
 }
 
 /// Execute a resolved request without selecting or changing its backend.

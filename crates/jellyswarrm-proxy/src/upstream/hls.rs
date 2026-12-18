@@ -45,8 +45,7 @@ pub(crate) struct HlsContext<'a> {
     proxy_api_key: Option<&'a str>,
     viewer: Option<&'a str>,
     timeout: Duration,
-    /// Only backend-signed media references may bypass translation.
-    direct_media: bool,
+    backend_token: Option<&'a str>,
 }
 
 impl<'a> HlsContext<'a> {
@@ -63,12 +62,12 @@ impl<'a> HlsContext<'a> {
             proxy_api_key,
             viewer,
             timeout: Duration::from_secs(timeout_seconds.clamp(1, 300)),
-            direct_media: false,
+            backend_token: None,
         }
     }
 
-    pub(crate) fn with_direct_media(mut self, enabled: bool) -> Self {
-        self.direct_media = enabled;
+    pub(crate) fn with_backend_token(mut self, token: Option<&'a str>) -> Self {
+        self.backend_token = token;
         self
     }
 }
@@ -259,8 +258,11 @@ async fn rewrite(
             output.push_str(&line[end..range.start]);
             let reference = &line[range.clone()];
             let direct = match role {
-                Role::Media if context.direct_media => {
-                    direct_media_url(context.server, playlist, reference)
+                Role::Media
+                    if context.server.media_streaming_mode
+                        == crate::config::MediaStreamingMode::Redirect =>
+                {
+                    direct_media_url(context.server, playlist, reference, context.backend_token)?
                 }
                 _ => None,
             };
@@ -292,43 +294,57 @@ async fn rewrite(
 /// cannot be treated as direct media by a playlist.
 pub(crate) fn media_path(server: &Server, url: &url::Url) -> bool {
     static MEDIA: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(
-        r"(?i)^/(?:videos|audio)/[a-z0-9_-]+/hls1?/[a-z0-9_-]+/(?:-1|[0-9]+(?:\.[0-9]+)?|init)\.(?:ts|mp4|m4s|aac|mp3|ac3|ec3|m4a)$"
-    ).unwrap()
+        regex::Regex::new(concat!(
+            r"(?i)^/(?:videos|audio)/[a-z0-9_-]+/",
+            r"(?:hls1?/[a-z0-9_-]+/(?:-1|[0-9]+(?:\.[0-9]+)?|init)|stream|init)",
+            r"\.(?:ts|mp4|m4s|aac|mp3|ac3|ec3|m4a)$"
+        ))
+        .unwrap()
     });
     url.path()
         .strip_prefix(server.url.path().trim_end_matches('/'))
         .is_some_and(|path| MEDIA.is_match(path))
 }
 
-/// The backend validates its own signatures. Never mint a segment link
-/// with a reusable Jellyfin credential or reserialize a signed query.
-fn direct_media_url(server: &Server, playlist: &url::Url, reference: &str) -> Option<url::Url> {
-    let url = playlist.join(reference).ok()?;
-    if url.scheme() != "https"
-        || url.origin() != server.url.origin()
+/// Keep the original backend IDs and signed queries. Only add the selected
+/// credential to known Jellyfin media paths on that exact backend.
+fn direct_media_url(
+    server: &Server,
+    playlist: &url::Url,
+    reference: &str,
+    token: Option<&str>,
+) -> Result<Option<url::Url>, HlsError> {
+    let mut url = playlist
+        .join(reference)
+        .map_err(|_| HlsError::InvalidPayload("invalid HLS URI"))?;
+    if url.origin() != server.url.origin() || is_playlist_path(&url) {
+        // Translation leaves third-party references untouched.
+        return Ok(None);
+    }
+    let path = url.path().to_ascii_lowercase();
+    if path.ends_with(".vtt") || path.contains("/subtitles/") {
+        return Ok(None);
+    }
+    if !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()
         || url.password().is_some()
         || !media_path(server, &url)
     {
-        return None;
+        return Err(HlsError::InvalidPayload("unsupported direct media path"));
     }
-    let mut signed = false;
-    for (name, value) in url.query_pairs() {
-        match name.to_ascii_lowercase().as_str() {
-            "apikey"
-            | "api_key"
-            | "token"
-            | "access_token"
-            | "x-emby-token"
-            | "x-mediabrowser-token" => return None,
-            "signature" | "sig" | "x-amz-signature" | "x-goog-signature" if !value.is_empty() => {
-                signed = true
-            }
-            _ => {}
+    let signed = url.query_pairs().any(|(key, value)| {
+        !value.is_empty()
+            && matches!(
+                key.to_ascii_lowercase().as_str(),
+                "signature" | "sig" | "x-amz-signature" | "x-goog-signature"
+            )
+    });
+    if !signed {
+        if let Some(token) = token {
+            super::delivery::with_backend_credential(&mut url, token);
         }
     }
-    signed.then_some(url)
+    Ok(Some(url))
 }
 
 #[cfg(test)]
@@ -406,7 +422,7 @@ mod tests {
         server.url = crate::servers::url::ServerUrl::parse("https://backend.example/base").unwrap();
         server.media_streaming_mode = MediaStreamingMode::Redirect;
         let context = HlsContext::new(&processor, &server, Some("proxy-token"), Some("viewer"), 5)
-            .with_direct_media(true);
+            .with_backend_token(Some("backend-token"));
         let playlist = "https://backend.example/base/Videos/item/main.m3u8?api_key=old"
             .parse()
             .unwrap();
@@ -426,12 +442,6 @@ mod tests {
             "#EXTINF:4.0,\n",
             "https://cdn.example/segment.ts?signature=a%2Fb\n",
             "#EXTINF:4.0,\n",
-            "https://backend.example/elsewhere/Videos/item/1.ts\n",
-            "#EXTINF:4.0,\n",
-            "https://user@backend.example/base/Videos/item/2.ts\n",
-            "#EXTINF:4.0,\n",
-            "/base/System/Info\n",
-            "#EXTINF:4.0,\n",
             "next.m3u8\n",
         );
         let output = rewrite(&context, &playlist, input).await.unwrap();
@@ -449,7 +459,7 @@ mod tests {
             "/Videos/item/variant/hls1/main/0.ts?ApiKey=proxy-token"
         );
         assert!(lines[11].ends_with("URI=\"/Videos/item/other.m3u8?ApiKey=proxy-token\""));
-        assert_eq!(lines[21], "/Videos/item/next.m3u8?ApiKey=proxy-token");
+        assert_eq!(lines[15], "/Videos/item/next.m3u8?ApiKey=proxy-token");
         // Media goes straight to the backend with its original signature.
         assert_eq!(
             lines[2],
@@ -464,31 +474,26 @@ mod tests {
         // External, out-of-prefix, userinfo and non-media references never
         // receive the backend credential.
         assert_eq!(lines[13], "https://cdn.example/segment.ts?signature=a%2Fb");
-        for fallback in [lines[15], lines[17]] {
-            assert!(!fallback.contains("backend-token"), "{fallback}");
-            assert!(!fallback.starts_with("https://"), "{fallback}");
-        }
-        assert_eq!(lines[19], "/System/Info?ApiKey=proxy-token");
-        assert_eq!(output.matches(direct).count(), 4);
         for path in [
-            "hls1/main/0.ts",
-            "hls1/main/0.ts?sig=x&ApiKey=key",
-            "hls1/main/0.ts?api_key=key&sig=x",
-            "hls1/main/0.ts?sig=",
-            "Subtitles/0/Stream.vtt?sig=x",
-            "stream.mp4?sig=x",
             "hls1/main/key.bin?sig=x",
-            "http://backend.example/base/Videos/item/hls1/main/0.ts?sig=x",
-            "https://cdn.example/base/Videos/item/hls1/main/0.ts?sig=x",
             "https://backend.example/base2/Videos/item/hls1/main/0.ts?sig=x",
             "https://user@backend.example/base/Videos/item/hls1/main/0.ts?sig=x",
+            "/base/System/Info",
         ] {
             assert!(
-                direct_media_url(&server, &playlist, path).is_none(),
+                direct_media_url(&server, &playlist, path, Some("backend-token")).is_err(),
                 "{path}"
             );
         }
-
+        let direct_audio = direct_media_url(
+            &server,
+            &playlist,
+            "/base/Audio/item/hls1/main/0.aac?ApiKey=stale&tag=a%20b",
+            Some("backend-token"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(direct_audio.as_str(),"https://backend.example/base/Audio/item/hls1/main/0.aac?tag=a%20b&ApiKey=backend-token");
         let ranges = rewrite(
             &context,
             &playlist,
@@ -496,15 +501,13 @@ mod tests {
         )
         .await
         .unwrap();
-        let mut range_url = playlist.join(ranges.lines().last().unwrap()).unwrap();
-        assert!(!range_url.as_str().contains("private"));
-        use crate::upstream::delivery::MediaResource;
-        assert_eq!(MediaResource::take_from(&mut range_url), MediaResource::Hls);
-        assert_eq!(range_url.query(), Some("ApiKey=proxy-token"));
+        assert_eq!(
+            ranges.lines().last().unwrap(),
+            "https://backend.example/base/Videos/item/stream.mp4?ApiKey=backend-token"
+        );
 
-        // In Proxy mode everything stays on the proxy.
-        let proxied = HlsContext::new(&processor, &server, Some("proxy-token"), None, 5)
-            .with_direct_media(false);
+        server.media_streaming_mode = MediaStreamingMode::Proxy;
+        let proxied = HlsContext::new(&processor, &server, Some("proxy-token"), None, 5);
         let output = rewrite(&proxied, &playlist, input).await.unwrap();
         assert!(!output.contains("backend-token"));
         assert!(output.contains(

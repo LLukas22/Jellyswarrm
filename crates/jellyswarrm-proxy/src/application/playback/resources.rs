@@ -134,11 +134,10 @@ async fn forward_media_request(
     let mode = server.media_streaming_mode;
     // Redirect mode is hybrid: progressive files still get a 307, but HLS
     // never does (Apple HLS authoring spec §8.18). Playlists are rewritten
-    // here, with direct links only for signed HTTPS media.
+    // here with direct links, so the proxy never handles media chunks.
+    let backend_token = JellyfinAuthorization::from_headers_url(request.headers(), request.url())
+        .and_then(|auth| auth.token());
     if mode == MediaStreamingMode::Redirect && kind == MediaResource::Progressive {
-        let backend_token =
-            JellyfinAuthorization::from_headers_url(request.headers(), request.url())
-                .and_then(|auth| auth.token());
         // Debug, not info: this runs for every range request.
         debug!(
             "Redirecting {} via {}: {}",
@@ -148,6 +147,13 @@ async fn forward_media_request(
         );
         return delivery::redirect(&request, backend_token.as_deref())
             .map_err(ApplicationError::from);
+    }
+    if mode == MediaStreamingMode::Redirect && crate::upstream::hls::media_path(server, &url) {
+        // Old cached manifests must not turn this server into a media relay.
+        return Err(
+            ApplicationError::InvalidInput("direct HLS segment required")
+                .at(FailureStage::ResourceLookup),
+        );
     }
     debug!(
         "Proxying {} from {} ({:?}): {}",
@@ -169,20 +175,38 @@ async fn forward_media_request(
             viewer,
             timeout,
         )
-        .with_direct_media(mode == MediaStreamingMode::Redirect),
+        .with_backend_token(backend_token.as_deref()),
     );
     let mut response = delivery::proxy(&context, request).await?;
+    if mode == MediaStreamingMode::Redirect {
+        if matches!(response.body, DeliveryBody::Stream(_)) {
+            // Universal audio may negotiate a progressive file even when the
+            // client offers HLS. Drop its unconsumed body and send the player
+            // to Jellyfin for that file.
+            if response.status.is_success()
+                && url.path().to_ascii_lowercase().ends_with("/universal")
+                && delivery::is_media_body(&response.headers)
+            {
+                return delivery::redirect_url(url, backend_token.as_deref())
+                    .map_err(ApplicationError::from);
+            }
+            // Only non-media sidecars can be returned through Redirect mode.
+            let path = url.path().to_ascii_lowercase();
+            let sidecar = path.contains("/subtitles/")
+                || path.contains("/attachments/")
+                || [".vtt", ".srt", ".ass", ".key", "/key", "/key.bin"]
+                    .iter()
+                    .any(|suffix| path.ends_with(suffix));
+            if !sidecar || delivery::is_media_body(&response.headers) {
+                return Err(ApplicationError::InvalidUpstreamPayload(
+                    "unexpected HLS media body",
+                ));
+            }
+        }
+        return Ok(response);
+    }
     if let Some(session) = target.session().filter(|_| response.status.is_success()) {
         if let DeliveryBody::Stream(body) = response.body {
-            // A proxied segment measures the proxy connection. A report for
-            // this same playback can no longer establish a direct-link rate.
-            if mode == MediaStreamingMode::Redirect
-                && crate::upstream::hls::media_path(server, &url)
-            {
-                if let Some(id) = extract_play_session_id(&url)? {
-                    state.bandwidth.proxied_playback(session, server, id);
-                }
-            }
             let length = response.headers.get(hyper::header::CONTENT_LENGTH);
             let length = length.and_then(|length| length.to_str().ok()?.parse().ok());
             let body = state.bandwidth.metered(session, server, length, body);
@@ -209,14 +233,18 @@ fn request_user_id(context: &RequestContext) -> Option<&str> {
     })
 }
 
-/// Downloads retain fallback-proxy ownership and credential resolution, but use
-/// streaming transport rather than buffering the entire file as an API response.
+/// Resolve file ownership and apply the same delivery policy as progressive playback.
 pub(crate) async fn get_download(
     state: &MediaServices,
     operation: OperationRequest,
 ) -> Result<DeliveryResponse, ApplicationError> {
     let resolved = operation.resolve_target(state).await?;
     let request = operation.build_for(state, &resolved.target).await?;
+    if resolved.target.server().media_streaming_mode == MediaStreamingMode::Redirect {
+        let token = JellyfinAuthorization::from_headers_url(request.headers(), request.url())
+            .and_then(|auth| auth.token());
+        return delivery::redirect(&request, token.as_deref()).map_err(ApplicationError::from);
+    }
     let timeout = state.config.read().await.timeout;
     let proxy_api_key = proxy_api_key(&operation.context);
     let context = delivery::DeliveryContext::new(
@@ -587,10 +615,9 @@ mod tests {
         let delivery::DeliveryBody::Playlist(text) = response.body else {
             panic!("expected a rewritten playlist");
         };
-        // Without a backend credential the segment cannot be linked directly,
-        // so it falls back to the proxy rather than leaking an unusable URL.
+        // An unauthenticated backend still gets an absolute direct link.
         let segment = text.lines().nth(2).unwrap();
-        assert!(segment.starts_with("/Audio/"), "{segment}");
+        assert!(segment.starts_with(&upstream.uri()), "{segment}");
         assert!(
             segment.contains("/hls1/main/0.aac?PlaySessionId=hls"),
             "{segment}"

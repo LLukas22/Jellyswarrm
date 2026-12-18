@@ -302,7 +302,7 @@ async fn upstream_hls_redirects_are_neither_followed_nor_forwarded() {
 /// Live playlist refreshes must return the new window. A range inside an HLS
 /// playlist can target the same stream.mp4 endpoint as progressive playback.
 #[tokio::test]
-async fn redirect_live_reload_and_seek_keep_hls_on_the_proxy() {
+async fn redirect_live_reload_keeps_playlists_local_and_seeks_directly() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let f = Fixture::new().await;
     f.healthy().await;
@@ -356,6 +356,13 @@ async fn redirect_live_reload_and_seek_keep_hls_on_the_proxy() {
         assert!(body.contains(&format!("#EXT-X-BYTERANGE:4@{}\n", n * 4)));
         if n == 1 {
             let segment = base.join(body.lines().last().unwrap()).unwrap();
+            assert_eq!(
+                segment.origin(),
+                url::Url::parse(&f.upstreams[0].uri()).unwrap().origin()
+            );
+            assert!(segment
+                .query_pairs()
+                .any(|(key, value)| key == "ApiKey" && value == "backend-token-0"));
             let response = client
                 .get(segment)
                 .header("Range", "bytes=4-7")
@@ -369,5 +376,91 @@ async fn redirect_live_reload_and_seek_keep_hls_on_the_proxy() {
     }
     for request in f.upstreams[0].received_requests().await.unwrap() {
         assert!(!request.url.as_str().contains("_jellyswarrm_hls"));
+    }
+}
+
+#[tokio::test]
+async fn redirect_downloads_go_direct_and_unexpected_media_is_never_relayed() {
+    let f = Fixture::new().await;
+    f.healthy().await;
+    let original = f.original(0).await;
+    let (_, server) = f
+        .state
+        .media_storage
+        .get_media_mapping_with_server(&f.items[0].as_str().into())
+        .await
+        .unwrap()
+        .unwrap();
+    f.state
+        .server_storage
+        .update_server_media_streaming_mode(server.id, MediaStreamingMode::Redirect)
+        .await
+        .unwrap();
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    for file in ["File", "Download"] {
+        let response = client
+            .get(format!("{}/Items/{}/{file}", f.url, f.items[0]))
+            .header("Authorization", auth(&f.user, "tv"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+        let location: url::Url = response.headers()["Location"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(location.path(), format!("/Items/{original}/{file}"));
+        assert_eq!(
+            location.origin(),
+            url::Url::parse(&f.upstreams[0].uri()).unwrap().origin()
+        );
+        assert!(location
+            .query_pairs()
+            .any(|(key, value)| key == "ApiKey" && value == "backend-token-0"));
+        assert!(response.bytes().await.unwrap().is_empty());
+    }
+    f.no_upstream_requests().await;
+    Mock::given(path(format!("/Audio/{original}/universal")))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(vec![1, 2, 3], "audio/mpeg"))
+        .expect(1)
+        .mount(&f.upstreams[0])
+        .await;
+    let response = client
+        .get(format!(
+            "{}/Audio/{}/universal?TranscodingProtocol=hls",
+            f.url, f.items[0]
+        ))
+        .header("Authorization", auth(&f.user, "tv"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+    let location: url::Url = response.headers()["Location"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(location.path(), format!("/Audio/{original}/universal"));
+    assert!(response.bytes().await.unwrap().is_empty());
+    for (resource, mime) in [
+        ("key.bin", "video/mp4"),
+        ("unknown", "application/octet-stream"),
+    ] {
+        Mock::given(path(format!("/Videos/{original}/{resource}")))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(vec![1, 2, 3], mime))
+            .mount(&f.upstreams[0])
+            .await;
+        let response = client
+            .get(format!("{}/Videos/{}/{resource}", f.url, f.items[0]))
+            .header("Authorization", auth(&f.user, "tv"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert!(response.bytes().await.unwrap().is_empty());
     }
 }

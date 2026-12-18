@@ -209,8 +209,7 @@ async fn regression_redirect_authenticates_at_the_backend() {
 
 /// Apple's HLS authoring specification forbids redirects for HLS media (§8.18)
 /// and requires gzip for playlists (§10.1). Redirect mode serves playlists
-/// itself, links segments to the backend, and still streams any HLS resource
-/// requested through the proxy (an older playlist, a fallback link).
+/// itself, links segments to the backend and rejects stale proxy links.
 #[tokio::test]
 async fn regression_redirect_mode_never_redirects_hls() {
     use std::io::Read;
@@ -246,7 +245,7 @@ async fn regression_redirect_mode_never_redirects_hls() {
         .await;
     Mock::given(path(format!("/Videos/{original}/hls1/main/0.ts")))
         .respond_with(ResponseTemplate::new(200).set_body_raw(vec![0x47, 1, 2, 3], "video/mp2t"))
-        .expect(1)
+        .expect(0)
         .mount(&f.upstreams[0])
         .await;
     let client = reqwest::Client::builder()
@@ -285,11 +284,16 @@ async fn regression_redirect_mode_never_redirects_hls() {
     }
     assert_eq!(texts[0], texts[1]);
     let first = texts[0].lines().nth(2).unwrap();
-    assert!(first.starts_with('/'));
-    assert!(first.contains(&f.user.fixture_token));
-    assert!(!texts[0].contains("backend-token"));
+    assert_eq!(
+        first,
+        format!(
+            "{}/Videos/{original}/hls1/main/0.ts?DeviceId=tv&ApiKey=backend-token-0",
+            f.upstreams[0].uri()
+        )
+    );
+    assert!(!texts[0].contains(&f.user.fixture_token));
 
-    // A segment requested through the proxy is streamed, not redirected.
+    // Stale segment URLs cannot turn the proxy into a relay.
     let response = client
         .get(format!(
             "{}/Videos/{}/hls1/main/0.ts?DeviceId=tv",
@@ -299,9 +303,9 @@ async fn regression_redirect_mode_never_redirects_hls() {
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
     assert!(response.headers().get("Location").is_none());
-    assert_eq!(response.bytes().await.unwrap().as_ref(), [0x47, 1, 2, 3]);
+    assert!(response.bytes().await.unwrap().is_empty());
     f.upstreams[0].verify().await;
     let requests = f.upstreams[0].received_requests().await.unwrap();
     for request in requests

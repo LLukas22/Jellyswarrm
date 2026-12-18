@@ -23,7 +23,7 @@ To connect your Jellyfin servers to Jellyswarrm, follow these steps:
    - **Server Name** – A friendly display name for the server.  
    - **Jellyfin URL** – The full URL to your Jellyfin server (e.g. `http://jellyfin.example.com`).  
    - **Priority** – A number from 1 to 999; **higher numbers win** (a server with 50 is preferred over one with 2). When several servers could answer, Jellyswarrm prefers the one with the highest priority: it is tried first when a user signs in (including Quick Connect), it answers requests the proxy does not handle itself (such as branding and theming), and for media found on several servers it decides whose metadata is shown and which version is listed first and played by default. Servers with the same priority are ordered by name.  
-   - **Streaming** – Choose `Redirect` when players can reach Jellyfin directly for progressive playback and eligible signed HTTPS segments. Jellyswarrm still serves HLS playlists and proxies ordinary Jellyfin segments. Choose `Proxy` to send all same-server media through Jellyswarrm.
+   - **Streaming** – Choose `Redirect` for direct audio, video and file downloads. Jellyswarrm rewrites HLS playlists with direct media URLs carrying the Jellyfin token. Clients must reach the server directly. Choose `Proxy` to relay media through Jellyswarrm.
 
 5. Click **Add** to save the server.  
 
@@ -52,7 +52,7 @@ Expand **Connection speeds** below the server list to see how fast Jellyswarrm r
 |---|---|
 | Device to Jellyswarrm | The client's own speed test, or else a proxied stream, which the backend can slow down too. |
 | Jellyswarrm to backend | Proxied streams, unless the client was what slowed them down. Opening the graph also tests backends without a rate from the last 15 minutes, using the latest user login there. |
-| Dashed line from device to backend | An estimate from playback reports for direct connections in Redirect mode. Proxied segments contribute to the proxy connection measurement. |
+| Dashed line from device to backend | An estimate from playback reports for direct connections in Redirect mode. |
 
 Hover over a rate to see its source and age. Rates older than 24 hours disappear. They are estimates: latency, buffers and transcoding all affect them. The graph does not change quality or routing.
 
