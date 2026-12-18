@@ -1,7 +1,6 @@
 //! Redeem an approved Quick Connect request. Remote authentication, local session
 //! registration and response decoration are explicit stages, owned here rather
 //! than by an incoming HTTP handler.
-use crate::error_report::ErrorReport;
 use crate::{
     application::accounts::AuthenticationService,
     auth::quick_connect::{QuickConnectSession, Redemption},
@@ -84,7 +83,10 @@ async fn redeem_with_hooks(
                     .logout_login(&response.access_token)
                     .await
                 {
-                    tracing::error!(error = %error.report(), "Could not retire undelivered Quick Connect login");
+                    tracing::error!(
+                        error = &error as &dyn std::error::Error,
+                        "Could not retire undelivered Quick Connect login"
+                    );
                 }
                 drop(redemption);
             }
@@ -181,10 +183,16 @@ async fn redeem_owned(
                 )),
             )) => storage_failure = Some(error),
             Ok((_, Err(error))) => {
-                tracing::debug!(error = %error.report(), "Quick Connect backend authentication failed")
+                tracing::debug!(
+                    error = &error as &dyn std::error::Error,
+                    "Quick Connect backend authentication failed"
+                )
             }
             Err(error) => {
-                tracing::warn!(error = %error.report(), "Quick Connect authentication task failed")
+                tracing::warn!(
+                    error = &error as &dyn std::error::Error,
+                    "Quick Connect authentication task failed"
+                )
             }
         }
     }

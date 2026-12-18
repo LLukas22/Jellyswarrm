@@ -8,7 +8,6 @@ use crate::{
         UserAuthorizationService,
     },
     domain::ids::ServerId,
-    error_report::ErrorReport,
     libraries::{
         service::{normalize_library_id, DiscoveredLibrary},
         VirtualLibraryService,
@@ -345,7 +344,7 @@ impl LibraryViews {
             .await
             .map_err(|error| {
                 let user = mapping.auth.username();
-                tracing::warn!(error = %error.report(), server = %server.name, user, "Could not sign in with a linked account");
+                tracing::warn!(error = &error as &dyn std::error::Error, server = %server.name, user, "Could not sign in with a linked account");
                 ViewError::Access
             })
     }

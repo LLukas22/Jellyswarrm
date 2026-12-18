@@ -1,5 +1,4 @@
 //! Fetch catalog pages from authorized backends with bounded scans and completeness evidence.
-use crate::error_report::ErrorReport;
 use std::{future::Future, sync::Arc, time::Duration};
 
 use crate::application::error::{ApplicationError, FailureStage};
@@ -868,7 +867,7 @@ async fn scan_pages<P: Send + 'static>(
             .statistics
             .save_index(server.id, &session.user_id, indexed);
         if let Err(error) = saved.await {
-            warn!(error = %error.report(), server = %server.name, "Could not update library statistics");
+            warn!(error = &error as &dyn std::error::Error, server = %server.name, "Could not update library statistics");
         }
     }
     Ok(if counted {

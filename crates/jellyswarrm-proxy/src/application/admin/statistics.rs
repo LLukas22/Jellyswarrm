@@ -7,7 +7,6 @@ use crate::{
     application::library_views::LibraryViews,
     auth::UserAuthorizationService,
     domain::security::{decrypt_password, HashedPassword},
-    error_report::ErrorReport,
     servers::{Server, ServerStorageService},
     statistics::{
         inventory::{self, Scan},
@@ -34,7 +33,10 @@ const LIBRARY_CHANGED: &str = "Library changed during scan";
 
 /// Logs why a host could not be read and returns the status shown for it.
 fn failed(error: anyhow::Error) -> &'static str {
-    tracing::warn!(error = %error.report(), "Statistics scan failed");
+    tracing::warn!(
+        error = AsRef::<dyn std::error::Error>::as_ref(&error),
+        "Statistics scan failed"
+    );
     match error.downcast_ref::<BackendError>() {
         Some(BackendError::Network(error)) if error.is_timeout() => "Host timed out",
         Some(BackendError::Network(_)) => "Connection failed",
@@ -116,7 +118,7 @@ impl StatisticsAdministration {
                 match self.statistics.save_scan(server.id, result).await {
                     Ok(()) => report(outcome),
                     Err(error) => {
-                        tracing::error!(%error, server = %server.name, "Could not save a statistics scan");
+                        tracing::error!(error = &error as &dyn std::error::Error, server = %server.name, "Could not save a statistics scan");
                         report(HostStage::Failed("Could not save results"));
                     }
                 }
@@ -341,7 +343,13 @@ async fn page(
             *size = (*size / 2).max(MIN_PAGE_SIZE);
         }
         let library = &library.folder.name;
-        tracing::warn!(library, offset, attempt, error = %error.report(), "Retrying a statistics page");
+        tracing::warn!(
+            library,
+            offset,
+            attempt,
+            error = &error as &dyn std::error::Error,
+            "Retrying a statistics page"
+        );
         tokio::time::sleep(Duration::from_secs(2u64.pow(attempt))).await;
     }
     unreachable!("the last attempt returns")

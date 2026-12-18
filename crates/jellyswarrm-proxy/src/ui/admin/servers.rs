@@ -1,5 +1,4 @@
 //! Render and mutate configured backend servers from the administrative UI.
-use crate::error_report::ErrorReport;
 use askama::Template;
 use axum::{
     extract::{Path, State},
@@ -97,7 +96,10 @@ pub(crate) async fn servers_page(State(state): State<ManagementState>) -> impl I
     let users = state.user_authorization.list_users().await;
     let template = ServersPageTemplate {
         users: users.unwrap_or_else(|error| {
-            error!(error = %error.report(), "Could not load users for the connection speeds");
+            error!(
+                error = &error as &dyn std::error::Error,
+                "Could not load users for the connection speeds"
+            );
             Vec::new()
         }),
         ui_route: state.paths.ui_route(),

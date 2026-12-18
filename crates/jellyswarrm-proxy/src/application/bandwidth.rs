@@ -1,7 +1,6 @@
 //! Report connection speeds, and speed test backends nobody streams from.
 //! Proxied streams are timed as they pass. The tests cover idle and
 //! redirect-only backends, and run only while someone looks at the report.
-use crate::error_report::ErrorReport;
 use crate::{
     auth::UserAuthorizationService,
     bandwidth::{BandwidthService, DeviceSpeeds, Estimate},
@@ -109,7 +108,7 @@ impl ConnectionSpeeds {
                 // Avoid competing for Jellyswarrm's own connection.
                 for id in due {
                     let result = speeds.test(id).await.unwrap_or_else(|error| {
-                        tracing::debug!(server_id = %id, error = %error.report(), "Backend speed test failed");
+                        tracing::debug!(server_id = %id, error = AsRef::<dyn std::error::Error>::as_ref(&error), "Backend speed test failed");
                         BackendTest::Failed
                     });
                     speeds.tests.insert(id, result);

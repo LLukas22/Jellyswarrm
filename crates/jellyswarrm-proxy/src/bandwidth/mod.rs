@@ -3,7 +3,6 @@
 //! Transfers and playback reports leave passive, best-effort observations.
 //! [`BandwidthService`] keeps the latest one per connection and source, and
 //! answers with the one that describes each connection best.
-use crate::error_report::ErrorReport;
 
 mod meter;
 mod redirect;
@@ -198,7 +197,10 @@ impl BandwidthService {
         let pool = self.pool.clone();
         tokio::spawn(async move {
             if let Err(error) = query.execute(&pool).await {
-                tracing::warn!(error = %error.report(), "Could not save bandwidth observation");
+                tracing::warn!(
+                    error = &error as &dyn std::error::Error,
+                    "Could not save bandwidth observation"
+                );
             }
         })
     }

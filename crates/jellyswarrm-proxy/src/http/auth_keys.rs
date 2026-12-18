@@ -1,5 +1,4 @@
 //! Extract and render virtual-user API-key creation and listing requests.
-use crate::error_report::ErrorReport;
 use axum::{extract::Query, extract::State, http::StatusCode, Json};
 use serde::{Deserialize, Serialize};
 use tracing::error;
@@ -55,7 +54,10 @@ pub(crate) async fn create_api_key(
         .ensure_key_sessions(&user, login_id, &state.server_storage)
         .await
     {
-        error!(error = %error.report(), "Failed to initialize API key sessions");
+        error!(
+            error = &error as &dyn std::error::Error,
+            "Failed to initialize API key sessions"
+        );
     }
     Ok(StatusCode::NO_CONTENT)
 }

@@ -5,7 +5,6 @@ mod bandwidth;
 mod client_sessions;
 mod config;
 mod domain;
-mod error_report;
 mod http;
 #[cfg(test)]
 mod http_tests;

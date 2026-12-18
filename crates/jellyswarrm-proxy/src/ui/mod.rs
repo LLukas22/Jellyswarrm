@@ -1,5 +1,4 @@
 //! Serve the management UI, composing administrative and authenticated-user routes.
-use crate::error_report::ErrorReport;
 use axum::{
     body::Body,
     extract::Path,
@@ -35,7 +34,11 @@ fn render<T: askama::Template>(template: T) -> Response {
     match template.render() {
         Ok(html) => axum::response::Html(html).into_response(),
         Err(error) => {
-            tracing::error!(template = std::any::type_name::<T>(), error = %error.report(), "Failed to render template");
+            tracing::error!(
+                template = std::any::type_name::<T>(),
+                error = &error as &dyn std::error::Error,
+                "Failed to render template"
+            );
             (StatusCode::INTERNAL_SERVER_ERROR, "Template error").into_response()
         }
     }
