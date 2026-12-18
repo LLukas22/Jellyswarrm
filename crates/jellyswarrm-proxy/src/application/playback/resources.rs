@@ -123,25 +123,22 @@ async fn delivery_target(
 async fn forward_media_request(
     state: &MediaServices,
     target: &AuthorizedTarget,
-    request: reqwest::Request,
+    mut request: reqwest::Request,
     log_label: &str,
     proxy_api_key: Option<&str>,
     viewer: Option<&str>,
 ) -> Result<DeliveryResponse, ApplicationError> {
     let server = target.server();
+    let kind = MediaResource::take_from(request.url_mut());
     let url = request.url().clone();
     let mode = server.media_streaming_mode;
     // Redirect mode is hybrid: progressive files still get a 307, but HLS
     // never does (Apple HLS authoring spec §8.18). Playlists are rewritten
-    // here so their media segments link straight to the backend instead.
-    let backend_token = (mode == MediaStreamingMode::Redirect)
-        .then(|| {
+    // here, with direct links only for signed HTTPS media.
+    if mode == MediaStreamingMode::Redirect && kind == MediaResource::Progressive {
+        let backend_token =
             JellyfinAuthorization::from_headers_url(request.headers(), request.url())
-                .and_then(|auth| auth.token())
-        })
-        .flatten();
-    if mode == MediaStreamingMode::Redirect && MediaResource::of(&url) == MediaResource::Progressive
-    {
+                .and_then(|auth| auth.token());
         // Debug, not info: this runs for every range request.
         debug!(
             "Redirecting {} via {}: {}",
@@ -161,7 +158,10 @@ async fn forward_media_request(
     );
     let timeout = state.config.read().await.timeout;
     let context = delivery::DeliveryContext::new(
-        &state.streaming_reqwest_client,
+        match kind {
+            MediaResource::Hls => &state.hls_client,
+            MediaResource::Progressive => &state.streaming_reqwest_client,
+        },
         HlsContext::new(
             &state.translation.url_processor,
             server,
@@ -169,19 +169,24 @@ async fn forward_media_request(
             viewer,
             timeout,
         )
-        .with_direct_media(backend_token.as_deref()),
+        .with_direct_media(mode == MediaStreamingMode::Redirect),
     );
     let mut response = delivery::proxy(&context, request).await?;
-    // Redirect-mode speeds are estimated from playback reports; measuring the
-    // few bytes proxied for them here would mix two different links.
-    if mode == MediaStreamingMode::Proxy {
-        if let Some(session) = target.session().filter(|_| response.status.is_success()) {
-            if let DeliveryBody::Stream(body) = response.body {
-                let length = response.headers.get(hyper::header::CONTENT_LENGTH);
-                let length = length.and_then(|length| length.to_str().ok()?.parse().ok());
-                let body = state.bandwidth.metered(session, server, length, body);
-                response.body = DeliveryBody::Stream(Box::pin(body));
+    if let Some(session) = target.session().filter(|_| response.status.is_success()) {
+        if let DeliveryBody::Stream(body) = response.body {
+            // A proxied segment measures the proxy connection. A report for
+            // this same playback can no longer establish a direct-link rate.
+            if mode == MediaStreamingMode::Redirect
+                && crate::upstream::hls::media_path(server, &url)
+            {
+                if let Some(id) = extract_play_session_id(&url)? {
+                    state.bandwidth.proxied_playback(session, server, id);
+                }
             }
+            let length = response.headers.get(hyper::header::CONTENT_LENGTH);
+            let length = length.and_then(|length| length.to_str().ok()?.parse().ok());
+            let body = state.bandwidth.metered(session, server, length, body);
+            response.body = DeliveryBody::Stream(Box::pin(body));
         }
     }
     Ok(response)

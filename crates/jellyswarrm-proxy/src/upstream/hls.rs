@@ -45,8 +45,8 @@ pub(crate) struct HlsContext<'a> {
     proxy_api_key: Option<&'a str>,
     viewer: Option<&'a str>,
     timeout: Duration,
-    /// Backend credential for direct media links; `None` proxies everything.
-    direct_media_token: Option<&'a str>,
+    /// Only backend-signed media references may bypass translation.
+    direct_media: bool,
 }
 
 impl<'a> HlsContext<'a> {
@@ -63,15 +63,12 @@ impl<'a> HlsContext<'a> {
             proxy_api_key,
             viewer,
             timeout: Duration::from_secs(timeout_seconds.clamp(1, 300)),
-            direct_media_token: None,
+            direct_media: false,
         }
     }
 
-    /// Link media segments and maps straight to the selected backend, with
-    /// its credential in the query. A reference that cannot be linked safely
-    /// stays on the proxy.
-    pub(crate) fn with_direct_media(mut self, backend_token: Option<&'a str>) -> Self {
-        self.direct_media_token = backend_token;
+    pub(crate) fn with_direct_media(mut self, enabled: bool) -> Self {
+        self.direct_media = enabled;
         self
     }
 }
@@ -86,9 +83,15 @@ enum Role {
 }
 
 impl Role {
-    fn of_tag(tag: &str) -> Self {
+    fn of_tag(tag: &str, line: &str) -> Self {
         match tag {
-            "#EXT-X-MAP" | "#EXT-X-PART" | "#EXT-X-PRELOAD-HINT" => Self::Media,
+            "#EXT-X-MAP" | "#EXT-X-PART" => Self::Media,
+            "#EXT-X-PRELOAD-HINT"
+                if line.starts_with("#EXT-X-PRELOAD-HINT:TYPE=PART,")
+                    || line.starts_with("#EXT-X-PRELOAD-HINT:TYPE=MAP,") =>
+            {
+                Self::Media
+            }
             _ => Self::Control,
         }
     }
@@ -237,7 +240,7 @@ async fn rewrite(
                     uri.start()..uri.end()
                 })
                 .collect::<Vec<_>>();
-            (Role::of_tag(tag), ranges)
+            (Role::of_tag(tag, trimmed), ranges)
         } else if !trimmed.is_empty() && !trimmed.starts_with('#') {
             let start = line.len() - line.trim_start().len();
             let role = if std::mem::take(&mut variant_pending) {
@@ -255,9 +258,9 @@ async fn rewrite(
         for range in ranges {
             output.push_str(&line[end..range.start]);
             let reference = &line[range.clone()];
-            let direct = match (role, context.direct_media_token) {
-                (Role::Media, Some(token)) => {
-                    direct_media_url(context.server, playlist, reference, token)
+            let direct = match role {
+                Role::Media if context.direct_media => {
+                    direct_media_url(context.server, playlist, reference)
                 }
                 _ => None,
             };
@@ -284,38 +287,48 @@ async fn rewrite(
     Ok(output)
 }
 
-/// An absolute backend URL for a media reference, or `None` when it must stay
-/// on the proxy. Only plain media resources of the selected backend qualify:
-/// same scheme, host and port, inside its configured path prefix, without
-/// userinfo. External URLs keep their own (possibly signed) form untouched,
-/// and the backend credential is never added to them.
-fn direct_media_url(
-    server: &Server,
-    playlist: &url::Url,
-    reference: &str,
-    token: &str,
-) -> Option<url::Url> {
-    let mut url = playlist.join(reference).ok()?;
-    let backend = &server.url;
-    if !matches!(url.scheme(), "http" | "https")
-        || url.origin() != backend.origin()
+/// Jellyfin HLS segments, partial segments and initialization files only.
+/// Match complete paths so keys, subtitle streams and arbitrary API routes
+/// cannot be treated as direct media by a playlist.
+pub(crate) fn media_path(server: &Server, url: &url::Url) -> bool {
+    static MEDIA: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+        r"(?i)^/(?:videos|audio)/[a-z0-9_-]+/hls1?/[a-z0-9_-]+/(?:-1|[0-9]+(?:\.[0-9]+)?|init)\.(?:ts|mp4|m4s|aac|mp3|ac3|ec3|m4a)$"
+    ).unwrap()
+    });
+    url.path()
+        .strip_prefix(server.url.path().trim_end_matches('/'))
+        .is_some_and(|path| MEDIA.is_match(path))
+}
+
+/// The backend validates its own signatures. Never mint a segment link
+/// with a reusable Jellyfin credential or reserialize a signed query.
+fn direct_media_url(server: &Server, playlist: &url::Url, reference: &str) -> Option<url::Url> {
+    let url = playlist.join(reference).ok()?;
+    if url.scheme() != "https"
+        || url.origin() != server.url.origin()
         || !url.username().is_empty()
         || url.password().is_some()
-        || is_playlist_path(&url)
+        || !media_path(server, &url)
     {
         return None;
     }
-    let prefix = backend.path().trim_end_matches('/');
-    let api = url
-        .path()
-        .strip_prefix(prefix)
-        .filter(|path| path.starts_with('/'))?;
-    let tag = api.trim_start_matches('/').split('/').next()?;
-    if !(tag.eq_ignore_ascii_case("Videos") || tag.eq_ignore_ascii_case("Audio")) {
-        return None;
+    let mut signed = false;
+    for (name, value) in url.query_pairs() {
+        match name.to_ascii_lowercase().as_str() {
+            "apikey"
+            | "api_key"
+            | "token"
+            | "access_token"
+            | "x-emby-token"
+            | "x-mediabrowser-token" => return None,
+            "signature" | "sig" | "x-amz-signature" | "x-goog-signature" if !value.is_empty() => {
+                signed = true
+            }
+            _ => {}
+        }
     }
-    super::delivery::with_backend_credential(&mut url, token);
-    Some(url)
+    signed.then_some(url)
 }
 
 #[cfg(test)]
@@ -390,43 +403,41 @@ mod tests {
     #[tokio::test]
     async fn direct_media_links_bypass_the_proxy_only_for_media_roles() {
         let (processor, mut server) = dependencies().await;
+        server.url = crate::servers::url::ServerUrl::parse("https://backend.example/base").unwrap();
         server.media_streaming_mode = MediaStreamingMode::Redirect;
         let context = HlsContext::new(&processor, &server, Some("proxy-token"), Some("viewer"), 5)
-            .with_direct_media(Some("backend-token"));
-        let playlist = "http://backend.example/base/Videos/item/main.m3u8?api_key=old"
+            .with_direct_media(true);
+        let playlist = "https://backend.example/base/Videos/item/main.m3u8?api_key=old"
             .parse()
             .unwrap();
         let input = concat!(
             "#EXTM3U\n",
             "#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n",
-            "#EXT-X-MAP:URI=\"hls1/main/-1.mp4?x=1\",BYTERANGE=\"4@0\"\n",
+            "#EXT-X-MAP:URI=\"hls1/main/-1.mp4?x=1&sig=a%2fb\",BYTERANGE=\"4@0\"\n",
             "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",URI=\"audio.m3u8\"\n",
             "#EXT-X-STREAM-INF:BANDWIDTH=1\n",
             "# comment between tag and URI\n",
             "variant/hls1/main/0.ts\n",
             "#EXTINF:4.0,\n",
-            "  hls1/main/0.ts?Tag=a%26b&ApiKey=stale  \r\n",
-            "#EXT-X-PART:DURATION=1,URI=\"hls1/main/1.0.mp4\"\n",
-            "#EXT-X-PRELOAD-HINT:TYPE=PART,URI=\"hls1/main/1.1.mp4\"\n",
+            "  hls1/main/0.ts?Tag=a%26b&Signature=x%20y  \r\n",
+            "#EXT-X-PART:DURATION=1,URI=\"hls1/main/1.0.mp4?sig=part\"\n",
+            "#EXT-X-PRELOAD-HINT:TYPE=PART,URI=\"hls1/main/1.1.mp4?sig=hint\"\n",
             "#EXT-X-RENDITION-REPORT:URI=\"other.m3u8\"\n",
             "#EXTINF:4.0,\n",
             "https://cdn.example/segment.ts?signature=a%2Fb\n",
             "#EXTINF:4.0,\n",
-            "http://backend.example/elsewhere/Videos/item/1.ts\n",
+            "https://backend.example/elsewhere/Videos/item/1.ts\n",
             "#EXTINF:4.0,\n",
-            "http://user@backend.example/base/Videos/item/2.ts\n",
+            "https://user@backend.example/base/Videos/item/2.ts\n",
             "#EXTINF:4.0,\n",
             "/base/System/Info\n",
             "#EXTINF:4.0,\n",
             "next.m3u8\n",
         );
         let output = rewrite(&context, &playlist, input).await.unwrap();
-        assert!(
-            output.contains("backend-token  \r\n"),
-            "line endings preserved"
-        );
+        assert!(output.contains("x%20y  \r\n"), "line endings preserved");
         let lines = output.lines().collect::<Vec<_>>();
-        let direct = "http://backend.example/base/Videos/item";
+        let direct = "https://backend.example/base/Videos/item";
         // Control references stay on the proxy.
         assert_eq!(
             lines[1],
@@ -439,40 +450,66 @@ mod tests {
         );
         assert!(lines[11].ends_with("URI=\"/Videos/item/other.m3u8?ApiKey=proxy-token\""));
         assert_eq!(lines[21], "/Videos/item/next.m3u8?ApiKey=proxy-token");
-        // Media goes straight to the backend with the backend credential only.
+        // Media goes straight to the backend with its original signature.
         assert_eq!(
             lines[2],
-            format!("#EXT-X-MAP:URI=\"{direct}/hls1/main/-1.mp4?x=1&ApiKey=backend-token\",BYTERANGE=\"4@0\"")
+            format!("#EXT-X-MAP:URI=\"{direct}/hls1/main/-1.mp4?x=1&sig=a%2fb\",BYTERANGE=\"4@0\"")
         );
         assert_eq!(
             lines[8],
-            format!("  {direct}/hls1/main/0.ts?Tag=a%26b&ApiKey=backend-token  ")
+            format!("  {direct}/hls1/main/0.ts?Tag=a%26b&Signature=x%20y  ")
         );
-        assert!(lines[9].contains(&format!(
-            "URI=\"{direct}/hls1/main/1.0.mp4?ApiKey=backend-token\""
-        )));
-        assert!(lines[10].contains(&format!(
-            "URI=\"{direct}/hls1/main/1.1.mp4?ApiKey=backend-token\""
-        )));
+        assert!(lines[9].contains(&format!("URI=\"{direct}/hls1/main/1.0.mp4?sig=part\"")));
+        assert!(lines[10].contains(&format!("URI=\"{direct}/hls1/main/1.1.mp4?sig=hint\"")));
         // External, out-of-prefix, userinfo and non-media references never
         // receive the backend credential.
         assert_eq!(lines[13], "https://cdn.example/segment.ts?signature=a%2Fb");
         for fallback in [lines[15], lines[17]] {
             assert!(!fallback.contains("backend-token"), "{fallback}");
-            assert!(!fallback.starts_with("http://"), "{fallback}");
+            assert!(!fallback.starts_with("https://"), "{fallback}");
         }
         assert_eq!(lines[19], "/System/Info?ApiKey=proxy-token");
-        assert_eq!(output.matches("backend-token").count(), 4);
-        assert!(!output.contains("stale"));
+        assert_eq!(output.matches(direct).count(), 4);
+        for path in [
+            "hls1/main/0.ts",
+            "hls1/main/0.ts?sig=x&ApiKey=key",
+            "hls1/main/0.ts?api_key=key&sig=x",
+            "hls1/main/0.ts?sig=",
+            "Subtitles/0/Stream.vtt?sig=x",
+            "stream.mp4?sig=x",
+            "hls1/main/key.bin?sig=x",
+            "http://backend.example/base/Videos/item/hls1/main/0.ts?sig=x",
+            "https://cdn.example/base/Videos/item/hls1/main/0.ts?sig=x",
+            "https://backend.example/base2/Videos/item/hls1/main/0.ts?sig=x",
+            "https://user@backend.example/base/Videos/item/hls1/main/0.ts?sig=x",
+        ] {
+            assert!(
+                direct_media_url(&server, &playlist, path).is_none(),
+                "{path}"
+            );
+        }
 
-        // Without a backend credential everything stays on the proxy.
+        let ranges = rewrite(
+            &context,
+            &playlist,
+            "#EXTM3U\n#EXT-X-BYTERANGE:256@0\nstream.mp4?token=private\n",
+        )
+        .await
+        .unwrap();
+        let mut range_url = playlist.join(ranges.lines().last().unwrap()).unwrap();
+        assert!(!range_url.as_str().contains("private"));
+        use crate::upstream::delivery::MediaResource;
+        assert_eq!(MediaResource::take_from(&mut range_url), MediaResource::Hls);
+        assert_eq!(range_url.query(), Some("ApiKey=proxy-token"));
+
+        // In Proxy mode everything stays on the proxy.
         let proxied = HlsContext::new(&processor, &server, Some("proxy-token"), None, 5)
-            .with_direct_media(None);
+            .with_direct_media(false);
         let output = rewrite(&proxied, &playlist, input).await.unwrap();
         assert!(!output.contains("backend-token"));
-        assert!(
-            output.contains("\n  /Videos/item/hls1/main/0.ts?Tag=a%26b&ApiKey=proxy-token  \r\n")
-        );
+        assert!(output.contains(
+            "\n  /Videos/item/hls1/main/0.ts?Tag=a%26b&Signature=x+y&ApiKey=proxy-token  \r\n"
+        ));
     }
 
     #[tokio::test]

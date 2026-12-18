@@ -93,16 +93,26 @@ async fn client_speed_test_includes_the_backend_but_the_estimate_does_not() {
 
 #[tokio::test]
 async fn proxy_bytes_survive_a_slow_reader_and_are_attributed_to_the_owner() {
+    verify_metered_stream("Proxy", "stream.mp4").await;
+}
+
+#[tokio::test]
+async fn redirect_mode_meters_proxied_hls_segments() {
+    verify_metered_stream("Redirect", "hls1/main/0.ts").await;
+}
+
+async fn verify_metered_stream(mode: &str, resource: &str) {
     let f = Fixture::new().await;
+    set_mode(&f, mode, None).await;
     f.healthy().await;
-    Mock::given(path(format!("/Videos/{}/stream.mp4", f.original(1).await)))
+    Mock::given(path(format!("/Videos/{}/{resource}", f.original(1).await)))
         .respond_with(ResponseTemplate::new(206).set_body_bytes(vec![83; 16_000_000]))
         .mount(&f.upstreams[1])
         .await;
     let response = f
         .request(
             Method::GET,
-            &format!("/Videos/{}/stream.mp4", f.items[1]),
+            &format!("/Videos/{}/{resource}", f.items[1]),
             &f.user,
             "tv",
         )

@@ -96,6 +96,15 @@ impl BandwidthService {
         }
     }
 
+    pub(crate) fn proxied_playback(
+        &self,
+        session: &AuthorizationSession,
+        server: &Server,
+        id: PlaybackSessionId,
+    ) {
+        self.plays.invalidate(&play_key(session, server, id));
+    }
+
     /// `body` is the playback report as the client sent it just now.
     pub(crate) fn progress(
         &self,

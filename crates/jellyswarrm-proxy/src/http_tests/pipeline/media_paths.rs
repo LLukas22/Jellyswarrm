@@ -385,49 +385,16 @@ async fn media_path_contract(scenario: Scenario, media: Media, mode: MediaStream
                 let response = player.get(url.clone()).send().await.unwrap();
                 assert_eq!(response.status(), StatusCode::OK, "{url}");
                 assert_eq!(response.headers()["Content-Type"], expected_type);
-                // Playlists always come from the proxy. In Redirect mode the
-                // media segment is linked straight to its backend instead.
-                let direct = next.is_none() && mode == MediaStreamingMode::Redirect;
-                let expected_origin = if direct {
-                    f.upstreams[owner].uri()
-                } else {
-                    f.url.clone()
-                };
-                assert!(url.as_str().starts_with(&expected_origin), "{url}");
+                // Plain HTTP backends must never receive a direct HLS link.
+                assert!(url.as_str().starts_with(&f.url), "{url}");
                 let base = response.url().clone();
                 assert_eq!(base, url, "no redirect was followed");
                 let bytes = response.bytes().await.unwrap();
                 if let Some(next) = next {
                     let manifest = std::str::from_utf8(&bytes).unwrap();
                     assert!(manifest.starts_with("#EXTM3U\n"));
-                    for upstream in &f.upstreams {
-                        assert!(
-                            manifest
-                                .lines()
-                                .filter(|line| line.starts_with(&upstream.uri()))
-                                .all(|line| !line.contains(&f.user.fixture_token)),
-                            "proxy credential sent towards a backend: {manifest}"
-                        );
-                    }
-                    let links_media = mode == MediaStreamingMode::Redirect && next.ends_with(".ts");
-                    if links_media {
-                        // A direct link carries this backend's own credential.
-                        let other = format!("backend-token-{}", 1 - owner);
-                        assert!(
-                            manifest.contains(&format!("backend-token-{owner}")),
-                            "{manifest}"
-                        );
-                        assert!(!manifest.contains(&other), "{manifest}");
-                    } else {
-                        assert!(
-                            !manifest.contains("backend-token-"),
-                            "backend credentials leaked: {manifest}"
-                        );
-                        assert!(
-                            !manifest.contains(SOURCE),
-                            "backend source ID leaked: {manifest}"
-                        );
-                    }
+                    assert!(!manifest.contains("backend-token-"), "{manifest}");
+                    assert!(!manifest.contains(SOURCE), "{manifest}");
                     let reference = manifest
                         .lines()
                         .find(|line| !line.starts_with('#'))

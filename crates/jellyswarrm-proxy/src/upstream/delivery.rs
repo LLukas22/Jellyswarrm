@@ -69,7 +69,27 @@ pub(crate) enum MediaResource {
     Hls,
 }
 
+pub(crate) const HLS_MARKER: &str = "_jellyswarrm_hls";
+
 impl MediaResource {
+    /// This hint can only disable a redirect. Never forward it upstream.
+    pub(crate) fn take_from(url: &mut url::Url) -> Self {
+        if url.query_pairs().any(|(name, _)| name == HLS_MARKER) {
+            let query = url
+                .query()
+                .unwrap_or_default()
+                .split('&')
+                .filter(|field| {
+                    !url::form_urlencoded::parse(field.as_bytes()).any(|(key, _)| key == HLS_MARKER)
+                })
+                .collect::<Vec<_>>()
+                .join("&");
+            url.set_query((!query.is_empty()).then_some(&query));
+            return Self::Hls;
+        }
+        Self::of(url)
+    }
+
     /// Classify a backend-bound request URL. Unknown shapes count as HLS so
     /// that nothing a playlist can reference is ever answered with a 3xx.
     pub(crate) fn of(url: &url::Url) -> Self {
@@ -118,22 +138,33 @@ fn requests_hls(url: &url::Url) -> bool {
 
 /// Give a backend URL the backend credential as Jellyfin's canonical query
 /// token, replacing any other query credential. Clients following a redirect
-/// or a playlist link cannot attach the upstream Authorization header.
-pub(crate) fn with_backend_credential(url: &mut url::Url, token: &str) {
-    let pairs = url
-        .query_pairs()
-        .filter(|(key, _)| {
-            !crate::protocol::routes::matches_case_insensitive(
-                key,
-                crate::protocol::routes::API_KEY_QUERY_TAGS,
-            )
+/// cannot attach the upstream Authorization header.
+fn with_backend_credential(url: &mut url::Url, token: &str) {
+    // Filter by decoded name, but keep the exact bytes of all other fields.
+    let mut pairs = url
+        .query()
+        .unwrap_or_default()
+        .split('&')
+        .filter(|field| !field.is_empty())
+        .filter(|field| {
+            !url::form_urlencoded::parse(field.as_bytes()).any(|(key, _)| {
+                crate::protocol::routes::matches_case_insensitive(
+                    &key,
+                    crate::protocol::routes::API_KEY_QUERY_TAGS,
+                )
+            })
         })
-        .map(|(key, value)| (key.into_owned(), value.into_owned()))
-        .collect::<Vec<_>>();
-    url.query_pairs_mut()
-        .clear()
-        .extend_pairs(pairs)
-        .append_pair("ApiKey", token);
+        .collect::<Vec<_>>()
+        .join("&");
+    if !pairs.is_empty() {
+        pairs.push('&');
+    }
+    pairs.push_str(
+        &url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("ApiKey", token)
+            .finish(),
+    );
+    url.set_query(Some(&pairs));
 }
 
 /// Encode a backend-owned temporary redirect using already selected credentials.
@@ -191,6 +222,9 @@ pub(crate) async fn proxy(
         .await
         .map_err(|error| DeliveryError::Transport(error.without_url()))?;
 
+    if response.status().is_redirection() && response.status() != StatusCode::NOT_MODIFIED {
+        return Err(hls::HlsError::InvalidPayload("unexpected upstream media redirect").into());
+    }
     if playlist_path || hls::is_playlist_type(response.headers()) {
         let playlist = hls::response(&context.hls, response, head).await?;
         return Ok(DeliveryResponse {
@@ -217,9 +251,6 @@ pub(crate) async fn proxy(
     })
 }
 
-/// Smallest playlist worth compressing; tiny bodies only grow with gzip.
-const MIN_GZIP_BYTES: usize = 256;
-
 /// Apple's HLS authoring specification (§10.1) requires gzip for playlists.
 /// Compress a rewritten playlist when the client accepts gzip. Media bytes
 /// are never touched.
@@ -230,7 +261,7 @@ pub(crate) fn negotiate_encoding(
     let DeliveryBody::Playlist(text) = &response.body else {
         return response;
     };
-    if text.len() < MIN_GZIP_BYTES || !accepts_gzip(request_headers) {
+    if !accepts_gzip(request_headers) {
         return response;
     }
     let mut encoder = flate2::write::GzEncoder::new(
@@ -376,10 +407,10 @@ mod tests {
             negotiate_encoding(playlist_response(&playlist), &HeaderMap::new()).body,
             DeliveryBody::Playlist(_)
         ));
-        // Tiny playlists are not worth compressing.
+        // Small master playlists have the same delivery requirements.
         assert!(matches!(
             negotiate_encoding(playlist_response("#EXTM3U\n"), &accept("gzip")).body,
-            DeliveryBody::Playlist(_)
+            DeliveryBody::Encoded(_)
         ));
     }
 
@@ -401,6 +432,16 @@ mod tests {
                 ("Static".into(), "true".into()),
                 ("ApiKey".into(), "backend-token".into()),
             ]
+        );
+    }
+
+    #[test]
+    fn credential_replacement_preserves_opaque_query_fields() {
+        let mut target = url("https://example.test/stream?x=a%20b&x=%2f&flag&Api%4Bey=stale");
+        with_backend_credential(&mut target, "new&token");
+        assert_eq!(
+            target.query(),
+            Some("x=a%20b&x=%2f&flag&ApiKey=new%26token")
         );
     }
 

@@ -263,3 +263,111 @@ async fn playlist_content_type_is_recognized_without_m3u8_path() {
     }
     assert!(f.upstreams[1].received_requests().await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn upstream_hls_redirects_are_neither_followed_nor_forwarded() {
+    let f = Fixture::for_scenario(Scenario::NormalServers).await;
+    f.healthy().await;
+    let original = f.original(0).await;
+    let destination = format!("{}/unexpected", f.upstreams[1].uri());
+    Mock::given(path("/unexpected"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("#EXTM3U\n"))
+        .expect(0)
+        .mount(&f.upstreams[1])
+        .await;
+    for (resource, code) in [("master.m3u8", 302), ("hls1/main/0.ts", 307)] {
+        Mock::given(path(format!("/Videos/{original}/{resource}")))
+            .respond_with(
+                ResponseTemplate::new(code).insert_header("Location", destination.as_str()),
+            )
+            .expect(1)
+            .mount(&f.upstreams[0])
+            .await;
+        let response = f
+            .request(
+                reqwest::Method::GET,
+                &format!("/Videos/{}/{resource}", f.items[0]),
+                &f.user,
+                "tv",
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert!(!response.headers().contains_key("Location"));
+    }
+    f.upstreams[1].verify().await;
+}
+
+/// Live playlist refreshes must return the new window. A range inside an HLS
+/// playlist can target the same stream.mp4 endpoint as progressive playback.
+#[tokio::test]
+async fn redirect_live_reload_and_seek_keep_hls_on_the_proxy() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let f = Fixture::new().await;
+    f.healthy().await;
+    let original = f.original(0).await;
+    let (_, server) = f
+        .state
+        .media_storage
+        .get_media_mapping_with_server(&f.items[0].as_str().into())
+        .await
+        .unwrap()
+        .unwrap();
+    f.state
+        .server_storage
+        .update_server_media_streaming_mode(server.id, MediaStreamingMode::Redirect)
+        .await
+        .unwrap();
+    let seq = AtomicUsize::new(0);
+    Mock::given(path(format!("/Videos/{original}/live.m3u8")))
+        .respond_with(move |_: &wiremock::Request| {
+            let n = seq.fetch_add(1,Ordering::Relaxed);
+            ResponseTemplate::new(200).set_body_raw(format!(
+                "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:{n}\n#EXTINF:4,\n#EXT-X-BYTERANGE:4@{}\nstream.mp4?DeviceId=tv\n", n*4),
+                "application/vnd.apple.mpegurl")
+        }).expect(2).mount(&f.upstreams[0]).await;
+    Mock::given(path(format!("/Videos/{original}/stream.mp4")))
+        .and(wiremock::matchers::header("range", "bytes=4-7"))
+        .respond_with(
+            ResponseTemplate::new(206)
+                .insert_header("Content-Range", "bytes 4-7/8")
+                .set_body_bytes([4, 5, 6, 7]),
+        )
+        .expect(1)
+        .mount(&f.upstreams[0])
+        .await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let playlist = format!("{}/Videos/{}/live.m3u8", f.url, f.items[0]);
+    for n in 0..2 {
+        let response = client
+            .get(&playlist)
+            .header("Authorization", auth(&f.user, "tv"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let base = response.url().clone();
+        let body = response.text().await.unwrap();
+        assert!(body.contains(&format!("#EXT-X-MEDIA-SEQUENCE:{n}\n")));
+        assert!(body.contains(&format!("#EXT-X-BYTERANGE:4@{}\n", n * 4)));
+        if n == 1 {
+            let segment = base.join(body.lines().last().unwrap()).unwrap();
+            let response = client
+                .get(segment)
+                .header("Range", "bytes=4-7")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+            assert_eq!(response.headers()["Content-Range"], "bytes 4-7/8");
+            assert_eq!(response.bytes().await.unwrap().as_ref(), [4, 5, 6, 7]);
+        }
+    }
+    for request in f.upstreams[0].received_requests().await.unwrap() {
+        assert!(!request.url.as_str().contains("_jellyswarrm_hls"));
+    }
+}

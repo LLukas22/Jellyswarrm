@@ -165,8 +165,18 @@ impl UrlProcessor {
         self.remap_delivery_url_query(&mut url, server, proxy_api_key)
             .await?;
 
+        // A byte-range playlist can point at an otherwise progressive
+        // stream.mp4 endpoint. Keep this request on the HLS transport.
+        let progressive = crate::upstream::delivery::MediaResource::of(&url)
+            == crate::upstream::delivery::MediaResource::Progressive;
         let mut pairs = Vec::new();
         for (key, value) in url.query_pairs() {
+            if matches!(
+                key.to_ascii_lowercase().as_str(),
+                "token" | "access_token" | "x-emby-token" | "x-mediabrowser-token"
+            ) {
+                continue;
+            }
             let value = if key.eq_ignore_ascii_case("LiveStreamId") {
                 match viewer {
                     Some(user) => self
@@ -189,6 +199,9 @@ impl UrlProcessor {
             {
                 pairs.push(("ApiKey".into(), key.into()));
             }
+        }
+        if progressive {
+            pairs.push((crate::upstream::delivery::HLS_MARKER.into(), "1".into()));
         }
         url.query_pairs_mut().clear().extend_pairs(pairs);
 
@@ -215,6 +228,8 @@ impl UrlProcessor {
                 path.trim_start_matches('/')
             )
         };
+        // A network-path reference would send the proxy token to another host.
+        anyhow::ensure!(!path.starts_with("//"), "invalid HLS proxy path");
         url.set_path(&path);
         Ok(relative_url_from_parts(&url))
     }

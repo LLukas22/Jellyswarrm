@@ -89,6 +89,14 @@ impl MediaFixture {
         let services = MediaServices::from(application::media_services::MediaServiceHandles {
             mapping_authenticator,
             reqwest_client: reqwest::Client::new(),
+            hls_client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_gzip()
+                .no_brotli()
+                .no_deflate()
+                .no_zstd()
+                .build()
+                .unwrap(),
             streaming_reqwest_client: reqwest::Client::new(),
             user_authorization,
             server_storage,

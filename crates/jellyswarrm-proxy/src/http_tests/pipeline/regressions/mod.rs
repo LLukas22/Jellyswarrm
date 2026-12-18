@@ -285,14 +285,9 @@ async fn regression_redirect_mode_never_redirects_hls() {
     }
     assert_eq!(texts[0], texts[1]);
     let first = texts[0].lines().nth(2).unwrap();
-    assert_eq!(
-        first,
-        format!(
-            "{}/Videos/{original}/hls1/main/0.ts?DeviceId=tv&ApiKey=backend-token-0",
-            f.upstreams[0].uri()
-        )
-    );
-    assert!(!texts[0].contains(&f.user.fixture_token));
+    assert!(first.starts_with('/'));
+    assert!(first.contains(&f.user.fixture_token));
+    assert!(!texts[0].contains("backend-token"));
 
     // A segment requested through the proxy is streamed, not redirected.
     let response = client

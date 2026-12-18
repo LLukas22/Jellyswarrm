@@ -118,7 +118,7 @@ the catalog. The next requests have different destinations.
 |---|---|
 | Open Continue Watching | The index supplies the title and progress when current. The proxy remembers which copy supplied that progress. |
 | Start or resume playback | GET or POST `/Items/{id}/PlaybackInfo` goes to the [selected server](src/application/playback/negotiation/mod.rs). An explicit source wins, then a matching resume position, then episode continuity where applicable. The proxy records the returned source and session IDs. |
-| Fetch the stream | [Delivery](src/application/playback/resources.rs) follows the source and playback session. The proxy streams bytes and rewrites HLS links. In Redirect mode, progressive streams get a `307` to Jellyfin with a backend token. HLS is never redirected: playlists are rewritten here, and their segments link to Jellyfin with that token ([hls.rs](src/upstream/hls.rs)). `File` and `Download` stream through the proxy. |
+| Fetch the stream | [Delivery](src/application/playback/resources.rs) follows the selected source and session. Redirect mode sends progressive streams to Jellyfin with a 307. [HLS](src/upstream/hls.rs) serves rewritten playlists and only sends eligible signed HTTPS media links directly to the backend in Redirect mode. Other same-server resources, `File` and `Download` stream through Jellyswarrm. |
 | Report progress or stop | `/Sessions/Playing`, `/Sessions/Playing/Progress` and `/Sessions/Playing/Stopped` go to the server playing the copy. A successful report advances the viewer's progress revision. |
 | Mark the merged film watched or unwatched | The proxy applies the change to every authorized copy. A request targeting an individual member changes only that copy. |
 
