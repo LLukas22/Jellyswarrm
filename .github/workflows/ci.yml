@@ -45,6 +45,10 @@ jobs:
     - name: Test UI build validation
       run: python3 scripts/test-ui-build.py
 
+    # The Dockerfile applies patches/jellyfin-web/; `just ui` builds without them.
+    - name: Check web client patches apply
+      run: bash scripts/check-ui-patches.sh
+
     - name: Check Rust without UI assets
       run: cargo check --locked --workspace --all-targets --all-features
 

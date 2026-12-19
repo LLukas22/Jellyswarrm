@@ -92,7 +92,7 @@ Runs on every PR (`ci.yml`), not on the push to `main`. All of it must be green 
 
 | Job | Commands |
 |---|---|
-| `checks` | `python3 scripts/test-ui-build.py`; `cargo check --locked --workspace --all-targets --all-features`; `cargo test --locked --workspace`; UI build (`just ui`); `node scripts/scan-client-routes.cjs --check`; **`cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`**; **`cargo fmt --all -- --check`** |
+| `checks` | `python3 scripts/test-ui-build.py`; `bash scripts/check-ui-patches.sh` (the web client patches apply); `cargo check --locked --workspace --all-targets --all-features`; `cargo test --locked --workspace`; UI build (`just ui`); `node scripts/scan-client-routes.cjs --check`; **`cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`**; **`cargo fmt --all -- --check`** |
 | `dependencies` | `cargo-deny` advisories and licenses |
 | `integration` | `just integration-test` (real Jellyfin servers in Docker Compose) and the containerized browser test |
 
@@ -208,6 +208,15 @@ Know these before touching the areas; each has tests under `src/http_tests/` or 
   `CanDelete`: `translation/response_processor.rs` forces it to `false` (inherited from upstream) except for playlists
   and, since 1.3.0, for items of a server where the viewer administers, where the backend's own value is kept.
   Jellyfin 12 reads only the `Authorization` header (not `X-Emby-Authorization`).
+- **"TV cinema" theme and display defaults** (2.2.0, `patches/jellyfin-web/0002-tv-cinema-theme-and-defaults.patch`):
+  a new theme `tvcinema` in the bundled web client (`src/themes/tvcinema/`), registered in `src/themes/index.ts`,
+  `styles.d.ts` and `config.json`, where it is the **default** theme (a user who picked another theme keeps it). It is
+  "Dark" everywhere except the TV layout (`.layout-tv`), which gets full-screen backdrops, a large play button, rounded
+  cards and a thin focus ring. The same patch turns **backdrops, theme songs and theme videos on by default**
+  (`userSettings.js`; these settings are per device, so a value the user already saved is kept). Theme songs still play
+  only for items that have theme media on their server. The CI builds the UI **without** the patches (`just ui`); only
+  the `Dockerfile` applies them. `just ui-patches` (also a CI step) checks that they apply in order; to see a patch at work,
+  build the UI with it applied (Node 24) and serve `ui/dist`, or build the image.
 - **LAN discovery** (`discovery.rs`): answers Jellyfin's UDP 7359 broadcast; configurable (`autodiscovery`) and
   never fatal if the port is busy.
 
