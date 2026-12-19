@@ -28,15 +28,18 @@ impl MediaStorageService {
     ) -> Result<Option<String>, sqlx::Error> {
         let rows = sqlx::query(
             r#"
+            WITH candidates AS (
+                SELECT scope_id, media_mapping_id FROM movie_version_members
+                WHERE media_mapping_id = (SELECT id FROM media_mappings WHERE virtual_media_id = ?)
+                UNION
+                SELECT scope_id, media_mapping_id FROM movie_version_members
+                WHERE group_id = (SELECT group_id FROM movie_version_group_ids WHERE virtual_media_id = ?)
+            )
             SELECT DISTINCT alias.provider_id, scope.scope_key
-            FROM movie_version_aliases alias
-            JOIN movie_version_members member ON member.scope_id = alias.scope_id
-                AND member.media_mapping_id = alias.media_mapping_id
-            JOIN media_mappings mapping ON mapping.id = member.media_mapping_id
-            JOIN movie_catalog_scopes scope ON scope.id = member.scope_id
-            LEFT JOIN movie_version_group_ids ids ON ids.group_id = member.group_id
+            FROM candidates c
+            JOIN movie_version_aliases alias USING (scope_id, media_mapping_id)
+            JOIN movie_catalog_scopes scope ON scope.id = c.scope_id
             WHERE alias.provider = 'series-group:episode'
-                AND (mapping.virtual_media_id = ? OR ids.virtual_media_id = ?)
             "#,
         )
         .bind(virtual_media_id.normalized())
@@ -122,10 +125,17 @@ impl MediaStorageService {
     ) -> Result<Option<(MediaVersionGroup, MediaMapping)>, sqlx::Error> {
         let rows = sqlx::query(
             r#"
+            WITH routes AS (
+                SELECT * FROM movie_version_sources
+                WHERE source_mapping_id = (SELECT id FROM media_mappings WHERE virtual_media_id = ?)
+                UNION ALL
+                SELECT * FROM movie_version_sources
+                WHERE member_mapping_id = (SELECT id FROM media_mappings WHERE virtual_media_id = ?)
+            )
             SELECT DISTINCT group_row.id, group_id.virtual_media_id,
                 group_row.scope_id, group_row.published, group_row.ambiguous,
                 scope.scope_key, route.member_mapping_id
-            FROM movie_version_sources route
+            FROM routes route
             JOIN movie_version_groups group_row ON group_row.id = route.group_id
                 AND group_row.scope_id = route.scope_id
             JOIN movie_version_group_ids group_id ON group_id.group_id = group_row.id
@@ -133,8 +143,7 @@ impl MediaStorageService {
             JOIN movie_catalog_scopes scope ON scope.id = route.scope_id
             JOIN media_mappings source ON source.id = route.source_mapping_id
             JOIN media_mappings member ON member.id = route.member_mapping_id
-            WHERE (source.virtual_media_id = ? OR member.virtual_media_id = ?)
-                AND group_row.published = 1 AND group_row.ambiguous = 0
+            WHERE group_row.published = 1 AND group_row.ambiguous = 0
                 AND source.server_id = member.server_id
             ORDER BY group_row.id
             "#,
@@ -457,75 +466,52 @@ impl MediaStorageService {
         observations: &[MediaVersionSourceObservation],
         replace: bool,
     ) -> Result<bool, sqlx::Error> {
-        let _reconciliation_guard = self.media_version_reconciliation.lock().await;
-        let mut transaction = self.pool.begin().await?;
         let refreshed_members = refreshed_member_mapping_ids
             .iter()
             .copied()
             .collect::<HashSet<_>>();
-        if observations
-            .iter()
-            .any(|observation| !refreshed_members.contains(&observation.member_mapping_id))
+        if refreshed_members.len() != refreshed_member_mapping_ids.len()
+            || observations
+                .iter()
+                .any(|o| !refreshed_members.contains(&o.member_mapping_id))
+        {
+            return Ok(false);
+        }
+        if refreshed_members.is_empty() {
+            return Ok(true);
+        }
+        let ids = serde_json::json!(refreshed_member_mapping_ids).to_string();
+        let mut transaction = self.pool.begin().await?;
+        // Claim the whole refresh with the first write. A prior SELECT would
+        // leave a deferred transaction vulnerable to a stale WAL snapshot.
+        let scopes = sqlx::query_scalar::<_, i64>(
+            "UPDATE movie_version_members AS member SET sources_generation = ?
+             WHERE group_id = ? AND media_mapping_id IN (SELECT value FROM json_each(?))
+               AND sources_generation < ?
+               AND EXISTS (SELECT 1 FROM movie_version_groups g
+                           WHERE g.id = member.group_id AND g.ambiguous = 0)
+               AND EXISTS (SELECT 1 FROM movie_catalog_sightings s
+                           WHERE s.scope_id = member.scope_id AND s.media_mapping_id = member.media_mapping_id)
+             RETURNING scope_id",
+        ).bind(generation).bind(group_id).bind(&ids).bind(generation)
+            .fetch_all(&mut *transaction).await?;
+        if scopes.len() != refreshed_members.len() || scopes.iter().any(|scope| *scope != scopes[0])
         {
             transaction.rollback().await?;
             return Ok(false);
         }
-        let mut scope_id = None;
-        for member_id in refreshed_member_mapping_ids {
-            let current_member: Option<(i64, i64)> = sqlx::query_as(
-                r#"
-                SELECT member.sources_generation, member.scope_id
-                FROM movie_version_members member
-                JOIN movie_version_groups version_group ON version_group.id = member.group_id
-                WHERE member.group_id = ? AND member.media_mapping_id = ?
-                  AND version_group.ambiguous = 0
-                  AND EXISTS (
-                      SELECT 1 FROM movie_catalog_sightings sighting
-                      WHERE sighting.scope_id = member.scope_id
-                        AND sighting.media_mapping_id = member.media_mapping_id
-                  )
-                "#,
-            )
-            .bind(group_id)
-            .bind(member_id)
-            .fetch_optional(&mut *transaction)
-            .await?;
-            let Some((current_generation, member_scope_id)) = current_member else {
-                transaction.rollback().await?;
-                return Ok(false);
-            };
-            if current_generation >= generation
-                || scope_id.is_some_and(|scope_id| scope_id != member_scope_id)
-            {
-                transaction.rollback().await?;
-                return Ok(false);
-            }
-            scope_id = Some(member_scope_id);
-            if replace {
-                sqlx::query(
-                    "DELETE FROM movie_version_sources WHERE scope_id = ? AND group_id = ? AND member_mapping_id = ?",
-                )
-                .bind(member_scope_id)
-                .bind(group_id)
-                .bind(member_id)
-                .execute(&mut *transaction)
-                .await?;
-            }
+        let scope_id = scopes[0];
+        if replace {
             sqlx::query(
-                "UPDATE movie_version_members SET sources_generation = ? WHERE group_id = ? AND media_mapping_id = ?",
+                "DELETE FROM movie_version_sources WHERE scope_id = ? AND group_id = ?
+                 AND member_mapping_id IN (SELECT value FROM json_each(?))",
             )
-            .bind(generation)
+            .bind(scope_id)
             .bind(group_id)
-            .bind(member_id)
+            .bind(&ids)
             .execute(&mut *transaction)
             .await?;
         }
-
-        let Some(scope_id) = scope_id else {
-            transaction.commit().await?;
-            Self::versions_changed();
-            return Ok(observations.is_empty());
-        };
         for observation in observations {
             Self::upsert_movie_version_source_route(
                 &mut transaction,
@@ -549,44 +535,29 @@ impl MediaStorageService {
         member_mapping_id: i64,
         source_virtual_id: &VirtualItemId,
     ) -> Result<(), sqlx::Error> {
-        let source_mapping_id: Option<(i64,)> =
-            sqlx::query_as("SELECT id FROM media_mappings WHERE virtual_media_id = ?")
-                .bind(source_virtual_id.normalized())
-                .fetch_optional(&mut **transaction)
-                .await?;
-        let Some((source_mapping_id,)) = source_mapping_id else {
-            return Ok(());
-        };
-
         sqlx::query(
             r#"
             INSERT INTO movie_version_sources (
                 scope_id, group_id, member_mapping_id, source_mapping_id, observed_at
             )
-            SELECT ?, ?, ?, ?, ?
-            WHERE EXISTS (
-                SELECT 1 FROM movie_version_members member
-                JOIN media_mappings member_mapping ON member_mapping.id = member.media_mapping_id
-                JOIN media_mappings source_mapping ON source_mapping.id = ?
-                WHERE member.scope_id = ? AND member.group_id = ? AND member.media_mapping_id = ?
-                  AND member_mapping.server_id = source_mapping.server_id
-                  AND EXISTS (
-                      SELECT 1 FROM movie_catalog_sightings sighting
-                      WHERE sighting.scope_id = member.scope_id
-                        AND sighting.media_mapping_id = member.media_mapping_id
-                  )
-            )
+            SELECT member.scope_id, member.group_id, member.media_mapping_id, source_mapping.id, ?
+            FROM movie_version_members member
+            JOIN media_mappings member_mapping ON member_mapping.id = member.media_mapping_id
+            JOIN media_mappings source_mapping ON source_mapping.server_id = member_mapping.server_id
+            WHERE source_mapping.virtual_media_id = ?
+              AND member.scope_id = ? AND member.group_id = ? AND member.media_mapping_id = ?
+              AND EXISTS (
+                  SELECT 1 FROM movie_catalog_sightings sighting
+                  WHERE sighting.scope_id = member.scope_id
+                    AND sighting.media_mapping_id = member.media_mapping_id
+              )
             ON CONFLICT (scope_id, group_id, source_mapping_id) DO UPDATE SET
                 member_mapping_id = excluded.member_mapping_id,
                 observed_at = excluded.observed_at
             "#,
         )
-        .bind(scope_id)
-        .bind(group_id)
-        .bind(member_mapping_id)
-        .bind(source_mapping_id)
         .bind(chrono::Utc::now())
-        .bind(source_mapping_id)
+        .bind(source_virtual_id.normalized())
         .bind(scope_id)
         .bind(group_id)
         .bind(member_mapping_id)

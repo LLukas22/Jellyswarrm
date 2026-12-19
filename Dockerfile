@@ -42,6 +42,10 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates/ crates/
 COPY --from=ui-build /app/ui/dist/ crates/jellyswarrm-proxy/static/
+# Just enough git metadata for build.rs to find the commit hash shown in the UI.
+# The glob keeps packed-refs optional.
+COPY .git/HEAD .git/packed-ref[s] .git/
+COPY .git/refs/heads/ .git/refs/heads/
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     cargo build --locked --release --bin jellyswarrm-proxy && \

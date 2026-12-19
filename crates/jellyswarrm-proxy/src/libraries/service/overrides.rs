@@ -4,12 +4,12 @@ use std::collections::HashMap;
 use super::{normalize_library_id, VirtualLibraryService};
 use crate::domain::ids::ServerId;
 
-/// Library types an administrator may choose. `folders` is Jellyfin's type
-/// for browsing mixed content by folder.
+/// Library types an administrator may choose. `mixed` is a mixed-content
+/// library, which combines with movie and series libraries.
 pub(crate) const LIBRARY_TYPE_OVERRIDES: &[(&str, &str)] = &[
     ("tvshows", "TV Shows"),
     ("movies", "Movies"),
-    ("folders", "Mixed Content"),
+    ("mixed", "Mixed Content"),
     ("music", "Music"),
     ("musicvideos", "Music Videos"),
     ("homevideos", "Home Videos & Photos"),
@@ -57,7 +57,7 @@ impl VirtualLibraryService {
 
     /// Set (`Some`) or clear (`None`) a library's type. A library assigned to
     /// a virtual library keeps its type until it is removed from it, unless the
-    /// new type is the virtual library's own.
+    /// new type is compatible with the virtual library's.
     pub(crate) async fn set_library_type_override(
         &self,
         server_id: ServerId,
@@ -86,11 +86,10 @@ impl VirtualLibraryService {
         .fetch_optional(&mut *tx)
         .await?;
         if let Some((group_name, group_type)) = assigned {
-            let keeps_group_type = collection_type
-                .as_deref()
-                .zip(group_type.as_deref())
-                .is_some_and(|(kind, group)| kind.eq_ignore_ascii_case(group));
-            if !keeps_group_type {
+            let compatible = collection_type.as_deref().is_some_and(|kind| {
+                crate::libraries::models::collection_types_compatible(group_type.as_deref(), kind)
+            });
+            if !compatible {
                 return Err(LibraryTypeOverrideError::Assigned(group_name));
             }
         }

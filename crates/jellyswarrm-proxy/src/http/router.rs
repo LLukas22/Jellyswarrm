@@ -15,7 +15,6 @@ use axum_login::{
     tower_sessions::{Expiry, SessionManagerLayer},
     AuthManagerLayerBuilder,
 };
-use axum_messages::MessagesManagerLayer;
 use jellyswarrm_macros::lowercase_routes;
 use std::net::SocketAddr;
 use tower::ServiceBuilder;
@@ -47,9 +46,7 @@ pub(crate) fn build_router(
     // Only the management UI uses cookies, sessions and flash messages. Keeping
     // their layers off the client API spares every media request their work
     // (and a session-store read when a browser also holds a UI cookie).
-    let ui = crate::ui::ui_routes()
-        .layer(MessagesManagerLayer)
-        .layer(auth_layer);
+    let ui = crate::ui::ui_routes().layer(auth_layer);
     let app = routes()
         .nest(&format!("/{}", startup.ui_route), ui)
         .layer(

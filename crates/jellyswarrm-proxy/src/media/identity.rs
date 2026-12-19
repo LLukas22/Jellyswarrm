@@ -142,7 +142,15 @@ impl MediaAlias {
             String::new()
         };
 
-        let Some(provider_ids) = item.provider_ids.as_ref().and_then(|ids| ids.as_object()) else {
+        Self::from_provider_ids(kind, item.provider_ids.as_ref(), &range_suffix)
+    }
+
+    pub(crate) fn from_provider_ids(
+        kind: MediaKind,
+        ids: Option<&serde_json::Value>,
+        range_suffix: &str,
+    ) -> BTreeSet<Self> {
+        let Some(provider_ids) = ids.and_then(|ids| ids.as_object()) else {
             return BTreeSet::new();
         };
         let id = |key: &str| {

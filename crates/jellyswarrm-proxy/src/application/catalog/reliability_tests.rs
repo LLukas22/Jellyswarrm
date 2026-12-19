@@ -1,7 +1,7 @@
 //! Federated handler regressions for incomplete results and backend failure handling.
 use super::as_json::{get_aggregate_show_items, get_catalog, get_virtual_library_items};
 use super::{
-    tests::{fixture_member_parent_ids, request, setup},
+    tests::{fixture_member_parent_ids, outage_request, request, setup},
     *,
 };
 use serde_json::json;
@@ -385,6 +385,176 @@ async fn listings_survive_a_restart_and_leave_with_the_viewers_inventory() {
     assert!(get_catalog(&state.services, request_as("token-b"))
         .await
         .is_err());
+}
+
+/// The same movie on every server, under one ID per server.
+fn shared_movie() -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(json!({
+        "Items": [{"Id": "movie", "Type": "Movie", "Name": "Movie", "ProviderIds": {"Tmdb": "42"}}],
+        "TotalRecordCount": 1, "StartIndex": 0
+    }))
+}
+
+#[tokio::test]
+async fn a_listing_built_during_an_outage_is_never_restored_from_disk() {
+    let (mut state, _, sessions, upstreams) = setup().await;
+    state.config.write().await.merge_libraries = true;
+    for upstream in &upstreams {
+        Mock::given(path("/Items"))
+            .respond_with(shared_movie())
+            .mount(upstream)
+            .await;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let start = || {
+        std::sync::Arc::new(
+            super::snapshots::CatalogSnapshots::default().with_disk(dir.path().to_owned()),
+        )
+    };
+    let saved = || async {
+        for _ in 0..250 {
+            if saved_listings(dir.path()) > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        // Leave time for a write that should not happen.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        saved_listings(dir.path())
+    };
+    let query = "/Items?Recursive=true";
+    state.services.catalog_snapshots = start();
+    let alone = get_catalog(&state.services, outage_request(query, &sessions, 1))
+        .await
+        .unwrap();
+    let merged = get_catalog(&state.services, outage_request(query, &sessions, 2))
+        .await
+        .unwrap();
+    assert_eq!(merged["TotalRecordCount"], 1);
+    assert_ne!(alone["Items"][0]["Id"], merged["Items"][0]["Id"]);
+    assert_eq!(saved().await, 1, "only the complete listing is saved");
+    // Neither the next outage nor a restart brings the earlier ID back.
+    for restart in [false, true] {
+        if restart {
+            state.services.catalog_snapshots = start();
+        }
+        let again = get_catalog(&state.services, outage_request(query, &sessions, 1))
+            .await
+            .unwrap();
+        assert_eq!(again["Items"][0]["Id"], merged["Items"][0]["Id"]);
+    }
+}
+
+#[tokio::test]
+async fn a_full_build_that_outlives_its_server_replaces_listings_of_the_outage() {
+    let (state, _, sessions, upstreams) = setup().await;
+    state.config.write().await.merge_libraries = true;
+    Mock::given(path("/Items"))
+        .respond_with(shared_movie())
+        .mount(&upstreams[0])
+        .await;
+    Mock::given(path("/Items"))
+        .respond_with(shared_movie().set_delay(std::time::Duration::from_secs(1)))
+        .mount(&upstreams[1])
+        .await;
+    let query = "/Items?Recursive=true";
+    let read = |usable| get_catalog(&state.services, outage_request(query, &sessions, usable));
+    let reads = || async { upstreams[0].received_requests().await.unwrap().len() };
+    let outage = async {
+        // The full build is waiting for the second server when it is lost.
+        while upstreams[1].received_requests().await.unwrap().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        read(1).await.unwrap();
+        let before = reads().await;
+        read(1).await.unwrap();
+        assert_eq!(reads().await, before, "reused during the outage");
+        before
+    };
+    let (full, before) = tokio::join!(read(2), outage);
+    full.unwrap();
+    read(1).await.unwrap();
+    assert!(reads().await > before, "rebuilt after the full build ended");
+}
+
+#[tokio::test]
+async fn id_lookups_ignore_listings_of_an_earlier_outage() {
+    let (state, _, sessions, upstreams) = setup().await;
+    let named = |name: &str| {
+        ResponseTemplate::new(200).set_body_json(json!({
+            "Items": [{"Id": "movie", "Type": "Movie", "Name": name}],
+            "TotalRecordCount": 1, "StartIndex": 0
+        }))
+    };
+    Mock::given(path("/Items"))
+        .and(wiremock::matchers::query_param("Recursive", "true"))
+        .respond_with(named("Inventory"))
+        .mount(&upstreams[0])
+        .await;
+    Mock::given(path("/Items"))
+        .and(wiremock::matchers::query_param("Ids", "movie"))
+        .respond_with(named("Upstream"))
+        .mount(&upstreams[0])
+        .await;
+    let read = |path: String, usable| {
+        let request = outage_request(&path, &sessions, usable);
+        let state = &state;
+        async move { get_catalog(&state.services, request).await.unwrap() }
+    };
+    let listing = read("/Items?Recursive=true".into(), 1).await;
+    let lookup = format!("/Items?Ids={}", listing["Items"][0]["Id"].as_str().unwrap());
+    let name = |page: serde_json::Value| page["Items"][0]["Name"].as_str().unwrap().to_owned();
+    assert!(name(read(lookup.clone(), 1).await).starts_with("Inventory"));
+    // The second server returns and is lost again.
+    read(lookup.clone(), 2).await;
+    assert!(name(read(lookup, 1).await).starts_with("Upstream"));
+}
+
+#[tokio::test]
+async fn home_rows_use_the_feed_cache_during_an_outage_but_counts_do_not() {
+    for merged in [true, false] {
+        let (state, _, sessions, upstreams) = setup().await;
+        {
+            let mut config = state.config.write().await;
+            config.deduplicate_media = merged;
+            config.merge_libraries = merged;
+        }
+        Mock::given(path("/Items/Latest"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"Id": "movie", "Type": "Movie", "Name": "Movie"}
+            ])))
+            .mount(&upstreams[0])
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(shared_movie())
+            .mount(&upstreams[0])
+            .await;
+        let fetch = |path: &str| get_catalog(&state.services, outage_request(path, &sessions, 1));
+        let reads = || async { upstreams[0].received_requests().await.unwrap().len() };
+        // A complete index of the remaining server must not answer for both.
+        fetch("/Items?Recursive=true&Fields=DateCreated,Genres,Tags,MediaStreams")
+            .await
+            .unwrap();
+        for path in [
+            "/Items/Latest?Limit=10",
+            "/UserItems/Resume?Limit=10",
+            "/Shows/NextUp?Limit=10",
+        ] {
+            let before = reads().await;
+            for expected in [1, 1, 1, 2] {
+                if expected == 2 {
+                    state.catalog_snapshots.age();
+                }
+                fetch(path).await.unwrap();
+                assert_eq!(reads().await - before, expected, "{path}, merged: {merged}");
+            }
+        }
+        use super::derived::{read, Projection};
+        let counts = outage_request("/Items/Counts", &sessions, 1);
+        assert!(read(&state.services, &counts, Projection::Counts)
+            .await
+            .is_none());
+    }
 }
 
 #[tokio::test]
@@ -1826,6 +1996,300 @@ async fn next_up_and_resume_page_the_same_scan_across_window_sizes() {
             "playback invalidates the feed"
         );
     }
+}
+
+fn names(page: &serde_json::Value) -> Vec<&str> {
+    page["Items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["Name"].as_str().unwrap())
+        .collect()
+}
+
+/// A home row needs only the first page of each backend: one request each.
+/// Resume stays a Resume request, and recommendations keep each backend's
+/// order.
+#[tokio::test]
+async fn home_feeds_ask_each_backend_for_its_first_page_only() {
+    for merged in [false, true] {
+        for (endpoint, expected) in [
+            ("/Shows/NextUp", ["0-0", "1-0"]),
+            ("/UserItems/Resume", ["1-0", "0-0"]),
+            ("/LiveTv/Programs/Recommended", ["0-0", "1-0"]),
+        ] {
+            let (state, _, sessions, upstreams) = setup().await;
+            {
+                let mut config = state.config.write().await;
+                config.deduplicate_media = merged;
+                config.include_server_name_in_media = false;
+            }
+            for (index, upstream) in upstreams.iter().enumerate() {
+                Mock::given(method("GET"))
+                    .and(path(endpoint))
+                    .respond_with(move |_: &wiremock::Request| {
+                        ResponseTemplate::new(200).set_body_json(json!({
+                        "Items": (0..2).map(|i| {
+                            let id = format!("{index}-{i}");
+                            json!({"Id": id, "Name": id, "Type": "Episode", "UserData": {
+                                "PlaybackPositionTicks": 1, "PlayCount": 0, "Played": false,
+                                "IsFavorite": false, "Key": id, "ItemId": id,
+                                "LastPlayedDate": format!("2026-03-{:02}T0{index}:00:00Z", 20 - i)
+                            }})
+                        }).collect::<Vec<_>>(),
+                        "TotalRecordCount": 5000, "StartIndex": 0
+                    }))
+                    })
+                    .mount(upstream)
+                    .await;
+            }
+            let page = get_catalog(
+                &state.services,
+                request(
+                    &format!("{endpoint}?Limit=2&EnableTotalRecordCount=false"),
+                    &sessions,
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(names(&page), expected, "{endpoint}");
+            for upstream in &upstreams {
+                let requests = upstream.received_requests().await.unwrap();
+                assert_eq!(requests.len(), 1, "{endpoint}");
+                assert_eq!(requests[0].url.path(), endpoint);
+                let query = |name: &str| {
+                    requests[0]
+                        .url
+                        .query_pairs()
+                        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                        .map(|(_, value)| value.into_owned())
+                };
+                assert_eq!(query("Limit").as_deref(), Some("2"), "{endpoint}");
+                assert_eq!(query("StartIndex").as_deref().unwrap_or("0"), "0");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn slow_feed_refresh_finishes_after_the_reader_gets_the_previous_page() {
+    use std::time::Duration;
+    let (state, _, sessions, upstreams) = setup().await;
+    state.config.write().await.deduplicate_media = false;
+    state.config.write().await.include_server_name_in_media = false;
+    for (index, upstream) in upstreams.iter().enumerate() {
+        for version in ["old", "new"] {
+            let response = ResponseTemplate::new(200).set_body_json(json!({
+                "Items": [{"Id": index.to_string(), "Name": format!("{version}-{index}"), "Type": "Episode"}],
+                "TotalRecordCount": 1, "StartIndex": 0
+            }));
+            let delay = if version == "new" && index == 1 { 7 } else { 0 };
+            Mock::given(path("/Shows/NextUp"))
+                .respond_with(response.set_delay(Duration::from_secs(delay)))
+                .up_to_n_times(1)
+                .mount(upstream)
+                .await;
+        }
+    }
+    let read = || {
+        get_catalog(
+            &state.services,
+            request(
+                "/Shows/NextUp?Limit=2&EnableTotalRecordCount=false",
+                &sessions,
+            ),
+        )
+    };
+    assert_eq!(names(&read().await.unwrap()), ["old-0", "old-1"]);
+    state.catalog_snapshots.user_data_changed("viewer");
+    let previous = tokio::time::timeout(Duration::from_secs(6), read())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(names(&previous), ["old-0", "old-1"]);
+    state.catalog_snapshots.settle().await;
+    assert_eq!(names(&read().await.unwrap()), ["new-0", "new-1"]);
+    assert_eq!(all_requests(&upstreams).await, 4);
+}
+
+/// With nothing cached, the row shows the backends that answered. Slow
+/// requests go on, and the next read uses their answers.
+#[tokio::test]
+async fn a_cold_feed_uses_a_late_answer_on_the_next_read() {
+    use std::time::Duration;
+    // Backends that are all slow must not take turns in the row.
+    for delays in [[0, 7], [6, 7]] {
+        let (state, _, sessions, upstreams) = setup().await;
+        state.config.write().await.deduplicate_media = false;
+        state.config.write().await.include_server_name_in_media = false;
+        for (index, upstream) in upstreams.iter().enumerate() {
+            Mock::given(path("/Shows/NextUp"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({
+                            "Items": [{"Id": index.to_string(), "Name": index.to_string(), "Type": "Episode"}],
+                            "TotalRecordCount": 1, "StartIndex": 0
+                        }))
+                        .set_delay(Duration::from_secs(delays[index])),
+                )
+                .mount(upstream)
+                .await;
+        }
+        let read = || {
+            get_catalog(
+                &state.services,
+                request(
+                    "/Shows/NextUp?Limit=2&EnableTotalRecordCount=false",
+                    &sessions,
+                ),
+            )
+        };
+        assert_eq!(names(&read().await.unwrap()), ["0"]);
+        // The second read completes the row and the third finds it cached.
+        for _ in 0..2 {
+            assert_eq!(names(&read().await.unwrap()), ["0", "1"]);
+        }
+        assert_eq!(all_requests(&upstreams).await, 2);
+    }
+}
+
+#[tokio::test]
+async fn merged_resume_checks_a_known_copy_finished_elsewhere() {
+    use wiremock::matchers::query_param;
+    let (state, _, sessions, upstreams) = setup().await;
+    let movie = |played: bool, day: u8| {
+        json!({"Id":"movie", "Name":"Movie", "Type":"Movie", "MediaType":"Video",
+        "ProviderIds":{"Tmdb":"7"}, "UserData":{
+            "PlaybackPositionTicks": if played {0} else {100}, "Played":played, "PlayCount":i32::from(played),
+            "IsFavorite":false,"Key":"movie","ItemId":"movie","LastPlayedDate":format!("2026-03-{day:02}T00:00:00Z")}})
+    };
+    let page = |items: Vec<serde_json::Value>| {
+        ResponseTemplate::new(200).set_body_json(json!({
+        "Items":items, "TotalRecordCount":items.len(),"StartIndex":0}))
+    };
+    for upstream in &upstreams {
+        Mock::given(path("/Items"))
+            .and(query_param("Recursive", "true"))
+            .respond_with(page(vec![movie(false, 1)]))
+            .expect(1)
+            .mount(upstream)
+            .await;
+    }
+    let inventory = request("/Items?Recursive=true&Limit=1", &sessions);
+    let query = inventory.catalog_query();
+    super::get_listing(&state.services, inventory, query, true)
+        .await
+        .unwrap();
+    state.catalog_snapshots.user_data_changed("viewer");
+    Mock::given(path("/UserItems/Resume"))
+        .respond_with(page(vec![movie(false, 2)]))
+        .mount(&upstreams[0])
+        .await;
+    Mock::given(path("/UserItems/Resume"))
+        .respond_with(page(vec![]))
+        .mount(&upstreams[1])
+        .await;
+    Mock::given(path("/Items"))
+        .and(query_param("Ids", "movie"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .mount(&upstreams[1])
+        .await;
+    Mock::given(path("/Items"))
+        .and(query_param("Ids", "movie"))
+        .respond_with(page(vec![movie(true, 3)]))
+        .expect(1)
+        .mount(&upstreams[1])
+        .await;
+    let read = || {
+        get_catalog(
+            &state.services,
+            request(
+                "/UserItems/Resume?Limit=12&EnableTotalRecordCount=false&Fields=Overview",
+                &sessions,
+            ),
+        )
+    };
+    assert_eq!(read().await.unwrap()["Items"].as_array().unwrap().len(), 1);
+    assert_eq!(read().await.unwrap()["Items"], json!([]));
+    let requests = upstreams[1].received_requests().await.unwrap();
+    let lookup = requests
+        .iter()
+        .rfind(|request| request.url.path() == "/Items")
+        .unwrap();
+    assert!(lookup.url.query().unwrap().contains("Overview"));
+
+    // The copy is gone since the last inventory. That is an answer too.
+    state.catalog_snapshots.user_data_changed("viewer");
+    Mock::given(path("/Items"))
+        .and(query_param("Ids", "movie"))
+        .respond_with(page(vec![]))
+        .expect(1)
+        .with_priority(1)
+        .mount(&upstreams[1])
+        .await;
+    for _ in 0..2 {
+        assert_eq!(read().await.unwrap()["Items"].as_array().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn merged_next_up_checks_a_known_series_outside_the_other_page() {
+    use wiremock::matchers::query_param;
+    let (state, _, sessions, upstreams) = setup().await;
+    let page = |items: Vec<serde_json::Value>| {
+        ResponseTemplate::new(200).set_body_json(json!({
+        "Items":items, "TotalRecordCount":items.len(),"StartIndex":0}))
+    };
+    for upstream in &upstreams {
+        Mock::given(path("/Items"))
+            .and(query_param("Recursive", "true"))
+            .respond_with(page(vec![
+                json!({"Id":"series","Type":"Series","Name":"Show","ProviderIds":{"Tvdb":"42"}}),
+            ]))
+            .expect(1)
+            .mount(upstream)
+            .await;
+    }
+    let inventory = request("/Items?Recursive=true&Limit=1", &sessions);
+    let query = inventory.catalog_query();
+    super::get_listing(&state.services, inventory, query, true)
+        .await
+        .unwrap();
+    state.catalog_snapshots.user_data_changed("viewer");
+    let episode = |n: u8| {
+        json!({"Id":format!("episode-{n}"),"Type":"Episode","Name":format!("Episode {n}"),
+        "SeriesId":"series","ParentIndexNumber":1,"IndexNumber":n})
+    };
+    Mock::given(path("/Shows/NextUp"))
+        .respond_with(page(vec![episode(3)]))
+        .expect(1)
+        .mount(&upstreams[0])
+        .await;
+    Mock::given(path("/Shows/NextUp"))
+        .and(query_param("SeriesId", "series"))
+        .and(query_param("Limit", "1"))
+        .respond_with(page(vec![episode(8)]))
+        .expect(1)
+        .mount(&upstreams[1])
+        .await;
+    Mock::given(path("/Shows/NextUp"))
+        .respond_with(page(vec![
+            json!({"Id":"other","Name":"Other","Type":"Episode"}),
+        ]))
+        .expect(1)
+        .mount(&upstreams[1])
+        .await;
+    let row = get_catalog(
+        &state.services,
+        request(
+            "/Shows/NextUp?Limit=1&EnableTotalRecordCount=false",
+            &sessions,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(row["Items"][0]["IndexNumber"], 8);
 }
 
 async fn all_requests(upstreams: &[wiremock::MockServer]) -> usize {

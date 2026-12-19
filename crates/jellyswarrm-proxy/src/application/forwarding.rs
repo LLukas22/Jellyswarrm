@@ -26,6 +26,7 @@ use crate::{
             input::{routing_error, OperationRequest},
         },
     },
+    protocol::media::MediaResource,
     protocol::routes::PlaybackSessionAction,
     protocol::url::{decoded_path_segments, replace_path_id},
     translation::{
@@ -126,6 +127,9 @@ async fn prepare_report(
         .and_then(|body| body.as_bytes())
         .and_then(|bytes| serde_json::from_slice(bytes).ok())
         .ok_or_else(|| invalid("missing playback body"))?;
+    state
+        .bandwidth
+        .progress(&owner.session, &owner.server, action, &body);
     let mut rewritten = body.clone();
     if let Some(object) = rewritten.as_object_mut() {
         for (key, value) in object.iter_mut() {
@@ -310,6 +314,14 @@ async fn send(
     }
 
     let upstream = build_upstream_request(state, &prepared).await?;
+    let server = prepared.target.server();
+    let direct = server.media_streaming_mode == crate::config::MediaStreamingMode::Redirect;
+    if direct && MediaResource::classify(&server.url, upstream.url()) == MediaResource::Segment {
+        return Err(
+            ApplicationError::InvalidInput("direct HLS segment required")
+                .at(FailureStage::ResourceLookup),
+        );
+    }
     let page = if prepared.input.can_reuse_read() && cacheable_page(&prepared.path) {
         state
             .catalog_snapshots
@@ -333,6 +345,11 @@ async fn send(
                     .execute(upstream)
                     .await
                     .map_err(|error| ApplicationError::UpstreamTransport(error.without_url()))?;
+                if direct && crate::upstream::delivery::is_media_body(response.headers()) {
+                    return Err(ApplicationError::InvalidUpstreamPayload(
+                        "unexpected media on API route",
+                    ));
+                }
                 let status = response.status();
                 if status.is_success() {
                     observe_success(state, &prepared).await;

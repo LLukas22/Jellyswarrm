@@ -13,10 +13,9 @@ use crate::{
     config::MediaStreamingMode,
     domain::ids::{BackendItemId, PlaybackSessionId, ViewerId, VirtualItemId},
     playback::PlaybackSession,
-    protocol::caller::JellyfinAuthorization,
-    servers::storage::Server,
+    protocol::{caller::JellyfinAuthorization, media::MediaResource},
     upstream::{
-        delivery::{self, DeliveryResponse},
+        delivery::{self, DeliveryBody, DeliveryResponse},
         hls::HlsContext,
     },
 };
@@ -123,50 +122,91 @@ async fn delivery_target(
 
 async fn forward_media_request(
     state: &MediaServices,
-    server: &Server,
+    target: &AuthorizedTarget,
     request: reqwest::Request,
-    log_label: &str,
-    proxy_api_key: Option<&str>,
-    viewer: Option<&str>,
+    caller: &RequestContext,
 ) -> Result<DeliveryResponse, ApplicationError> {
-    let url = request.url().clone();
+    let server = target.server();
+    let kind = MediaResource::classify(&server.url, request.url());
+    let mode = server.media_streaming_mode;
+    debug!(?kind, ?mode, server = %server.name, path = request.url().path(), "Delivering media");
 
-    match server.media_streaming_mode {
-        MediaStreamingMode::Redirect => {
-            // Debug, not info: this runs for every segment and range request.
-            debug!(
-                "Redirecting {} via {}: {}",
-                log_label,
-                server.name,
-                url.path()
+    let proxy_key = proxy_api_key(caller);
+    let viewer = caller
+        .user()
+        .filter(|_| proxy_key.is_some())
+        .map(|user| user.id.as_str());
+    let timeout = state.config.read().await.timeout;
+    let hls = HlsContext::new(
+        &state.translation.url_processor,
+        server,
+        proxy_key.as_deref(),
+        viewer,
+        timeout,
+    );
+    if mode == MediaStreamingMode::Redirect {
+        if kind == MediaResource::Segment {
+            // A stale playlist must not turn Redirect into a relay.
+            return Err(
+                ApplicationError::InvalidInput("direct HLS segment required")
+                    .at(FailureStage::ResourceLookup),
             );
-            let token = JellyfinAuthorization::from_headers_url(request.headers(), request.url())
-                .and_then(|auth| auth.token());
-            delivery::redirect(&request, token.as_deref()).map_err(ApplicationError::from)
         }
-        MediaStreamingMode::Proxy => {
-            debug!(
-                "Proxying {} from {}: {}",
-                log_label,
-                server.name,
-                url.path()
-            );
-            let timeout = state.config.read().await.timeout;
-            let context = delivery::DeliveryContext::new(
-                &state.streaming_reqwest_client,
-                HlsContext::new(
-                    &state.translation.url_processor,
-                    server,
-                    proxy_api_key,
-                    viewer,
-                    timeout,
-                ),
-            );
-            delivery::proxy(&context, request)
-                .await
-                .map_err(ApplicationError::from)
+        let token = backend_token(&request);
+        if kind.is_progressive() {
+            return delivery::redirect(&request, token.as_deref()).map_err(ApplicationError::from);
+        }
+        let context =
+            delivery::DeliveryContext::new(&state.hls_client, hls.direct_media(token.as_deref()));
+        let url = request.url().clone();
+        let response = delivery::proxy(&context, request).await?;
+        return direct_response(kind, url, token.as_deref(), response);
+    }
+
+    let client = if kind.is_progressive() {
+        &state.streaming_reqwest_client
+    } else {
+        &state.hls_client
+    };
+    let context = delivery::DeliveryContext::new(client, hls);
+    let mut response = delivery::proxy(&context, request).await?;
+    if let Some(session) = target.session().filter(|_| response.status.is_success()) {
+        if let DeliveryBody::Stream(body) = response.body {
+            let length = response.headers.get(hyper::header::CONTENT_LENGTH);
+            let length = length.and_then(|length| length.to_str().ok()?.parse().ok());
+            let body = state.bandwidth.metered(session, server, length, body);
+            response.body = DeliveryBody::Stream(Box::pin(body));
         }
     }
+    Ok(response)
+}
+
+/// Never relay a binary media body in Redirect mode. Universal audio may
+/// negotiate a progressive file even when the player requested HLS.
+fn direct_response(
+    kind: MediaResource,
+    url: url::Url,
+    token: Option<&str>,
+    response: DeliveryResponse,
+) -> Result<DeliveryResponse, ApplicationError> {
+    if !matches!(response.body, DeliveryBody::Stream(_)) {
+        return Ok(response);
+    }
+    let media = delivery::is_media_body(&response.headers);
+    match kind {
+        MediaResource::Universal if media && response.status.is_success() => {
+            delivery::redirect_url(url, token).map_err(ApplicationError::from)
+        }
+        MediaResource::Subtitle | MediaResource::Sidecar if !media => Ok(response),
+        _ => Err(ApplicationError::InvalidUpstreamPayload(
+            "unexpected HLS media body",
+        )),
+    }
+}
+
+fn backend_token(request: &reqwest::Request) -> Option<String> {
+    JellyfinAuthorization::from_headers_url(request.headers(), request.url())
+        .and_then(|auth| auth.token())
 }
 
 fn proxy_api_key(context: &RequestContext) -> Option<String> {
@@ -186,14 +226,17 @@ fn request_user_id(context: &RequestContext) -> Option<&str> {
     })
 }
 
-/// Downloads retain fallback-proxy ownership and credential resolution, but use
-/// streaming transport rather than buffering the entire file as an API response.
+/// Resolve file ownership and apply the same delivery policy as progressive playback.
 pub(crate) async fn get_download(
     state: &MediaServices,
     operation: OperationRequest,
 ) -> Result<DeliveryResponse, ApplicationError> {
     let resolved = operation.resolve_target(state).await?;
     let request = operation.build_for(state, &resolved.target).await?;
+    if resolved.target.server().media_streaming_mode == MediaStreamingMode::Redirect {
+        let token = backend_token(&request);
+        return delivery::redirect(&request, token.as_deref()).map_err(ApplicationError::from);
+    }
     let timeout = state.config.read().await.timeout;
     let proxy_api_key = proxy_api_key(&operation.context);
     let context = delivery::DeliveryContext::new(
@@ -216,7 +259,6 @@ pub(crate) async fn get_video_resource(
     mut operation: OperationRequest,
 ) -> Result<DeliveryResponse, ApplicationError> {
     let resolved = operation.resolve_target(state).await?;
-    let proxy_api_key = proxy_api_key(&operation.context);
     let id = extract_stream_item_id(operation.original_request.url().path())
         .ok_or_else(|| {
             ApplicationError::InvalidInput("missing stream item").at(FailureStage::ResourceLookup)
@@ -239,19 +281,7 @@ pub(crate) async fn get_video_resource(
     )
     .await?;
     let request = operation.build_for(state, &target).await?;
-    forward_media_request(
-        state,
-        target.server(),
-        request,
-        "media resource",
-        proxy_api_key.as_deref(),
-        operation
-            .context
-            .user()
-            .filter(|_| proxy_api_key.is_some())
-            .map(|user| user.id.as_str()),
-    )
-    .await
+    forward_media_request(state, &target, request, &operation.context).await
 }
 
 pub(crate) async fn get_stream(
@@ -259,7 +289,6 @@ pub(crate) async fn get_stream(
     mut operation: OperationRequest,
 ) -> Result<DeliveryResponse, ApplicationError> {
     let resolved = operation.resolve_target(state).await?;
-    let proxy_api_key = proxy_api_key(&operation.context);
     let item_id =
         extract_stream_item_id(operation.original_request.url().path()).map(VirtualItemId::from);
     let session_id = extract_play_session_id(operation.original_request.url())?;
@@ -271,68 +300,31 @@ pub(crate) async fn get_stream(
         None
     };
 
-    let Some(play_session) = play_session else {
-        let target = delivery_target(
-            state,
-            &mut operation,
-            resolved.target,
-            &delivery_item,
-            None,
-            SelectionPolicy::Direct,
-        )
-        .await?;
-        let server = target.server().clone();
-        let request = operation.build_for(state, &target).await?;
-        let original_item_id =
-            extract_stream_item_id(request.url().path()).map(BackendItemId::from);
-        let response = forward_media_request(
-            state,
-            &server,
-            request,
-            "media stream",
-            proxy_api_key.as_deref(),
-            operation
-                .context
-                .user()
-                .filter(|_| proxy_api_key.is_some())
-                .map(|user| user.id.as_str()),
-        )
-        .await?;
+    let target = delivery_target(
+        state,
+        &mut operation,
+        resolved.target,
+        &delivery_item,
+        play_session.as_ref(),
+        SelectionPolicy::Direct,
+    )
+    .await?;
+    let request = operation.build_for(state, &target).await?;
+    let original_item_id = extract_stream_item_id(request.url().path()).map(BackendItemId::from);
+    let response = forward_media_request(state, &target, request, &operation.context).await?;
+    if play_session.is_none() {
         super::lifecycle::PlaybackLifecycle::new(&state.playback_registry)
             .direct_stream(
                 response.status,
                 session_id.as_ref(),
                 item_id.as_ref(),
                 user_id.as_ref(),
-                server.id,
+                target.server().id,
                 original_item_id,
             )
             .await;
-        return Ok(response);
-    };
-    let target = delivery_target(
-        state,
-        &mut operation,
-        resolved.target,
-        &delivery_item,
-        Some(&play_session),
-        SelectionPolicy::Direct,
-    )
-    .await?;
-    let request = operation.build_for(state, &target).await?;
-    forward_media_request(
-        state,
-        target.server(),
-        request,
-        "media stream",
-        proxy_api_key.as_deref(),
-        operation
-            .context
-            .user()
-            .filter(|_| proxy_api_key.is_some())
-            .map(|user| user.id.as_str()),
-    )
-    .await
+    }
+    Ok(response)
 }
 
 #[cfg(test)]
@@ -340,6 +332,7 @@ mod tests {
     use super::*;
     use crate::application::playback::target::matching_session as matching_play_session;
     use crate::domain::ids::ServerId;
+    use crate::servers::storage::Server;
     use crate::test_support::MediaFixture;
     use hyper::StatusCode;
 
@@ -536,6 +529,50 @@ mod tests {
             Some("upstream-item")
         );
         assert!(upstream.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn redirect_mode_proxies_hls_universal_audio_instead_of_redirecting() {
+        let (state, server, context, item, upstream) =
+            direct_fixture(MediaStreamingMode::Redirect).await;
+        wiremock::Mock::given(wiremock::matchers::path("/Audio/upstream-item/universal"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_raw(
+                "#EXTM3U\n#EXTINF:4.0,\nhls1/main/0.aac?PlaySessionId=hls\n",
+                "application/x-mpegURL",
+            ))
+            .expect(1)
+            .mount(&upstream)
+            .await;
+        let response = get_stream(&state, OperationRequest {
+            original_request: reqwest::Request::new(reqwest::Method::GET,
+                format!("http://proxy.example/Audio/{item}/universal?PlaySessionId=hls&TranscodingProtocol=hls").parse().unwrap()),
+            context, body_analysis: None,
+        }).await.unwrap();
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(
+            response.headers[hyper::header::CONTENT_TYPE],
+            "application/vnd.apple.mpegurl"
+        );
+        let delivery::DeliveryBody::Playlist(text) = response.body else {
+            panic!("expected a rewritten playlist");
+        };
+        // An unauthenticated backend still gets an absolute direct link.
+        let segment = text.lines().nth(2).unwrap();
+        assert!(segment.starts_with(&upstream.uri()), "{segment}");
+        assert!(
+            segment.contains("/hls1/main/0.aac?PlaySessionId=hls"),
+            "{segment}"
+        );
+        // The universal request was answered once, and bound like a redirect.
+        upstream.verify().await;
+        let (binding, _) = state
+            .playback_registry
+            .resolve_report_session("hls", "viewer")
+            .await
+            .unwrap()
+            .unwrap()
+            .into_parts();
+        assert_eq!(binding.server_id, server.id);
     }
 
     fn playback_session(session_id: &str, user_id: &str, server_id: i64) -> PlaybackSession {

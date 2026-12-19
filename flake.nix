@@ -45,6 +45,9 @@
             lockFile = ./Cargo.lock;
           };
 
+          # Flake sources have no .git directory to read the commit from.
+          JELLYSWARRM_BUILD_COMMIT = self.rev or self.dirtyRev or "";
+
           nativeBuildInputs = with pkgs; [
             pkg-config
             makeBinaryWrapper

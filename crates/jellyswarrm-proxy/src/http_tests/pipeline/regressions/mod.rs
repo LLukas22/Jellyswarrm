@@ -164,7 +164,8 @@ async fn regression_redirect_authenticates_at_the_backend() {
         .update_server_media_streaming_mode(server.id, MediaStreamingMode::Redirect)
         .await
         .unwrap();
-    let upstream_path = format!("/Videos/{}/master.m3u8", mapping.original_media_id.as_str());
+    // Progressive media keeps its redirect; HLS never gets one (see below).
+    let upstream_path = format!("/Videos/{}/stream.webm", mapping.original_media_id.as_str());
     Mock::given(path(&upstream_path))
         .respond_with(ResponseTemplate::new(401))
         .with_priority(10)
@@ -185,7 +186,7 @@ async fn regression_redirect_authenticates_at_the_backend() {
         vec![("X-MediaBrowser-Token", f.user.fixture_token.clone())],
     ] {
         let mut request = client.get(format!(
-            "{}/Videos/{}/master.m3u8?Static=true",
+            "{}/Videos/{}/stream.webm?Static=true",
             f.url, f.items[0]
         ));
         for (key, value) in headers {
@@ -204,6 +205,135 @@ async fn regression_redirect_authenticates_at_the_backend() {
         );
         assert_eq!(response.text().await.unwrap(), "authenticated media");
     }
+}
+
+/// Apple's HLS authoring specification forbids redirects for HLS media (§8.18)
+/// and requires gzip for playlists (§10.1). Redirect mode serves playlists
+/// itself, links segments to the backend and rejects stale proxy links.
+#[tokio::test]
+async fn regression_redirect_mode_never_redirects_hls() {
+    use std::io::Read;
+    let f = Fixture::new().await;
+    healthy(&f).await;
+    let (mapping, server) = f
+        .state
+        .media_storage
+        .get_media_mapping_with_server(&f.items[0].as_str().into())
+        .await
+        .unwrap()
+        .unwrap();
+    f.state
+        .server_storage
+        .update_server_media_streaming_mode(server.id, MediaStreamingMode::Redirect)
+        .await
+        .unwrap();
+    let original = mapping.original_media_id.as_str();
+    let segments = (0..40)
+        .map(|index| format!("#EXTINF:4.0,\nhls1/main/{index}.ts?DeviceId=tv\n"))
+        .collect::<String>();
+    Mock::given(path(format!("/Videos/{original}/main.m3u8")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Vary", "Origin")
+                .set_body_raw(
+                    format!("#EXTM3U\n{segments}#EXT-X-ENDLIST\n"),
+                    "application/x-mpegURL",
+                ),
+        )
+        .expect(2)
+        .mount(&f.upstreams[0])
+        .await;
+    Mock::given(path(format!("/Videos/{original}/hls1/main/0.ts")))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(vec![0x47, 1, 2, 3], "video/mp2t"))
+        .expect(0)
+        .mount(&f.upstreams[0])
+        .await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_gzip()
+        .build()
+        .unwrap();
+    let playlist = format!("{}/Videos/{}/main.m3u8", f.url, f.items[0]);
+    let mut texts = Vec::new();
+    for accept in ["gzip, deflate", "identity"] {
+        let response = client
+            .get(&playlist)
+            .header("Authorization", auth(&f.user, "tv"))
+            .header("Accept-Encoding", accept)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{accept}");
+        let headers = response.headers().clone();
+        assert_eq!(headers["Content-Type"], "application/vnd.apple.mpegurl");
+        let vary = headers
+            .get_all("vary")
+            .iter()
+            .flat_map(|h| h.to_str().unwrap().split(','))
+            .map(str::trim)
+            .collect::<Vec<_>>();
+        assert!(vary.contains(&"Origin"));
+        assert_eq!(
+            vary.iter()
+                .filter(|v| v.eq_ignore_ascii_case("accept-encoding"))
+                .count(),
+            1
+        );
+        assert_eq!(headers["Cache-Control"], "private, no-store");
+        let bytes = response.bytes().await.unwrap();
+        let text = if accept.starts_with("gzip") {
+            assert_eq!(headers["Content-Encoding"], "gzip");
+            let mut text = String::new();
+            flate2::read::GzDecoder::new(bytes.as_ref())
+                .read_to_string(&mut text)
+                .unwrap();
+            text
+        } else {
+            assert!(!headers.contains_key("Content-Encoding"));
+            String::from_utf8(bytes.to_vec()).unwrap()
+        };
+        texts.push(text);
+    }
+    assert_eq!(texts[0], texts[1]);
+    let first = texts[0].lines().nth(2).unwrap();
+    assert_eq!(
+        first,
+        format!(
+            "{}/Videos/{original}/hls1/main/0.ts?DeviceId=tv&ApiKey=backend-token-0",
+            f.upstreams[0].uri()
+        )
+    );
+    assert!(!texts[0].contains(&f.user.fixture_token));
+
+    // Stale segment URLs cannot turn the proxy into a relay.
+    let response = client
+        .get(format!(
+            "{}/Videos/{}/hls1/main/0.ts?DeviceId=tv",
+            f.url, f.items[0]
+        ))
+        .header("Authorization", auth(&f.user, "tv"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert!(response.headers().get("Location").is_none());
+    assert!(response.bytes().await.unwrap().is_empty());
+    f.upstreams[0].verify().await;
+    let requests = f.upstreams[0].received_requests().await.unwrap();
+    for request in requests
+        .iter()
+        .filter(|request| request.url.path().starts_with("/Videos/"))
+    {
+        let identity = format!("{:?} {}", request.headers, request.url);
+        assert!(identity.contains("backend-token-0"));
+        assert!(!identity.contains(&f.user.fixture_token));
+    }
+    assert!(!f.upstreams[1]
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .any(|request| request.url.path().starts_with("/Videos/")));
 }
 
 #[tokio::test]

@@ -108,6 +108,14 @@ pub(crate) async fn fixture_member_parent_ids(
 }
 
 pub(crate) fn request(path: &str, sessions: &[(AuthorizationSession, Server)]) -> OperationRequest {
+    outage_request(path, sessions, sessions.len())
+}
+
+pub(super) fn outage_request(
+    path: &str,
+    sessions: &[(AuthorizationSession, Server)],
+    usable: usize,
+) -> OperationRequest {
     let original_request = reqwest::Request::new(
         reqwest::Method::GET,
         url::Url::parse(&format!("http://localhost{path}")).unwrap(),
@@ -116,7 +124,7 @@ pub(crate) fn request(path: &str, sessions: &[(AuthorizationSession, Server)]) -
         &original_request,
         None,
         None,
-        Some(sessions.to_vec()),
+        Some(sessions[..usable].to_vec()),
         Some(VirtualLibraryAccessScope::new(
             "viewer",
             sessions.iter().map(|(_, server)| server.id),
@@ -2423,7 +2431,11 @@ async fn home_windows_follow_playback_and_keep_filters_and_offsets_separate() {
         .await
         .unwrap();
     let resume = "/UserItems/Resume?MediaTypes=Video&Limit=1";
-    for _ in 0..2 {
+    for aged in [false, true] {
+        // An aged inventory still answers while the preload worker refreshes it.
+        if aged {
+            state.catalog_snapshots.age();
+        }
         assert_eq!(
             read(resume).await.unwrap()["Items"][0]["Name"],
             "episode-1-2"

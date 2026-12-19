@@ -1,7 +1,7 @@
 //! Map application errors and their workflow stage to HTTP status codes.
 use crate::{
     application::{
-        error::{ApplicationError, FailureStage},
+        error::{diagnostic, ApplicationError, FailureStage},
         playback::target::ResolutionError,
         request::context::TargetError,
     },
@@ -18,9 +18,12 @@ use hyper::StatusCode;
 impl IntoResponse for ApplicationError {
     fn into_response(self) -> Response {
         let status = status(&self);
-        if status.is_server_error() {
-            // Without this the access log shows only the status code, which
-            // cannot tell an upstream timeout from an offline owner.
+        if status == StatusCode::INTERNAL_SERVER_ERROR {
+            // A local failure: the client gets no details, so the log has to have them.
+            tracing::error!(cause = %diagnostic(&self), "Request failed");
+        } else if status.is_server_error() {
+            // An upstream timeout, an offline owner or an unreachable backend:
+            // without this the access log shows only the status code.
             tracing::warn!(%status, cause = %failure_summary(&self), "Request failed");
         }
         match client_message(&self) {
@@ -282,7 +285,10 @@ mod tests {
                 StatusCode::BAD_GATEWAY,
             ),
             (
-                ApplicationError::InvalidProcessedJson(json_error()),
+                ApplicationError::InvalidProcessedJson(crate::application::error::PayloadError {
+                    path: "Items[0]".into(),
+                    cause: json_error(),
+                }),
                 StatusCode::INTERNAL_SERVER_ERROR,
             ),
         ] {

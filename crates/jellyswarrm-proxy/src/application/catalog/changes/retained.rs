@@ -17,6 +17,8 @@ impl Source {
         Self::write(limit, |writer| Ok(serde_json::to_writer(writer, response)?))
     }
 
+    /// Keep the backends' own names. Reuse presents the items again, which
+    /// would add a second server label.
     pub(super) fn encode_listing(
         listing: &super::super::item_store::StoredListing,
         limit: usize,
@@ -26,7 +28,7 @@ impl Source {
             if counted {
                 writer.write_all(b"{\"Items\":")?;
             }
-            listing.write_items(&mut *writer)?;
+            listing.write_unpresented_items(&mut *writer)?;
             if counted {
                 write!(
                     writer,

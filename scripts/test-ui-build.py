@@ -23,14 +23,19 @@ class UiBuildTests(unittest.TestCase):
     def setUp(self):
         self.fixture = tempfile.TemporaryDirectory(prefix="jellyswarrm-ui-fixture-")
         self.addCleanup(self.fixture.cleanup)
-        self.manifest = Path(self.fixture.name)
+        self.repository = Path(self.fixture.name)
+        self.manifest = self.repository / "crates/jellyswarrm-proxy"
+        self.manifest.mkdir(parents=True)
         self.index = self.manifest / "static/index.html"
 
-    def run_build(self, profile="debug", allow_placeholder=False):
+    def run_build(self, profile="debug", allow_placeholder=False, commit=None):
         env = os.environ.copy()
         env["CARGO_MANIFEST_DIR"] = str(self.manifest)
         env["PROFILE"] = profile
         env.pop("JELLYSWARRM_ALLOW_PLACEHOLDER_UI", None)
+        env.pop("JELLYSWARRM_BUILD_COMMIT", None)
+        if commit is not None:
+            env["JELLYSWARRM_BUILD_COMMIT"] = commit
         if allow_placeholder:
             env["JELLYSWARRM_ALLOW_PLACEHOLDER_UI"] = "1"
         # A build must not need git, npm, or any other external command.
@@ -82,6 +87,53 @@ class UiBuildTests(unittest.TestCase):
         result = self.run_build()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("just ui", self.index.read_text())
+
+    def write_git(self, path, content):
+        target = self.repository / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content)
+
+    def assert_build_hash(self, expected, **kwargs):
+        result = self.run_build(**kwargs)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        prefix = "cargo:rustc-env=JELLYSWARRM_BUILD_HASH="
+        hashes = [
+            line[len(prefix):]
+            for line in result.stdout.splitlines()
+            if line.startswith(prefix)
+        ]
+        self.assertEqual(hashes, [] if expected is None else [expected])
+
+    def test_build_hash_is_optional(self):
+        self.assert_build_hash(None)
+        self.assert_build_hash(None, commit="")
+
+    def test_build_hash_from_detached_head(self):
+        self.write_git(".git/HEAD", "a" * 40 + "\n")
+        self.assert_build_hash("aaaaaaa")
+
+    def test_build_hash_prefers_loose_over_packed_ref(self):
+        self.write_git(".git/HEAD", "ref: refs/heads/feat/x\n")
+        self.write_git(
+            ".git/packed-refs",
+            "# pack-refs with: peeled fully-peeled sorted\n"
+            + "c" * 40 + " refs/heads/feat/other\n"
+            + "b" * 40 + " refs/heads/feat/x\n",
+        )
+        self.assert_build_hash("bbbbbbb")
+        self.write_git(".git/refs/heads/feat/x", "a" * 40 + "\n")
+        self.assert_build_hash("aaaaaaa")
+
+    def test_build_hash_in_linked_worktree(self):
+        self.write_git(".git", "gitdir: main.git/worktrees/x\n")
+        self.write_git("main.git/worktrees/x/HEAD", "ref: refs/heads/x\n")
+        self.write_git("main.git/worktrees/x/commondir", "../..\n")
+        self.write_git("main.git/refs/heads/x", "a" * 40 + "\n")
+        self.assert_build_hash("aaaaaaa")
+
+    def test_build_hash_environment_override(self):
+        self.write_git(".git/HEAD", "a" * 40 + "\n")
+        self.assert_build_hash("bbbbbbb", commit="b" * 40)
 
 
 if __name__ == "__main__":

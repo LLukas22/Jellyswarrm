@@ -12,6 +12,21 @@ pub(crate) enum MappingCredentialError {
 }
 
 impl UserAuthorizationService {
+    /// Directory lookups only need names, never mapping credentials.
+    pub(crate) async fn mapped_usernames(
+        &self,
+        server_id: ServerId,
+    ) -> Result<Vec<(String, String)>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT m.mapped_username, u.original_username FROM server_mappings m
+             JOIN users u ON u.id = m.user_id WHERE m.server_id = ?
+             ORDER BY u.original_username COLLATE NOCASE",
+        )
+        .bind(server_id.as_i64())
+        .fetch_all(&self.pool)
+        .await
+    }
+
     pub(super) fn mapping_credentials_changed(
         &self,
         existing_mapping: &ServerMapping,
@@ -420,10 +435,11 @@ impl UserAuthorizationService {
             MappingAuth::Password { password, .. } => ("mapped_password", password.as_str()),
             MappingAuth::QuickConnect { token, .. } => ("encrypted_token", token.as_str()),
         };
-        let updated = sqlx::query(&format!(
+        // Only the two column literals above enter the statement. Values are bound.
+        let updated = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE server_mappings SET {column} = ?, credential_format = 'session_v1', updated_at = CURRENT_TIMESTAMP \
              WHERE id = ? AND credential_format = 'legacy' AND {column} = ?"
-        ))
+        )))
         .bind(ciphertext.as_str()).bind(mapping.id).bind(old_value)
         .execute(&self.pool).await?;
         if updated.rows_affected() == 0 {

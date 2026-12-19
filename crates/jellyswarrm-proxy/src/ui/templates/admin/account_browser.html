@@ -1,0 +1,128 @@
+<dialog id="account-browser" aria-labelledby="account-title">
+    <article>
+        <header>
+            <button type="button" aria-label="Close" rel="prev" onclick="this.closest('dialog').close()"></button>
+            <h3 id="account-title">Server accounts</h3>
+        </header>
+        <div class="account-filters">
+            <input type="search" aria-label="Search server and local usernames" placeholder="Search usernames" autofocus>
+            <select aria-label="Filter by server">
+                <option value="">All servers</option>
+                {% for server in servers %}
+                <option value="{{ server.id }}">{{ server.name }}</option>
+                {% endfor %}
+            </select>
+        </div>
+        <div class="account-options">
+            <label><input type="checkbox"> Unlinked only</label>
+            <small hidden></small>
+        </div>
+        <div class="account-results">
+            {% for server in servers %}
+            <section data-server="{{ server.id }}" aria-labelledby="directory-{{ server.id }}">
+                <div class="account-heading server-actions">
+                    <h4 id="directory-{{ server.id }}">{{ server.name }} <small></small></h4>
+                    <button type="button" class="outline secondary server-action"
+                        aria-label="Refresh {{ server.name }}"
+                        hx-get="/{{ ui_route }}/users/discovered/{{ server.id }}"
+                        hx-target="#accounts-{{ server.id }}"
+                        hx-disabled-elt="this"
+                        hx-on::before-request="this.closest('section').querySelector('small').textContent = ''; event.detail.target.textContent = 'Loading accounts…'"
+                        hx-on::after-request="if (!event.detail.successful) event.detail.target.textContent = 'Could not load accounts. Try refreshing.'"
+                    >Refresh</button>
+                </div>
+                <div id="accounts-{{ server.id }}" role="status"></div>
+            </section>
+            {% endfor %}
+        </div>
+    </article>
+</dialog>
+<script>
+(() => {
+    const dialog = document.getElementById('account-browser');
+    const search = dialog.querySelector('input[type=search]');
+    const server = dialog.querySelector('select');
+    const unlinked = dialog.querySelector('input[type=checkbox]');
+    const sections = dialog.querySelectorAll('section');
+    let mapping;
+    let available;
+
+    function filterAccounts() {
+        const query = search.value.trim().toLowerCase();
+        for (const section of sections) {
+            const rows = section.querySelectorAll('[data-account]');
+            if (!rows.length) continue;
+            let count = 0;
+            for (const row of rows) {
+                const local = row.querySelector('[data-local]')?.textContent || '';
+                row.hidden = (unlinked.checked && row.dataset.linked === 'true') ||
+                    !(row.dataset.account.toLowerCase().includes(query) || local.toLowerCase().includes(query));
+                if (!row.hidden) count++;
+            }
+            section.querySelector('h4 small').textContent = count === rows.length ? count : count + ' of ' + rows.length;
+            section.querySelector('[data-empty]').hidden = count > 0;
+        }
+    }
+
+    function showServers() {
+        for (const section of sections) {
+            const id = section.dataset.server;
+            section.hidden = (server.value !== '' && server.value !== id) || !available.has(id);
+            if (!section.hidden && !section.dataset.requested) {
+                section.dataset.requested = 'true';
+                section.querySelector('button').click();
+            }
+        }
+    }
+
+    dialog.browseAccounts = (form) => {
+        mapping = form;
+        dialog.classList.toggle('is-picking', !!form);
+        dialog.querySelector('h3').textContent = form
+            ? 'Choose an account for ' + form.closest('article').dataset.username
+            : 'Server accounts';
+        dialog.showModal();
+        search.value = '';
+        unlinked.checked = false;
+        const choices = form ? form.elements.server_id : server;
+        available = new Set(Array.from(choices.options, option => option.value).filter(Boolean));
+        for (const option of server.options) {
+            option.hidden = option.disabled = option.value !== '' && !available.has(option.value);
+        }
+        const hiddenCount = sections.length - available.size;
+        const note = dialog.querySelector('.account-options small');
+        note.hidden = hiddenCount === 0;
+        note.textContent = hiddenCount === 1
+            ? '1 server hidden because it’s already mapped.'
+            : hiddenCount + ' servers hidden because they’re already mapped.';
+        server.hidden = available.size <= 1;
+        server.value = form?.elements.server_id.value || '';
+        dialog.querySelector('.account-results').scrollTop = 0;
+        for (const section of sections) delete section.dataset.requested;
+        showServers();
+    };
+
+    dialog.addEventListener('close', () => {
+        mapping = null;
+    });
+    server.addEventListener('change', showServers);
+    search.addEventListener('input', filterAccounts);
+    unlinked.addEventListener('change', filterAccounts);
+    dialog.addEventListener('htmx:afterSwap', filterAccounts);
+    dialog.addEventListener('click', event => {
+        const row = event.target.closest('[data-account] button')?.closest('[data-account]');
+        if (!row || !mapping?.isConnected) return;
+        const fields = mapping.elements;
+        const section = row.closest('section');
+        if (section.hidden || !available.has(section.dataset.server)) return;
+        fields.server_id.value = section.dataset.server;
+        fields.mapped_username.value = row.dataset.account;
+        fields.mapped_password.value = '';
+        if (fields.mapped_password.type === 'text') {
+            togglePasswordFieldForButton(fields.mapped_password.closest('.password-input').querySelector('button'));
+        }
+        dialog.close();
+        fields.mapped_password.focus();
+    });
+})();
+</script>

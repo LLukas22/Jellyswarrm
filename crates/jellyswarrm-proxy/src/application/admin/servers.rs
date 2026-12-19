@@ -76,7 +76,10 @@ impl ServerCredentials {
         // This login is only proof of credentials/role, not a saved credential.
         // Close it on both role rejection and later encryption/storage failure.
         if let Err(error) = client.logout().await {
-            tracing::debug!(%error, "Could not close administrator verification session");
+            tracing::debug!(
+                error = &error as &dyn std::error::Error,
+                "Could not close administrator verification session"
+            );
         }
         if !user.policy.is_some_and(|policy| policy.is_administrator) {
             return Err(ServerCredentialError::NotAdministrator);

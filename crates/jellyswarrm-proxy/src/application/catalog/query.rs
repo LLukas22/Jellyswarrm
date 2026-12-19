@@ -33,6 +33,8 @@ pub(crate) enum CatalogEndpoint {
     ShowEpisodes,
     /// `/LiveTv/Programs`
     LiveTvPrograms,
+    /// `/LiveTv/Programs/Recommended`
+    RecommendedPrograms,
     /// Artist and album-artist directories.
     Artists,
     /// Listings without endpoint-specific policy, such as `/Genres`.
@@ -60,6 +62,7 @@ impl CatalogEndpoint {
             [.., "shows", _, "seasons"] => Self::ShowSeasons,
             [.., "shows", _, "episodes"] => Self::ShowEpisodes,
             [.., "livetv", "programs"] => Self::LiveTvPrograms,
+            [.., "livetv", "programs", "recommended"] => Self::RecommendedPrograms,
             [.., "artists"] | [.., "artists", "albumartists"] => Self::Artists,
             [.., "items"] => Self::Items,
             _ => Self::Other,
@@ -78,7 +81,11 @@ impl CatalogEndpoint {
 
     /// Windowed feeds rather than listings of a stable collection.
     pub(super) fn is_feed(self) -> bool {
-        self.is_upstream_limited() || matches!(self, Self::Resume | Self::NextUp)
+        self.is_upstream_limited()
+            || matches!(
+                self,
+                Self::Resume | Self::NextUp | Self::RecommendedPrograms
+            )
     }
 
     /// The listing `Resume` filters, in the spelling and under the prefix of
@@ -132,21 +139,23 @@ fn is_user_scoped(path: &str) -> bool {
 
 /// Only display and paging parameters: no ParentId, Recursive or filters.
 pub(super) fn has_only_presentation_parameters(url: &url::Url) -> bool {
-    url.query_pairs().all(|(key, _)| {
-        matches!(
-            key.to_ascii_lowercase().as_str(),
-            "userid"
-                | "fields"
-                | "startindex"
-                | "limit"
-                | "enableimages"
-                | "enableuserdata"
-                | "enableimagetypes"
-                | "imagetypelimit"
-                | "api_key"
-                | "apikey"
-        )
-    })
+    url.query_pairs().all(|(key, _)| presentation_key(&key))
+}
+
+fn presentation_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "userid"
+            | "fields"
+            | "startindex"
+            | "limit"
+            | "enableimages"
+            | "enableuserdata"
+            | "enableimagetypes"
+            | "imagetypelimit"
+            | "api_key"
+            | "apikey"
+    )
 }
 
 fn parent_path(path: &str) -> &str {
@@ -158,6 +167,19 @@ fn parent_path(path: &str) -> &str {
 fn last_segment(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
+
+/// Item types that change with the guide or a channel's own source, without a
+/// library event.
+const LIVE_TV_TYPES: &[&str] = &[
+    "TvChannel",
+    "LiveTvChannel",
+    "TvProgram",
+    "LiveTvProgram",
+    "Program",
+    "Recording",
+    "Channel",
+    "ChannelFolderItem",
+];
 
 pub(crate) struct CatalogQuery {
     endpoint: CatalogEndpoint,
@@ -278,6 +300,61 @@ impl CatalogQuery {
                 ))
     }
 
+    /// Whether every change to this listing comes with a library event, so a
+    /// silent event stream proves it unchanged. An allow-list: only search
+    /// directories and the untyped video list, with parameters known to
+    /// select or shape library items. Anything else has to be fetched.
+    pub(super) fn follows_library_events(&self) -> bool {
+        let directory = self.is_search_directory();
+        if !directory && self.endpoint != CatalogEndpoint::Items {
+            return false;
+        }
+        let (mut recursive, mut video, mut without_channels) = (false, false, false);
+        for (key, value) in &self.parameters {
+            let mut values = value.split(',').map(str::trim);
+            let known = match key.to_ascii_lowercase().as_str() {
+                "parentid" | "sortorder" | "enabletotalrecordcount" => true,
+                "sortby" => values.all(|sort| {
+                    [
+                        "SortName",
+                        "Name",
+                        "DateCreated",
+                        "ProductionYear",
+                        "PremiereDate",
+                    ]
+                    .iter()
+                    .any(|name| sort.eq_ignore_ascii_case(name))
+                }),
+                "excludepersontypes" => directory,
+                "includeitemtypes" => {
+                    directory
+                        && !values.any(|kind| {
+                            LIVE_TV_TYPES
+                                .iter()
+                                .any(|name| kind.eq_ignore_ascii_case(name))
+                        })
+                }
+                "excludeitemtypes" => {
+                    without_channels |= values.any(|kind| kind.eq_ignore_ascii_case("TvChannel"));
+                    true
+                }
+                "recursive" => {
+                    recursive = value.eq_ignore_ascii_case("true");
+                    true
+                }
+                "mediatypes" => {
+                    video = value.eq_ignore_ascii_case("Video");
+                    !directory && video
+                }
+                _ => presentation_key(key),
+            };
+            if !known {
+                return false;
+            }
+        }
+        directory || (recursive && video && without_channels)
+    }
+
     pub(super) fn path(&self) -> &str {
         &self.path
     }
@@ -327,8 +404,9 @@ impl CatalogQuery {
                 .any(|(key, _)| key.eq_ignore_ascii_case("Ids"))
     }
 
-    /// All pages of an uncounted item listing share a reconciliation scope.
-    pub(super) fn is_uncounted_item_listing(&self) -> bool {
+    /// The client sent `EnableTotalRecordCount=false`, so the result needs no
+    /// count of what lies beyond the requested window.
+    pub(super) fn declines_count(&self) -> bool {
         let mut count_declined = false;
         for (key, value) in &self.parameters {
             if key.eq_ignore_ascii_case("EnableTotalRecordCount") {
@@ -338,7 +416,12 @@ impl CatalogQuery {
                 count_declined = true;
             }
         }
-        self.endpoint == CatalogEndpoint::Items && count_declined && !self.is_batch_lookup()
+        count_declined
+    }
+
+    /// All pages of an uncounted item listing share a reconciliation scope.
+    pub(super) fn is_uncounted_item_listing(&self) -> bool {
+        self.endpoint == CatalogEndpoint::Items && self.declines_count() && !self.is_batch_lookup()
     }
 
     pub(crate) fn policy(&self) -> CatalogRequestPolicy {
@@ -504,7 +587,7 @@ mod tests {
             ("/Shows/s/Seasons", ShowSeasons),
             ("/Shows/s/Episodes", ShowEpisodes),
             ("/LiveTv/Programs", LiveTvPrograms),
-            ("/LiveTv/Programs/Recommended", Other),
+            ("/LiveTv/Programs/Recommended", RecommendedPrograms),
             ("/LiveTv/Channels", Other),
             ("/Items/Filters", Other),
             ("/Genres", Other),
@@ -552,6 +635,7 @@ mod tests {
             ("/Users/u/Items", false, false, false),
             ("/Shows/s/Episodes", false, false, false),
             ("/LiveTv/Programs", false, false, false),
+            ("/LiveTv/Programs/Recommended", false, false, true),
             ("/Genres", false, false, false),
         ] {
             let route = endpoint(path);
@@ -579,6 +663,62 @@ mod tests {
                 expected,
                 "{path}"
             );
+        }
+    }
+
+    #[test]
+    fn only_known_directory_and_video_lists_follow_library_events() {
+        let follows = |path: &str| {
+            let url = format!("http://proxy{path}").parse().unwrap();
+            CatalogQuery::from_url(&url).follows_library_events()
+        };
+        const VIDEO: &str =
+            "/Items?Recursive=true&MediaTypes=Video&ExcludeItemTypes=Movie,Episode,TvChannel";
+        for path in [
+            "/Persons?ExcludePersonTypes=Artist,AlbumArtist&userId=u&Fields=CanDelete&Limit=1",
+            "/Artists?userId=u",
+            "/jellyfin/Artists/AlbumArtists?SortBy=SortName&SortOrder=Ascending",
+            "/Genres?SortBy=sortname,ProductionYear",
+            "/Genres",
+            "/Years?api_key=secret",
+            "/Studios?userId=u&parentId=p&includeItemTypes=Series&fields=DateCreated&enableImageTypes=Thumb&enableTotalRecordCount=false",
+            VIDEO,
+        ] {
+            assert!(follows(path), "{path}");
+        }
+        for suffix in [
+            "SortBy=FutureSort",
+            "SortBy=SortName,FutureSort",
+            "SortBy=Name&sortby=Unknown",
+            "SortBy=",
+            "SortBy=Random",
+            "SortBy=SortName,Random",
+            "SortBy=DatePlayed",
+            "SortBy=SortName,playcount",
+            "Filters=IsFavorite",
+            "IsFavorite=true",
+            "IsAiring=true",
+            "IncludeItemTypes=LiveTvProgram",
+            "IncludeItemTypes=Movie,TvChannel",
+            "X-Future=1",
+        ] {
+            for path in [format!("/Artists?{suffix}"), format!("{VIDEO}&{suffix}")] {
+                assert!(!follows(&path), "{path}");
+            }
+        }
+        for path in [
+            "/Items?Recursive=true",
+            "/Items?Recursive=true&MediaTypes=Video",
+            "/Items?Recursive=true&MediaTypes=Video&ExcludeItemTypes=Movie",
+            "/Items?Recursive=true&MediaTypes=Audio&ExcludeItemTypes=TvChannel",
+            "/Items?MediaTypes=Video&ExcludeItemTypes=TvChannel",
+            "/Items?Recursive=true&IncludeItemTypes=LiveTvProgram",
+            "/Items/Latest",
+            "/UserViews",
+            "/LiveTv/Programs",
+            "/LiveTv/Channels",
+        ] {
+            assert!(!follows(path), "{path}");
         }
     }
 

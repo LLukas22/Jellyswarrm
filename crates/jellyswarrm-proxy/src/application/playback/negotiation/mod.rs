@@ -31,39 +31,17 @@ pub(crate) async fn playback_info(
     // An aggregate ID means "use the member's default source", not a recorded
     // source route. Normalize this query sentinel before the initial policy
     // checks, which otherwise reject it as an unknown explicit source.
-    let default_aggregate_query = match (
-        contains_id(input.original_request.url(), "Items"),
-        input
-            .original_request
-            .url()
-            .query_pairs()
-            .find_map(|(key, value)| {
-                key.eq_ignore_ascii_case("MediaSourceId")
-                    .then(|| value.into_owned())
-            }),
-    ) {
-        (Some(item), Some(source))
-            if MediaStorageService::normalize_uuid(&source)
-                == MediaStorageService::normalize_uuid(&item)
-                && input
-                    .original_request
-                    .url()
-                    .query_pairs()
-                    .filter(|(key, _)| key.eq_ignore_ascii_case("MediaSourceId"))
-                    .all(|(_, value)| {
-                        MediaStorageService::normalize_uuid(&value)
-                            == MediaStorageService::normalize_uuid(&item)
-                    }) =>
-        {
-            state
-                .media_storage
-                .get_media_version_group(&item.into())
-                .await
-                .map_err(ApplicationError::Storage)?
-                .is_some()
-        }
-        _ => false,
-    };
+    let query_sources = input
+        .original_request
+        .url()
+        .query_pairs()
+        .filter(|(key, _)| key.eq_ignore_ascii_case("MediaSourceId"))
+        .map(|(_, value)| VirtualItemId::from(value.as_ref()))
+        .collect::<Vec<_>>();
+    let mut default_aggregate_query = !query_sources.is_empty();
+    for source in &query_sources {
+        default_aggregate_query &= is_aggregate(&state.media_storage, source).await?;
+    }
     if default_aggregate_query {
         remove_source_query(&mut input.original_request);
     }
@@ -102,18 +80,15 @@ pub(crate) async fn playback_info(
     let mut selected_source = selected_source(&input.original_request, &payload);
 
     // Jellyfin Web uses item.Id as the default source when carrying track
-    // preferences into the next queued item. An aggregate has no source of
-    // its own: let the already selected member negotiate its default sources.
+    // preferences into the next queued item, and the started card's ID when it
+    // plays a Continue Watching episode from the series' episode list. An
+    // aggregate has no source of its own: let the already selected member
+    // negotiate its default sources.
     let default_aggregate_source = default_aggregate_query
-        || selected_source
-            .as_ref()
-            .is_some_and(|source| source.normalized() == requested_item_id.normalized())
-            && state
-                .media_storage
-                .get_media_version_group(&requested_item_id)
-                .await
-                .map_err(ApplicationError::Storage)?
-                .is_some();
+        || match &selected_source {
+            Some(source) => is_aggregate(&state.media_storage, source).await?,
+            None => false,
+        };
     if default_aggregate_source {
         payload.media_source_id = None;
         selected_source = None;
@@ -327,6 +302,10 @@ pub(crate) async fn playback_info(
             super::lifecycle::PlaybackLifecycle::new(&state.playback_registry)
                 .bind_original(&play_session, &viewer, server.id, &original_item_id)
                 .await;
+            let sources = &response.media_sources;
+            state
+                .bandwidth
+                .negotiated(session, server, &play_session, sources);
             if is_playback && !response.media_sources.is_empty() {
                 if let Some(continuity) = &continuity {
                     continuity.remember(&state.client_sessions, server.id).await;
@@ -355,6 +334,18 @@ pub(crate) async fn playback_info(
             Err(e)
         }
     }
+}
+
+/// An aggregate ID (from any catalog scope) names no particular version.
+async fn is_aggregate(
+    media: &MediaStorageService,
+    id: &VirtualItemId,
+) -> Result<bool, ApplicationError> {
+    Ok(media
+        .get_media_version_group(id)
+        .await
+        .map_err(ApplicationError::Storage)?
+        .is_some())
 }
 
 // Jellyfin binds the query parameter before the corresponding request DTO field.

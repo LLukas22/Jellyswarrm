@@ -57,16 +57,7 @@ async fn consistency_migration_repairs_empty_groups_and_preserves_populated_grou
     let f = Fixture::new(&[(1, 100)]).await;
     MIGRATOR.undo(&f.pool, 20261011000000).await.unwrap();
     let populated = f.service.create_group("Movies").await.unwrap();
-    f.service
-        .add_member(
-            &populated.virtual_id,
-            ServerId::new(1),
-            "movies",
-            "Movies",
-            "movies",
-        )
-        .await
-        .unwrap();
+    f.assign(&populated, 1, "movies", "movies").await.unwrap();
     let empty = f.service.create_group("Old empty group").await.unwrap();
     sqlx::query("UPDATE library_groups SET collection_type = 'movies' WHERE virtual_id = ?")
         .bind(&empty.virtual_id)
@@ -166,18 +157,36 @@ impl Fixture {
     async fn configured_group(&self, members: &[(i64, &str)]) -> LibraryGroup {
         let group = self.service.create_group("Anime").await.unwrap();
         for &(server_id, original_id) in members {
-            self.service
-                .add_member(
-                    &group.virtual_id,
-                    ServerId::new(server_id),
-                    original_id,
-                    "Anime",
-                    "movies",
-                )
+            self.assign(&group, server_id, original_id, "movies")
                 .await
                 .unwrap();
         }
         group
+    }
+
+    /// Assign a library the way the admin board does, after discovering it.
+    async fn assign(
+        &self,
+        group: &LibraryGroup,
+        server_id: i64,
+        id: &str,
+        kind: &str,
+    ) -> Result<(), AssignLibraryError> {
+        let library = DiscoveredLibrary {
+            collection_type: kind.into(),
+            ..discovered_library(server_id, id, "Anime")
+        };
+        self.service
+            .track_discovered_libraries(std::slice::from_ref(&library))
+            .await?;
+        self.service
+            .add_member(&group.virtual_id, library.server_id, id, "Anime", kind)
+            .await
+    }
+
+    async fn group_type(&self, group: &LibraryGroup) -> Option<String> {
+        let group = self.service.get_group(&group.virtual_id).await.unwrap();
+        group.unwrap().collection_type
     }
 
     async fn route(
@@ -270,78 +279,30 @@ fn discovered_library(server_id: i64, id: &str, name: &str) -> DiscoveredLibrary
 }
 
 #[tokio::test]
-async fn discovery_updates_names_but_only_replaces_types_with_known_values() {
-    let fixture = Fixture::new(&[(1, 100)]).await;
-    let known = discovered_library(1, "library", "Movies");
-    fixture
-        .service
-        .track_discovered_libraries(std::slice::from_ref(&known))
-        .await
-        .unwrap();
-    let incomplete = DiscoveredLibrary {
-        name: "Renamed library".into(),
-        collection_type: " \t ".into(),
-        ..known.clone()
-    };
-    for authoritative in [false, true] {
-        if authoritative {
-            fixture
-                .service
-                .replace_discovered_libraries(ServerId::new(1), std::slice::from_ref(&incomplete))
-                .await
-                .unwrap();
-        } else {
-            fixture
-                .service
-                .track_discovered_libraries(std::slice::from_ref(&incomplete))
-                .await
-                .unwrap();
-        }
-        let library = fixture
-            .service
-            .get_discovered_library(ServerId::new(1), "library")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(library.name, "Renamed library");
-        assert_eq!(library.collection_type, "movies");
-        let group = fixture
-            .service
-            .create_group(if authoritative {
-                "Second group"
-            } else {
-                "First group"
-            })
+async fn discovery_follows_renames_and_type_changes() {
+    let f = Fixture::new(&[(1, 100)]).await;
+    for (name, reported, stored) in [
+        ("Movies", "movies", "movies"),
+        ("Renamed", " TVShows ", "tvshows"),
+        // Recreating a folder as mixed keeps its ID but drops the type.
+        ("Renamed", " \t ", ""),
+    ] {
+        let library = DiscoveredLibrary {
+            collection_type: reported.into(),
+            ..discovered_library(1, "library", name)
+        };
+        f.service
+            .track_discovered_libraries(std::slice::from_ref(&library))
             .await
             .unwrap();
-        fixture
-            .service
-            .add_member(
-                &group.virtual_id,
-                library.server_id,
-                &library.original_library_id,
-                &library.name,
-                &library.collection_type,
-            )
-            .await
-            .unwrap();
+        assert_eq!(
+            f.service.list_discovered_libraries().await.unwrap(),
+            vec![DiscoveredLibrary {
+                collection_type: stored.into(),
+                ..library
+            }]
+        );
     }
-    let updated = DiscoveredLibrary {
-        collection_type: " TVShows ".into(),
-        ..known
-    };
-    fixture
-        .service
-        .track_discovered_libraries(std::slice::from_ref(&updated))
-        .await
-        .unwrap();
-    assert_eq!(
-        fixture.service.list_discovered_libraries().await.unwrap(),
-        vec![DiscoveredLibrary {
-            collection_type: "tvshows".into(),
-            ..updated
-        }]
-    );
 }
 
 #[tokio::test]
@@ -401,41 +362,67 @@ async fn first_and_last_assignment_set_and_clear_group_type() {
 
 #[tokio::test]
 async fn incompatible_member_is_rejected_without_moving_existing_assignment() {
-    let fixture = Fixture::new(&[(1, 100)]).await;
-    let movies = fixture.configured_group(&[(1, "movie-library")]).await;
-    let shows = fixture.service.create_group("Shows").await.unwrap();
-    fixture
-        .service
-        .add_member(
-            &shows.virtual_id,
-            ServerId::new(1),
-            "show-library",
-            "Shows",
-            "tvshows",
-        )
-        .await
-        .unwrap();
+    let f = Fixture::new(&[(1, 100)]).await;
+    let music = f.service.create_group("Music").await.unwrap();
+    f.assign(&music, 1, "songs", "music").await.unwrap();
+    let shows = f.service.create_group("Shows").await.unwrap();
+    f.assign(&shows, 1, "shows", "tvshows").await.unwrap();
 
-    let error = fixture
-        .service
-        .add_member(
-            &shows.virtual_id,
-            ServerId::new(1),
-            "movie-library",
-            "Movies",
-            "movies",
-        )
-        .await
-        .unwrap_err();
+    for (group, id, kind) in [(&shows, "songs", "music"), (&music, "untyped", "")] {
+        assert!(matches!(
+            f.assign(group, 1, id, kind).await,
+            Err(AssignLibraryError::CollectionTypeMismatch { .. })
+        ));
+    }
+    assert_eq!(f.assigned_group_id(1, "songs").await, music.virtual_id);
+}
 
-    assert!(matches!(
-        error,
-        AssignLibraryError::CollectionTypeMismatch { .. }
-    ));
-    assert_eq!(
-        fixture.assigned_group_id(1, "movie-library").await,
-        movies.virtual_id
-    );
+#[tokio::test]
+async fn video_libraries_combine_in_any_order_and_follow_the_remaining_members() {
+    let members = [("movies", "movies"), ("shows", "tvshows"), ("untyped", "")];
+    for first in 0..members.len() {
+        let f = Fixture::new(&[(1, 100)]).await;
+        let group = f.service.create_group("Anime").await.unwrap();
+        for offset in 0..members.len() {
+            let (id, kind) = members[(first + offset) % members.len()];
+            f.assign(&group, 1, id, kind).await.unwrap();
+        }
+        assert_eq!(f.group_type(&group).await.as_deref(), Some("mixed"));
+        assert_members(
+            &f.service,
+            &group.virtual_id,
+            &scope("alice", &[1]),
+            &[(1, "movies"), (1, "shows"), (1, "untyped")],
+        )
+        .await;
+
+        for id in ["untyped", "movies"] {
+            f.service
+                .remove_member(&group.virtual_id, ServerId::new(1), id)
+                .await
+                .unwrap();
+        }
+        assert_eq!(f.group_type(&group).await.as_deref(), Some("tvshows"));
+    }
+}
+
+#[tokio::test]
+async fn configured_access_follows_the_viewer_inventory_and_not_the_type() {
+    let f = Fixture::new(&[(1, 100)]).await;
+    let group = f.configured_group(&[(1, "library")]).await;
+    let viewer = scope("alice", &[1]);
+    let untyped = DiscoveredLibrary {
+        collection_type: String::new(),
+        ..discovered_library(1, "library", "Anime")
+    };
+    for (inventory, expected) in [(vec![untyped], &[(1, "library")][..]), (vec![], &[][..])] {
+        let generation = f.service.begin_viewer_inventory().await.unwrap();
+        f.service
+            .record_viewer_libraries("alice", ServerId::new(1), generation, true, &inventory)
+            .await
+            .unwrap();
+        assert_members(&f.service, &group.virtual_id, &viewer, expected).await;
+    }
 }
 
 #[tokio::test]

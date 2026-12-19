@@ -48,6 +48,9 @@ and can share a scan already in progress.
    before indexing. When several copies become one visible title, the proxy
    keeps the member IDs needed to select a particular copy later.
 
+A scan of an account's whole library also records which items that server has
+for the [admin statistics](src/statistics/mod.rs), before copies are grouped.
+
 The local catalog consists of **complete listings and their indexes**.
 The [item store](src/application/catalog/item_store.rs) holds translated
 metadata. The [index](src/application/catalog/search.rs) points into a listing
@@ -66,7 +69,7 @@ On later requests the proxy [resolves the token or API key](src/application/requ
 to a viewer and their available backend accounts. A client-visible item ID
 alone never grants access.
 
-For a catalog read, the proxy checks whether a fresh listing covers the
+For a catalog read, the proxy checks whether a cached listing covers the
 requested library, item types, fields, filters and grouping rules. It can reuse a saved page for an
 identical request or [derive a new result](src/application/catalog/derived.rs)
 from a broader inventory. Filtering, grouping and sorting happen before
@@ -92,6 +95,15 @@ source of data. A missing index entry alone cannot establish that a library is e
   authorized servers and combine their results. A complete recursive
   listing can become a new index. A bounded home row, search result or
   partial scan cannot establish what else exists in the library.
+- **Home feeds** use the local index first where supported. For a limited
+  Continue Watching, Next Up or recommended programs request without a
+  total count, each backend supplies at most the offset plus the limit in
+  one request. With merged versions, the proxy then asks the other servers
+  about the known copies of the listed titles and shows. Those lookups are
+  skipped for a feed limited to one library or series. After five seconds
+  the reader gets the previous result, or a page of the sources that have
+  answered. Late answers are kept for the next read, and partial results are
+  not cached. Counted queries still need the complete result.
 - **Item details and ancestors** always come from the owner. Jellyfin
   returns its full DTO for `/Items/{id}` whatever `Fields` asks for, and
   translates physical folders into library roots that a listing never contains.
@@ -115,7 +127,7 @@ the catalog. The next requests have different destinations.
 |---|---|
 | Open Continue Watching | The index supplies the title and progress when current. The proxy remembers which copy supplied that progress. |
 | Start or resume playback | GET or POST `/Items/{id}/PlaybackInfo` goes to the [selected server](src/application/playback/negotiation/mod.rs). An explicit source wins, then a matching resume position, then episode continuity where applicable. The proxy records the returned source and session IDs. |
-| Fetch the stream | [Delivery](src/application/playback/resources.rs) follows the source and playback session. The proxy streams bytes and rewrites HLS links, or redirects to Jellyfin with a backend token when configured. `File` and `Download` stream through the proxy. |
+| Fetch the stream | [Delivery](src/application/playback/resources.rs) follows the selected source and session. Redirect mode sends progressive playback and downloads to Jellyfin with a 307. [HLS](src/upstream/hls.rs) serves playlists with direct segment URLs and no media relay fallback. Proxy mode streams the bytes through Jellyswarrm. |
 | Report progress or stop | `/Sessions/Playing`, `/Sessions/Playing/Progress` and `/Sessions/Playing/Stopped` go to the server playing the copy. A successful report advances the viewer's progress revision. |
 | Mark the merged film watched or unwatched | The proxy applies the change to every authorized copy. A request targeting an individual member changes only that copy. |
 
@@ -134,7 +146,9 @@ WebSocket message. The receiving client starts its own playback request.
 | Restart | Eligible [disk snapshots](src/application/catalog/disk_cache.rs) can serve their saved listings while the worker rebuilds the in-memory indexes. |
 
 A saved listing can still answer its original query while it refreshes,
-up to its maximum age. Deriving a new query requires a fresh index.
+up to its maximum age. A home feed can likewise read an index that is due
+for its background refresh and at most ten minutes old. Any other derived
+result requires a fresh index.
 A failed refresh leaves the previous complete listing intact.
 
 See [catalog settings](../../docs/config.md) for memory, disk and refresh

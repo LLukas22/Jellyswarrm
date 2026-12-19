@@ -10,6 +10,7 @@ use crate::servers::url::ServerUrl;
 struct LegacyServer {
     id: i64,
     canonical_url: String,
+    already_canonical: bool,
 }
 
 #[derive(Debug)]
@@ -42,6 +43,26 @@ pub(crate) async fn canonicalize_legacy_server_identity(pool: &SqlitePool) -> Re
 
     let canonical_server_ids = canonical_server_ids(&servers);
     let canonical_server_urls = canonical_server_urls(&servers);
+
+    // Owned logins postdate the unique server/mapping indexes and retirement
+    // of legacy sessions. Check the URL copies in SQLite before taking any
+    // write lock or transferring the entire catalog to Rust on every restart.
+    if servers
+        .iter()
+        .all(|s| s.already_canonical && canonical_server_ids[&s.id] == s.id)
+        && table_exists(&mut tx, "login_sessions").await?
+        && !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM server_mappings m LEFT JOIN servers s ON s.id=m.server_id
+                           WHERE s.id IS NULL OR m.server_url IS NOT s.url)
+                 OR EXISTS(SELECT 1 FROM media_mappings m LEFT JOIN servers s ON s.id=m.server_id
+                           WHERE s.id IS NULL OR m.server_url IS NOT s.url)",
+        )
+        .fetch_one(&mut *tx)
+        .await?
+    {
+        tx.commit().await?;
+        return Ok(());
+    }
 
     if table_exists(&mut tx, "server_admins").await? {
         merge_server_admins(&mut tx, &canonical_server_ids).await?;
@@ -117,11 +138,12 @@ async fn column_exists(
     table: &str,
     column: &str,
 ) -> Result<bool> {
-    let query = format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?");
-    let count = sqlx::query_scalar::<_, i64>(&query)
-        .bind(column)
-        .fetch_one(&mut **tx)
-        .await?;
+    let count =
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?")
+            .bind(table)
+            .bind(column)
+            .fetch_one(&mut **tx)
+            .await?;
 
     Ok(count > 0)
 }
@@ -139,7 +161,11 @@ async fn load_servers(tx: &mut Transaction<'_, Sqlite>) -> Result<Vec<LegacyServ
                 format!("Invalid server URL in database for server id {id}: {url}")
             })?;
 
-            Ok(LegacyServer { id, canonical_url })
+            Ok(LegacyServer {
+                id,
+                already_canonical: url == canonical_url,
+                canonical_url,
+            })
         })
         .collect()
 }
@@ -286,6 +312,9 @@ async fn canonicalize_server_mappings(
                 .server_id
                 .and_then(|server_id| canonical_server_ids.get(&server_id).copied())
                 .ok_or_else(|| anyhow!("Missing server id for mapping {}", mappings[0].id))?;
+            if mappings[0].server_id == Some(server_id) && mappings[0].server_url == canonical_url {
+                continue;
+            }
             sqlx::query("UPDATE server_mappings SET server_id = ?, server_url = ? WHERE id = ?")
                 .bind(server_id)
                 .bind(&canonical_url)
@@ -325,15 +354,19 @@ async fn retire_duplicate_mapping_sessions(
         "1"
     };
     sqlx::query("CREATE TABLE IF NOT EXISTS retiring_duplicate_sessions(server_url TEXT NOT NULL, token TEXT NOT NULL, format TEXT NOT NULL)").execute(&mut **tx).await?;
-    let slots = placeholders(ids.len());
-    sqlx::query(&format!("INSERT INTO retiring_duplicate_sessions SELECT DISTINCT ?,a.jellyfin_token,{format} FROM authorization_sessions a JOIN server_mappings m ON m.id=a.mapping_id WHERE {owner} AND a.jellyfin_token IS NOT NULL AND m.id IN ({slots})"))
-        .bind(url).try_bind_all(ids)?.execute(&mut **tx).await?;
-    sqlx::query(&format!(
-        "DELETE FROM authorization_sessions WHERE mapping_id IN ({slots})"
-    ))
-    .try_bind_all(ids)?
-    .execute(&mut **tx)
-    .await?;
+    let mut insert = sqlx::QueryBuilder::<Sqlite>::new(
+        "INSERT INTO retiring_duplicate_sessions SELECT DISTINCT ",
+    );
+    insert.push_bind(url).push(format!(",a.jellyfin_token,{format} FROM authorization_sessions a JOIN server_mappings m ON m.id=a.mapping_id WHERE {owner} AND a.jellyfin_token IS NOT NULL AND m.id IN ("));
+    let delete =
+        sqlx::QueryBuilder::new("DELETE FROM authorization_sessions WHERE mapping_id IN (");
+    for mut statement in [insert, delete] {
+        let mut list = statement.separated(",");
+        for id in ids {
+            list.push_bind(*id);
+        }
+        statement.push(")").build().execute(&mut **tx).await?;
+    }
     Ok(())
 }
 
@@ -401,6 +434,9 @@ async fn canonicalize_media_mappings(
                 .server_id
                 .and_then(|server_id| canonical_server_ids.get(&server_id).copied())
                 .ok_or_else(|| anyhow!("Missing server id for media mapping {}", mappings[0].id))?;
+            if mappings[0].server_id == Some(server_id) && mappings[0].server_url == canonical_url {
+                continue;
+            }
             sqlx::query("UPDATE media_mappings SET server_id = ?, server_url = ? WHERE id = ?")
                 .bind(server_id)
                 .bind(&canonical_url)
@@ -452,36 +488,43 @@ async fn merge_servers(tx: &mut Transaction<'_, Sqlite>, servers: &[LegacyServer
     Ok(())
 }
 
-fn placeholders(count: usize) -> String {
-    std::iter::repeat_n("?", count)
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
-trait BindAll<'q> {
-    fn try_bind_all(
-        self,
-        values: &'q [i64],
-    ) -> Result<sqlx::query::Query<'q, Sqlite, sqlx::sqlite::SqliteArguments<'q>>>;
-}
-
-impl<'q> BindAll<'q> for sqlx::query::Query<'q, Sqlite, sqlx::sqlite::SqliteArguments<'q>> {
-    fn try_bind_all(
-        mut self,
-        values: &'q [i64],
-    ) -> Result<sqlx::query::Query<'q, Sqlite, sqlx::sqlite::SqliteArguments<'q>>> {
-        for value in values {
-            self = self.bind(*value);
-        }
-        Ok(self)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use sqlx::SqlitePool;
 
     use super::*;
+
+    #[tokio::test]
+    async fn current_catalog_restarts_read_only_and_repairs_stale_urls() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::persistence::MIGRATOR.run(&pool).await.unwrap();
+        sqlx::query("INSERT INTO servers(name,url) VALUES('Backend','http://example.test')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO media_mappings(virtual_media_id, original_media_id, server_id, server_url)
+            VALUES ('virtual','original',1,'http://old.test')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        canonicalize_legacy_server_identity(&pool).await.unwrap();
+        let url: String = sqlx::query_scalar("SELECT server_url FROM media_mappings")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(url, "http://example.test");
+        sqlx::query("PRAGMA query_only=ON")
+            .execute(&pool)
+            .await
+            .unwrap();
+        canonicalize_legacy_server_identity(&pool).await.unwrap();
+    }
 
     #[tokio::test]
     async fn cleanup_merges_canonical_server_identity_without_orphaning_sessions() {
