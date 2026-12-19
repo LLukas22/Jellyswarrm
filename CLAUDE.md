@@ -88,12 +88,22 @@ that cannot be undone). The fork follows its own numbering, independent of upstr
 
 ## What CI checks (`ci.yml`)
 
-Runs on every PR (`ci.yml`), not on the push to `main`. All of it must be green to merge.
+Runs on every PR (`ci.yml`), not on the push to `main`. All of it must be green to merge (a job that is
+**skipped** counts as passed).
+
+The first job, `changes` (`scripts/ci-scope.py`, tested by `scripts/test-ci-scope.py`), decides what a push needs.
+`checks` and `integration` are skipped when the changed files are only web client patches, docs (`*.md`, `docs/`) or the
+workspace version in `Cargo.toml`/`Cargo.lock`; `web` runs only when patches, the `ui` submodule or the `Dockerfile`
+change. On a new push to a PR it compares with the previous head **only if that commit had every check green**
+(otherwise, and after a force push or on a manual run, with the whole PR). Anything else (Rust, dependencies,
+workflows, `justfile`, scripts) runs everything. Local test runs do not count: CI cannot verify them.
 
 | Job | Commands |
 |---|---|
 | `checks` | `python3 scripts/test-ui-build.py`; `bash scripts/check-ui-patches.sh` (the web client patches apply); `cargo check --locked --workspace --all-targets --all-features`; `cargo test --locked --workspace`; UI build (`just ui`); `node scripts/scan-client-routes.cjs --check`; **`cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`**; **`cargo fmt --all -- --check`** |
-| `dependencies` | `cargo-deny` advisories and licenses |
+| `changes` | `python3 scripts/test-ci-scope.py`; `python3 scripts/ci-scope.py` (sets which jobs below run) |
+| `dependencies` | `cargo-deny` advisories and licenses (always: new advisories appear without any change) |
+| `web` | `bash scripts/check-ui-patches.sh`; `npm ci`, the patches applied, `npm run build:production` in `ui/` |
 | `integration` | `just integration-test` (real Jellyfin servers in Docker Compose) and the containerized browser test |
 
 Run before every push at least: `cargo fmt --all`, the clippy command above, and
@@ -212,11 +222,12 @@ Know these before touching the areas; each has tests under `src/http_tests/` or 
   a new theme `tvcinema` in the bundled web client (`src/themes/tvcinema/`), registered in `src/themes/index.ts`,
   `styles.d.ts` and `config.json`, where it is the **default** theme (a user who picked another theme keeps it). It is
   "Dark" everywhere except the TV layout (`.layout-tv`), which gets full-screen backdrops, a large play button, rounded
-  cards and a thin focus ring. The same patch turns **backdrops, theme songs and theme videos on by default**
+  cards and a thin focus ring; the player, menus (action sheets), search, lists and settings follow the same rules
+  (amber accent, white focus with dark text: the `--jf-palette-*` variables are overridden on `html.layout-tv`). The same patch turns **backdrops, theme songs and theme videos on by default**
   (`userSettings.js`; these settings are per device, so a value the user already saved is kept). Theme songs still play
-  only for items that have theme media on their server. The CI builds the UI **without** the patches (`just ui`); only
-  the `Dockerfile` applies them. `just ui-patches` (also a CI step) checks that they apply in order; to see a patch at work,
-  build the UI with it applied (Node 24) and serve `ui/dist`, or build the image.
+  only for items that have theme media on their server. `just ui` (and so `checks` and the integration test) builds the
+  UI **without** the patches; the `Dockerfile` and the CI job `web` apply them. `just ui-patches` checks that they apply
+  in order; to see a patch at work, build the UI with it applied (Node 24) and serve `ui/dist`, or build the image.
 - **LAN discovery** (`discovery.rs`): answers Jellyfin's UDP 7359 broadcast; configurable (`autodiscovery`) and
   never fatal if the port is busy.
 
