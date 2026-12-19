@@ -3,6 +3,9 @@ name: CI
 # Checks only. Runs on pull requests (and by hand); nothing is built or published here.
 # Merging to main does NOT re-run them: main is protected, so only a PR whose checks are
 # green and up to date can reach it. Publishing is in release.yml. See docs/releasing.md.
+# The `changes` job (scripts/ci-scope.py) skips the jobs a push cannot affect: Rust and Docker
+# tests for a change to the web client patches, docs or the version only, or for what an earlier
+# green run of the same PR already covered. A skipped job counts as passed for branch protection.
 on:
   pull_request:
     branches: [ main ]
@@ -17,8 +20,39 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: What changed
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: read
+    outputs:
+      rust: ${{ steps.scope.outputs.rust }}
+      web: ${{ steps.scope.outputs.web }}
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+
+    - name: Test the scope script
+      run: python3 scripts/test-ci-scope.py
+
+    - name: Decide which jobs to run
+      id: scope
+      env:
+        GH_TOKEN: ${{ github.token }}
+        EVENT_NAME: ${{ github.event_name }}
+        EVENT_ACTION: ${{ github.event.action }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        BEFORE_SHA: ${{ github.event.before }}
+      run: python3 scripts/ci-scope.py
+
   checks:
     name: Checks (fmt, clippy, tests)
+    needs: changes
+    # Runs unless `changes` says it is not needed (if `changes` fails, it runs).
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
     runs-on: ubuntu-latest
 
     steps:
@@ -44,6 +78,10 @@ jobs:
     # Exercise a fresh checkout before installing Node or generating static/.
     - name: Test UI build validation
       run: python3 scripts/test-ui-build.py
+
+    # The Dockerfile applies patches/jellyfin-web/; `just ui` builds without them.
+    - name: Check web client patches apply
+      run: bash scripts/check-ui-patches.sh
 
     - name: Check Rust without UI assets
       run: cargo check --locked --workspace --all-targets --all-features
@@ -81,8 +119,41 @@ jobs:
         command: check --warn unmaintained advisories bans licenses sources
         arguments: --locked
 
+  # The web client as the Dockerfile builds it, with patches/jellyfin-web/ applied
+  # (`just ui` above and the integration test use it without the patches).
+  web:
+    name: Web client patches (build)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.web != 'false' }}
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout (with submodules)
+      uses: actions/checkout@v4
+      with:
+        submodules: recursive
+
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: 24
+        cache: npm
+        cache-dependency-path: ui/package-lock.json
+
+    - name: Check web client patches apply
+      run: bash scripts/check-ui-patches.sh
+
+    - name: Build the web client with the patches
+      working-directory: ui
+      run: |
+        npm ci
+        for patch in ../patches/jellyfin-web/*.patch; do git apply --verbose "$patch"; done
+        npm run build:production
+        test -s dist/index.html
+
   integration:
     name: Docker integration test
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
 

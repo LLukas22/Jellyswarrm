@@ -8,7 +8,7 @@ release is just a pull request that raises the version.
 | Event | What happens |
 |---|---|
 | Commit on a branch | Nothing. |
-| Pull request to `main` | The checks only (`ci.yml`: clippy, fmt, tests, advisories, Docker and browser integration tests). No image is built. |
+| Pull request to `main` | The checks only (`ci.yml`: clippy, fmt, tests, advisories, Docker and browser integration tests, the web client built with the patches). Jobs the change cannot affect are skipped (see "What CI checks" in `CLAUDE.md`). No image is built. |
 | Push (merge) to `main` | `release.yml`, **without tests** (they ran on the PR): the image is published as `edge` and `sha-<commit>`. `main` is protected, so only a PR with green, up-to-date checks gets here. |
 | Push to `main` with a **new version** in `Cargo.toml` | The same, plus a **release**: the image is also published as `X.Y.Z`, `X.Y`, `X` and `latest`, then the tag `vX.Y.Z` and the GitHub Release are created on that commit. |
 

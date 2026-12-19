@@ -10,6 +10,10 @@ default:
 ui:
     bash scripts/build-ui.sh
 
+# Check that the jellyfin-web patches apply to ui/, in order (the Dockerfile applies them; `just ui` does not).
+ui-patches:
+    bash scripts/check-ui-patches.sh
+
 # Audit dependencies (requires cargo-deny); abandoned dependencies warn.
 audit:
     cargo deny --locked check --warn unmaintained

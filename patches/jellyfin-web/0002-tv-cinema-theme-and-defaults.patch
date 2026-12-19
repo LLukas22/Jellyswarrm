@@ -1,0 +1,614 @@
+diff --git a/src/config.json b/src/config.json
+index f894af5..badf87e 100644
+--- a/src/config.json
++++ b/src/config.json
+@@ -13,8 +13,7 @@
+     }, {
+       "name": "Dark",
+       "id": "dark",
+-      "color": "#202020",
+-      "default": true
++      "color": "#202020"
+     }, {
+       "name": "Light",
+       "id": "light",
+@@ -23,6 +22,11 @@
+       "name": "Purple Haze",
+       "id": "purplehaze",
+       "color": "#000420"
++    }, {
++      "name": "TV cinema",
++      "id": "tvcinema",
++      "color": "#0b0b0d",
++      "default": true
+     }, {
+       "name": "WMC",
+       "id": "wmc",
+diff --git a/src/scripts/settings/userSettings.js b/src/scripts/settings/userSettings.js
+index 6528de0..622af08 100644
+--- a/src/scripts/settings/userSettings.js
++++ b/src/scripts/settings/userSettings.js
+@@ -259,7 +259,8 @@ export class UserSettings {
+             return this.set('enableThemeSongs', val.toString(), false);
+         }
+ 
+-        return toBoolean(this.get('enableThemeSongs', false), false);
++        // JellyProxy-NG: on unless the user turns it off
++        return toBoolean(this.get('enableThemeSongs', false), true);
+     }
+ 
+     /**
+@@ -272,7 +273,8 @@ export class UserSettings {
+             return this.set('enableThemeVideos', val.toString(), false);
+         }
+ 
+-        return toBoolean(this.get('enableThemeVideos', false), false);
++        // JellyProxy-NG: on unless the user turns it off
++        return toBoolean(this.get('enableThemeVideos', false), true);
+     }
+ 
+     /**
+@@ -311,7 +313,8 @@ export class UserSettings {
+             return this.set('enableBackdrops', val.toString(), false);
+         }
+ 
+-        return toBoolean(this.get('enableBackdrops', false), false);
++        // JellyProxy-NG: on unless the user turns it off
++        return toBoolean(this.get('enableBackdrops', false), true);
+     }
+ 
+     /**
+diff --git a/src/themes/index.ts b/src/themes/index.ts
+index 904162d..0e0ac7b 100644
+--- a/src/themes/index.ts
++++ b/src/themes/index.ts
+@@ -6,6 +6,7 @@ import blueradiance from './blueradiance';
+ import dark from './dark';
+ import light from './light';
+ import purplehaze from './purplehaze';
++import tvcinema from './tvcinema';
+ import wmc from './wmc';
+ 
+ /** The default theme containing all color scheme variants. */
+@@ -23,6 +24,7 @@ const DEFAULT_THEME = createTheme({
+         dark,
+         light,
+         purplehaze,
++        tvcinema,
+         wmc
+     }
+ });
+diff --git a/src/themes/styles.d.ts b/src/themes/styles.d.ts
+index 38bcfcb..a07fec8 100644
+--- a/src/themes/styles.d.ts
++++ b/src/themes/styles.d.ts
+@@ -6,6 +6,7 @@ declare module '@mui/material/styles' {
+         appletv: true;
+         blueradiance: true;
+         purplehaze: true;
++        tvcinema: true;
+         wmc: true;
+     }
+ 
+diff --git a/src/themes/tvcinema/index.ts b/src/themes/tvcinema/index.ts
+new file mode 100644
+index 0000000..dd6abc7
+--- /dev/null
++++ b/src/themes/tvcinema/index.ts
+@@ -0,0 +1,16 @@
++import { buildCustomColorScheme } from 'themes/utils';
++
++/**
++ * The "TV cinema" color scheme (JellyProxy-NG): the colors of "Dark". The TV look
++ * is in theme.scss.
++ */
++const theme = buildCustomColorScheme({
++    palette: {
++        SnackbarContent: {
++            bg: '#303030',
++            color: 'rgba(255, 255, 255, 0.87)'
++        }
++    }
++});
++
++export default theme;
+diff --git a/src/themes/tvcinema/theme.scss b/src/themes/tvcinema/theme.scss
+new file mode 100644
+index 0000000..e2102e1
+--- /dev/null
++++ b/src/themes/tvcinema/theme.scss
+@@ -0,0 +1,494 @@
++/*
++ * "TV cinema" (JellyProxy-NG). Based on "Dark": outside the TV layout it looks
++ * exactly like it; with the TV layout (.layout-tv) it shows full-screen backdrops,
++ * a large play button, rounded cards and a thin focus ring instead of the thick one.
++ * The rest of the TV screens (player, menus, libraries, search, episode lists,
++ * settings) follow the same rules: amber accent, white focus with dark text.
++ * Meant to be used with backdrops enabled (the fork turns them on by default).
++ */
++@use '../_base/theme';
++
++/* Same card backgrounds and ribbon as "Dark" */
++.defaultCardBackground1 { background-color: #00455c; }
++.defaultCardBackground2 { background-color: #44bae1; }
++.defaultCardBackground3 { background-color: #00a4db; }
++.defaultCardBackground4 { background-color: #1c4c5c; }
++.defaultCardBackground5 { background-color: #007ea8; }
++
++.detailRibbon {
++    background: rgba(var(--jf-palette-background-paperChannel, 32 32 32) / 0.8);
++
++    .layout-tv & {
++        background: none;
++    }
++}
++
++.layout-tv {
++    --tvc-accent: #ffb547;          /* colore d'accento (ambra) */
++    --tvc-accent-ink: #1a1206;      /* testo sopra l'accento */
++    --tvc-text: #f2f2f2;
++    --tvc-dim: rgba(255, 255, 255, 0.62);
++    --tvc-glass: rgba(255, 255, 255, 0.12);
++    --tvc-glass-hi: rgba(255, 255, 255, 0.22);
++    --tvc-radius: 0.55em;
++}
++
++/* ---------- colori dei componenti in modalita' TV ----------
++   La palette di Jellyfin (variabili --jf-palette-*) vale per tutta l'interfaccia:
++   in TV l'accento diventa ambra e la selezione bianca con testo scuro.
++   html.layout-tv batte il selettore [data-theme="tvcinema"] che le definisce. */
++html.layout-tv {
++    --jf-palette-primary-main: #ffb547;
++    --jf-palette-primary-dark: #e39a2e;
++    --jf-palette-primary-light: #ffc970;
++    --jf-palette-primary-mainChannel: 255 181 71;
++    --jf-palette-primary-contrastText: #1a1206;
++    --jf-palette-secondary-main: #f2f2f2;
++    --jf-palette-secondary-contrastText: #000;
++    --jf-palette-action-focus: rgba(255, 255, 255, 0.16);
++}
++
++/* ---------- sfondo: piu' presente, sfumato verso il basso ---------- */
++.layout-tv .backgroundContainer.withBackdrop {
++    opacity: 1;
++    background: linear-gradient(180deg, rgba(10, 10, 12, 0.55) 0%, rgba(10, 10, 12, 0.82) 38%, #0b0b0d 72%);
++}
++
++/* ---------- barra in alto: trasparente (in modalita' TV scorre con la pagina) ---------- */
++.layout-tv .skinHeader,
++.layout-tv .skinHeader.skinHeader-withBackground,
++.layout-tv .skinHeader.skinHeader-blurred {
++    background: linear-gradient(180deg, rgba(0, 0, 0, 0.78), rgba(0, 0, 0, 0)) !important;
++    backdrop-filter: none !important;
++    box-shadow: none !important;
++}
++
++.layout-tv .headerButton {
++    color: rgba(255, 255, 255, 0.85);
++    border-radius: 50%;
++}
++
++.layout-tv .headerButton:focus {
++    background: var(--tvc-text) !important;
++    color: #000 !important;
++}
++
++/* schede Home / Preferiti: pillole */
++.layout-tv .headerTabs .emby-tab-button {
++    border-radius: 0.6em;
++    padding-left: 1.1em !important;
++    padding-right: 1.1em !important;
++    margin: 0 0.2em;
++    color: var(--tvc-dim);
++    font-weight: 600;
++    letter-spacing: 0.01em;
++}
++
++.layout-tv .headerTabs .emby-tab-button-active {
++    color: var(--tvc-text);
++    background: var(--tvc-glass);
++}
++
++.layout-tv .headerTabs .emby-tab-button:focus {
++    background: var(--tvc-text) !important;
++    color: #000 !important;
++}
++
++/* ---------- home: titoli delle sezioni ---------- */
++.layout-tv .sectionTitle-cards {
++    font-size: 1.25em;
++    font-weight: 700;
++    letter-spacing: -0.01em;
++    color: var(--tvc-text);
++    margin-bottom: 0.1em;
++}
++.layout-tv .sectionTitleContainer-cards .sectionTitle-cards { margin-bottom: 0; }
++
++/* ---------- card ---------- */
++.layout-tv .cardScalable,
++.layout-tv .cardImageContainer,
++.layout-tv .cardContent { border-radius: var(--tvc-radius) !important; }
++.layout-tv .cardScalable { box-shadow: 0 0.4em 1.2em rgba(0, 0, 0, 0.45); }
++
++/* testo sotto le card: a sinistra, piu' piccolo */
++.layout-tv .cardText {
++    text-align: left !important;
++    padding-left: 0.15em;
++    padding-right: 0.15em;
++}
++
++.layout-tv .cardText-first {
++    font-size: 0.92em;
++    font-weight: 600;
++    color: var(--tvc-text);
++}
++
++.layout-tv .cardText-secondary {
++    font-size: 0.8em;
++    color: var(--tvc-dim);
++}
++
++/* stylelint-disable no-descending-specificity -- regole diverse (spessore / colore del bordo) */
++
++/* selezione col telecomando, senza animazione (es. webOS): bordo sottile chiaro
++   al posto del bordo spesso azzurro */
++.layout-tv .card.show-focus:not(.show-animation) .cardBox:not(.visualCardBox) .cardScalable,
++.layout-tv .card.show-focus:not(.show-animation) .cardBox.visualCardBox {
++    border-width: 0.22em !important;
++}
++
++.layout-tv .card:focus .cardBox.visualCardBox,
++.layout-tv .card:focus .cardBox:not(.visualCardBox) .cardScalable {
++    border-color: var(--tvc-text) !important;
++    box-shadow: 0 0 0 0.12em rgba(255, 255, 255, 0.25), 0 1em 2.2em rgba(0, 0, 0, 0.65);
++}
++
++/* con animazione (es. browser): ingrandimento leggero + bordo */
++.layout-tv .card.show-animation:focus > .cardBox { transform: scale(1.06); }
++
++.layout-tv .card.show-animation:focus .cardScalable {
++    outline: 0.2em solid var(--tvc-text);
++    outline-offset: 0.12em;
++}
++.layout-tv .card:focus .cardText-first { color: #fff; }
++
++/* stylelint-enable no-descending-specificity */
++
++/* barra di avanzamento e contatori */
++.layout-tv .itemProgressBarForeground { background-color: var(--tvc-accent) !important; }
++
++.layout-tv .itemProgressBar {
++    background: rgba(0, 0, 0, 0.55);
++    height: 0.3em;
++}
++
++.layout-tv .countIndicator,
++.layout-tv .playedIndicator {
++    background: var(--tvc-accent) !important;
++    color: var(--tvc-accent-ink) !important;
++    font-weight: 700;
++}
++
++/* ---------- pagina del film / serie ---------- */
++
++/* niente locandina a sinistra: lo sfondo fa da protagonista */
++.layout-tv .itemDetailPage .detailImageContainer { display: none !important; }
++
++.layout-tv .itemDetailPage .detailPagePrimaryContainer {
++    display: block;
++    padding-left: 3.3em;
++    padding-top: 4vh;
++    max-width: 62%;
++}
++
++.layout-tv .itemDetailPage .detailRibbon {
++    padding-left: 0 !important;
++    background: none !important;
++}
++.layout-tv .itemDetailPage .detailPagePrimaryContent { padding-left: 0; }
++
++/* logo del titolo, se c'e' (al posto del nome) */
++.layout-tv .itemDetailPage .detailLogo:not(.hide) {
++    display: block;
++    position: static;
++    width: 34vw;
++    height: 13vh;
++    margin: 3vh 0 0 3.3em;
++    background-position: left bottom;
++    background-size: contain;
++    background-repeat: no-repeat;
++}
++.layout-tv .itemDetailPage:has(.detailLogo:not(.hide)) .nameContainer { display: none; }
++.layout-tv .itemDetailPage:has(.detailLogo:not(.hide)) .detailPagePrimaryContainer { padding-top: 1.2em; }
++
++.layout-tv .itemDetailPage .itemName {
++    font-size: 2.6em;
++    font-weight: 800;
++    letter-spacing: -0.02em;
++    line-height: 1.05;
++}
++
++.layout-tv .itemDetailPage .itemMiscInfo {
++    color: var(--tvc-dim);
++    font-size: 0.95em;
++}
++.layout-tv .itemDetailPage .mediaInfoOfficialRating { border-color: var(--tvc-dim); }
++
++/* sfondo della pagina: piu' luminoso a destra, scuro dietro il testo */
++.layout-tv:has(.itemDetailPage:not(.hide)) .backgroundContainer.withBackdrop {
++    background:
++        linear-gradient(90deg, rgba(8, 8, 10, 0.95) 0%, rgba(8, 8, 10, 0.82) 32%, rgba(8, 8, 10, 0.25) 62%, rgba(8, 8, 10, 0.1) 100%),
++        linear-gradient(0deg, #0b0b0d 0%, rgba(11, 11, 13, 0) 45%);
++}
++
++/* pulsanti: "Riproduci" grande e chiaro, gli altri tondi e discreti */
++.layout-tv .mainDetailButtons {
++    margin-top: 1.1em;
++    gap: 0.55em;
++}
++
++.layout-tv .mainDetailButtons .detailButton {
++    background: var(--tvc-glass) !important;
++    color: var(--tvc-text) !important;
++    border-radius: 999px !important;
++    width: 2.9em;
++    height: 2.9em;
++    margin: 0 !important;
++    padding: 0 !important;
++    display: inline-flex;
++    flex-direction: row;
++    align-items: center;
++    justify-content: center;
++}
++
++.layout-tv .mainDetailButtons .detailButton:focus {
++    background: var(--tvc-text) !important;
++    color: #000 !important;
++    transform: scale(1.08);
++}
++
++.layout-tv .mainDetailButtons .btnPlay,
++.layout-tv .mainDetailButtons .btnResume {
++    width: auto;
++    padding: 0 1.5em 0 1.1em !important;
++    background: var(--tvc-text) !important;
++    color: #000 !important;
++    font-weight: 700;
++}
++
++.layout-tv .mainDetailButtons .btnPlay:focus,
++.layout-tv .mainDetailButtons .btnResume:focus {
++    background: var(--tvc-accent) !important;
++    color: var(--tvc-accent-ink) !important;
++}
++
++.layout-tv .mainDetailButtons .btnPlay .detailButton-content::after {
++    content: "Riproduci";
++    margin-left: 0.35em;
++    font-size: 0.95em;
++}
++
++.layout-tv .mainDetailButtons .btnResume .detailButton-content::after {
++    content: "Riprendi";
++    margin-left: 0.35em;
++    font-size: 0.95em;
++}
++
++.layout-tv .mainDetailButtons .detailButton-content {
++    display: inline-flex !important;
++    flex-direction: row !important;
++    align-items: center;
++}
++
++/* audio, sottotitoli, versione: compatti, tipo "etichette" */
++.layout-tv .itemDetailsGroup,
++.layout-tv .trackSelections { max-width: 48em; }
++.layout-tv .trackSelections .selectContainer { margin-bottom: 0.45em !important; }
++
++.layout-tv .trackSelections .selectLabel {
++    color: var(--tvc-dim);
++    font-size: 0.85em;
++}
++
++.layout-tv .trackSelections select.emby-select-withcolor,
++.layout-tv .trackSelections .emby-select {
++    background-color: var(--tvc-glass) !important;
++    border: 0 !important;
++    border-radius: 999px !important;
++    color: var(--tvc-text) !important;
++    padding: 0.45em 1.1em !important;
++    font-size: 0.9em;
++    width: auto !important;
++    max-width: 30em;
++}
++
++.layout-tv .trackSelections .emby-select:focus {
++    background-color: var(--tvc-text) !important;
++    color: #000 !important;
++}
++
++/* trama: al massimo 4 righe; tag nascosti */
++.layout-tv .itemDetailPage .overview {
++    display: -webkit-box;
++    -webkit-line-clamp: 4;
++    -webkit-box-orient: vertical;
++    overflow: hidden;
++    color: rgba(255, 255, 255, 0.86);
++    line-height: 1.45;
++    max-width: 46em;
++}
++.layout-tv .itemDetailPage .overview-controls { display: none; }
++.layout-tv .itemDetailPage .itemTags { display: none !important; }
++.layout-tv .itemDetailPage .itemDetailsGroup .detailsGroupItem .label { color: var(--tvc-dim); }
++
++/* cast in cerchi */
++.layout-tv #castContent .cardScalable,
++.layout-tv #castContent .cardImageContainer { border-radius: 50% !important; }
++.layout-tv #castContent .card:focus .cardScalable { outline-offset: 0.15em; }
++.layout-tv #castContent .cardText { text-align: center !important; }
++.layout-tv .detailPageSecondaryContainer { padding-left: 3.3em !important; }
++
++/* ---------- selezione col telecomando: ovunque bianca con testo scuro ---------- */
++.layout-tv .emby-button.show-focus:focus,
++.layout-tv .raised:focus,
++.layout-tv .fab:focus {
++    background: var(--tvc-text) !important;
++    color: #000 !important;
++}
++
++.layout-tv .paper-icon-button-light.show-focus:focus {
++    background: var(--tvc-text) !important;
++    color: #000 !important;
++    border-radius: 50%;
++}
++
++.layout-tv .button-submit {
++    border-radius: 999px;
++    font-weight: 700;
++}
++.layout-tv .alphaPickerButton { border-radius: 0.35em; }
++
++.layout-tv .alphaPickerButton:focus {
++    background: var(--tvc-text) !important;
++    color: #000 !important;
++}
++
++/* ---------- menu a comparsa (tre puntini, audio, sottotitoli, impostazioni del player) ---------- */
++
++/* in TV occupano tutto lo schermo: fondo semitrasparente, cosi' resta visibile cosa c'e' sotto */
++.layout-tv .actionSheet {
++    background: rgba(6, 6, 8, 0.78) !important;
++}
++
++.layout-tv .actionSheetScroller,
++.layout-tv .actionSheetScroller-tv {
++    background: rgba(30, 30, 34, 0.96);
++    border-radius: 1em;
++    padding: 0.55em !important;
++    box-shadow: 0 1.5em 4em rgba(0, 0, 0, 0.6);
++}
++
++.layout-tv .actionSheetTitle {
++    font-size: 1.5em;
++    font-weight: 700;
++    letter-spacing: -0.01em;
++    color: var(--tvc-text);
++}
++
++.layout-tv .actionSheetMenuItem {
++    border-radius: 0.6em !important;
++    color: var(--tvc-text);
++}
++
++.layout-tv .actionSheetMenuItem:focus {
++    background: var(--tvc-text) !important;
++    color: #000 !important;
++}
++.layout-tv .actionSheetMenuItem .actionsheetMenuItemIcon { color: var(--tvc-accent); }
++.layout-tv .actionSheetMenuItem:focus .actionsheetMenuItemIcon { color: #000; }
++.layout-tv .actionsheetDivider { background: rgba(255, 255, 255, 0.1); }
++
++/* ---------- player ---------- */
++.layout-tv .videoOsdBottom {
++    background: linear-gradient(0deg, rgba(0, 0, 0, 0.9) 0%, rgba(0, 0, 0, 0.55) 45%, rgba(0, 0, 0, 0) 100%);
++    padding-top: 10em;
++}
++
++.layout-tv .skinHeader-withBackground.osdHeader {
++    background: linear-gradient(180deg, rgba(0, 0, 0, 0.8) 0%, rgba(0, 0, 0, 0) 100%) !important;
++}
++
++.layout-tv .osdHeader .pageTitle {
++    font-size: 1.35em;
++    font-weight: 700;
++}
++.layout-tv .osdControls { padding: 0 3.3em; }
++
++.layout-tv .osdTitle {
++    font-size: 1.9em;
++    font-weight: 800;
++    letter-spacing: -0.02em;
++}
++
++.layout-tv .osdSecondaryMediaInfo,
++.layout-tv .osdPositionText,
++.layout-tv .osdDurationText,
++.layout-tv .osdTimeText {
++    color: var(--tvc-dim);
++    font-variant-numeric: tabular-nums;
++}
++
++/* barra di avanzamento: piu' spessa, parte vista in ambra, pallino bianco */
++.layout-tv .mdl-slider-background-flex {
++    height: 0.38em;
++    border-radius: 999px;
++    overflow: hidden;
++    background: rgba(255, 255, 255, 0.22);
++}
++.layout-tv .mdl-slider-background-upper { background: rgba(255, 255, 255, 0.28); }
++.layout-tv .mdl-slider-background-lower { background-color: var(--tvc-accent); }
++.layout-tv .mdl-slider::-webkit-slider-thumb { background: var(--tvc-text); }
++.layout-tv .mdl-slider::-moz-range-thumb { background: var(--tvc-text); }
++
++.layout-tv .sliderBubble {
++    background: rgba(30, 30, 34, 0.96);
++    border-radius: 0.6em;
++}
++
++/* pulsanti: tondi, quello di pausa/riproduci piu' grande */
++.layout-tv .videoOsdBottom .buttons { margin-top: 0.4em; }
++
++.layout-tv .videoOsdBottom .paper-icon-button-light {
++    border-radius: 50%;
++    margin: 0 0.12em;
++}
++
++.layout-tv .videoOsdBottom .btnPause {
++    background: var(--tvc-glass-hi);
++    font-size: 1.25em;
++    margin: 0 0.35em;
++}
++
++.layout-tv .videoOsdBottom .paper-icon-button-light:focus {
++    background: var(--tvc-text) !important;
++    color: #000 !important;
++}
++.layout-tv .upNextDialog-countdownText { color: var(--tvc-accent); }
++
++/* ---------- ricerca ---------- */
++.layout-tv .searchfields-txtSearch {
++    border-radius: 999px !important;
++    border-color: transparent !important;
++    background: var(--tvc-glass) !important;
++    padding: 0.55em 1.2em !important;
++    font-size: 1.15em;
++}
++
++.layout-tv .searchfields-txtSearch:focus {
++    background: var(--tvc-glass-hi) !important;
++    border-color: var(--tvc-text) !important;
++}
++
++.layout-tv .searchfields-icon {
++    color: var(--tvc-dim);
++    align-self: center;
++    margin-bottom: 0;
++}
++
++/* ---------- elenchi (episodi di una stagione, brani, risultati in elenco) ---------- */
++.layout-tv .listItem { border-radius: var(--tvc-radius); }
++.layout-tv .listItem:focus { background: var(--tvc-glass-hi) !important; }
++
++.layout-tv .listItemImage {
++    border-radius: calc(var(--tvc-radius) - 0.1em);
++    overflow: hidden;
++}
++.layout-tv .listItem-border { border-color: rgba(255, 255, 255, 0.08); }
++
++.layout-tv .listItemBodyText .secondary,
++.layout-tv .listItem .secondary { color: var(--tvc-dim); }
++
++/* ---------- moduli (impostazioni): campi arrotondati ---------- */
++.layout-tv .emby-input,
++.layout-tv .emby-textarea,
++.layout-tv .emby-select-withcolor { border-radius: 0.5em; }

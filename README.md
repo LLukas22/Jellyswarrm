@@ -41,6 +41,7 @@ JellyProxy-NG is a reverse proxy that lets you combine multiple Jellyfin servers
 ### ✅ Working
 
 * **Unified Library Access** – Browse media from multiple Jellyfin servers in one place.
+* **"TV cinema" theme** – The bundled web client gets a TV-friendly default theme (full-screen backdrops, large play button, rounded cards, matching player and menus) and starts with backdrops, theme songs and theme videos on. Outside the TV layout it looks like "Dark".
 * **Always Proxied Playback** – Media is always relayed through JellyProxy-NG, so clients never need to reach your Jellyfin servers (a per-server "redirect" mode existed up to 2.0.0 and was removed). Transcoding always happens on the server that owns the media.
 * **User Mapping** – Link accounts across servers for a consistent user experience.
 * **API Compatibility** – Appears as a normal Jellyfin server, so existing apps and tools still work.
@@ -231,4 +232,4 @@ Jellyfin servers and media.
 
 The repository is licensed under the GNU GPL v2 (see [LICENSE](LICENSE)). The Rust crates under `crates/` are
 `MIT OR Apache-2.0` (see the `LICENSE-MIT` / `LICENSE-APACHE` files in each crate). The bundled web client is
-[jellyfin-web](https://github.com/jellyfin/jellyfin-web) (GPL v2) with the patch in `patches/`.
+[jellyfin-web](https://github.com/jellyfin/jellyfin-web) (GPL v2) with the patches in `patches/`.
