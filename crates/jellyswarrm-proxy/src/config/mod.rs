@@ -123,14 +123,6 @@ fn default_deduplicate_media() -> bool {
     true
 }
 
-fn default_sync_watch_state() -> bool {
-    false
-}
-
-fn default_watch_state_progress_sync_secs() -> u64 {
-    60
-}
-
 /// About the real memory the former 64 MiB JSON budget allowed: a parsed
 /// JSON listing used roughly four times its serialized size.
 fn default_catalog_cache_size_mb() -> u64 {
@@ -141,12 +133,27 @@ fn default_catalog_cache_fresh_secs() -> u64 {
     5 * 60
 }
 
+/// A listing older than its freshness period is still served once while it
+/// is rebuilt, so a long maximum age keeps libraries instant, including after
+/// a restart, without serving outdated listings more than once.
 fn default_catalog_cache_max_age_secs() -> u64 {
-    6 * 60 * 60
+    7 * 24 * 60 * 60
+}
+
+fn default_catalog_cache_disk_mb() -> u64 {
+    1024
 }
 
 fn default_prefer_best_version() -> bool {
     false
+}
+
+fn default_sync_watch_state() -> bool {
+    false
+}
+
+fn default_watch_state_progress_sync_secs() -> u64 {
+    60
 }
 
 /// On in production. Off by default in unit tests, which inspect what a
@@ -257,12 +264,6 @@ define_fallback_deserializer!(
     bool,
     default_deduplicate_media
 );
-define_fallback_deserializer!(deserialize_sync_watch_state, bool, default_sync_watch_state);
-define_fallback_deserializer!(
-    deserialize_watch_state_progress_sync_secs,
-    u64,
-    default_watch_state_progress_sync_secs
-);
 define_fallback_deserializer!(
     deserialize_catalog_cache_size_mb,
     u64,
@@ -279,9 +280,20 @@ define_fallback_deserializer!(
     default_catalog_cache_max_age_secs
 );
 define_fallback_deserializer!(
+    deserialize_catalog_cache_disk_mb,
+    u64,
+    default_catalog_cache_disk_mb
+);
+define_fallback_deserializer!(
     deserialize_prefer_best_version,
     bool,
     default_prefer_best_version
+);
+define_fallback_deserializer!(deserialize_sync_watch_state, bool, default_sync_watch_state);
+define_fallback_deserializer!(
+    deserialize_watch_state_progress_sync_secs,
+    u64,
+    default_watch_state_progress_sync_secs
 );
 define_fallback_deserializer!(
     deserialize_background_playback_reports,
@@ -394,22 +406,6 @@ pub(crate) struct AppConfig {
     )]
     pub(crate) deduplicate_media: bool,
 
-    /// Copy watch state from the played copy of a merged item to its other
-    /// copies when playback stops (requires `deduplicate_media`). Opt-in:
-    /// it writes to every backend that holds a copy.
-    #[serde(
-        default = "default_sync_watch_state",
-        deserialize_with = "deserialize_sync_watch_state"
-    )]
-    pub(crate) sync_watch_state: bool,
-
-    /// Also copy the position during playback, at most this often per item
-    /// (seconds). `0` syncs only when playback stops.
-    #[serde(
-        default = "default_watch_state_progress_sync_secs",
-        deserialize_with = "deserialize_watch_state_progress_sync_secs"
-    )]
-    pub(crate) watch_state_progress_sync_secs: u64,
     /// Memory budget for cached catalog listings, in MiB of estimated retained
     /// memory. Items shared between listings count once. 0 disables the cache.
     #[serde(
@@ -433,13 +429,39 @@ pub(crate) struct AppConfig {
     )]
     pub(crate) catalog_cache_max_age_secs: u64,
 
+    /// Disk budget, in MiB, for catalog listings kept across restarts. 0
+    /// keeps listings in memory only.
+    #[serde(
+        default = "default_catalog_cache_disk_mb",
+        deserialize_with = "deserialize_catalog_cache_disk_mb"
+    )]
+    pub(crate) catalog_cache_disk_mb: u64,
+
     /// Order the versions of a merged item by quality (resolution, then HDR
-    /// format, then bitrate) for the initial version selector.
+    /// format, then bitrate) for the initial version selector, and start that
+    /// version when a client names none, unless the viewer chose another.
     #[serde(
         default = "default_prefer_best_version",
         deserialize_with = "deserialize_prefer_best_version"
     )]
     pub(crate) prefer_best_version: bool,
+
+    /// Copy watch state from the played copy of a merged item to its other
+    /// copies when playback stops (requires `deduplicate_media`). Opt-in:
+    /// it writes to every backend that holds a copy.
+    #[serde(
+        default = "default_sync_watch_state",
+        deserialize_with = "deserialize_sync_watch_state"
+    )]
+    pub(crate) sync_watch_state: bool,
+
+    /// Also copy the position during playback, at most this often per item
+    /// (seconds). `0` syncs only when playback stops.
+    #[serde(
+        default = "default_watch_state_progress_sync_secs",
+        deserialize_with = "deserialize_watch_state_progress_sync_secs"
+    )]
+    pub(crate) watch_state_progress_sync_secs: u64,
 
     /// Answer playback start, progress and stop reports at once and forward
     /// them to the backend in the background, instead of waiting for a
@@ -483,12 +505,13 @@ impl Default for AppConfig {
             preserve_upstream_device_ids: false,
             merge_libraries: default_merge_libraries(),
             deduplicate_media: default_deduplicate_media(),
-            sync_watch_state: default_sync_watch_state(),
-            watch_state_progress_sync_secs: default_watch_state_progress_sync_secs(),
             catalog_cache_size_mb: default_catalog_cache_size_mb(),
             catalog_cache_fresh_secs: default_catalog_cache_fresh_secs(),
             catalog_cache_max_age_secs: default_catalog_cache_max_age_secs(),
+            catalog_cache_disk_mb: default_catalog_cache_disk_mb(),
             prefer_best_version: default_prefer_best_version(),
+            sync_watch_state: default_sync_watch_state(),
+            watch_state_progress_sync_secs: default_watch_state_progress_sync_secs(),
             background_playback_reports: default_background_playback_reports(),
             merge_by_title_year: default_merge_by_title_year(),
         }
@@ -526,18 +549,19 @@ impl fmt::Debug for AppConfig {
                 &self.auto_create_users_on_login,
             )
             .field("deduplicate_media", &self.deduplicate_media)
-            .field("sync_watch_state", &self.sync_watch_state)
-            .field(
-                "watch_state_progress_sync_secs",
-                &self.watch_state_progress_sync_secs,
-            )
             .field("catalog_cache_size_mb", &self.catalog_cache_size_mb)
             .field("catalog_cache_fresh_secs", &self.catalog_cache_fresh_secs)
             .field(
                 "catalog_cache_max_age_secs",
                 &self.catalog_cache_max_age_secs,
             )
+            .field("catalog_cache_disk_mb", &self.catalog_cache_disk_mb)
             .field("prefer_best_version", &self.prefer_best_version)
+            .field("sync_watch_state", &self.sync_watch_state)
+            .field(
+                "watch_state_progress_sync_secs",
+                &self.watch_state_progress_sync_secs,
+            )
             .field(
                 "background_playback_reports",
                 &self.background_playback_reports,
@@ -760,6 +784,7 @@ mod tests {
             ("JELLYSWARRM_CATALOG_CACHE_SIZE_MB", "512"),
             ("JELLYSWARRM_CATALOG_CACHE_FRESH_SECS", "60"),
             ("JELLYSWARRM_CATALOG_CACHE_MAX_AGE_SECS", "0"),
+            ("JELLYSWARRM_CATALOG_CACHE_DISK_MB", "64"),
             ("JELLYSWARRM_DEBUG_USER__USERNAME", "debug"),
             ("JELLYSWARRM_DEBUG_USER__PASSWORD", "secret"),
         ]);
@@ -768,6 +793,7 @@ mod tests {
         assert_eq!(config.catalog_cache_size_mb, 512);
         assert_eq!(config.catalog_cache_fresh_secs, 60);
         assert_eq!(config.catalog_cache_max_age_secs, 0);
+        assert_eq!(config.catalog_cache_disk_mb, 64);
         assert_eq!(config.debug_user.unwrap().username, "debug");
     }
 

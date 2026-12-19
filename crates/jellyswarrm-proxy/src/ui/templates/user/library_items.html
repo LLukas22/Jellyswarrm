@@ -1,11 +1,7 @@
 {% for item in items %}
 <article class="media-card">
-    {% if let Some(tags) = item.image_tags %}
-        {% if tags.contains_key("Primary") %}
-        <img src="/{{ ui_route }}/user/media/image/{{ server_id }}/{{ item.id }}" loading="lazy" alt="{{ item.name }}">
-        {% else %}
-        <div class="placeholder-image"><i class="fas fa-film"></i></div>
-        {% endif %}
+    {% if item.has_image %}
+    <img src="/{{ ui_route }}/user/media/image/{{ server_id }}/{{ item.id }}" loading="lazy" alt="{{ item.name }}">
     {% else %}
     <div class="placeholder-image"><i class="fas fa-film"></i></div>
     {% endif %}

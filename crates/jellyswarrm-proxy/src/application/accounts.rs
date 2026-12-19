@@ -110,7 +110,7 @@ pub(crate) async fn get_me(
     // Preserve routing failures before the legacy RequireUser rejection.
     let resolved = input.resolve_target(state).await?;
     let user = input.context.user().ok_or_else(unauthenticated)?;
-    let request = build_request(state, &resolved.target, &input.original_request).await?;
+    let request = input.build_for(state, &resolved.target).await?;
     // Execute request and parse JSON response
     let server_user: crate::protocol::models::User =
         execute_json_request(&state.reqwest_client, request).await?;
@@ -129,7 +129,7 @@ pub(crate) async fn get_user_by_id(
     // Normalize virtual input before translation; the old URL replacement also
     // deliberately discarded the incoming query.
     normalize_user_path(&mut input.original_request, &user.id);
-    let request = build_request(state, &resolved.target, &input.original_request).await?;
+    let request = input.build_for(state, &resolved.target).await?;
 
     // Execute request and parse JSON response
     let server_user: crate::protocol::models::User =
@@ -141,18 +141,6 @@ pub(crate) async fn get_user_by_id(
 fn normalize_user_path(request: &mut reqwest::Request, user_id: &str) {
     request.url_mut().set_path(&format!("/Users/{user_id}"));
     request.url_mut().set_query(None);
-}
-
-async fn build_request(
-    state: &MediaServices,
-    target: &crate::application::request::context::AuthorizedTarget,
-    request: &reqwest::Request,
-) -> Result<reqwest::Request, ApplicationError> {
-    state
-        .request_builder()
-        .build(target, request)
-        .await
-        .map_err(Into::into)
 }
 
 fn reported_server_version(ui_version: &str) -> String {
@@ -196,7 +184,7 @@ pub(crate) async fn server_info(
             if is_seerr_client(authorization)
     );
     if !is_seerr {
-        let request = build_request(state, &resolved.target, &input.original_request).await?;
+        let request = input.build_for(state, &resolved.target).await?;
         let mut server_info = execute_json_request::<crate::protocol::models::ServerInfo>(
             &state.reqwest_client,
             request,

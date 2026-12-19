@@ -25,7 +25,10 @@ async fn ready(State(pool): State<SqlitePool>) -> (StatusCode, &'static str) {
     {
         Ok(Ok(_)) => (StatusCode::OK, "ready"),
         Ok(Err(error)) => {
-            tracing::warn!(%error, "Readiness database check failed");
+            tracing::warn!(
+                error = &error as &dyn std::error::Error,
+                "Readiness database check failed"
+            );
             (StatusCode::SERVICE_UNAVAILABLE, "not ready")
         }
         Err(_) => {

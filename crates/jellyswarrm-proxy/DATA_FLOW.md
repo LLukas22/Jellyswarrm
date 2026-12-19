@@ -1,223 +1,179 @@
-# Request and data flow
+# How Jellyswarrm serves media requests
 
-This guide follows authentication and client operations through the modules in
-[Proxy architecture](ARCHITECTURE.md). All code paths are relative to `src/`.
+Jellyswarrm builds a **local catalog for each viewer** from the Jellyfin
+servers they can access. One scan can answer many different requests. Once
+a TV library is indexed, listing seasons, browsing episodes and finding
+the next episode can all use the same local data.
 
-## Before requests arrive
-
-Startup constructs services in [startup/composition.rs](src/startup/composition.rs) and
-assembles the client API and management UI in [http/router.rs](src/http/router.rs).
-Handlers receive their service handles from `http/state.rs`.
-
-## Authenticating with backend servers
-
-Jellyswarrm separates the **proxy login token** clients use from the **backend
-tokens** Jellyfin servers accept.
-
-### Logging in
-
-The client posts a username and password to `/Users/AuthenticateByName`, with
-Jellyfin client/device metadata in its authorization header.
+Jellyfin still owns the media files, playback negotiation and saved changes.
+The proxy uses the IDs established during indexing to route those operations
+to the right server.
 
 ```mermaid
 flowchart TD
-    Login[Client: username, password and device metadata] --> Local{Local login allowed?}
-    Local -->|No| Denied[Login fails]
-    Local -->|Yes| Backend[Authenticate eligible backend accounts in parallel]
-    Backend --> Success{Any backend succeeds?}
-    Success -->|No| Denied[Login fails]
-    Success -->|Yes| Save[Store backend tokens and backend user IDs per login and backend mapping]
-    Save --> Response[Return proxy user ID and proxy login token]
+    Servers[Authorized Jellyfin servers] --> Scan[Scan visible libraries and directories]
+    Scan --> Merge[Translate IDs and group copies]
+    Merge --> Index[Local catalog for this viewer]
+    Client[Client request] --> Access[Authenticate and check access]
+    Access -->|Catalog read| Read{Does the index cover the request?}
+    Index --> Read
+    Read -->|Yes| Page[Select and render the requested results]
+    Read -->|Missing data| Fetch[Reuse a saved response or query Jellyfin]
+    Fetch -->|Complete inventory| Merge
+    Fetch -->|Requested results| Reply[Client response]
+    Page --> Reply
+    Access -->|Playback or write| Owner[Route to the authorized owner]
+    Owner --> Reply
 ```
 
-- **Existing user:** the local credential must pass first. Only saved server
-  mappings are tried, using their backend usernames and decrypted credentials;
-  these can differ from the proxy login. A saved backend Quick Connect token is
-  validated against its expected backend user instead of a password login.
-- **New user:** if automatic user creation is enabled, the supplied credentials
-  are tried on configured servers. At least one must succeed before the local
-  user and successful mappings are created. Otherwise login is denied.
+## 1. Build the index
 
-Backend session tokens are encrypted in storage. The login response substitutes
-the local user's virtual IDs and uses the proxy token as its `AccessToken`.
+After the first health check, the [preload worker](src/application/catalog/preload.rs)
+prepares the catalog for each mapped viewer. A client can browse before the
+worker finishes. Both paths use the same [catalog workflow](src/application/catalog/mod.rs)
+and can share a scan already in progress.
 
-**Code:** [login handler](src/http/client_routes/mod.rs) →
-[login orchestration](src/application/accounts.rs) →
-[backend mapping authentication](src/auth/mapping_authentication.rs).
+1. **Establish access.** The worker reuses active backend sessions or signs in
+   with saved mappings. It can prepare a catalog before the viewer logs in.
+   Each backend account determines which folders and items that viewer can see.
+2. **Discover libraries.** The proxy reads the viewer's folders and resolves
+   [library groups](src/application/catalog/library_root.rs). A compatible
+   manual assignment takes precedence over automatic grouping. A library
+   with one source keeps that owner.
+3. **Scan the contents.** The proxy pages through recursive item listings
+   and separate directories for people, artists, album artists, genres,
+   studios and years. It also prepares library-specific listings, including
+   seasons and episodes for TV and albums and tracks for music.
+4. **Publish the result.** The proxy [translates and reconciles identities](src/application/catalog/media_reconciliation.rs)
+   before indexing. When several copies become one visible title, the proxy
+   keeps the member IDs needed to select a particular copy later.
 
-### Authenticating later requests
+A scan of an account's whole library also records which items that server has
+for the [admin statistics](src/statistics/mod.rs), before copies are grouped.
 
-For a mapped user's request that needs a backend:
+The local catalog consists of **complete listings and their indexes**.
+The [item store](src/application/catalog/item_store.rs) holds translated
+metadata. The [index](src/application/catalog/search.rs) points into a listing
+by ID, searchable name and parent relationship. A series lookup can go
+straight to its children without scanning every title.
 
-```mermaid
-flowchart TD
-    Token[Client: proxy login token or application API key] --> User[Resolve local user]
-    User --> Sessions[Load usable backend sessions and mapped access scope]
-    Sessions --> Target[Application: select authorized backend]
-    Target --> Rewrite[Replace proxy credentials and virtual IDs for that backend]
-    Rewrite --> Jellyfin[Jellyfin checks its own backend token and permissions]
-```
+Devices signed in as the same viewer can share listings. Different viewers
+can [share item metadata](src/application/catalog/shared_items.rs) while
+keeping separate visibility, progress, favorites and counts. The proxy adds
+the caller's token to delivery URLs when it serves the response.
 
-Tokens can arrive in supported Jellyfin authorization/token headers or an
-`api_key`/`ApiKey` query parameter. The proxy resolves the credential to a
-login ID and loads that login's sessions on healthy backends. Players can
-change their client name or device ID while retaining the same login.
-Read-only application keys establish their own sessions for password mappings.
-For Quick Connect mappings, both players and keys use the mapping's credential.
+## 2. Answer a read
 
-**Code:** [token resolution](src/application/accounts.rs),
-[request context collection](src/application/request/collect/mod.rs),
-[stored sessions](src/auth/service/authorization_sessions.rs),
-[outgoing credential replacement](src/application/request/builder.rs).
+At [login](src/application/accounts.rs), the client receives a proxy token.
+On later requests the proxy [resolves the token or API key](src/application/request/collect/mod.rs)
+to a viewer and their available backend accounts. A client-visible item ID
+alone never grants access.
 
-These diagrams describe mapped-user authentication. Some forwarding/media paths
-also allow backend-token passthrough; that does not authenticate a local user.
-Proxy Quick Connect is an alternative client login: approval redeems existing
-mappings, registers backend sessions and returns the same proxy token
-([workflow](src/application/quick_connect.rs)). Management-page login is separate
-under `ui/`.
+For a catalog read, the proxy checks whether a cached listing covers the
+requested library, item types, fields, filters and grouping rules. It can reuse a saved page for an
+identical request or [derive a new result](src/application/catalog/derived.rs)
+from a broader inventory. Filtering, grouping and sorting happen before
+pagination. Only the requested page needs to be rendered.
 
-## Forwarding any other request
-
-Most Jellyfin endpoints have no dedicated workflow. The router's catch-all
-sends them, along with item mutations, trickplay and playback reports, to
-**one** backend and translates the answer. This is the proxy's core path; the
-sections below are specializations of it.
-
-```mermaid
-flowchart TD
-    Client[Client request] --> Guard{HTTP: proxy-owned /Sessions route or web asset?}
-    Guard -->|Yes| Local[Answer locally]
-    Guard -->|No| Collect[Collect caller, body IDs and healthy backend sessions]
-    Collect --> Select{Playback report?}
-    Select -->|Yes| Owner[Owner of the reported item]
-    Select -->|No| Route[Route by IDs in path, query and body, else first usable backend]
-    Owner --> Authorize[Check playlist/collection IDs, swap in backend credentials]
-    Route --> Authorize
-    Authorize --> Build[Rewrite URL, path/query IDs and JSON body for the backend]
-    Build --> Jellyfin[Selected Jellyfin server]
-    Jellyfin --> Translate[Translate JSON response back to virtual IDs]
-    Translate --> Observe[On success: invalidate caches, record report, commit playback binding]
-    Observe --> Response[Client response]
-```
-
-| Step | Code |
+| Client request | How the proxy answers it locally |
 |---|---|
-| Guard and entry point | [`http/forwarding.rs`](src/http/forwarding.rs) |
-| Buffer the request | [`http/incoming.rs`](src/http/incoming.rs) |
-| Collect caller context | [`application/request/collect/`](src/application/request/collect/mod.rs) |
-| Select the backend | [`application/request/routing.rs`](src/application/request/routing.rs), [`application/playback/reports.rs`](src/application/playback/reports.rs) |
-| Authorize the target | `OperationRequest::authorize_target` in [`application/request/input.rs`](src/application/request/input.rs), [`application/request/containers.rs`](src/application/request/containers.rs) |
-| Build the upstream request | [`application/request/builder.rs`](src/application/request/builder.rs), [`translation/`](src/translation/mod.rs) |
-| Send, translate, observe | `forward` in [`application/forwarding.rs`](src/application/forwarding.rs) |
+| `/UserViews`, `/Library/MediaFolders` | Page through the viewer's grouped library roots. |
+| `/Items`, `/Items/Counts`, `/Trailers` | Search, filter or count visible rows. An `Ids` batch checks each ID, fetches missing items from their owners and restores request order. |
+| `/Shows/{id}/Seasons`, `/Shows/{id}/Episodes`, album tracks | Follow the [indexed parent links](src/application/catalog/search/relations.rs) and order children by season, episode, disc or track. |
+| `/Items/Latest`, `/Shows/Upcoming` | Latest uses creation dates and can group by show or album. Upcoming uses episode premiere dates starting at midnight UTC yesterday. |
+| `/UserItems/{id}/UserData`, `/UserItems/Resume`, `/Shows/NextUp` | Use current viewer progress. Rewatching, ambiguous episode history and requests to exclude active sessions need Jellyfin. |
+| `/Search/Hints` and named directory lookups | Combine enabled directories and media before paging. A [named lookup](src/application/catalog/derived/lookup.rs) needs one exact match before server labels are added. |
+| `/Items/Filters`, `/Items/Filters2` | Derive options from covered rows. Filters2 needs translated genre IDs and stream languages. The default preload omits streams, so this often needs a backend response. |
 
-A watched-state change on a merged item (`/UserPlayedItems/{id}` or
-`/Users/{user}/PlayedItems/{id}`) is the one
-exception to "one backend": it is applied to every authorized copy before the
-client gets a response. Errors become status codes in
-[`http/error.rs`](src/http/error.rs); only mixed-server playlist/collection
-selections and unmapped users get a message body.
+### When the index cannot answer
 
-## Browsing the catalog
+The proxy preserves the original client request. A missing field, an
+unsupported option or an incomplete inventory can require a different
+source of data. A missing index entry alone cannot establish that a library is empty.
 
-A `GET /Items` request may combine results from several authorized Jellyfin
-servers into one listing.
+- **Catalog queries** can reuse an existing query snapshot or read the
+  authorized servers and combine their results. A complete recursive
+  listing can become a new index. A bounded home row, search result or
+  partial scan cannot establish what else exists in the library.
+- **Home feeds** use the local index first where supported. For a limited
+  Continue Watching, Next Up or recommended programs request without a
+  total count, each backend supplies at most the offset plus the limit in
+  one request. With merged versions, the proxy then asks the other servers
+  about the known copies of the listed titles and shows. Those lookups are
+  skipped for a feed limited to one library or series. After five seconds
+  the reader gets the previous result, or a page of the sources that have
+  answered. Late answers are kept for the next read, and partial results are
+  not cached. Counted queries still need the complete result.
+- **Item details and ancestors** always come from the owner. Jellyfin
+  returns its full DTO for `/Items/{id}` whatever `Fields` asks for, and
+  translates physical folders into library roots that a listing never contains.
+  The [detail workflow](src/application/details/mod.rs) reconciles versions.
+- **Backend-defined results** such as recommendations, playlist order,
+  collection membership and grouping options come from Jellyfin. The
+  [forwarding workflow](src/application/forwarding.rs) can reuse eligible
+  responses for up to 30 seconds. Filter and detail documents have a
+  separate cache of up to five minutes. Access and translation still run.
+- **Other forwarded requests** normally go to one authorized server.
+  The [request builder](src/application/request/builder.rs) replaces virtual
+  IDs and proxy credentials with the selected server's IDs and credentials.
+  The proxy translates the response back for the client.
 
-```mermaid
-flowchart TD
-    Client[Client: GET /Items] --> HTTP[HTTP: authenticate and validate input]
-    HTTP --> Plan[Application: resolve authorized libraries and backends]
-    Plan --> Snapshot{Reusable snapshot?}
-    Snapshot -->|Yes| Page[Select requested page]
-    Snapshot -->|No| Fetch[Translate requests and fetch through upstream]
-    Fetch --> Backends[Authorized Jellyfin servers]
-    Backends --> Reconcile[Translate responses and reconcile media identities]
-    Reconcile --> Present[Merge, filter and sort]
-    Present --> Page
-    Page --> Response[HTTP: JSON response]
-    Response --> Client
+## 3. Play media and save changes
+
+Consider a film with copies on two servers. The viewer sees one title in
+the catalog. The next requests have different destinations.
+
+| Action | Destination and effect |
+|---|---|
+| Open Continue Watching | The index supplies the title and progress when current. The proxy remembers which copy supplied that progress. |
+| Start or resume playback | GET or POST `/Items/{id}/PlaybackInfo` goes to the [selected server](src/application/playback/negotiation/mod.rs). An explicit source wins, then a matching resume position, then episode continuity where applicable. The proxy records the returned source and session IDs. |
+| Fetch the stream | [Delivery](src/application/playback/resources.rs) follows the selected source and session. Redirect mode sends progressive playback and downloads to Jellyfin with a 307. [HLS](src/upstream/hls.rs) serves playlists with direct segment URLs and no media relay fallback. Proxy mode streams the bytes through Jellyswarrm. |
+| Report progress or stop | `/Sessions/Playing`, `/Sessions/Playing/Progress` and `/Sessions/Playing/Stopped` go to the server playing the copy. A successful report advances the viewer's progress revision. |
+| Mark the merged film watched or unwatched | The proxy applies the change to every authorized copy. A request targeting an individual member changes only that copy. |
+
+Remote control stays inside Jellyswarrm. For example, `POST /Sessions/{id}/Playing`
+asks another connected client to play an item. The [session workflow](src/application/client_sessions/mod.rs)
+checks access, device capabilities and SyncPlay rules, then queues a
+WebSocket message. The receiving client starts its own playback request.
+
+## 4. Keep the index current
+
+| What changed | What happens next |
+|---|---|
+| Progress, favorite or rating | The viewer's user-data revision advances. A browse page can refresh just its user data. Reads whose membership or order depends on progress need current data. |
+| Library contents or server connection | [Backend events and change checks](src/application/catalog/changes/mod.rs) mark affected listings due for verification. The proxy can reuse unchanged sources and rescan changed ones. |
+| Account mapping or server availability | The worker revisits the viewer's sources. An inventory built for a different set of accounts cannot satisfy the new request. |
+| Restart | Eligible [disk snapshots](src/application/catalog/disk_cache.rs) can serve their saved listings while the worker rebuilds the in-memory indexes. |
+
+A saved listing can still answer its original query while it refreshes,
+up to its maximum age. A home feed can likewise read an index that is due
+for its background refresh and at most ten minutes old. Any other derived
+result requires a fresh index.
+A failed refresh leaves the previous complete listing intact.
+
+See [catalog settings](../../docs/config.md) for memory, disk and refresh
+limits. Setting `catalog_cache_size_mb` to `0` disables catalog caching and
+automatic preloading.
+
+## Trace a request
+
+Start with the [route table](src/http/client_routes/mod.rs). Modern and
+legacy listing routes share `catalog_read`. The detail handler and the
+[HTTP catch-all](src/http/forwarding.rs) use [the same catalog lookup](src/application/catalog/derived/lookup.rs)
+before selecting a backend. On a hit, the proxy returns JSON immediately.
+Conditional and ranged requests through the catch-all keep the backend's
+status and headers.
+
+The [snapshot code](src/application/catalog/snapshots.rs) logs
+`Served page from catalog index` for derived pages and `Indexed item lookup`
+for ID lookups at debug level.
+
+The [HTTP tests](src/http_tests/pipeline/virtual_libraries.rs) load a catalog
+from two mock servers and check which later requests reach them. Run them
+with this command from the repository root.
+
+```sh
+cargo test -p jellyswarrm-proxy --lib http_tests::pipeline::virtual_libraries
 ```
 
-**Code:** [HTTP handler](src/http/client_routes/mod.rs) →
-[input extraction](src/http/extractors.rs) →
-[catalog workflow](src/application/catalog/mod.rs).
-
-The diagram shows a federated listing; single-owner requests can delegate to
-`application/details/`. Application combines `translation/` for ID and URL rewriting,
-`upstream/` for transport and `media/` for identity storage. A reusable snapshot
-already contains the processed listing; cache hits only paginate it. Incomplete
-results are not cached, and incomplete or stale fetches must not erase newer
-inventory.
-
-## Starting and delivering playback
-
-Choosing a playable source and delivering its bytes are separate requests.
-The mapped-user path below uses media mappings and playback bindings to keep
-them on the right backend.
-
-### 1. Negotiate a source
-
-```mermaid
-flowchart TD
-    Request[Client: PlaybackInfo] --> Select[Application: select authorized backend and source]
-    Select --> Backend[Jellyfin: negotiate playback]
-    Backend --> Prepare[Translate response and reconcile source mappings]
-    Prepare --> Bind[Validate final response and commit playback bindings]
-    Bind --> Response[Client receives virtual IDs and delivery URLs]
-```
-
-Explicit source selections win over episode-server preferences. Bindings are
-published only after reconciliation and final-response validation.
-
-**Code:** [negotiation](src/application/playback/negotiation/mod.rs),
-[target selection](src/application/playback/target.rs).
-
-### 2. Deliver the media
-
-```mermaid
-flowchart TD
-    Request[Client: stream, playlist or resource URL] --> Resolve[Resolve authorized target from IDs and any playback binding]
-    Resolve --> Mode{Backend streaming mode}
-    Mode -->|Proxy| Fetch[Proxy fetches from Jellyfin using backend credentials]
-    Fetch --> Stream[Client receives bytes or rewritten HLS playlist]
-    Mode -->|Redirect| Redirect[Client receives backend URL with backend token]
-    Redirect --> Direct[Client fetches directly from Jellyfin]
-```
-
-Delivery can use explicit media/source IDs without a prior `PlaybackInfo` request;
-when a known binding is used, it must agree with the request's other routing inputs.
-In proxy mode, HLS links are translated for subsequent proxy requests. In redirect
-mode, the backend token is placed in the URL because redirects cannot forward an
-authorization header.
-
-**Code:** [delivery selection](src/application/playback/resources.rs),
-[bindings](src/playback.rs),
-[streaming and redirects](src/upstream/delivery.rs).
-
-## Sending a remote-control command
-
-`POST /Sessions/{id}/Playing` tells another connected client to play media. Unlike
-stream delivery, the command stays inside Jellyswarrm.
-
-```mermaid
-flowchart TD
-    Controller[Controller client] --> HTTP[HTTP: authenticate and parse command]
-    HTTP --> Checks{Application: target, capability and media-access checks}
-    Checks -->|Allowed| Gate{SyncPlay: group playback gate}
-    Checks -->|Rejected| Error[HTTP error to controller]
-    Gate -->|Conflict| Error
-    Gate -->|Allowed| Queue[Sessions: bounded queue for current connection]
-    Queue --> Socket[HTTP WebSocket adapter]
-    Socket --> Target[Target client]
-```
-
-**Code:** [session routes](src/http/client_sessions/routes.rs) →
-[application checks and coordination](src/application/client_sessions/mod.rs) →
-[WebSocket delivery](src/http/client_sessions/websocket.rs).
-
-Delivery failures also become HTTP errors.
-
-Client sessions track presence and connections; playback bindings track media
-routing. Accordingly, `/Sessions/Playing`, `/Sessions/Playing/Progress` and
-`/Sessions/Playing/Stopped` are playback telemetry, not remote commands: they use
-the media-report workflow and still reach the selected Jellyfin backend.
+For the module layout, see [Proxy architecture](ARCHITECTURE.md).

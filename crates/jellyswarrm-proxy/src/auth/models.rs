@@ -106,10 +106,6 @@ pub(crate) struct ServerMapping {
         reason = "Retain timestamp decoding and mapping diagnostics"
     )]
     pub(crate) created_at: chrono::DateTime<chrono::Utc>,
-    #[expect(
-        dead_code,
-        reason = "Retain timestamp decoding and mapping diagnostics"
-    )]
     pub(crate) updated_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -176,10 +172,7 @@ impl<'r> sqlx::FromRow<'r, SqliteRow> for ServerMapping {
 
 #[derive(Debug, Clone)]
 pub(crate) struct AuthorizationSession {
-    pub(crate) id: i64,
     pub(crate) user_id: UserId,
-
-    pub(crate) server_url: String,
     pub(crate) device: Device,
     pub(crate) upstream_device_id: Option<String>,
     pub(crate) jellyfin_token: String,
@@ -204,9 +197,7 @@ impl AuthorizationSession {
 
     pub(super) fn from_user_sessions_row(row: &SqliteRow) -> Result<Self, sqlx::Error> {
         Ok(Self {
-            id: row.try_get("auth_id")?,
             user_id: row.try_get("auth_user_id")?,
-            server_url: row.try_get("auth_server_url")?,
             device: Device {
                 client: row.try_get("client")?,
                 device: row.try_get("device")?,

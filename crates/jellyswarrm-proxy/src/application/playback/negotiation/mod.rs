@@ -1,5 +1,5 @@
 //! PlaybackInfo workflow: resolve owner → fetch sources → translate/reconcile → commit bindings.
-//! Start with `post_playback_info`; delivery is handled separately in `resources`.
+//! Start with `playback_info`; delivery is handled separately in `resources`.
 use crate::application::error::FailureStage;
 use crate::application::media_services::MediaServices;
 use crate::domain::ids::{BackendItemId, PlaybackSessionId, ViewerId, VirtualItemId};
@@ -24,46 +24,24 @@ use crate::{
     protocol::url::{contains_id, replace_path_id},
 };
 
-pub(crate) async fn post_playback_info(
+pub(crate) async fn playback_info(
     state: &MediaServices,
     mut input: OperationRequest,
 ) -> Result<PlaybackResponse, ApplicationError> {
     // An aggregate ID means "use the member's default source", not a recorded
     // source route. Normalize this query sentinel before the initial policy
     // checks, which otherwise reject it as an unknown explicit source.
-    let default_aggregate_query = match (
-        contains_id(input.original_request.url(), "Items"),
-        input
-            .original_request
-            .url()
-            .query_pairs()
-            .find_map(|(key, value)| {
-                key.eq_ignore_ascii_case("MediaSourceId")
-                    .then(|| value.into_owned())
-            }),
-    ) {
-        (Some(item), Some(source))
-            if MediaStorageService::normalize_uuid(&source)
-                == MediaStorageService::normalize_uuid(&item)
-                && input
-                    .original_request
-                    .url()
-                    .query_pairs()
-                    .filter(|(key, _)| key.eq_ignore_ascii_case("MediaSourceId"))
-                    .all(|(_, value)| {
-                        MediaStorageService::normalize_uuid(&value)
-                            == MediaStorageService::normalize_uuid(&item)
-                    }) =>
-        {
-            state
-                .media_storage
-                .get_media_version_group(&item.into())
-                .await
-                .map_err(ApplicationError::Storage)?
-                .is_some()
-        }
-        _ => false,
-    };
+    let query_sources = input
+        .original_request
+        .url()
+        .query_pairs()
+        .filter(|(key, _)| key.eq_ignore_ascii_case("MediaSourceId"))
+        .map(|(_, value)| VirtualItemId::from(value.as_ref()))
+        .collect::<Vec<_>>();
+    let mut default_aggregate_query = !query_sources.is_empty();
+    for source in &query_sources {
+        default_aggregate_query &= is_aggregate(&state.media_storage, source).await?;
+    }
     if default_aggregate_query {
         remove_source_query(&mut input.original_request);
     }
@@ -79,7 +57,12 @@ pub(crate) async fn post_playback_info(
         .authorization()
         .and_then(|auth| auth.token_ref())
         .map(str::to_string);
-    let payload: PlaybackRequest = payload_from_request(&input.original_request)?;
+    let is_get = input.original_request.method() == reqwest::Method::GET;
+    let payload: PlaybackRequest = if is_get {
+        PlaybackRequest::default()
+    } else {
+        payload_from_request(&input.original_request)?
+    };
     let requested_item_id = VirtualItemId::from(
         contains_id(input.original_request.url(), "Items")
             .ok_or(ApplicationError::InvalidInput("missing playback item"))?,
@@ -90,27 +73,25 @@ pub(crate) async fn post_playback_info(
         .await
         .map_err(ApplicationError::Storage)?;
 
-    if payload.device_profile.is_none() {
+    if !is_get && payload.device_profile.is_none() {
         warn!("Got playback request from client without device profile. Transcoding will be enforced!")
     }
     let mut payload = payload;
-    let selected_source = selected_source(&input.original_request, &payload);
+    let mut selected_source = selected_source(&input.original_request, &payload);
 
     // Jellyfin Web uses item.Id as the default source when carrying track
-    // preferences into the next queued item. An aggregate has no source of
-    // its own: let the already selected member negotiate its default sources.
+    // preferences into the next queued item, and the started card's ID when it
+    // plays a Continue Watching episode from the series' episode list. An
+    // aggregate has no source of its own: let the already selected member
+    // negotiate its default sources.
     let default_aggregate_source = default_aggregate_query
-        || selected_source
-            .as_ref()
-            .is_some_and(|source| source.normalized() == requested_item_id.normalized())
-            && state
-                .media_storage
-                .get_media_version_group(&requested_item_id)
-                .await
-                .map_err(ApplicationError::Storage)?
-                .is_some();
+        || match &selected_source {
+            Some(source) => is_aggregate(&state.media_storage, source).await?,
+            None => false,
+        };
     if default_aggregate_source {
         payload.media_source_id = None;
+        selected_source = None;
     }
 
     let continuity = super::continuity::EpisodeContinuity::prepare(
@@ -120,19 +101,57 @@ pub(crate) async fn post_playback_info(
         &requested_item_id,
     )
     .await?;
+    // Only a version the client named counts as the viewer's choice; a
+    // source picked from a resume point below does not.
+    let explicit_source = selected_source
+        .as_ref()
+        .is_some_and(|source| !source.as_str().trim().is_empty());
+    let viewer_key = initial
+        .target
+        .session()
+        .map(|session| session.user_id.as_str().to_owned())
+        .unwrap_or_default();
     let mut initial_target = initial.target;
-    if default_aggregate_source
-        || selected_source
-            .as_ref()
-            .is_none_or(|source| source.as_str().trim().is_empty())
-    {
-        if let Some(continuity) = &continuity {
-            if let Some(preferred) = continuity
-                .preferred_target(state, &input.context, &requested_item_id)
-                .await?
-            {
-                initial_target = preferred;
+    if !explicit_source {
+        let ticks = input
+            .original_request
+            .url()
+            .query_pairs()
+            .find(|(key, _)| key.eq_ignore_ascii_case("StartTimeTicks"))
+            .and_then(|(_, v)| v.parse::<i64>().ok())
+            .or(payload.start_time_ticks)
+            .unwrap_or(0);
+        let resume = if ticks > 0 {
+            super::resume::selection(state, &input.context, &requested_item_id, ticks).await?
+        } else {
+            None
+        };
+        // A resume point names its copy. Otherwise successive episodes keep
+        // the server of the previous one, then the viewer's earlier choice or
+        // the preselected best version wins.
+        let mut preferred = None;
+        if let Some((target, source)) = resume {
+            initial_target = target;
+            payload.media_source_id = source.as_ref().map(|id| id.as_str().to_owned());
+            selected_source = source;
+        } else {
+            if let Some(continuity) = &continuity {
+                preferred = continuity
+                    .preferred_target(state, &input.context, &requested_item_id)
+                    .await?;
             }
+            if preferred.is_none() {
+                preferred = super::best_version::preferred_target(
+                    state,
+                    &input.context,
+                    &requested_item_id,
+                    &viewer_key,
+                )
+                .await?;
+            }
+        }
+        if let Some(preferred) = preferred {
+            initial_target = preferred;
         }
     }
     // Explicit false is a preview, not a change to the client's playing server.
@@ -154,9 +173,7 @@ pub(crate) async fn post_playback_info(
         initial_target,
         PlaybackIntent {
             item: &requested_item_id,
-            source: selected_source
-                .as_ref()
-                .filter(|_| !default_aggregate_source),
+            source: selected_source.as_ref(),
             binding: None,
         },
         &state.server_storage,
@@ -184,7 +201,14 @@ pub(crate) async fn post_playback_info(
     })?;
     remap_playback_request(&mut payload, state, session, server).await?;
     debug!(server_id = %server.id, "Forwarding playback negotiation");
-    set_json_body(&mut request, &payload)?;
+    if is_get {
+        *request.body_mut() = None;
+        request
+            .headers_mut()
+            .remove(reqwest::header::CONTENT_LENGTH);
+    } else {
+        set_json_body(&mut request, &payload)?;
+    }
 
     let request = state.request_builder().build(&target, &request).await?;
 
@@ -198,6 +222,20 @@ pub(crate) async fn post_playback_info(
     .await
     {
         Ok(mut response) => {
+            // Jellyfin reports NotAllowed or NoCompatibleStream with status 200
+            // and no play session. Pass it to the client, which shows the
+            // reason, without reconciling or publishing any bindings.
+            if response.media_sources.is_empty()
+                && response
+                    .extra
+                    .get("ErrorCode")
+                    .is_some_and(|code| code.is_string())
+            {
+                return Ok(response);
+            }
+            let play_session = PlaybackSessionId::from(response.play_session_id.as_deref().ok_or(
+                ApplicationError::InvalidUpstreamPayload("missing playback session ID"),
+            )?);
             // Preserve the client's intent to use the member's own source.
             // Web otherwise may select a different version with other tracks.
             if default_aggregate_source && !response.media_sources.is_empty() {
@@ -256,7 +294,6 @@ pub(crate) async fn post_playback_info(
                 })?;
             // Register routable identities before publishing playback bindings.
             // A stale reconciliation may have removed unadvertisable sources.
-            let play_session = PlaybackSessionId::from(response.play_session_id.as_str());
             let viewer = ViewerId::from(session.user_id.as_str());
             for source in &response.media_sources {
                 track_play_session(source, &play_session, &viewer, server, state).await;
@@ -265,9 +302,22 @@ pub(crate) async fn post_playback_info(
             super::lifecycle::PlaybackLifecycle::new(&state.playback_registry)
                 .bind_original(&play_session, &viewer, server.id, &original_item_id)
                 .await;
+            let sources = &response.media_sources;
+            state
+                .bandwidth
+                .negotiated(session, server, &play_session, sources);
             if is_playback && !response.media_sources.is_empty() {
                 if let Some(continuity) = &continuity {
                     continuity.remember(&state.client_sessions, server.id).await;
+                }
+                if explicit_source {
+                    super::best_version::remember_choice(
+                        state,
+                        &requested_item_id,
+                        &viewer_key,
+                        server.id,
+                    )
+                    .await;
                 }
             }
             debug!(server_id = %server.id, source_count = response.media_sources.len(), "Playback negotiation completed");
@@ -284,6 +334,18 @@ pub(crate) async fn post_playback_info(
             Err(e)
         }
     }
+}
+
+/// An aggregate ID (from any catalog scope) names no particular version.
+async fn is_aggregate(
+    media: &MediaStorageService,
+    id: &VirtualItemId,
+) -> Result<bool, ApplicationError> {
+    Ok(media
+        .get_media_version_group(id)
+        .await
+        .map_err(ApplicationError::Storage)?
+        .is_some())
 }
 
 // Jellyfin binds the query parameter before the corresponding request DTO field.

@@ -43,6 +43,7 @@ Jellyswarrm is a reverse proxy that lets you combine multiple Jellyfin servers i
 * **API Compatibility** – Appears as a normal Jellyfin server, so existing apps and tools still work.
 * **Server Federation** – Automatically sync users across connected servers.
 * **User Page** – Personal dashboard for managing credentials and libraries. 
+* **[Bandwidth diagnostics](docs/ui.md#connection-speeds)** – See estimated transfer rates between devices, Jellyswarrm and backend servers on the admin Servers page.
 * **QuickConnect** – Sign in on one device by approving the code from another authenticated device.
 * **Websocket Support** – Needed for real-time features like SyncPlay 
 
@@ -133,6 +134,10 @@ cargo build --locked --release
 embedded assets in `crates/jellyswarrm-proxy/static/`, including UI version and
 commit metadata. Run it again after updating the UI submodule or editing the UI.
 Cargo only builds Rust; it never invokes npm or git.
+
+The management UI shows the short commit hash of the build below the version. It
+is read from the `.git` directory; when building without one, set
+`JELLYSWARRM_BUILD_COMMIT` to the commit hash, or the line is left out.
 
 For Rust-only development, `cargo check`, `cargo clippy`, and `cargo test` work
 without Node.js or a UI build. A missing UI gets a development placeholder.

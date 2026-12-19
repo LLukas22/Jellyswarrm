@@ -21,7 +21,7 @@ pub(crate) enum StreamIndex {
 
 #[skip_serializing_none]
 #[multi_case_struct(pascal, camel)]
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Default, Serialize, Deserialize, Clone)]
 pub(crate) struct PlaybackRequest {
     pub(crate) always_burn_in_subtitle_when_transcoding: Option<bool>,
     pub(crate) audio_stream_index: Option<StreamIndex>,
@@ -43,7 +43,7 @@ pub(crate) struct PlaybackRequest {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub(crate) struct PlaybackResponse {
     pub(crate) media_sources: Vec<MediaSource>,
-    pub(crate) play_session_id: String,
+    pub(crate) play_session_id: Option<String>,
 
     #[serde(flatten)]
     pub(crate) extra: std::collections::HashMap<String, serde_json::Value>,
@@ -270,17 +270,56 @@ pub(crate) struct ItemsResponseWithCount {
 }
 
 /// Accept either the wrapped response with count or a bare array of `MediaItem`.
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Clone)]
 #[serde(untagged)]
 pub(crate) enum ItemsResponseVariants {
     WithCount(ItemsResponseWithCount),
     Bare(Vec<MediaItem>),
 }
 
+/// Chooses the variant from the document's shape. A derived untagged enum
+/// would first copy the whole page into an intermediate tree to try each
+/// variant in turn, which dominated decoding large listings.
+impl<'de> Deserialize<'de> for ItemsResponseVariants {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Variants;
+        impl<'de> serde::de::Visitor<'de> for Variants {
+            type Value = ItemsResponseVariants;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("an items response or an array of items")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                ItemsResponseWithCount::deserialize(serde::de::value::MapAccessDeserializer::new(
+                    map,
+                ))
+                .map(ItemsResponseVariants::WithCount)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                Vec::<MediaItem>::deserialize(serde::de::value::SeqAccessDeserializer::new(seq))
+                    .map(ItemsResponseVariants::Bare)
+            }
+        }
+        deserializer.deserialize_any(Variants)
+    }
+}
+
 impl ItemsResponseVariants {
     pub(crate) fn items(&self) -> &[MediaItem] {
         match self {
             ItemsResponseVariants::WithCount(response) => &response.items,
+            ItemsResponseVariants::Bare(items) => items,
+        }
+    }
+
+    pub(crate) fn items_mut(&mut self) -> &mut Vec<MediaItem> {
+        match self {
+            ItemsResponseVariants::WithCount(response) => &mut response.items,
             ItemsResponseVariants::Bare(items) => items,
         }
     }
@@ -343,8 +382,10 @@ pub(crate) struct MediaItem {
     pub(crate) display_preferences_id: Option<String>,
     pub(crate) tags: Option<Vec<String>>,
     pub(crate) series_primary_image_tag: Option<String>,
+    #[serde(default, deserialize_with = "image_tags")]
     pub(crate) image_tags: Option<ImageTags>,
     pub(crate) backdrop_image_tags: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "image_blur_hashes")]
     pub(crate) image_blur_hashes: Option<ImageBlurHashes>,
     pub(crate) original_title: Option<String>,
     pub(crate) media_sources: Option<Vec<MediaSource>>,
@@ -370,6 +411,7 @@ impl MediaItem {
             sort_by,
             SortName
                 | Name
+                | IsFolder
                 | AlbumArtist
                 | Album
                 | Artist
@@ -425,6 +467,8 @@ impl MediaItem {
                     .unwrap_or("")
                     .to_lowercase(),
             ),
+            // Jellyfin lists folders first in ascending order.
+            IsFolder => Integer(Some(i64::from(self.is_folder != Some(true)))),
             Name => Text(self.name.as_deref().unwrap_or("").to_lowercase()),
             AlbumArtist => Text(self.album_artist.as_deref().unwrap_or("").to_lowercase()),
             Album => Text(self.album.as_deref().unwrap_or("").to_lowercase()),
@@ -491,7 +535,7 @@ impl MediaSortValue<'_> {
     }
 }
 
-fn compare_dates(left: Option<&str>, right: Option<&str>) -> std::cmp::Ordering {
+pub(crate) fn compare_dates(left: Option<&str>, right: Option<&str>) -> std::cmp::Ordering {
     match (left, right) {
         (Some(left), Some(right)) => match (
             chrono::DateTime::parse_from_rfc3339(left),
@@ -587,12 +631,13 @@ pub(crate) struct Chapter {
 #[multi_case_struct(pascal, camel)]
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub(crate) struct Person {
-    pub(crate) name: String,
-    pub(crate) id: String,
+    pub(crate) name: Option<String>,
+    pub(crate) id: Option<String>,
     pub(crate) role: Option<String>,
     #[serde(rename = "Type")]
-    pub(crate) person_type: String,
+    pub(crate) person_type: Option<String>,
     pub(crate) primary_image_tag: Option<String>,
+    #[serde(default, deserialize_with = "image_blur_hashes")]
     pub(crate) image_blur_hashes: Option<ImageBlurHashes>,
 }
 
@@ -608,23 +653,27 @@ pub(crate) struct GenreItem {
     pub(crate) name: String,
     pub(crate) id: String,
 }
+/// Metadata plugins supply these, and Jellyfin omits whatever they leave null.
+#[skip_serializing_none]
 #[multi_case_struct(pascal, camel)]
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub(crate) struct ExternalUrl {
-    pub(crate) name: String,
-    pub(crate) url: String,
+    pub(crate) name: Option<String>,
+    pub(crate) url: Option<String>,
 }
 
 #[skip_serializing_none]
 #[multi_case_struct(pascal, camel)]
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub(crate) struct UserData {
+    pub(crate) rating: Option<f64>,
+    pub(crate) likes: Option<bool>,
     pub(crate) playback_position_ticks: i64,
     pub(crate) play_count: i32,
     pub(crate) is_favorite: bool,
     pub(crate) played: bool,
-    pub(crate) key: String,
-    pub(crate) item_id: String,
+    pub(crate) key: Option<String>,
+    pub(crate) item_id: Option<String>,
     pub(crate) played_percentage: Option<f64>,
     pub(crate) last_played_date: Option<String>,
     pub(crate) unplayed_item_count: Option<i32>,
@@ -634,3 +683,29 @@ pub(crate) type ImageTags = std::collections::HashMap<String, String>;
 
 pub(crate) type ImageBlurHashes =
     std::collections::HashMap<String, std::collections::HashMap<String, String>>;
+
+/// Jellyfin's schema allows null tags and hashes. They name no image, so they
+/// are dropped instead of failing the whole item.
+fn image_tags<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<ImageTags>, D::Error> {
+    let tags = Option::<HashMap<String, Option<String>>>::deserialize(d)?;
+    Ok(tags.map(without_nulls))
+}
+
+fn image_blur_hashes<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<ImageBlurHashes>, D::Error> {
+    let hashes =
+        Option::<HashMap<String, Option<HashMap<String, Option<String>>>>>::deserialize(d)?;
+    Ok(hashes.map(|kinds| {
+        without_nulls(kinds)
+            .into_iter()
+            .map(|(kind, hashes)| (kind, without_nulls(hashes)))
+            .collect()
+    }))
+}
+
+fn without_nulls<T>(map: HashMap<String, Option<T>>) -> HashMap<String, T> {
+    map.into_iter()
+        .filter_map(|(key, value)| Some((key, value?)))
+        .collect()
+}

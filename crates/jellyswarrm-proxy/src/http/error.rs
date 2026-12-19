@@ -1,7 +1,7 @@
 //! Map application errors and their workflow stage to HTTP status codes.
 use crate::{
     application::{
-        error::{ApplicationError, FailureStage},
+        error::{diagnostic, ApplicationError, FailureStage},
         playback::target::ResolutionError,
         request::context::TargetError,
     },
@@ -18,9 +18,12 @@ use hyper::StatusCode;
 impl IntoResponse for ApplicationError {
     fn into_response(self) -> Response {
         let status = status(&self);
-        if status.is_server_error() {
-            // Without this the access log shows only the status code, which
-            // cannot tell an upstream timeout from an offline owner.
+        if status == StatusCode::INTERNAL_SERVER_ERROR {
+            // A local failure: the client gets no details, so the log has to have them.
+            tracing::error!(cause = %diagnostic(&self), "Request failed");
+        } else if status.is_server_error() {
+            // An upstream timeout, an offline owner or an unreachable backend:
+            // without this the access log shows only the status code.
             tracing::warn!(%status, cause = %failure_summary(&self), "Request failed");
         }
         match client_message(&self) {
@@ -189,7 +192,6 @@ pub(crate) fn status(error: &ApplicationError) -> StatusCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::error::Error;
 
     #[test]
     fn failure_summaries_name_the_stage_and_cause() {
@@ -209,6 +211,8 @@ mod tests {
             "catalog sources failed: upstream response failure: 401 Unauthorized; selected owner unavailable"
         );
     }
+
+    use std::error::Error;
 
     #[test]
     fn only_typed_selection_failures_reach_the_client_as_messages() {
@@ -281,7 +285,10 @@ mod tests {
                 StatusCode::BAD_GATEWAY,
             ),
             (
-                ApplicationError::InvalidProcessedJson(json_error()),
+                ApplicationError::InvalidProcessedJson(crate::application::error::PayloadError {
+                    path: "Items[0]".into(),
+                    cause: json_error(),
+                }),
                 StatusCode::INTERNAL_SERVER_ERROR,
             ),
         ] {

@@ -4,6 +4,7 @@ use crate::{
     application::admin::{
         libraries::LibraryAdministration,
         servers::{ServerAdministration, ServerCredentials},
+        statistics::StatisticsAdministration,
     },
     auth::{
         federation::FederatedUserService, mapping_authentication::MappingAuthenticator,
@@ -66,11 +67,17 @@ impl AdapterFixture {
             media.config.clone(),
             crate::config::Paths::temporary(),
         );
+        let library_views = crate::application::library_views::LibraryViews::new(
+            media.catalog_snapshots.clone(),
+            media.virtual_library_service.clone(),
+            media.user_authorization.clone(),
+            mapping_authenticator.clone(),
+        );
         let management = ManagementState {
-            reqwest_client: client.clone(),
             user_authorization: media.user_authorization.clone(),
             server_storage: media.server_storage.clone(),
             virtual_library_service: media.virtual_library_service.clone(),
+            statistics: media.statistics.clone(),
             federated_users: Arc::new(FederatedUserService::new(
                 media.server_storage.clone(),
                 media.user_authorization.clone(),
@@ -91,13 +98,34 @@ impl AdapterFixture {
                 media.playback_registry.clone(),
                 media.catalog_snapshots.clone(),
             ),
+            library_views: library_views.clone(),
             library_administration: LibraryAdministration::new(
                 media.server_storage.clone(),
                 media.user_authorization.clone(),
                 media.virtual_library_service.clone(),
-                mapping_authenticator.clone(),
+                library_views.clone(),
                 (&credentials.password()).into(),
                 client.clone(),
+            ),
+            statistics_administration: StatisticsAdministration::new(
+                media.server_storage.clone(),
+                media.user_authorization.clone(),
+                library_views,
+                media.statistics.clone(),
+                (&credentials.password()).into(),
+                client.clone(),
+                std::time::Duration::from_secs(30),
+            ),
+            user_administration: crate::application::admin::users::UserAdministration::new(
+                media.server_storage.clone(),
+                media.user_authorization.clone(),
+                (&credentials.password()).into(),
+                client.clone(),
+            ),
+            connection_speeds: application::bandwidth::ConnectionSpeeds::new(
+                media.bandwidth.clone(),
+                media.user_authorization.clone(),
+                media.streaming_reqwest_client.clone(),
             ),
             mapping_authenticator,
             credentials,

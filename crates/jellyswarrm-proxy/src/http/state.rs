@@ -5,7 +5,10 @@ use crate::{
         admin::{
             libraries::LibraryAdministration,
             servers::{ServerAdministration, ServerCredentials},
+            statistics::StatisticsAdministration,
+            users::UserAdministration,
         },
+        bandwidth::ConnectionSpeeds,
         client_sessions::SessionOperations,
         media_services::MediaServices,
         syncplay::SyncPlayOperations,
@@ -17,12 +20,16 @@ use crate::{
     config::{service::ConfigurationService, AdminCredentials, SettingsView},
     libraries::VirtualLibraryService,
     servers::ServerStorageService,
+    statistics::StatisticsService,
 };
 use axum::extract::FromRef;
 use std::sync::Arc;
 
-#[derive(Clone, FromRef)]
-pub(crate) struct AppState {
+/// Cheap to clone: axum clones the state of the matched route for every request.
+#[derive(Clone)]
+pub(crate) struct AppState(Arc<AppStateParts>);
+
+struct AppStateParts {
     media: MediaServices,
     sessions: SessionOperations,
     syncplay: SyncPlayOperations,
@@ -44,7 +51,7 @@ impl AppState {
         quick_connect: crate::auth::quick_connect::QuickConnectStorage,
     ) -> Self {
         let paths = management.paths.clone();
-        Self {
+        Self(Arc::new(AppStateParts {
             media,
             sessions,
             syncplay,
@@ -53,23 +60,44 @@ impl AppState {
             settings,
             quick_connect,
             paths,
-        }
+        }))
     }
+}
+
+macro_rules! state_parts {
+    ($($field:ident: $type:ty),* $(,)?) => {
+        $(impl FromRef<AppState> for $type {
+            fn from_ref(state: &AppState) -> Self {
+                state.0.$field.clone()
+            }
+        })*
+    };
+}
+
+state_parts! {
+    media: MediaServices,
+    sessions: SessionOperations,
+    syncplay: SyncPlayOperations,
+    authentication: AuthenticationService,
+    management: ManagementState,
+    settings: SettingsState,
+    quick_connect: crate::auth::quick_connect::QuickConnectStorage,
+    paths: AdapterPaths,
 }
 
 impl FromRef<AppState> for reqwest::Client {
     fn from_ref(state: &AppState) -> Self {
-        state.media.reqwest_client.clone()
+        state.0.media.reqwest_client.clone()
     }
 }
 impl FromRef<AppState> for std::sync::Arc<crate::auth::UserAuthorizationService> {
     fn from_ref(state: &AppState) -> Self {
-        state.media.user_authorization.clone()
+        state.0.media.user_authorization.clone()
     }
 }
 impl FromRef<AppState> for std::sync::Arc<crate::servers::ServerStorageService> {
     fn from_ref(state: &AppState) -> Self {
-        state.media.server_storage.clone()
+        state.0.media.server_storage.clone()
     }
 }
 
@@ -108,10 +136,10 @@ pub(crate) struct SettingsState {
 /// Administration services are built once at startup from the same shared handles.
 #[derive(Clone)]
 pub(crate) struct ManagementState {
-    pub(crate) reqwest_client: reqwest::Client,
     pub(crate) user_authorization: Arc<UserAuthorizationService>,
     pub(crate) server_storage: Arc<ServerStorageService>,
     pub(crate) virtual_library_service: Arc<VirtualLibraryService>,
+    pub(crate) statistics: Arc<StatisticsService>,
     pub(crate) federated_users: Arc<FederatedUserService>,
     pub(crate) quick_connect: QuickConnectStorage,
     pub(crate) credentials: AdminCredentials,
@@ -122,7 +150,11 @@ pub(crate) struct ManagementState {
     pub(crate) mapping_authenticator: MappingAuthenticator,
     pub(crate) server_credentials: ServerCredentials,
     pub(crate) server_administration: ServerAdministration,
+    pub(crate) library_views: crate::application::library_views::LibraryViews,
     pub(crate) library_administration: LibraryAdministration,
+    pub(crate) statistics_administration: StatisticsAdministration,
+    pub(crate) user_administration: UserAdministration,
+    pub(crate) connection_speeds: ConnectionSpeeds,
 }
 
 #[cfg(test)]

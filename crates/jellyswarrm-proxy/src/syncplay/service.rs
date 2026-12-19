@@ -49,121 +49,102 @@ pub(super) struct SyncPlayState {
 }
 
 impl SyncPlayState {
-    /// Send a raw websocket message to a single session.
-    fn send_to_session<T: Serialize>(
-        &mut self,
-        session_id: &str,
-        msg_type: &'static str,
-        data: &T,
-    ) {
-        let _ = self.connections.send(session_id, msg_type, data);
-    }
-
     /// Send a group-update envelope to specific sessions.
-    pub(crate) fn send_group_update(
-        &mut self,
-        sessions: impl IntoIterator<Item = String>,
+    fn send_group_update<'a>(
+        &self,
+        sessions: impl IntoIterator<Item = &'a str>,
         group_id: Uuid,
         update_type: GroupUpdateType,
-        data: Value,
+        data: impl Serialize,
     ) {
         let msg = GroupUpdateEnvelope {
             group_id,
             update_type,
             data,
         };
-        for session_id in sessions {
-            self.send_to_session(&session_id, "SyncPlayGroupUpdate", &msg);
-        }
+        self.connections
+            .broadcast(sessions, "SyncPlayGroupUpdate", &msg);
     }
 
     /// Broadcast a group-update to all participants in a group.
     fn broadcast_group_update(
-        &mut self,
+        &self,
         group: &SyncPlayGroup,
         update_type: GroupUpdateType,
-        data: Value,
+        data: impl Serialize,
     ) {
-        let sessions: Vec<_> = group.participants.keys().cloned().collect();
+        let sessions = group.participants.keys().map(String::as_str);
         self.send_group_update(sessions, group.group_id, update_type, data);
     }
 
     /// Send a one-shot notification (empty data) to a single session.
-    pub(crate) fn notify_session(&mut self, session_id: &str, update_type: GroupUpdateType) {
-        self.send_group_update(
-            std::iter::once(session_id.to_string()),
-            Uuid::nil(),
-            update_type,
-            Value::String(String::new()),
-        );
+    pub(crate) fn notify_session(&self, session_id: &str, update_type: GroupUpdateType) {
+        self.send_group_update([session_id], Uuid::nil(), update_type, "");
     }
 
     /// Send a one-shot notification scoped to a known group.
     pub(crate) fn notify_session_for_group(
-        &mut self,
+        &self,
         session_id: &str,
         group_id: Uuid,
         update_type: GroupUpdateType,
     ) {
-        self.send_group_update(
-            std::iter::once(session_id.to_string()),
-            group_id,
-            update_type,
-            Value::String(String::new()),
-        );
+        self.send_group_update([session_id], group_id, update_type, "");
     }
 
     /// Broadcast a playback command to all group participants.
     pub(crate) fn broadcast_command(
-        &mut self,
+        &self,
         group: &SyncPlayGroup,
         command: SendCommandType,
         position_ticks: Option<i64>,
-        delay_ms: i64,
     ) {
-        let when = Utc::now() + chrono::Duration::milliseconds(delay_ms.max(0));
+        let emitted_at = Utc::now();
+        let when = if matches!(command, SendCommandType::Unpause) {
+            group.position_base_when
+        } else {
+            emitted_at
+        };
         let cmd = SendCommandEnvelope {
             group_id: group.group_id,
             playlist_item_id: group.current_playlist_item_id(),
             when,
             position_ticks,
             command,
-            emitted_at: Utc::now(),
+            emitted_at,
         };
-        for session_id in group.participants.keys() {
-            self.send_to_session(session_id, "SyncPlayCommand", &cmd);
-        }
+        self.connections.broadcast(
+            group.participants.keys().map(String::as_str),
+            "SyncPlayCommand",
+            &cmd,
+        );
     }
 
     /// Broadcast a state update to all group participants.
-    pub(crate) fn broadcast_state_update(&mut self, group: &SyncPlayGroup, reason: &'static str) {
+    pub(crate) fn broadcast_state_update(&self, group: &SyncPlayGroup, reason: &'static str) {
         let update = GroupStateUpdate {
             state: group.state.clone(),
             reason,
         };
-        self.broadcast_group_update(
-            group,
-            GroupUpdateType::StateUpdate,
-            serde_json::to_value(update).unwrap_or(Value::Null),
-        );
+        self.broadcast_group_update(group, GroupUpdateType::StateUpdate, update);
     }
 
     /// Broadcast a play-queue update to all group participants.
     pub(crate) fn broadcast_queue_update(
-        &mut self,
+        &self,
         group: &SyncPlayGroup,
         reason: PlayQueueUpdateReason,
     ) {
-        let sessions: Vec<_> = group.participants.keys().cloned().collect();
+        let sessions = group.participants.keys().map(String::as_str);
         self.send_queue_update_to(group, reason, sessions);
     }
 
     /// Send a play-queue update to specific sessions.
-    pub(crate) fn send_queue_update_to(
-        &mut self,
+    pub(crate) fn send_queue_update_to<'a>(
+        &self,
         group: &SyncPlayGroup,
         reason: PlayQueueUpdateReason,
-        sessions: Vec<String>,
+        sessions: impl IntoIterator<Item = &'a str>,
     ) {
         let playing_item_index = group
             .playing_item_index
@@ -174,47 +155,77 @@ impl SyncPlayState {
         let update = PlayQueueUpdate {
             reason,
             last_update: group.last_updated_at,
-            playlist: group.playlist.clone(),
+            playlist: &group.playlist,
             playing_item_index,
-            start_position_ticks: group.start_position_ticks,
+            start_position_ticks: group.estimated_position_ticks(Utc::now()),
             is_playing: group.is_playing,
             shuffle_mode: group.shuffle_mode,
             repeat_mode: group.repeat_mode,
         };
+        self.send_group_update(sessions, group.group_id, GroupUpdateType::PlayQueue, update);
+    }
+
+    /// New and returning devices receive the same queue and playback clock.
+    fn sync_member(&self, group: &mut SyncPlayGroup, id: &str) {
+        let active = group.state != GroupStateType::Idle && group.playing_item_index.is_some();
+        let member = group
+            .participants
+            .get_mut(id)
+            .expect("registered participant");
+        member.is_connected = true;
+        member.is_buffering = active;
+        member.last_client_when = None;
+        let wait = active && !member.ignore_wait && group.state != GroupStateType::Waiting;
+        if wait {
+            group.pending_position_ticks = Some(group.freeze_at_estimated_position(Utc::now()));
+            group.state = GroupStateType::Waiting;
+        }
+        group.touch();
         self.send_group_update(
-            sessions,
+            [id],
             group.group_id,
-            GroupUpdateType::PlayQueue,
-            serde_json::to_value(update).unwrap_or(Value::Null),
+            GroupUpdateType::GroupJoined,
+            group.to_group_info(),
         );
+        // Jellyfin Web starts playback on NewPlaylist, even for a stopped queue.
+        let reason = if active || group.playlist.is_empty() {
+            PlayQueueUpdateReason::NewPlaylist
+        } else {
+            PlayQueueUpdateReason::Queue
+        };
+        self.send_queue_update_to(group, reason, [id]);
+        if wait {
+            if group.is_playing {
+                self.broadcast_command(
+                    group,
+                    SendCommandType::Pause,
+                    Some(group.start_position_ticks),
+                );
+            }
+            self.broadcast_state_update(group, "Buffer");
+        }
     }
 
     /// Resolve the Waiting state: if all participants are ready, transition to
     /// Playing (with delayed unpause) or Paused.
-    pub(crate) fn resolve_waiting(&mut self, group: &mut SyncPlayGroup, reason: &'static str) {
+    pub(crate) fn resolve_waiting(&self, group: &mut SyncPlayGroup, reason: &'static str) {
         if group.state != GroupStateType::Waiting || !group.all_ready() {
             return;
         }
         let now = Utc::now();
-        let (cmd, delay_ms) = if group.waiting_resume_playing {
+        let (cmd, delay_ms) = if group.is_playing {
             group.state = GroupStateType::Playing;
-            group.is_playing = true;
             (SendCommandType::Unpause, group.ping_delay_ms())
         } else {
             group.state = GroupStateType::Paused;
-            group.is_playing = false;
             (SendCommandType::Pause, 0)
         };
         if let Some(position_ticks) = group.pending_position_ticks.take() {
             group.set_position(position_ticks, now);
         }
-        if group.is_playing {
-            group.position_base_when = now + chrono::Duration::milliseconds(delay_ms.max(0));
-        } else {
-            group.position_base_when = now;
-        }
+        group.position_base_when = now + chrono::Duration::milliseconds(delay_ms);
         group.touch();
-        self.broadcast_command(group, cmd, Some(group.start_position_ticks), delay_ms);
+        self.broadcast_command(group, cmd, Some(group.start_position_ticks));
         self.broadcast_state_update(group, reason);
     }
 }
@@ -290,46 +301,13 @@ impl SyncPlayService {
         let connection_id = state.connections.register(session_id.clone(), tx);
         state.disconnect_grace_ids.remove(&session_id);
         debug!(session_id = %session_id, "Registered SyncPlay websocket");
-        state.send_to_session(&session_id, "ForceKeepAlive", &15_u64);
+        let _ = state
+            .connections
+            .send(&session_id, "ForceKeepAlive", &15_u64);
 
         if let Some(group_id) = state.session_to_group.get(&session_id).copied() {
             if let Some(mut group) = state.groups.remove(&group_id) {
-                if let Some(member) = group.participants.get_mut(&session_id) {
-                    member.is_connected = true;
-                    member.is_buffering = !group.playlist.is_empty();
-                    member.last_client_when = None;
-                }
-                if !group.playlist.is_empty() {
-                    let now = Utc::now();
-                    let resume_playing = group.is_playing;
-                    let position_ticks = group.freeze_at_estimated_position(now);
-                    group.pending_position_ticks = Some(position_ticks);
-                    group.state = GroupStateType::Waiting;
-                    group.waiting_resume_playing = resume_playing;
-                }
-                group.touch();
-                state.send_group_update(
-                    vec![session_id.clone()],
-                    group_id,
-                    GroupUpdateType::GroupJoined,
-                    serde_json::to_value(group.to_group_info()).unwrap_or(Value::Null),
-                );
-                state.send_queue_update_to(
-                    &group,
-                    PlayQueueUpdateReason::NewPlaylist,
-                    vec![session_id.clone()],
-                );
-                if group.state == GroupStateType::Waiting {
-                    if group.waiting_resume_playing {
-                        state.broadcast_command(
-                            &group,
-                            SendCommandType::Pause,
-                            Some(group.start_position_ticks),
-                            0,
-                        );
-                    }
-                    state.broadcast_state_update(&group, "Buffer");
-                }
+                state.sync_member(&mut group, &session_id);
                 state.groups.insert(group_id, group);
             }
         }
@@ -347,18 +325,19 @@ impl SyncPlayService {
             if !state.connections.unregister(&session_id, connection_id) {
                 return;
             }
+            let Some(group_id) = state.session_to_group.get(&session_id).copied() else {
+                return;
+            };
             let disconnect_grace_id = Uuid::new_v4();
             state
                 .disconnect_grace_ids
                 .insert(session_id.clone(), disconnect_grace_id);
-            if let Some(group_id) = state.session_to_group.get(&session_id).copied() {
-                if let Some(mut group) = state.groups.remove(&group_id) {
-                    if let Some(member) = group.participants.get_mut(&session_id) {
-                        member.is_connected = false;
-                    }
-                    state.resolve_waiting(&mut group, "Disconnect");
-                    state.groups.insert(group_id, group);
+            if let Some(mut group) = state.groups.remove(&group_id) {
+                if let Some(member) = group.participants.get_mut(&session_id) {
+                    member.is_connected = false;
                 }
+                state.resolve_waiting(&mut group, "Disconnect");
+                state.groups.insert(group_id, group);
             }
             debug!(session_id = %session_id, "Unregistered SyncPlay websocket with reconnect grace");
 
@@ -385,12 +364,12 @@ impl SyncPlayService {
         Self::leave_locked(&mut state, session_id);
     }
 
-    fn make_participant(session: &SessionCaller, is_buffering: bool) -> GroupParticipant {
+    fn make_participant(session: &SessionCaller) -> GroupParticipant {
         GroupParticipant {
             user_id: session.user.id.to_string(),
             user_name: session.user.original_username.clone(),
             ping: DEFAULT_PING_MS as u64,
-            is_buffering,
+            is_buffering: false,
             ignore_wait: false,
             is_connected: true,
             last_client_when: None,
@@ -409,7 +388,7 @@ impl SyncPlayService {
         }
         Self::leave_locked(&mut state, &session.session_id);
 
-        let participant = Self::make_participant(session, false);
+        let participant = Self::make_participant(session);
 
         let group = SyncPlayGroup {
             group_id,
@@ -424,14 +403,13 @@ impl SyncPlayService {
             is_playing: false,
             shuffle_mode: super::models::GroupShuffleMode::Sorted,
             repeat_mode: super::models::GroupRepeatMode::RepeatNone,
-            waiting_resume_playing: false,
             last_updated_at: Utc::now(),
         };
 
         state
             .session_to_group
             .insert(session.session_id.clone(), group_id);
-        state.groups.insert(group_id, group.clone());
+        let info = group.to_group_info();
 
         info!(
             group_id = %group_id,
@@ -442,13 +420,14 @@ impl SyncPlayService {
         );
 
         state.send_group_update(
-            vec![session.session_id.clone()],
+            [session.session_id.as_str()],
             group_id,
             GroupUpdateType::GroupJoined,
-            serde_json::to_value(group.to_group_info()).unwrap_or(Value::Null),
+            &info,
         );
 
-        Some(group.to_group_info())
+        state.groups.insert(group_id, group);
+        Some(info)
     }
 
     pub(crate) async fn join_group(
@@ -461,76 +440,49 @@ impl SyncPlayService {
         if !state.connections.is_connected(&session.session_id) {
             return false;
         }
-        Self::leave_locked(&mut state, &session.session_id);
-
-        let Some(mut group) = state.groups.remove(&group_id) else {
+        let Some(target) = state.groups.get(&group_id) else {
             state.notify_session(&session.session_id, GroupUpdateType::GroupDoesNotExist);
             return true;
         };
-
-        if expected_queue_item_ids
-            .as_ref()
-            .is_some_and(|expected| *expected != group.queue_item_ids())
-        {
-            state.groups.insert(group_id, group);
+        if expected_queue_item_ids.as_ref().is_some_and(|expected| {
+            !expected
+                .iter()
+                .eq(target.playlist.iter().map(|item| &item.item_id))
+        }) {
             state.notify_session(&session.session_id, GroupUpdateType::LibraryAccessDenied);
             return true;
         }
-
-        group.participants.insert(
-            session.session_id.clone(),
-            Self::make_participant(session, !group.playlist.is_empty()),
-        );
-        if !group.playlist.is_empty() {
-            let now = Utc::now();
-            let resume_playing = group.is_playing;
-            let position_ticks = group.freeze_at_estimated_position(now);
-            group.pending_position_ticks = Some(position_ticks);
-            group.state = GroupStateType::Waiting;
-            group.waiting_resume_playing = resume_playing;
+        if target.participants.contains_key(&session.session_id) {
+            return true;
         }
-        group.touch();
+        Self::leave_locked(&mut state, &session.session_id);
+        let mut group = state
+            .groups
+            .remove(&group_id)
+            .expect("validated under write lock");
+        let first_device = !group
+            .participants
+            .values()
+            .any(|p| p.user_id == session.user.id.as_str());
+        group
+            .participants
+            .insert(session.session_id.clone(), Self::make_participant(session));
         state
             .session_to_group
             .insert(session.session_id.clone(), group_id);
-
-        let username = session.user.original_username.clone();
-        state.send_group_update(
-            vec![session.session_id.clone()],
-            group_id,
-            GroupUpdateType::GroupJoined,
-            serde_json::to_value(group.to_group_info()).unwrap_or(Value::Null),
-        );
-        state.send_queue_update_to(
-            &group,
-            PlayQueueUpdateReason::NewPlaylist,
-            vec![session.session_id.clone()],
-        );
-        if group.state == GroupStateType::Waiting {
-            if group.waiting_resume_playing {
-                state.broadcast_command(
-                    &group,
-                    SendCommandType::Pause,
-                    Some(group.start_position_ticks),
-                    0,
-                );
-            }
-            state.broadcast_state_update(&group, "Buffer");
+        state.sync_member(&mut group, &session.session_id);
+        if first_device {
+            state.send_group_update(
+                group
+                    .participants
+                    .keys()
+                    .filter(|id| *id != &session.session_id)
+                    .map(String::as_str),
+                group_id,
+                GroupUpdateType::UserJoined,
+                &session.user.original_username,
+            );
         }
-
-        let existing_members = group
-            .participants
-            .keys()
-            .filter(|session_id| *session_id != &session.session_id)
-            .cloned()
-            .collect::<Vec<_>>();
-        state.send_group_update(
-            existing_members,
-            group_id,
-            GroupUpdateType::UserJoined,
-            Value::String(username),
-        );
-
         state.groups.insert(group_id, group);
         info!(
             group_id = %group_id,
@@ -548,24 +500,20 @@ impl SyncPlayService {
         };
 
         if let Some(mut group) = state.groups.remove(&group_id) {
-            let username = group
+            let member = group
                 .participants
-                .get(session_id)
-                .map(|p| p.user_name.clone())
-                .unwrap_or_default();
-            group.participants.remove(session_id);
+                .remove(session_id)
+                .expect("registered participant");
+            let username = member.user_name;
             group.touch();
-            state.broadcast_group_update(
-                &group,
-                GroupUpdateType::UserLeft,
-                Value::String(username.clone()),
-            );
-            state.send_group_update(
-                std::iter::once(session_id.to_string()),
-                group_id,
-                GroupUpdateType::GroupLeft,
-                Value::String(group_id.to_string()),
-            );
+            if !group
+                .participants
+                .values()
+                .any(|p| p.user_id == member.user_id)
+            {
+                state.broadcast_group_update(&group, GroupUpdateType::UserLeft, &username);
+            }
+            state.send_group_update([session_id], group_id, GroupUpdateType::GroupLeft, group_id);
             if !group.participants.is_empty() {
                 state.resolve_waiting(&mut group, "Leave");
                 state.groups.insert(group_id, group);
@@ -591,9 +539,13 @@ impl SyncPlayService {
         Self::leave_locked(&mut state, &session.session_id);
     }
 
-    pub(crate) async fn list_group_snapshots(&self) -> Vec<SyncPlayGroup> {
+    pub(crate) async fn list_group_snapshots(&self) -> Vec<(GroupInfoDto, Vec<String>)> {
         let state = self.state.read().await;
-        state.groups.values().cloned().collect()
+        state
+            .groups
+            .values()
+            .map(|g| (g.to_group_info(), g.queue_item_ids()))
+            .collect()
     }
 
     pub(super) async fn with_group_for_session(
@@ -620,11 +572,31 @@ impl SyncPlayService {
         true
     }
 
+    pub(crate) async fn group_snapshot(&self, id: Uuid) -> Option<(GroupInfoDto, Vec<String>)> {
+        let state = self.state.read().await;
+        let group = state.groups.get(&id)?;
+        Some((group.to_group_info(), group.queue_item_ids()))
+    }
+
+    pub(crate) async fn queue_access(
+        &self,
+        session_id: &str,
+    ) -> Option<super::QueueAccessSnapshot> {
+        let state = self.state.read().await;
+        let Some(id) = state.session_to_group.get(session_id) else {
+            state.notify_session(session_id, GroupUpdateType::NotInGroup);
+            return None;
+        };
+        Some(state.groups.get(id)?.queue_access_snapshot())
+    }
+
+    #[cfg(test)]
     pub(crate) async fn get_group_snapshot_by_id(&self, group_id: Uuid) -> Option<SyncPlayGroup> {
         let state = self.state.read().await;
         state.groups.get(&group_id).cloned()
     }
 
+    #[cfg(test)]
     pub(crate) async fn get_group_snapshot_for_session(
         &self,
         session_id: &str,
@@ -635,7 +607,7 @@ impl SyncPlayService {
     }
 
     pub(crate) async fn send_library_access_denied_to_session(&self, session_id: &str) {
-        let mut state = self.state.write().await;
+        let state = self.state.read().await;
         state.notify_session(session_id, GroupUpdateType::LibraryAccessDenied);
     }
 }
@@ -800,7 +772,7 @@ mod tests {
                 g.start_position_ticks = 123;
                 g.state = GroupStateType::Paused;
                 g.touch();
-                sync_state.broadcast_command(g, SendCommandType::Pause, Some(123), 0);
+                sync_state.broadcast_command(g, SendCommandType::Pause, Some(123));
                 sync_state.broadcast_state_update(g, "Pause");
             })
             .await;
@@ -1005,7 +977,9 @@ mod tests {
             m["MessageType"] == "SyncPlayGroupUpdate" && m["Data"]["Type"] == "GroupJoined"
         }));
         assert!(messages.iter().any(|m| {
-            m["MessageType"] == "SyncPlayGroupUpdate" && m["Data"]["Type"] == "PlayQueue"
+            m["MessageType"] == "SyncPlayGroupUpdate"
+                && m["Data"]["Type"] == "PlayQueue"
+                && m["Data"]["Data"]["Reason"] == "Queue"
         }));
     }
 
@@ -1038,7 +1012,7 @@ mod tests {
                 }];
                 g.playing_item_index = Some(0);
                 g.state = GroupStateType::Waiting;
-                g.waiting_resume_playing = true;
+                g.is_playing = true;
                 g.pending_position_ticks = Some(500);
                 for p in g.participants.values_mut() {
                     p.is_buffering = true;
@@ -1090,7 +1064,7 @@ mod tests {
                 }];
                 g.playing_item_index = Some(0);
                 g.state = GroupStateType::Waiting;
-                g.waiting_resume_playing = true;
+                g.is_playing = true;
                 g.pending_position_ticks = Some(500);
                 for p in g.participants.values_mut() {
                     p.is_buffering = true;
@@ -1141,7 +1115,7 @@ mod tests {
                 }];
                 g.playing_item_index = Some(0);
                 g.state = GroupStateType::Waiting;
-                g.waiting_resume_playing = true;
+                g.is_playing = true;
                 g.start_position_ticks = 777;
                 for p in g.participants.values_mut() {
                     p.is_buffering = true;
@@ -1221,6 +1195,7 @@ mod tests {
                     item_id: "virtual-media-a".to_string(),
                     playlist_item_id: Uuid::new_v4(),
                 }];
+                g.state = GroupStateType::Paused;
                 g.playing_item_index = Some(0);
             })
             .await;
@@ -1296,7 +1271,7 @@ mod tests {
                 sync_state.send_queue_update_to(
                     g,
                     PlayQueueUpdateReason::NewPlaylist,
-                    vec![s1.session_id.clone()],
+                    [s1.session_id.as_str()],
                 );
             })
             .await;

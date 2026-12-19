@@ -1,4 +1,4 @@
-//! Item detail workflow: select owner, fetch, merge sources, and project the response.
+//! Serve covered detail fields locally. Otherwise select the owner and reconcile sources.
 //! Entry point: `get_item_detail`. Source-merging logic lives in `sources`.
 pub(crate) mod sources;
 
@@ -14,29 +14,7 @@ use crate::{
     application::request::{context::TargetError, input::OperationRequest},
     libraries::service::VirtualLibraryResolution,
     protocol::url::{contains_id, ensure_query_list_value},
-    translation::response_processor::ResponseProcessingProfile,
 };
-
-/// Retry ordered virtual-library members only for an upstream response failure.
-/// Access and local application failures must never initiate fallback.
-struct VirtualLibraryFallbackPolicy;
-
-impl VirtualLibraryFallbackPolicy {
-    fn eligible(error: &ApplicationError) -> bool {
-        error.allows_detail_fallback()
-    }
-
-    fn order(members: &mut [crate::libraries::service::VirtualLibraryMember]) {
-        members.sort_by(|left, right| {
-            crate::servers::compare_routes(
-                &right.server,
-                right.mapping.original_media_id.as_str(),
-                &left.server,
-                left.mapping.original_media_id.as_str(),
-            )
-        });
-    }
-}
 
 /// Fetch item JSON, applying the established fallback and optional source merge.
 pub(crate) async fn get_item_detail(
@@ -44,6 +22,11 @@ pub(crate) async fn get_item_detail(
     input: OperationRequest,
     merge_media_versions: bool,
 ) -> Result<serde_json::Value, ApplicationError> {
+    if merge_media_versions {
+        if let Some(result) = crate::application::catalog::derived::try_read(state, &input).await? {
+            return Ok(result);
+        }
+    }
     let mut target = input.resolve_target(state).await?.target;
     let virtual_library = input
         .original_request
@@ -102,17 +85,13 @@ pub(crate) async fn get_item_detail(
     let request = builder.build(&target, &normalized_request).await?;
     let failed_id = contains_id(request.url(), "Items");
     let result = state
-        .execute_processed_json(
-            request,
-            &server,
-            ResponseProcessingProfile::Media,
-            proxy_api_key.as_deref(),
-        )
+        .catalog_snapshots
+        .metadata(state, request, &target, proxy_api_key.as_deref())
         .await;
     let mut response = match result {
         Ok(response) => response,
         Err(error) => {
-            if !VirtualLibraryFallbackPolicy::eligible(&error) {
+            if !error.allows_detail_fallback() {
                 return Err(error);
             }
             let Some(id) = virtual_library.as_deref() else {
@@ -128,7 +107,7 @@ pub(crate) async fn get_item_detail(
             };
             // Visibility can change after a root refresh (or a client may open
             // a saved ID first). Retry other authorized members on source failure.
-            VirtualLibraryFallbackPolicy::order(&mut library.members);
+            library.members.sort_by(|a, b| b.compare_route(a));
             let mut fallback = None;
             for member in library.members {
                 if member.server.id == server.id
@@ -147,12 +126,8 @@ pub(crate) async fn get_item_detail(
                 normalize_detail_member(&mut request, &member.mapping)?;
                 let request = builder.build(&member_target, &request).await?;
                 match state
-                    .execute_processed_json(
-                        request,
-                        &member.server,
-                        ResponseProcessingProfile::Media,
-                        proxy_api_key.as_deref(),
-                    )
+                    .catalog_snapshots
+                    .metadata(state, request, &member_target, proxy_api_key.as_deref())
                     .await
                 {
                     Ok(response) => {
@@ -203,6 +178,9 @@ pub(crate) async fn get_item_detail(
             response["DisplayPreferencesId"] = serde_json::Value::String(virtual_id);
             response["Name"] = serde_json::Value::String(name.clone());
             response["SortName"] = serde_json::Value::String(name.to_lowercase());
+            if let (true, Some(detail)) = (resolved.mixed, response.as_object_mut()) {
+                detail.remove("CollectionType");
+            }
         }
     }
 

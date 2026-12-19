@@ -10,7 +10,7 @@ use crate::{
     domain::ids::{ServerId, VirtualItemId},
     libraries::service::VirtualLibraryAccessScope,
     libraries::VirtualLibraryService,
-    media::storage::{MediaMapping, MediaVersionMember},
+    media::storage::{MappedMember, MediaMapping},
     media::MediaStorageService,
     playback::PlaybackRegistry,
     protocol::url::{contains_id, decoded_path_segments, is_id_like, replace_id},
@@ -22,6 +22,14 @@ use crate::protocol::routes::{
     matches_case_insensitive, API_KEY_QUERY_TAGS, MEDIA_ID_PATH_TAGS, MEDIA_ID_QUERY_TAGS,
     USER_ID_PATH_TAGS, USER_ID_QUERY_TAGS,
 };
+
+/// The application chooses how to address media. The playlist parser
+/// always uses Proxy for child playlists and control references.
+#[derive(Clone, Copy)]
+pub(crate) enum HlsLink<'a> {
+    Proxy,
+    Direct { backend_token: Option<&'a str> },
+}
 
 fn path_media_source_id(url: &url::Url) -> Option<String> {
     decoded_path_segments(url.path())
@@ -113,10 +121,9 @@ impl UrlProcessor {
         access_scope: Option<&VirtualLibraryAccessScope>,
         server_id: ServerId,
     ) -> Result<()> {
-        let required_server_id = Some(server_id);
-        self.replace_user_ids_in_path(url, session, required_server_id)
+        self.replace_user_ids_in_path(url, session, server_id)
             .await?;
-        self.replace_media_ids_in_path(url, access_scope, required_server_id)
+        self.replace_media_ids_in_path(url, access_scope, server_id)
             .await?;
 
         let mut pairs: Vec<(String, String)> = url
@@ -139,28 +146,39 @@ impl UrlProcessor {
                 }
             }
         }
-        self.replace_session_query_values(&mut pairs, session, required_server_id)
+        self.replace_session_query_values(&mut pairs, session, server_id)
             .await?;
-        self.replace_media_ids_in_query(&mut pairs, access_scope, required_server_id)
+        self.replace_media_ids_in_query(&mut pairs, access_scope, server_id)
             .await?;
 
         url.query_pairs_mut().clear().extend_pairs(pairs);
         Ok(())
     }
 
-    /// HLS references are resolved against the upstream playlist, then returned
-    /// as proxy-root paths. Never send a proxy credential to an external origin.
+    /// Resolve once against the backend playlist. Never attach credentials
+    /// to external URLs, or virtualize the IDs of direct media links.
     pub(crate) async fn server_to_client_hls_url(
         &self,
         value: &str,
         playlist: &url::Url,
         server: &Server,
         proxy_api_key: Option<&str>,
+        link: HlsLink<'_>,
         viewer: Option<&str>,
     ) -> Result<String> {
         let mut url = playlist.join(value)?;
         if url.origin() != server.url.origin() {
             return Ok(value.to_string());
+        }
+        if let HlsLink::Direct { backend_token } = link {
+            use crate::protocol::media::MediaResource;
+            match MediaResource::classify(&server.url, &url) {
+                MediaResource::Segment | MediaResource::ItemStream => {
+                    return super::delivery_urls::direct_media_url(url, server, backend_token);
+                }
+                MediaResource::Playlist | MediaResource::Subtitle => {}
+                _ => anyhow::bail!("unsupported HLS media path"),
+            }
         }
         self.remap_delivery_url_path(&mut url, server).await?;
         self.remap_delivery_url_query(&mut url, server, proxy_api_key)
@@ -168,6 +186,9 @@ impl UrlProcessor {
 
         let mut pairs = Vec::new();
         for (key, value) in url.query_pairs() {
+            if crate::protocol::media::is_token_alias(&key) {
+                continue;
+            }
             let value = if key.eq_ignore_ascii_case("LiveStreamId") {
                 match viewer {
                     Some(user) => self
@@ -216,6 +237,8 @@ impl UrlProcessor {
                 path.trim_start_matches('/')
             )
         };
+        // A network-path reference would send the proxy token to another host.
+        anyhow::ensure!(!path.starts_with("//"), "invalid HLS proxy path");
         url.set_path(&path);
         Ok(relative_url_from_parts(&url))
     }
@@ -239,10 +262,10 @@ impl UrlProcessor {
         &self,
         url: &mut url::Url,
         session: Option<&AuthorizationSession>,
-        server_id: Option<ServerId>,
+        server_id: ServerId,
     ) -> Result<()> {
         for &tag in USER_ID_PATH_TAGS {
-            if let (Some(user_id), Some(server_id)) = (contains_id(url, tag), server_id) {
+            if let Some(user_id) = contains_id(url, tag) {
                 match self.user_ids.resolve(&user_id, session, server_id).await {
                     Ok(upstream) => *url = replace_id(url.clone(), &user_id, &upstream),
                     Err(super::user_ids::UserIdError::Storage(error)) => return Err(error.into()),
@@ -257,7 +280,7 @@ impl UrlProcessor {
         &self,
         url: &mut url::Url,
         access_scope: Option<&VirtualLibraryAccessScope>,
-        required_server_id: Option<ServerId>,
+        server_id: ServerId,
     ) -> Result<()> {
         // These endpoints carry a second ID after the item. Capture it before
         // rewriting the item (item/source IDs may be identical on the backend).
@@ -279,7 +302,7 @@ impl UrlProcessor {
                             if VirtualLibraryAccessScope::permits(
                                 route.member_mapping.server_id,
                                 access_scope,
-                                required_server_id,
+                                Some(server_id),
                             ) {
                                 *url = replace_id(
                                     url.clone(),
@@ -292,7 +315,7 @@ impl UrlProcessor {
                     }
                 }
                 if let Some(media_mapping) = self
-                    .mapping_on_server(&media_id.as_str().into(), access_scope, required_server_id)
+                    .mapping_on_server(&media_id.as_str().into(), access_scope, server_id)
                     .await?
                 {
                     debug!(
@@ -310,7 +333,7 @@ impl UrlProcessor {
         }
         if let Some(source_id) = source_id {
             if let Some(mapping) = self
-                .mapping_on_server(&source_id.as_str().into(), access_scope, required_server_id)
+                .mapping_on_server(&source_id.as_str().into(), access_scope, server_id)
                 .await?
             {
                 *url = replace_id(url.clone(), &source_id, mapping.original_media_id.as_str());
@@ -323,27 +346,18 @@ impl UrlProcessor {
         &self,
         pairs: &mut [(String, String)],
         session: Option<&AuthorizationSession>,
-        server_id: Option<ServerId>,
+        server_id: ServerId,
     ) -> Result<()> {
-        let session_option = session;
         let Some(session) = session else {
             return Ok(());
         };
 
         for (name, value) in pairs {
             if matches_case_insensitive(name, USER_ID_QUERY_TAGS) {
-                if let Some(server_id) = server_id {
-                    match self
-                        .user_ids
-                        .resolve(value, session_option, server_id)
-                        .await
-                    {
-                        Ok(upstream) => *value = upstream,
-                        Err(super::user_ids::UserIdError::Storage(error)) => {
-                            return Err(error.into())
-                        }
-                        Err(super::user_ids::UserIdError::MissingMapping) => {}
-                    }
+                match self.user_ids.resolve(value, Some(session), server_id).await {
+                    Ok(upstream) => *value = upstream,
+                    Err(super::user_ids::UserIdError::Storage(error)) => return Err(error.into()),
+                    Err(super::user_ids::UserIdError::MissingMapping) => {}
                 }
             } else if matches_case_insensitive(name, API_KEY_QUERY_TAGS) {
                 *value = session.jellyfin_token.clone();
@@ -353,7 +367,7 @@ impl UrlProcessor {
                     .live_binding(&value.as_str().into(), &session.user_id.as_str().into())
                     .await
                 {
-                    if Some(binding.server_id) == server_id {
+                    if binding.server_id == server_id {
                         *value = binding.original_id.as_str().to_owned();
                     }
                 }
@@ -366,7 +380,7 @@ impl UrlProcessor {
         &self,
         pairs: &mut [(String, String)],
         access_scope: Option<&VirtualLibraryAccessScope>,
-        required_server_id: Option<ServerId>,
+        server_id: ServerId,
     ) -> Result<()> {
         for (name, value) in pairs {
             if !matches_case_insensitive(name, MEDIA_ID_QUERY_TAGS) {
@@ -374,7 +388,7 @@ impl UrlProcessor {
             }
 
             if let Some(resolved_value) = self
-                .resolve_client_media_id_list(value, access_scope, required_server_id)
+                .resolve_client_media_id_list(value, access_scope, server_id)
                 .await?
             {
                 *value = resolved_value;
@@ -387,7 +401,7 @@ impl UrlProcessor {
         &self,
         value: &str,
         access_scope: Option<&VirtualLibraryAccessScope>,
-        required_server_id: Option<ServerId>,
+        server_id: ServerId,
     ) -> Result<Option<String>> {
         let mut changed = false;
         let mut resolved_ids = Vec::new();
@@ -399,7 +413,7 @@ impl UrlProcessor {
             }
 
             if let Some(media_mapping) = self
-                .mapping_on_server(&trimmed.into(), access_scope, required_server_id)
+                .mapping_on_server(&trimmed.into(), access_scope, server_id)
                 .await?
             {
                 debug!(
@@ -441,69 +455,34 @@ impl UrlProcessor {
         &self,
         virtual_media_id: &VirtualItemId,
         access_scope: Option<&VirtualLibraryAccessScope>,
-        required_server_id: Option<ServerId>,
+        server_id: ServerId,
     ) -> std::result::Result<Option<MediaMapping>, sqlx::Error> {
-        // Translation never selects a backend. An already resolved target is
-        // required even when the incoming identity is an aggregate/library.
-        let Some(server_id) = required_server_id else {
+        if access_scope.is_some_and(|scope| !scope.allows(server_id)) {
             return Ok(None);
-        };
-        let required_server_id = Some(server_id);
+        }
         if let Some(mapping) = self
             .media_storage
             .get_media_mapping_by_virtual(virtual_media_id)
             .await?
         {
-            if !VirtualLibraryAccessScope::permits(
-                mapping.server_id,
-                access_scope,
-                required_server_id,
-            ) {
-                return Ok(None);
-            }
-            return Ok(Some(mapping));
+            return Ok((mapping.server_id == server_id).then_some(mapping));
         }
-
         if let Some(member) = self
-            .media_version_member(virtual_media_id, access_scope, required_server_id)
+            .media_storage
+            .get_media_version_members_by_virtual_id(virtual_media_id)
             .await?
+            .into_iter()
+            .filter(|member| member.server.id == server_id)
+            .max_by(MappedMember::compare_route)
         {
             return Ok(Some(member.mapping));
         }
 
         Ok(self
             .virtual_library_service
-            .routing_target(virtual_media_id.as_str(), access_scope, required_server_id)
+            .routing_target(virtual_media_id.as_str(), access_scope, Some(server_id))
             .await?
             .map(|target| target.mapping))
-    }
-
-    async fn media_version_member(
-        &self,
-        group_virtual_id: &VirtualItemId,
-        access_scope: Option<&VirtualLibraryAccessScope>,
-        required_server_id: Option<ServerId>,
-    ) -> std::result::Result<Option<MediaVersionMember>, sqlx::Error> {
-        let Some(server_id) = required_server_id else {
-            return Ok(None);
-        };
-        Ok(self
-            .media_storage
-            .get_media_version_members_by_virtual_id(group_virtual_id)
-            .await?
-            .into_iter()
-            .filter(|member| {
-                member.server.id == server_id
-                    && VirtualLibraryAccessScope::permits(server_id, access_scope, Some(server_id))
-            })
-            // Multiple copies on the selected server keep the historical
-            // stable mapping tie-break, without consulting availability.
-            .max_by(|left, right| {
-                left.mapping
-                    .original_media_id
-                    .as_str()
-                    .cmp(right.mapping.original_media_id.as_str())
-            }))
     }
 }
 
@@ -529,13 +508,15 @@ mod tests {
         let id = "0123456789abcdef0123456789abcdef";
         let server = ServerId::new(1);
         assert!(processor
-            .mapping_on_server(&id.into(), None, Some(server))
+            .mapping_on_server(&id.into(), None, server)
             .await
             .unwrap()
             .is_none());
         pool.close().await;
+        // Known misses are cached; an ID not looked up before needs the database.
+        let id = "fedcba9876543210fedcba9876543210";
         let error = processor
-            .mapping_on_server(&id.into(), None, Some(server))
+            .mapping_on_server(&id.into(), None, server)
             .await
             .unwrap_err();
         assert!(matches!(error, sqlx::Error::PoolClosed));

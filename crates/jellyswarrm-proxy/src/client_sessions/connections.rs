@@ -34,8 +34,8 @@ struct Connection {
 
 #[derive(Serialize)]
 #[serde(rename_all = "PascalCase")]
-struct Envelope<'a> {
-    data: &'a serde_json::Value,
+struct Envelope<'a, T> {
+    data: &'a T,
     message_id: String,
     message_type: &'a str,
 }
@@ -89,15 +89,35 @@ impl ConnectionHub {
         message_type: &str,
         data: &T,
     ) -> Result<(), SendError> {
-        // Keep the existing Value normalization (including object-key ordering),
-        // but propagate serialization failures instead of panicking inside json!.
-        let data = serde_json::to_value(data).map_err(SendError::Encoding)?;
-        let text = serde_json::to_string(&Envelope {
-            data: &data,
+        self.enqueue(id, Self::encode(message_type, data)?)
+    }
+
+    // One logical event, including its message ID, for the entire group.
+    // A slow device must never block delivery to the others.
+    pub(crate) fn broadcast<'a, T: Serialize>(
+        &self,
+        ids: impl IntoIterator<Item = &'a str>,
+        message_type: &str,
+        data: &T,
+    ) {
+        let Ok(text) = Self::encode(message_type, data) else {
+            return;
+        };
+        for id in ids {
+            let _ = self.enqueue(id, text.clone());
+        }
+    }
+
+    fn encode<T: Serialize>(message_type: &str, data: &T) -> Result<String, SendError> {
+        serde_json::to_string(&Envelope {
+            data,
             message_id: Uuid::new_v4().simple().to_string(),
             message_type,
         })
-        .map_err(SendError::Encoding)?;
+        .map_err(SendError::Encoding)
+    }
+
+    fn enqueue(&self, id: &str, text: String) -> Result<(), SendError> {
         let mut connections = self.0.lock().unwrap();
         let connection = connections.get(id).ok_or(SendError::Disconnected)?;
         match connection.sender.try_send(text) {

@@ -21,9 +21,11 @@ async fn a_mutation_fences_inflight_builds_without_invalidating_another_viewer()
         request
     };
     let old = prepare("viewer");
-    let old = SnapshotRequest::prepare(&state, &old, &[], "listing").await;
+    let (old, _) =
+        SnapshotRequest::prepare(&state, &old, old.catalog_query(), &[], 0, "listing").await;
     let other = prepare("other");
-    let other = SnapshotRequest::prepare(&state, &other, &[], "listing").await;
+    let (other, _) =
+        SnapshotRequest::prepare(&state, &other, other.catalog_query(), &[], 0, "listing").await;
     let value = |name: &'static str| SnapshotResponse {
         response:
             serde_json::json!({"Items": [{"Id": name}], "TotalRecordCount": 1, "StartIndex": 0})
@@ -50,24 +52,30 @@ async fn a_mutation_fences_inflight_builds_without_invalidating_another_viewer()
         release.notify_one();
     };
     let (old, ()) = tokio::join!(old_build, mutation);
-    assert_eq!(old.unwrap()["Items"][0]["Id"], "old");
+    assert_eq!(old.unwrap().into_json().unwrap()["Items"][0]["Id"], "old");
     let fresh = prepare("viewer");
-    let fresh = SnapshotRequest::prepare(&state, &fresh, &[], "listing").await;
+    let (fresh, _) =
+        SnapshotRequest::prepare(&state, &fresh, fresh.catalog_query(), &[], 0, "listing").await;
     assert_eq!(
         fresh
             .serve(&state, async move { Ok(value("new")) })
             .await
+            .unwrap()
+            .into_json()
             .unwrap()["Items"][0]["Id"],
         "new"
     );
     let other = prepare("other");
-    let other = SnapshotRequest::prepare(&state, &other, &[], "listing").await;
+    let (other, _) =
+        SnapshotRequest::prepare(&state, &other, other.catalog_query(), &[], 0, "listing").await;
     assert_eq!(
         other
             .serve(&state, async {
                 panic!("another viewer's snapshot must survive")
             })
             .await
+            .unwrap()
+            .into_json()
             .unwrap()["Items"][0]["Id"],
         "other"
     );

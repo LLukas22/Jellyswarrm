@@ -32,7 +32,15 @@
 
 <hr />
 
-<h2 id="users-heading" style="margin-bottom:.5rem;">Users</h2>
+<div class="account-heading server-actions">
+    <h2 id="users-heading">Users</h2>
+    {% if can_browse_accounts %}
+    <button type="button" class="server-action outline" onclick="document.getElementById('account-browser').browseAccounts()">Browse server accounts</button>
+    {% endif %}
+</div>
+{% if can_browse_accounts %}
+{% include "account_browser.html" %}
+{% endif %}
 <section id="user-list" hx-get="/{{ ui_route }}/users/list" hx-trigger="load">
     <p>Loading users...</p>
 </section>

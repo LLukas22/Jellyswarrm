@@ -62,6 +62,11 @@ async fn filter_routes_union_options_and_translate_filter_ids() {
         .mount(&f.upstreams[1])
         .await;
     assert_eq!(
+        catalog(&f, &format!("/Items/Filters2?ParentId={library}")).await,
+        modern
+    );
+    f.state.catalog_snapshots.expire();
+    assert_eq!(
         catalog(&f, &format!("/Items/Filters2?ParentId={library}")).await["Genres"]
             .as_array()
             .unwrap()
@@ -73,6 +78,7 @@ async fn filter_routes_union_options_and_translate_filter_ids() {
         .with_priority(1)
         .mount(&f.upstreams[0])
         .await;
+    f.state.catalog_snapshots.expire();
     let response = f
         .request(
             reqwest::Method::GET,
@@ -316,6 +322,89 @@ async fn watched_actions_apply_to_all_copies_and_survive_reload() {
 }
 
 #[tokio::test]
+async fn watched_actions_preflight_offline_members() {
+    let (f, aggregate, _) = web_fixture().await;
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(playback_data(0, false, None)))
+        .expect(0)
+        .mount(&f.upstreams[0])
+        .await;
+    Mock::given(path("/System/Info/Public"))
+        .respond_with(ResponseTemplate::new(503))
+        .with_priority(1)
+        .mount(&f.upstreams[1])
+        .await;
+    f.state.server_storage.check_servers_health().await;
+    let response = f
+        .request(
+            reqwest::Method::DELETE,
+            &format!("/Users/{}/PlayedItems/{aggregate}", f.user.id),
+            &f.user,
+            "tv",
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn watched_actions_propagate_partial_failures_and_keep_member_actions_local() {
+    for explicit_member in [false, true] {
+        let (f, aggregate, _) = web_fixture().await;
+        let (_, server) = f
+            .state
+            .media_storage
+            .get_media_mapping_with_server(&f.items[0].as_str().into())
+            .await
+            .unwrap()
+            .unwrap();
+        let member = f
+            .state
+            .media_storage
+            .get_media_mapping_by_original(&MOVIE.into(), server.id)
+            .await
+            .unwrap()
+            .unwrap();
+        Mock::given(method("DELETE"))
+            .and(path(format!("/Users/backend-user-0/PlayedItems/{MOVIE}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(playback_data(0, false, None)))
+            .expect(1)
+            .mount(&f.upstreams[0])
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path(format!("/Users/backend-user-1/PlayedItems/{MOVIE}")))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(if explicit_member { 0 } else { 1 })
+            .mount(&f.upstreams[1])
+            .await;
+        let id = if explicit_member {
+            member.virtual_media_id.as_str()
+        } else {
+            aggregate.as_str()
+        };
+        let response = f
+            .request(
+                reqwest::Method::DELETE,
+                &format!("/Users/{}/PlayedItems/{id}", f.user.id),
+                &f.user,
+                "tv",
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            if explicit_member {
+                StatusCode::OK
+            } else {
+                StatusCode::FORBIDDEN
+            }
+        );
+    }
+}
+
+#[tokio::test]
 async fn playback_reports_sync_watch_state_to_other_copies() {
     let (f, aggregate, source) = web_fixture().await;
     f.state.config.write().await.sync_watch_state = true;
@@ -398,89 +487,6 @@ async fn playback_reports_sync_watch_state_to_other_copies() {
         assert_eq!(
             body,
             json!({"Played":true,"PlaybackPositionTicks":0,"LastPlayedDate":"2026-11-11T18:00:00Z"})
-        );
-    }
-}
-
-#[tokio::test]
-async fn watched_actions_preflight_offline_members() {
-    let (f, aggregate, _) = web_fixture().await;
-    Mock::given(method("DELETE"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(playback_data(0, false, None)))
-        .expect(0)
-        .mount(&f.upstreams[0])
-        .await;
-    Mock::given(path("/System/Info/Public"))
-        .respond_with(ResponseTemplate::new(503))
-        .with_priority(1)
-        .mount(&f.upstreams[1])
-        .await;
-    f.state.server_storage.check_servers_health().await;
-    let response = f
-        .request(
-            reqwest::Method::DELETE,
-            &format!("/Users/{}/PlayedItems/{aggregate}", f.user.id),
-            &f.user,
-            "tv",
-        )
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-}
-
-#[tokio::test]
-async fn watched_actions_propagate_partial_failures_and_keep_member_actions_local() {
-    for explicit_member in [false, true] {
-        let (f, aggregate, _) = web_fixture().await;
-        let (_, server) = f
-            .state
-            .media_storage
-            .get_media_mapping_with_server(&f.items[0].as_str().into())
-            .await
-            .unwrap()
-            .unwrap();
-        let member = f
-            .state
-            .media_storage
-            .get_media_mapping_by_original(&MOVIE.into(), server.id)
-            .await
-            .unwrap()
-            .unwrap();
-        Mock::given(method("DELETE"))
-            .and(path(format!("/Users/backend-user-0/PlayedItems/{MOVIE}")))
-            .respond_with(ResponseTemplate::new(200).set_body_json(playback_data(0, false, None)))
-            .expect(1)
-            .mount(&f.upstreams[0])
-            .await;
-        Mock::given(method("DELETE"))
-            .and(path(format!("/Users/backend-user-1/PlayedItems/{MOVIE}")))
-            .respond_with(ResponseTemplate::new(403))
-            .expect(if explicit_member { 0 } else { 1 })
-            .mount(&f.upstreams[1])
-            .await;
-        let id = if explicit_member {
-            member.virtual_media_id.as_str()
-        } else {
-            aggregate.as_str()
-        };
-        let response = f
-            .request(
-                reqwest::Method::DELETE,
-                &format!("/Users/{}/PlayedItems/{id}", f.user.id),
-                &f.user,
-                "tv",
-            )
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(
-            response.status(),
-            if explicit_member {
-                StatusCode::OK
-            } else {
-                StatusCode::FORBIDDEN
-            }
         );
     }
 }

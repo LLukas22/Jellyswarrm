@@ -6,10 +6,12 @@ use crate::media::storage::MediaStorageService;
 use std::collections::BTreeSet;
 
 /// Largest `Limit` treated as a bounded row. Home-screen rows ask for 12–24.
-const MAX_BOUNDED_ROW_LIMIT: usize = 100;
+pub(super) const MAX_BOUNDED_ROW_LIMIT: usize = 100;
 
 /// One interpretation of the client query, shared by fetching and finalization.
 pub(crate) struct CatalogRequestPolicy {
+    pub(super) search: Option<super::search::Scope>,
+    pub(super) changes: Option<std::sync::Arc<super::changes::Plan>>,
     endpoint: CatalogEndpoint,
     pub(super) pagination: Pagination,
     pub(super) sort: super::postprocessing::SortPolicy,
@@ -20,6 +22,10 @@ pub(crate) struct CatalogRequestPolicy {
     /// A small first page fetched with one request
     /// per backend and never treated as inventory evidence.
     bounded_row: bool,
+    /// Each backend's first `StartIndex + Limit` items, in one request.
+    window: bool,
+    /// Identifies a home feed that has no earlier result to fall back on.
+    pub(super) cold_feed: Option<String>,
 }
 
 enum PlaybackFilter {
@@ -39,7 +45,7 @@ impl PlaybackFilter {
 }
 
 impl CatalogRequestPolicy {
-    pub(super) fn from_query(query: &CatalogQuery, pagination: Pagination) -> Self {
+    pub(super) fn from_query(query: &CatalogQuery) -> Self {
         let endpoint = query.endpoint();
         let episode_start_id = (endpoint == CatalogEndpoint::ShowEpisodes)
             .then(|| {
@@ -72,9 +78,16 @@ impl CatalogRequestPolicy {
                 .limit
                 .is_some_and(|limit| (1..=MAX_BOUNDED_ROW_LIMIT).contains(&limit))
             && playback_filters.is_empty();
+        // Each backend ranks its own feed, so its first items are enough.
+        // Counted pages share one full scan instead.
+        let window = endpoint.is_upstream_limited()
+            || bounded_row
+            || (endpoint.is_feed() && query.pagination.limit.is_some() && query.declines_count());
         Self {
+            search: None,
+            changes: None,
             endpoint,
-            pagination,
+            pagination: query.pagination,
             sort: super::postprocessing::SortPolicy::from_query(query),
             episode_start_id,
             // A row is a sample of a listing, never proof of what is missing.
@@ -86,16 +99,27 @@ impl CatalogRequestPolicy {
             reconcile_playback: false,
             playback_filters,
             bounded_row,
+            window,
+            cold_feed: None,
         }
+    }
+
+    /// Build the complete listing once. The snapshot retains the requested page.
+    pub(super) fn materialize(&mut self) {
+        self.pagination = Pagination::unbounded();
     }
 
     pub(super) fn is_bounded_row(&self) -> bool {
         self.bounded_row
     }
 
+    pub(super) fn is_upstream_window(&self) -> bool {
+        self.window
+    }
+
     #[cfg(test)]
     pub(crate) fn from_url(url: &url::Url) -> Self {
-        CatalogQuery::from_url(url).policy(false)
+        CatalogQuery::from_url(url).policy()
     }
 
     pub(crate) fn endpoint(&self) -> CatalogEndpoint {
@@ -139,50 +163,19 @@ impl CatalogRequestPolicy {
                 .clear()
                 .extend_pairs(pairs)
                 .append_pair("EnableUserData", "true");
-            if let Some(path) = self.endpoint.resume_listing_path(url.path()) {
+            // A window asks each backend for its own resumable items. Only a
+            // full scan lists every copy.
+            if let Some(path) = self
+                .endpoint
+                .resume_listing_path(url.path())
+                .filter(|_| !self.window)
+            {
                 url.set_path(&path);
                 if !has_query_key(url, &["Recursive"]) {
                     url.query_pairs_mut().append_pair("Recursive", "true");
                 }
-                // Rank the unfiltered listing by last played, so a bounded
-                // window holds both in-progress copies and copies finished
-                // more recently elsewhere, without scanning whole libraries.
-                let pairs = url
-                    .query_pairs()
-                    .filter(|(key, _)| {
-                        !key.eq_ignore_ascii_case("SortBy")
-                            && !key.eq_ignore_ascii_case("SortOrder")
-                    })
-                    .map(|(key, value)| (key.into_owned(), value.into_owned()))
-                    .collect::<Vec<_>>();
-                url.query_pairs_mut()
-                    .clear()
-                    .extend_pairs(pairs)
-                    .append_pair("SortBy", "DatePlayed,SortName")
-                    .append_pair("SortOrder", "Descending");
             }
         }
-        self.finish_upstream(url, include_identity);
-    }
-
-    /// When merged Continue Watching lists each backend's recently played
-    /// items, also ask for the backend's own in-progress list, unchanged.
-    /// Its items are resumable by definition, however long ago they were
-    /// played, so none falls outside the recently played window.
-    pub(crate) fn prepare_in_progress_upstream(
-        &self,
-        url: &url::Url,
-        include_identity: bool,
-    ) -> Option<url::Url> {
-        if !self.reconcile_playback || self.endpoint != CatalogEndpoint::Resume {
-            return None;
-        }
-        let mut url = url.clone();
-        self.finish_upstream(&mut url, include_identity);
-        Some(url)
-    }
-
-    fn finish_upstream(&self, url: &mut url::Url, include_identity: bool) {
         // A bounded row is a single request, so each backend can return its
         // own random sample. Everything else may be scanned page by page.
         if !self.bounded_row {
@@ -278,22 +271,21 @@ fn authoritative_inventory_types(query: &CatalogQuery) -> BTreeSet<MediaKind> {
         "apikey",
     ];
     let mut recursive = false;
-    let mut included_types = None;
+    let mut typed = false;
     let safe = query.parameters().iter().all(|(key, value)| {
         if key.eq_ignore_ascii_case("recursive") {
             recursive = value.eq_ignore_ascii_case("true");
         } else if key.eq_ignore_ascii_case("includeitemtypes") {
-            let types = included_types.get_or_insert_with(BTreeSet::new);
-            types.extend(
-                value
-                    .split(',')
-                    .filter_map(|kind| MediaKind::parse(&kind.trim().to_ascii_lowercase())),
-            );
+            typed = true;
         }
         SAFE_KEYS.iter().any(|safe| key.eq_ignore_ascii_case(safe))
     });
     if safe && recursive {
-        included_types.unwrap_or_else(|| MediaKind::ALL.into_iter().collect())
+        if typed {
+            query.included_media_types().collect()
+        } else {
+            MediaKind::ALL.into_iter().collect()
+        }
     } else {
         BTreeSet::new()
     }
@@ -377,6 +369,22 @@ pub(super) fn set_upstream_page(url: &mut url::Url, start_index: usize, limit: u
 pub(super) fn ensure_duplicate_identity_field(url: &mut url::Url) {
     ensure_item_fields(url, &["ProviderIds"]);
 }
+
+/// Whether a query key narrows an item listing to a part of the library.
+pub(super) fn narrows_library(key: &str) -> bool {
+    key.eq_ignore_ascii_case("ParentId") || key.eq_ignore_ascii_case("IncludeItemTypes")
+}
+
+/// Adapt a listing of an account's whole library. Servers that group movies
+/// into collections list a collection in place of each of its movies, even
+/// repeatedly, unless told otherwise. Statistics match titles across hosts by
+/// provider ID, also when versions are not merged.
+pub(super) fn complete_library_listing(url: &mut url::Url) {
+    ensure_duplicate_identity_field(url);
+    url.query_pairs_mut().append_pair(UNGROUPED.0, UNGROUPED.1);
+}
+
+pub(super) const UNGROUPED: (&str, &str) = ("CollapseBoxSetItems", "false");
 
 #[cfg(test)]
 fn ensure_global_sort_fields(url: &mut url::Url) {
@@ -481,12 +489,6 @@ mod tests {
             policy.prepare_upstream(&mut url, true);
             assert_eq!(url.path(), expected);
             assert!(has_query_key(&url, &["Recursive"]));
-            let sort = url
-                .query_pairs()
-                .filter(|(key, _)| key == "SortBy" || key == "SortOrder")
-                .map(|(key, value)| format!("{key}={value}"))
-                .collect::<Vec<_>>();
-            assert_eq!(sort, ["SortBy=DatePlayed,SortName", "SortOrder=Descending"]);
             assert_eq!(
                 url.query_pairs()
                     .filter(|(key, _)| key == "X-Future")
@@ -592,7 +594,7 @@ mod tests {
     fn only_recursive_media_catalogs_are_authoritative_inventories() {
         for query in [
             "ParentId=library&Recursive=true&Limit=100",
-            "ParentId=library&Recursive=true&IncludeItemTypes=Movie,Series,Season,Episode",
+            "ParentId=library&Recursive=true&IncludeItemTypes=Movie,Series,Season,Episode,Audio,MusicAlbum,MusicArtist",
         ] {
             let url = url::Url::parse(&format!("http://localhost/Items?{query}")).unwrap();
             assert!(is_authoritative_media_inventory_request(&url), "{query}");
@@ -643,7 +645,8 @@ mod tests {
             ("Recursive=true&IncludeItemTypes=Movie", vec![MediaKind::Movie]),
             ("Recursive=true&includeItemTypes=Series,Season&IncludeItemTypes=Episode", vec![MediaKind::Series, MediaKind::Season, MediaKind::Episode]),
             ("Recursive=true&IncludeItemTypes=Movie&EnableImages=false&EnableUserData=false&ApiKey=token", vec![MediaKind::Movie]),
-            ("Recursive=true&IncludeItemTypes=Audio", vec![]),
+            ("Recursive=true&IncludeItemTypes=Audio", vec![MediaKind::Audio]),
+            ("Recursive=true&IncludeItemTypes=MusicAlbum,MusicArtist", vec![MediaKind::MusicAlbum,MediaKind::MusicArtist]),
             ("Recursive=true&IncludeItemTypes=Movie&SearchTerm=Movie", vec![]),
             ("Recursive=true&IncludeItemTypes=Movie&IsPlayed=true", vec![]),
             ("Recursive=true&IncludeItemTypes=Movie&Ids=movie", vec![]),

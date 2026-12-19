@@ -33,10 +33,6 @@ impl ServerUrl {
     pub(crate) fn as_str(&self) -> &str {
         &self.canonical
     }
-
-    pub(crate) fn as_url(&self) -> &Url {
-        &self.url
-    }
 }
 
 impl AsRef<str> for ServerUrl {

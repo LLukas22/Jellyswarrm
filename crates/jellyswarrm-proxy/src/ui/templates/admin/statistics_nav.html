@@ -1,0 +1,4 @@
+<nav aria-label="Statistics views" class="stats-nav">
+    <button type="button" class="outline" hx-get="/{{ ui_route }}/statistics" hx-target="#main-content" {% if overview %}aria-current="page"{% endif %}>Overview</button>
+    <button type="button" class="outline" hx-get="/{{ ui_route }}/statistics/titles" hx-target="#main-content" {% if !overview %}aria-current="page"{% endif %}>Titles</button>
+</nav>

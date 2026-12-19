@@ -7,9 +7,17 @@
 //! official Jellyfin apps) then play the best copy, and a version that needs
 //! transcoding still wins when it has the higher resolution: the backend that
 //! owns it transcodes as usual.
+//!
+//! `VersionHints` carries that preselection over to playback that starts
+//! without a named version, such as a home-screen card, unless the viewer has
+//! already chosen a version of the same item.
 use std::cmp::Reverse;
+use std::time::Duration;
 
-use crate::protocol::models::{MediaSource, MediaStream};
+use crate::{
+    domain::ids::ServerId,
+    protocol::models::{MediaSource, MediaStream},
+};
 
 /// Bitrates within one bucket count as equal, so two encodes that differ by a
 /// few Mbit/s fall back to server priority instead of flipping between servers.
@@ -24,26 +32,31 @@ pub(crate) struct QualityKey {
 }
 
 pub(crate) fn quality_key(source: &MediaSource) -> QualityKey {
-    let video = source
-        .media_streams
-        .as_deref()
-        .unwrap_or_default()
-        .iter()
-        .find(|stream| {
+    let streams = source.media_streams.as_deref().unwrap_or_default();
+    let stream = |kind: &str| {
+        streams.iter().find(|stream| {
             stream
                 .stream_type
                 .as_deref()
-                .is_some_and(|kind| kind.eq_ignore_ascii_case("Video"))
-        });
+                .is_some_and(|ty| ty.eq_ignore_ascii_case(kind))
+        })
+    };
+    let video = stream("Video");
+    let audio = video.is_none().then(|| stream("Audio")).flatten();
     let bitrate = source
         .bitrate
-        .or_else(|| video.and_then(|stream| stream.bit_rate))
+        .or_else(|| video.or(audio).and_then(|stream| stream.bit_rate))
         .unwrap_or(0)
         .max(0);
     QualityKey {
         resolution: video.map_or(0, resolution_class),
         dynamic_range: video.map_or(0, dynamic_range_rank),
-        bitrate_bucket: bitrate / BITRATE_BUCKET_BPS,
+        // Video buckets would put almost every audio encode in the same class.
+        bitrate_bucket: if audio.is_some() {
+            bitrate
+        } else {
+            bitrate / BITRATE_BUCKET_BPS
+        },
     }
 }
 
@@ -87,6 +100,56 @@ fn dynamic_range_rank(stream: &MediaStream) -> u8 {
 /// which is server priority.
 pub(crate) fn order_by_quality(sources: &mut [MediaSource]) {
     sources.sort_by_key(|source| Reverse(quality_key(source)));
+}
+
+/// Where a merged item should play when a client starts it without naming a
+/// version. A version the viewer chose explicitly always beats the best
+/// version, so the preference never overrides a choice.
+pub(crate) struct VersionHints {
+    /// Server of the best version, learned from merged detail responses that
+    /// preselected by quality (never from a reload that names an edition).
+    best: moka::future::Cache<i64, ServerId>,
+    /// Server of the version a viewer last started by naming it.
+    chosen: moka::future::Cache<(String, i64), ServerId>,
+}
+
+impl VersionHints {
+    pub(crate) fn new() -> Self {
+        Self {
+            best: moka::future::Cache::builder()
+                .max_capacity(20_000)
+                .time_to_live(Duration::from_secs(12 * 60 * 60))
+                .build(),
+            chosen: moka::future::Cache::builder()
+                .max_capacity(20_000)
+                .time_to_live(Duration::from_secs(30 * 24 * 60 * 60))
+                .build(),
+        }
+    }
+
+    pub(crate) async fn remember_best(&self, group_id: i64, server_id: ServerId) {
+        self.best.insert(group_id, server_id).await;
+    }
+
+    pub(crate) async fn remember_choice(&self, viewer: &str, group_id: i64, server_id: ServerId) {
+        self.chosen
+            .insert((viewer.to_owned(), group_id), server_id)
+            .await;
+    }
+
+    /// The viewer's own choice first, then the best version.
+    pub(crate) async fn preferred_server(&self, viewer: &str, group_id: i64) -> Option<ServerId> {
+        match self.chosen.get(&(viewer.to_owned(), group_id)).await {
+            Some(server_id) => Some(server_id),
+            None => self.best.get(&group_id).await,
+        }
+    }
+}
+
+impl Default for VersionHints {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[cfg(test)]
@@ -176,6 +239,19 @@ mod tests {
     }
 
     #[test]
+    fn audio_versions_use_stream_bitrate_when_the_source_omits_it() {
+        let audio = |id: &str, rate| {
+            serde_json::from_value(json!({
+                "Id": id, "MediaStreams":[{"Type":"Audio","Index":0,"BitRate":rate}]
+            }))
+            .unwrap()
+        };
+        let mut versions = [audio("low", 128000), audio("high", 320000)];
+        order_by_quality(&mut versions);
+        assert_eq!(ids(&versions), ["high", "low"]);
+    }
+
+    #[test]
     fn small_bitrate_differences_keep_server_priority() {
         let mut sources = vec![
             source("primary", 3840, 2160, Some("HDR10"), 21_000_000),
@@ -218,5 +294,33 @@ mod tests {
         .unwrap();
         let sdr = source("sdr", 3840, 2160, None, 0);
         assert!(quality_key(&hdr) > quality_key(&sdr));
+    }
+
+    #[tokio::test]
+    async fn a_chosen_version_beats_the_best_version_for_that_viewer_only() {
+        let hints = VersionHints::new();
+        assert_eq!(hints.preferred_server("viewer", 7).await, None);
+        hints.remember_best(7, ServerId::new(2)).await;
+        assert_eq!(
+            hints.preferred_server("viewer", 7).await,
+            Some(ServerId::new(2))
+        );
+        hints.remember_choice("viewer", 7, ServerId::new(1)).await;
+        assert_eq!(
+            hints.preferred_server("viewer", 7).await,
+            Some(ServerId::new(1))
+        );
+        // Another viewer and another item still get the best version.
+        assert_eq!(
+            hints.preferred_server("other", 7).await,
+            Some(ServerId::new(2))
+        );
+        assert_eq!(hints.preferred_server("viewer", 8).await, None);
+        // A newer best version does not override the viewer's choice.
+        hints.remember_best(7, ServerId::new(3)).await;
+        assert_eq!(
+            hints.preferred_server("viewer", 7).await,
+            Some(ServerId::new(1))
+        );
     }
 }

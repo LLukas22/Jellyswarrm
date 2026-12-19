@@ -10,13 +10,15 @@ use serde::Deserialize;
 use tracing::{error, info};
 
 use crate::{
-    config::MediaStreamingMode, domain::ids::ServerId, domain::security::Password,
-    http::state::ManagementState, servers::storage::Server,
+    auth::service::LocalUser, config::MediaStreamingMode, domain::ids::ServerId,
+    domain::security::Password, http::state::ManagementState, servers::storage::Server,
 };
 
 #[derive(Template)]
 #[template(path = "admin/servers.html")]
 pub(crate) struct ServersPageTemplate {
+    /// Choices for the connection speeds.
+    users: Vec<LocalUser>,
     pub(crate) ui_route: String,
 }
 
@@ -91,17 +93,19 @@ async fn render_server_list(state: &ManagementState) -> Result<String, String> {
 
 /// Main servers management page
 pub(crate) async fn servers_page(State(state): State<ManagementState>) -> impl IntoResponse {
+    let users = state.user_authorization.list_users().await;
     let template = ServersPageTemplate {
+        users: users.unwrap_or_else(|error| {
+            error!(
+                error = &error as &dyn std::error::Error,
+                "Could not load users for the connection speeds"
+            );
+            Vec::new()
+        }),
         ui_route: state.paths.ui_route(),
     };
 
-    match template.render() {
-        Ok(html) => Html(html).into_response(),
-        Err(e) => {
-            error!("Failed to render servers template: {}", e);
-            (StatusCode::INTERNAL_SERVER_ERROR, "Template error").into_response()
-        }
-    }
+    crate::ui::render(template)
 }
 
 /// Get server list partial (for HTMX)

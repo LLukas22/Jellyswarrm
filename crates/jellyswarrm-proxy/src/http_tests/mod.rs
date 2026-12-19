@@ -32,6 +32,7 @@ macro_rules! scenario_test {
 }
 
 mod access;
+mod bandwidth;
 mod bodies;
 mod catalog;
 mod client_auth;
@@ -42,6 +43,7 @@ mod editing;
 mod headers;
 mod hls;
 mod kodi;
+mod latency;
 mod live_tv;
 mod mutations;
 mod pipeline;

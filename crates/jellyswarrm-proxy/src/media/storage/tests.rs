@@ -407,7 +407,15 @@ async fn typed_inventory_removals_fence_old_scans_without_pruning_other_types() 
         .fetch_all(&pool).await.unwrap();
     assert_eq!(
         kinds,
-        vec![("episode".into(),), ("season".into(),), ("series".into(),)]
+        [
+            "audio",
+            "episode",
+            "musicalbum",
+            "musicartist",
+            "season",
+            "series"
+        ]
+        .map(|kind| (kind.to_owned(),))
     );
 
     // A later positive observation must survive an older empty typed refresh.
@@ -436,7 +444,7 @@ async fn typed_inventory_removals_fence_old_scans_without_pruning_other_types() 
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(count, 4);
+    assert_eq!(count, MediaKind::ALL.len() as i64);
     assert_no_foreign_key_violations(&pool).await;
 }
 
@@ -1095,29 +1103,35 @@ async fn detail_routes_require_equivalent_viewer_scopes() {
                 .is_none());
         }
         if phase == Phase::FirstViewerScope {
-            for column in ["ambiguous", "published"] {
-                let disabled = if column == "ambiguous" { 1 } else { 0 };
-                sqlx::query(&format!(
-                    "UPDATE movie_version_groups SET {column} = ? WHERE id = ?"
-                ))
-                .bind(disabled)
-                .bind(group.id)
-                .execute(&pool)
-                .await
-                .unwrap();
+            for (update, disabled) in [
+                (
+                    "UPDATE movie_version_groups SET ambiguous = ? WHERE id = ?",
+                    1,
+                ),
+                (
+                    "UPDATE movie_version_groups SET published = ? WHERE id = ?",
+                    0,
+                ),
+            ] {
+                sqlx::query(update)
+                    .bind(disabled)
+                    .bind(group.id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                crate::persistence::epochs::MEDIA_VERSIONS.bump();
                 assert!(service
                     .get_media_version_detail_route(&source.virtual_media_id, "viewer")
                     .await
                     .unwrap()
                     .is_none());
-                sqlx::query(&format!(
-                    "UPDATE movie_version_groups SET {column} = ? WHERE id = ?"
-                ))
-                .bind(1 - disabled)
-                .bind(group.id)
-                .execute(&pool)
-                .await
-                .unwrap();
+                sqlx::query(update)
+                    .bind(1 - disabled)
+                    .bind(group.id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                crate::persistence::epochs::MEDIA_VERSIONS.bump();
             }
         }
         if phase == Phase::EquivalentViewerScope {
@@ -1131,6 +1145,7 @@ async fn detail_routes_require_equivalent_viewer_scopes() {
             .execute(&pool)
             .await
             .unwrap();
+            crate::persistence::epochs::MEDIA_VERSIONS.bump();
             for id in [&owner.virtual_media_id, &source.virtual_media_id] {
                 assert!(service
                     .get_media_version_detail_route(id, "viewer")
@@ -1689,162 +1704,386 @@ async fn rebuilding_one_scope_does_not_move_another_scopes_source_routes() {
 }
 
 #[tokio::test]
-async fn feed_scopes_expire_entries_that_left_the_feed_but_inventories_do_not() {
+async fn batched_mappings_match_single_mappings_and_skip_existing_ones() {
     let (pool, service) = migrated_service().await;
-    let primary = create_test_server_with_url(&pool, "http://primary.example:8096").await;
-    let sibling = create_test_server_with_url(&pool, "http://sibling.example:8096").await;
-    let mut mappings = Vec::new();
-    for (item, server) in [
-        ("old", &primary),
-        ("old", &sibling),
-        ("new", &primary),
-        ("new", &sibling),
-    ] {
-        mappings.push(
-            service
-                .get_or_create_media_mapping(&item.into(), server)
-                .await
-                .unwrap(),
-        );
-    }
-    let snapshot = |server: &Server, observations: Vec<MediaObservation>| MediaCatalogSnapshot {
-        source_key: format!("{}:", server.id),
-        server_id: server.id,
-        complete: false,
-        observations,
-    };
-    let observe = |indexes: [usize; 2], tmdb: &str| {
+    let server = create_test_server(&pool).await;
+    let existing = service
+        .get_or_create_media_mapping(&"00000000000000000000000000000001".into(), &server)
+        .await
+        .unwrap();
+    // Hyphenated and simple spellings are one ID.
+    let ids = [
+        "00000000-0000-0000-0000-000000000001",
+        "00000000000000000000000000000002",
+        "00000000000000000000000000000003",
+    ];
+    let missing = service.prefetch_media_mappings(ids, &server).await.unwrap();
+    assert_eq!(
+        missing.into_iter().collect::<Vec<_>>(),
         [
-            snapshot(
-                &primary,
-                vec![tmdb_movie_observation(
-                    mappings[indexes[0]].virtual_media_id.as_str(),
-                    tmdb,
-                )],
-            ),
-            snapshot(
-                &sibling,
-                vec![tmdb_movie_observation(
-                    mappings[indexes[1]].virtual_media_id.as_str(),
-                    tmdb,
-                )],
-            ),
+            "00000000000000000000000000000002",
+            "00000000000000000000000000000003"
         ]
-    };
-    for scope in ["resume:user:", "configured:library:user"] {
-        let generation = service.begin_media_reconciliation().await.unwrap();
-        let old = service
-            .reconcile_media_catalog(scope, generation, &observe([0, 1], "1"), false)
-            .await
-            .unwrap()[&mappings[0].virtual_media_id]
-            .virtual_media_id
-            .clone();
-        // The old entry was last shown long ago; only the new one is shown now.
-        sqlx::query("UPDATE movie_version_members SET observed_at = '2000-01-01 00:00:00'")
-            .execute(&pool)
-            .await
-            .unwrap();
-        let generation = service.begin_media_reconciliation().await.unwrap();
-        let groups = service
-            .reconcile_media_catalog(scope, generation, &observe([2, 3], "2"), false)
-            .await
-            .unwrap();
-        assert_eq!(
-            groups[&mappings[2].virtual_media_id].active_member_count, 2,
-            "{scope}"
-        );
-        let retained = service.get_media_version_group(&old).await.unwrap();
-        if scope.starts_with("resume:") {
-            assert!(retained.is_none(), "expired feed group must be retired");
-            assert!(service
-                .get_media_version_copies(mappings[0].id, "user")
-                .await
-                .unwrap()
-                .is_empty());
-        } else {
-            assert!(retained.is_some(), "inventories never expire by age");
-            assert_eq!(
-                service
-                    .get_media_version_copies(mappings[0].id, "user")
-                    .await
-                    .unwrap()
-                    .len(),
-                2
-            );
-        }
-    }
-    // Copies are only visible to the viewer whose catalog matched them.
+    );
+    let missing = service.prefetch_media_mappings(ids, &server).await.unwrap();
+    service
+        .create_media_mappings(&missing, &server)
+        .await
+        .unwrap();
     assert!(service
-        .get_media_version_copies(mappings[0].id, "other")
+        .prefetch_media_mappings(ids, &server)
         .await
         .unwrap()
         .is_empty());
+    // Reading and creating scan pages must not populate the full-row cache.
+    service.original_mapping_cache.run_pending_tasks().await;
+    assert_eq!(service.original_mapping_cache.entry_count(), 1);
+    // Created again concurrently: the first mapping stays.
+    service
+        .create_media_mappings(&missing, &server)
+        .await
+        .unwrap();
+    for id in ids {
+        let cached = service
+            .get_or_create_media_mapping(&id.into(), &server)
+            .await
+            .unwrap();
+        let stored = service
+            .get_media_mapping_by_original(&id.into(), server.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cached.virtual_media_id, stored.virtual_media_id);
+    }
+    assert_eq!(
+        service
+            .get_or_create_media_mapping(&ids[0].into(), &server)
+            .await
+            .unwrap()
+            .virtual_media_id,
+        existing.virtual_media_id
+    );
+    let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM media_mappings")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 3);
+}
+
+#[tokio::test]
+async fn repeat_inventory_writes_only_watermarks_and_changed_groups() {
+    let (pool, service) = migrated_service().await;
+    let server = create_test_server(&pool).await;
+    let mut snapshot = MediaCatalogSnapshot {
+        source_key: "source".into(),
+        server_id: server.id,
+        complete: true,
+        observations: Vec::new(),
+    };
+    for i in 0..501 {
+        let id = i.to_string();
+        let mapping = service
+            .get_or_create_media_mapping(&id.as_str().into(), &server)
+            .await
+            .unwrap();
+        snapshot.observations.push(tmdb_movie_observation(
+            mapping.virtual_media_id.as_str(),
+            &id,
+        ));
+    }
+    let changes = || sqlx::query_scalar::<_, i64>("SELECT total_changes()");
+    let mut previous = HashMap::new();
+    for pass in 0..3 {
+        if pass == 2 {
+            snapshot.observations[0].aliases.clear();
+        }
+        let generation = service.begin_media_reconciliation().await.unwrap();
+        let before = changes().fetch_one(&pool).await.unwrap();
+        let groups = service
+            .reconcile_media_catalog("scope", generation, std::slice::from_ref(&snapshot), true)
+            .await
+            .unwrap();
+        let writes = changes().fetch_one(&pool).await.unwrap() - before;
+        assert_eq!(groups.len(), if pass == 2 { 500 } else { 501 });
+        if pass > 0 {
+            assert!(writes < 20, "refresh changed {writes} rows");
+            for (id, group) in &groups {
+                assert_eq!(previous.get(id), Some(&group.virtual_media_id));
+            }
+        }
+        previous = groups
+            .into_iter()
+            .map(|(id, group)| (id, group.virtual_media_id))
+            .collect();
+    }
     assert_no_foreign_key_violations(&pool).await;
 }
 
 #[tokio::test]
-async fn generations_increase_without_a_write_per_request_and_across_restarts() {
-    let (pool, service) = migrated_service().await;
-    let first = service.begin_media_reconciliation().await.unwrap();
-    let second = service.begin_media_reconciliation().await.unwrap();
-    assert_eq!(second.0, first.0 + 1);
-    let (clock,): (i64,) =
-        sqlx::query_as("SELECT generation FROM movie_version_clock WHERE singleton = 1")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert!(clock >= second.0);
-    // A new process reserves a fresh block above everything handed out.
-    let restarted = MediaStorageService::new(pool.clone());
-    assert!(restarted.begin_media_reconciliation().await.unwrap().0 > clock);
-}
-
-#[tokio::test]
-async fn identical_observations_skip_the_reconciliation_write() {
+async fn unchanged_inventory_fences_late_aliases_from_a_recreated_source() {
     let (pool, service) = migrated_service().await;
     let server = create_test_server(&pool).await;
     let mapping = service
-        .get_or_create_media_mapping(&"movie-a".into(), &server)
+        .get_or_create_media_mapping(&"movie".into(), &server)
         .await
         .unwrap();
-    let observe = |provider_id: &str| {
-        InventoryUpdate::Observations(vec![MediaCatalogSnapshot {
-            source_key: "source".into(),
-            server_id: server.id,
-            complete: false,
-            observations: vec![tmdb_movie_observation(
-                mapping.virtual_media_id.as_str(),
-                provider_id,
-            )],
-        }])
+    let snapshot = MediaCatalogSnapshot {
+        source_key: "primary".into(),
+        server_id: server.id,
+        complete: true,
+        observations: vec![tmdb_movie_observation(
+            mapping.virtual_media_id.as_str(),
+            "42",
+        )],
     };
-    let sighting_generation = || async {
-        let (generation,): (i64,) =
-            sqlx::query_as("SELECT MAX(generation) FROM movie_catalog_sightings")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        generation
-    };
-    let first = service.begin_media_reconciliation().await.unwrap();
-    let groups = service
-        .apply_inventory_update("latest:viewer", first, observe("10"))
-        .await
-        .unwrap();
-    assert_eq!(sighting_generation().await, first.0);
-
-    let repeat = service.begin_media_reconciliation().await.unwrap();
-    let repeated = service
-        .apply_inventory_update("latest:viewer", repeat, observe("10"))
-        .await
-        .unwrap();
-    assert_eq!(repeated, groups);
-    assert_eq!(sighting_generation().await, first.0, "unchanged: no write");
-
-    let changed = service.begin_media_reconciliation().await.unwrap();
+    let initial = service.begin_media_reconciliation().await.unwrap();
+    let late = service.begin_media_reconciliation().await.unwrap();
+    let refresh = service.begin_media_reconciliation().await.unwrap();
+    let partial = service.begin_media_reconciliation().await.unwrap();
+    let mut alternate = snapshot.clone();
+    alternate.source_key = "alternate".into();
     service
-        .apply_inventory_update("latest:viewer", changed, observe("11"))
+        .reconcile_media_catalog(
+            "scope",
+            initial,
+            &[snapshot.clone(), alternate.clone()],
+            true,
+        )
         .await
         .unwrap();
-    assert_eq!(sighting_generation().await, changed.0, "changed: written");
+    service
+        .reconcile_media_catalog("scope", refresh, &[snapshot], true)
+        .await
+        .unwrap();
+    // The alternate source comes back without observing this particular item.
+    alternate.complete = false;
+    service
+        .reconcile_media_catalog(
+            "scope",
+            partial,
+            &[MediaCatalogSnapshot {
+                observations: vec![],
+                ..alternate.clone()
+            }],
+            false,
+        )
+        .await
+        .unwrap();
+    alternate.observations[0].aliases.clear();
+    let groups = service
+        .reconcile_media_catalog("scope", late, &[alternate], false)
+        .await
+        .unwrap();
+    assert!(groups.contains_key(&mapping.virtual_media_id));
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM movie_catalog_sightings")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+async fn wal_inventory(
+    size: usize,
+) -> (
+    tempfile::TempDir,
+    MediaStorageService,
+    SqlitePool,
+    MediaCatalogSnapshot,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let options = SqliteConnectOptions::new()
+        .filename(dir.path().join("catalog.db"))
+        .create_if_missing(true)
+        .foreign_keys(true)
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+        .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
+        .busy_timeout(Duration::from_secs(30));
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options.clone())
+        .await
+        .unwrap();
+    MIGRATOR.run(&pool).await.unwrap();
+    let server = create_test_server(&pool).await;
+    sqlx::query(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < ?)
+        INSERT INTO media_mappings(original_media_id, virtual_media_id, server_id, server_url)
+        SELECT 'item'||i, 'virtual'||i, ?, ? FROM n",
+    )
+    .bind(size as i64)
+    .bind(server.id.as_i64())
+    .bind(server.url.as_str())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let peer = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .unwrap();
+    let snapshot = MediaCatalogSnapshot {
+        source_key: "source".into(),
+        server_id: server.id,
+        complete: true,
+        observations: (1..=size)
+            .map(|i| tmdb_movie_observation(&format!("virtual{i}"), &i.to_string()))
+            .collect(),
+    };
+    (dir, MediaStorageService::new(pool), peer, snapshot)
+}
+
+#[tokio::test]
+async fn planning_allows_writes_and_retries_after_a_competing_inventory() {
+    let (_dir, service, peer, snapshot) = wal_inventory(501).await;
+    let initial = service.begin_media_reconciliation().await.unwrap();
+    let older = service.begin_media_reconciliation().await.unwrap();
+    let newer = service.begin_media_reconciliation().await.unwrap();
+    let seed = service
+        .reconcile_media_catalog("scope", initial, std::slice::from_ref(&snapshot), true)
+        .await
+        .unwrap();
+    assert_eq!(seed.len(), 501);
+
+    // Pause SQLite during the member scan, after it has established its WAL
+    // snapshot. An unrelated writer and a competing inventory must both commit.
+    let (ready, paused) = tokio::sync::oneshot::channel();
+    let (resume, wait) = std::sync::mpsc::channel();
+    let mut signal = Some(ready);
+    service
+        .pool
+        .acquire()
+        .await
+        .unwrap()
+        .lock_handle()
+        .await
+        .unwrap()
+        .set_progress_handler(1000, move || {
+            if let Some(tx) = signal.take() {
+                tx.send(()).unwrap();
+                return wait.recv_timeout(Duration::from_secs(10)).is_ok();
+            }
+            true
+        });
+    let scan = tokio::spawn(async move {
+        service
+            .reconcile_media_catalog("scope", older, &[snapshot], true)
+            .await
+            .unwrap()
+    });
+    tokio::time::timeout(Duration::from_secs(5), paused)
+        .await
+        .unwrap()
+        .unwrap();
+    sqlx::query("PRAGMA busy_timeout=1000")
+        .execute(&peer)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE servers SET priority=99")
+        .execute(&peer)
+        .await
+        .unwrap();
+    let competing = MediaStorageService::new(peer.clone());
+    competing
+        .reconcile_media_catalog("scope", newer, &[], true)
+        .await
+        .unwrap();
+    resume.send(()).unwrap();
+    assert!(scan.await.unwrap().is_empty());
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM movie_catalog_sightings")
+            .fetch_one(&peer)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_no_foreign_key_violations(&peer).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "file-backed 100k-item SQLite write contention benchmark"]
+async fn large_inventory_writer_latency() {
+    let (_dir, service, peer, mut snapshot) = wal_inventory(100_000).await;
+    for pass in 0..3 {
+        if pass == 2 {
+            snapshot.observations[0].aliases.clear();
+        }
+        let generation = service.begin_media_reconciliation().await.unwrap();
+        let start = std::time::Instant::now();
+        let (done, mut completed) = tokio::sync::oneshot::channel();
+        let writer = tokio::spawn({
+            let peer = peer.clone();
+            async move {
+                let mut worst = Duration::ZERO;
+                let mut writes = 0;
+                loop {
+                    tokio::select! {
+                        _ = &mut completed => break,
+                        _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                    }
+                    let before = std::time::Instant::now();
+                    sqlx::query("UPDATE servers SET priority = priority + 1")
+                        .execute(&peer)
+                        .await
+                        .unwrap();
+                    worst = worst.max(before.elapsed());
+                    writes += 1;
+                }
+                (writes, worst)
+            }
+        });
+        let groups = service
+            .reconcile_media_catalog("scope", generation, std::slice::from_ref(&snapshot), true)
+            .await
+            .unwrap();
+        done.send(()).unwrap();
+        let (writes, worst) = writer.await.unwrap();
+        eprintln!(
+            "pass {pass}, total {:?}, {writes} writes, worst {worst:?}",
+            start.elapsed()
+        );
+        assert_eq!(groups.len(), if pass == 2 { 99_999 } else { 100_000 });
+    }
+}
+
+#[tokio::test]
+async fn returning_backend_joins_existing_groups_across_batches() {
+    let (_dir, service, peer, first) = wal_inventory(501).await;
+    let initial = service.begin_media_reconciliation().await.unwrap();
+    let original = service
+        .reconcile_media_catalog("scope", initial, std::slice::from_ref(&first), true)
+        .await
+        .unwrap();
+    let other = create_test_server_with_url(&peer, "http://other.test").await;
+    sqlx::query("INSERT INTO media_mappings(original_media_id, virtual_media_id, server_id, server_url)
+        SELECT original_media_id, 'other'||virtual_media_id, ?, ? FROM media_mappings WHERE server_id = ?")
+        .bind(other.id.as_i64()).bind(other.url.as_str()).bind(first.server_id.as_i64())
+        .execute(&peer).await.unwrap();
+    let mut second = first.clone();
+    second.server_id = other.id;
+    second.source_key = "other".into();
+    for obs in &mut second.observations {
+        obs.virtual_media_id = format!("other{}", obs.virtual_media_id.as_str()).into();
+        let mut alias = obs.aliases.first().unwrap().clone();
+        alias.provider = crate::media::identity::MediaProvider::Imdb;
+        obs.aliases.insert(alias);
+    }
+    let generation = service.begin_media_reconciliation().await.unwrap();
+    let joined = service
+        .reconcile_media_catalog("scope", generation, &[first, second], true)
+        .await
+        .unwrap();
+    assert_eq!(joined.len(), 1002);
+    for (id, group) in original {
+        let current = &joined[&id];
+        assert_eq!(current.virtual_media_id, group.virtual_media_id);
+        assert!(current.published && !current.ambiguous);
+        assert_eq!(current.active_member_count, 2);
+    }
+    let counts: (i64, i64) =
+        sqlx::query_as("SELECT COUNT(*),COUNT(DISTINCT group_id) FROM movie_version_group_aliases")
+            .fetch_one(&peer)
+            .await
+            .unwrap();
+    assert_eq!(counts, (1002, 501));
+    assert_no_foreign_key_violations(&peer).await;
 }

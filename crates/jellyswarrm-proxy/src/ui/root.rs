@@ -1,11 +1,7 @@
 //! Render the management UI landing page and its common layout context.
 use askama::Template;
-use axum::{
-    extract::State,
-    http::StatusCode,
-    response::{Html, IntoResponse},
-};
-use tracing::{error, info};
+use axum::{extract::State, response::IntoResponse};
+use tracing::info;
 
 use crate::{
     http::{
@@ -15,10 +11,14 @@ use crate::{
     ui::auth::{AuthenticatedUser, UserRole},
 };
 
+/// Short commit hash set by `build.rs`; absent when built without git metadata.
+const BUILD_HASH: Option<&str> = option_env!("JELLYSWARRM_BUILD_HASH");
+
 #[derive(Template)]
 #[template(path = "user/index.html")]
 pub(crate) struct UserIndexTemplate {
     pub(crate) version: Option<String>,
+    pub(crate) build_hash: Option<&'static str>,
     pub(crate) ui_route: String,
     pub(crate) root: Option<String>,
     pub(crate) jellyfin_ui_version: Option<JellyfinUiVersion>,
@@ -28,6 +28,7 @@ pub(crate) struct UserIndexTemplate {
 #[template(path = "admin/index.html")]
 pub(crate) struct AdminIndexTemplate {
     pub(crate) version: Option<String>,
+    pub(crate) build_hash: Option<&'static str>,
     pub(crate) ui_route: String,
     pub(crate) root: Option<String>,
     pub(crate) jellyfin_ui_version: Option<JellyfinUiVersion>,
@@ -38,37 +39,26 @@ pub(crate) async fn index(
     State(state): State<AdapterPaths>,
     AuthenticatedUser(user): AuthenticatedUser,
 ) -> impl IntoResponse {
-    let response = if user.role == UserRole::User {
+    if user.role == UserRole::User {
         let template = UserIndexTemplate {
             version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            build_hash: BUILD_HASH,
             ui_route: state.ui_route(),
             root: state.url_prefix(),
             jellyfin_ui_version: JELLYFIN_UI_VERSION.clone(),
         };
 
-        match template.render() {
-            Ok(html) => Html(html).into_response(),
-            Err(e) => {
-                error!("Failed to render index template: {}", e);
-                (StatusCode::INTERNAL_SERVER_ERROR, "Template error").into_response()
-            }
-        }
+        crate::ui::render(template)
     } else {
         info!("Rendering admin dashboard for {}", user.username);
         let template = AdminIndexTemplate {
             version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            build_hash: BUILD_HASH,
             ui_route: state.ui_route(),
             root: state.url_prefix(),
             jellyfin_ui_version: JELLYFIN_UI_VERSION.clone(),
         };
 
-        match template.render() {
-            Ok(html) => Html(html).into_response(),
-            Err(e) => {
-                error!("Failed to render index template: {}", e);
-                (StatusCode::INTERNAL_SERVER_ERROR, "Template error").into_response()
-            }
-        }
-    };
-    response
+        crate::ui::render(template)
+    }
 }

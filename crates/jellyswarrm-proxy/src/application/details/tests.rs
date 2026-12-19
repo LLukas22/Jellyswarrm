@@ -81,9 +81,7 @@ impl Fixture {
                 .unwrap();
             sessions.push((
                 AuthorizationSession {
-                    id: index as i64,
                     user_id: "viewer".into(),
-                    server_url: upstream.uri(),
                     device: Device {
                         client: "test".into(),
                         device: "test".into(),
@@ -192,4 +190,52 @@ async fn configured_library_detail_preserves_initial_not_found_when_all_candidat
     fixture
         .assert_each_member_attempted_once_without_discovery()
         .await;
+}
+
+/// Jellyfin may omit these values; one missing link used to fail the whole page (#268).
+#[tokio::test]
+async fn series_detail_tolerates_incomplete_metadata() {
+    const PERSON: &str = "22222222222222222222222222222222";
+    let fixture = Fixture::new([404, 404, 404]).await;
+    for upstream in &fixture.upstreams {
+        upstream.reset().await;
+    }
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "Id": LIBRARY, "Type": "Series", "Name": "Show", "Status": "Ended",
+            "ExternalUrls": [{"Name": "Plugin"}],
+            "People": [{"Id": PERSON, "Role": "Lead"}],
+            "ImageTags": {"Primary": null},
+            "ImageBlurHashes": {"Primary": {"tag": null}},
+            "UserData": {
+                "PlaybackPositionTicks": 0, "PlayCount": 0, "IsFavorite": false, "Played": false,
+                "UnplayedItemCount": 3
+            }
+        })))
+        .expect(1)
+        .mount(&fixture.upstreams[0])
+        .await;
+    let item_id = fixture
+        .state
+        .media_storage
+        .get_or_create_media_mapping(&LIBRARY.into(), &fixture.sessions[0].1)
+        .await
+        .unwrap()
+        .virtual_media_id
+        .into_string();
+    let mut operation = fixture.operation();
+    operation
+        .original_request
+        .url_mut()
+        .set_path(&format!("/Users/viewer/Items/{item_id}"));
+
+    let detail = get_item_detail(&fixture.state, operation, true)
+        .await
+        .unwrap();
+
+    assert_eq!(detail["Id"], item_id);
+    assert_eq!(detail["Status"], "Ended");
+    assert_eq!(detail["ExternalUrls"], json!([{"Name": "Plugin"}]));
+    assert_eq!(detail["People"][0]["Role"], "Lead");
+    assert_eq!(detail["UserData"]["UnplayedItemCount"], 3);
 }

@@ -12,7 +12,8 @@ RUN --mount=type=cache,target=/root/.npm npm ci
 
 COPY ui/ ./
 COPY .git/modules/ui/ /app/.git/modules/ui/
-RUN npm run build:production && test -s dist/index.html
+COPY web/ /app/web/
+RUN NODE_ENV=production ./node_modules/.bin/webpack --config ../web/webpack.config.cjs && test -s dist/index.html
 RUN UI_VERSION=$(node -p "require('./package.json').version.replace(/^v/, '')") && \
     UI_COMMIT=$(git rev-parse HEAD) && \
     printf 'UI_VERSION=%s\nUI_COMMIT=%s\n' "$UI_VERSION" "$UI_COMMIT" > dist/ui-version.env
@@ -41,6 +42,10 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates/ crates/
 COPY --from=ui-build /app/ui/dist/ crates/jellyswarrm-proxy/static/
+# Just enough git metadata for build.rs to find the commit hash shown in the UI.
+# The glob keeps packed-refs optional.
+COPY .git/HEAD .git/packed-ref[s] .git/
+COPY .git/refs/heads/ .git/refs/heads/
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     cargo build --locked --release --bin jellyswarrm-proxy && \
@@ -52,6 +57,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM alpine:3.24 AS runtime
 WORKDIR /app
 ENV RUST_LOG=info
+# Return unused mimalloc pages promptly after parallel catalog scans.
+ENV MIMALLOC_PURGE_DELAY=0
 RUN apk add --no-cache ca-certificates curl sqlite-libs && update-ca-certificates
 COPY --from=rust-build /app/jellyswarrm-proxy /app/jellyswarrm-proxy
 EXPOSE 3000

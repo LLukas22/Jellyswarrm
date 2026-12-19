@@ -38,13 +38,7 @@ pub(crate) async fn settings_page(State(state): State<SettingsState>) -> impl In
     let template = SettingsPageTemplate {
         ui_route: state.paths.ui_route(),
     };
-    match template.render() {
-        Ok(html) => Html(html).into_response(),
-        Err(e) => {
-            error!("Failed to render settings page: {}", e);
-            (StatusCode::INTERNAL_SERVER_ERROR, "Template error").into_response()
-        }
-    }
+    crate::ui::render(template)
 }
 
 pub(crate) async fn settings_form(State(state): State<SettingsState>) -> impl IntoResponse {
@@ -60,13 +54,7 @@ pub(crate) async fn settings_form(State(state): State<SettingsState>) -> impl In
         merge_by_title_year: cfg.merge_by_title_year,
         ui_route: state.paths.ui_route(),
     };
-    match form.render() {
-        Ok(html) => Html(html).into_response(),
-        Err(e) => {
-            error!("Failed to render settings form: {}", e);
-            (StatusCode::INTERNAL_SERVER_ERROR, "Template error").into_response()
-        }
-    }
+    crate::ui::render(form)
 }
 
 #[derive(Deserialize)]
@@ -205,25 +193,5 @@ mod tests {
         }))
         .unwrap();
         assert!(form.prefer_best_version);
-    }
-
-    #[test]
-    fn settings_form_renders_title_year_merge_control() {
-        let unchecked = form(false).render().unwrap();
-        let input = input_tag(&unchecked, "merge_by_title_year");
-        assert!(input.contains("value=\"true\""));
-        assert!(!input.contains("checked"));
-        assert!(unchecked.contains("Emergency Merge by Title &amp; Year"));
-
-        let checked = form(true).render().unwrap();
-        assert!(input_tag(&checked, "merge_by_title_year").contains("checked"));
-
-        let saved: SaveForm = serde_json::from_value(serde_json::json!({
-            "public_address": "https://proxy",
-            "server_name": "Swarm",
-            "merge_by_title_year": true
-        }))
-        .unwrap();
-        assert!(saved.merge_by_title_year);
     }
 }

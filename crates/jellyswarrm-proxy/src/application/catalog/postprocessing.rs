@@ -29,24 +29,6 @@ impl Pagination {
         }
     }
 
-    pub(super) fn from_url(url: &url::Url) -> Self {
-        let mut pagination = Self::unbounded();
-
-        for (key, value) in url.query_pairs() {
-            if key.eq_ignore_ascii_case("StartIndex") {
-                if let Ok(start_index) = value.parse() {
-                    pagination.start_index = start_index;
-                }
-            } else if key.eq_ignore_ascii_case("Limit") {
-                if let Ok(limit) = value.parse() {
-                    pagination.limit = Some(limit);
-                }
-            }
-        }
-
-        pagination
-    }
-
     fn apply<T>(self, items: Vec<T>) -> Vec<T> {
         if self.start_index >= items.len() {
             return Vec::new();
@@ -136,13 +118,6 @@ impl FederatedItems {
         self.items
     }
 
-    /// Drop items whose merged playback state fails the request's played or
-    /// resumable filter. `into_response_with_policy` applies the same filter;
-    /// doing it early spares per-item work on items that will not be shown.
-    pub(super) fn retain_playback(&mut self, policy: &super::request_policy::CatalogRequestPolicy) {
-        self.items.retain(|item| policy.matches_playback(item));
-    }
-
     pub(super) fn from_servers(servers: Vec<ServerItems>, policy: ItemNamePolicy) -> Self {
         Self::from_merged_items(interleave_catalog(
             servers
@@ -181,7 +156,11 @@ impl FederatedItems {
         policy: &super::request_policy::CatalogRequestPolicy,
         shape: ResponseShape,
     ) -> ItemsResponseVariants {
-        let pagination = policy.pagination;
+        self.order(policy);
+        self.present(policy.pagination, shape)
+    }
+
+    pub(super) fn order(&mut self, policy: &super::request_policy::CatalogRequestPolicy) {
         self.items.retain(|item| policy.matches_playback(item));
         policy.sort.apply(&mut self.items);
         if let Some(start_id) = &policy.episode_start_id {
@@ -192,6 +171,13 @@ impl FederatedItems {
                 .unwrap_or(self.items.len());
             self.items.drain(..start);
         }
+    }
+
+    pub(super) fn present(
+        self,
+        pagination: Pagination,
+        shape: ResponseShape,
+    ) -> ItemsResponseVariants {
         let total_count = self.items.len();
         let items = pagination
             .apply(self.items)
@@ -208,7 +194,7 @@ pub(super) struct SortCriterion {
     order: SortOrder,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum SortPolicy {
     Random,
     PreserveUpstream,
@@ -218,6 +204,7 @@ pub(super) enum SortPolicy {
 }
 
 pub(super) struct SortKey {
+    pub(super) title: Option<super::search::PendingTitle>,
     values: Box<[MediaSortValue<'static>]>,
     id: String,
     pub(super) live_tv_view: bool,
@@ -254,6 +241,8 @@ impl SortPolicy {
                     fields.push(ItemSortBy::DatePlayed);
                     orders = vec![SortOrder::Descending];
                 }
+                // Each backend ranks its own recommendations.
+                CatalogEndpoint::RecommendedPrograms => return Self::PreserveUpstream,
                 _ => fields.push(ItemSortBy::SortName),
             }
         }
@@ -335,6 +324,7 @@ impl SortPolicy {
     pub(super) fn key(&self, item: &MediaItem) -> SortKey {
         let criteria = self.criteria();
         SortKey {
+            title: None,
             values: criteria
                 .iter()
                 .map(|criterion| item.sort_value(criterion.field).into_owned())
@@ -346,6 +336,11 @@ impl SortPolicy {
             },
             live_tv_view: is_live_tv_user_view(item),
         }
+    }
+
+    pub(super) fn is_recently_played(&self) -> bool {
+        matches!(self, Self::Fields(fields) if matches!(fields.as_slice(),
+            [SortCriterion {field: ItemSortBy::DatePlayed, order: SortOrder::Descending}]))
     }
 
     pub(super) fn sort_compact(&self, items: &mut [(usize, SortKey)]) {
@@ -502,6 +497,26 @@ mod tests {
     }
 
     #[test]
+    fn folder_sort_orders_mixed_libraries_across_servers() {
+        let url = url::Url::parse("http://localhost/Items?SortBy=IsFolder,SortName").unwrap();
+        let folder = |id: &str, name: &str| MediaItem {
+            is_folder: Some(true),
+            ..named_media_item(id, name)
+        };
+        let items = vec![
+            named_media_item("movie-b", "B"),
+            folder("show-z", "Z"),
+            named_media_item("movie-a", "A"),
+            folder("show-c", "C"),
+        ];
+        let result = FederatedItems::new(items).into_response(&url, ResponseShape::Bare);
+        assert_eq!(
+            item_ids(&result.into_items()),
+            vec!["show-c", "show-z", "movie-a", "movie-b"]
+        );
+    }
+
+    #[test]
     fn shared_request_policy_survives_upstream_pagination_rewrites() {
         use super::super::request_policy::{set_upstream_page, CatalogRequestPolicy};
         let mut url = url::Url::parse(
@@ -540,7 +555,7 @@ mod tests {
         let url = url::Url::parse(
             "http://localhost/Items?sortBy=AlbumArtist&SortBy=DateCreated,%20SortName&sortOrder=Ascending&SortOrder=Descending,Ascending",
         ).unwrap();
-        let SortPolicy::Fields(criteria) = CatalogQuery::from_url(&url).policy(false).sort else {
+        let SortPolicy::Fields(criteria) = CatalogQuery::from_url(&url).policy().sort else {
             panic!("expected field sorting");
         };
         assert_eq!(
@@ -567,7 +582,7 @@ mod tests {
         let url = url::Url::parse("http://localhost/Items?Recursive=true").unwrap();
 
         assert_eq!(
-            Pagination::from_url(&url),
+            CatalogQuery::from_url(&url).pagination,
             Pagination {
                 start_index: 0,
                 limit: None,
@@ -580,7 +595,7 @@ mod tests {
         let url = url::Url::parse("http://localhost/Items?startindex=12&limit=24").unwrap();
 
         assert_eq!(
-            Pagination::from_url(&url),
+            CatalogQuery::from_url(&url).pagination,
             Pagination {
                 start_index: 12,
                 limit: Some(24),
@@ -593,7 +608,7 @@ mod tests {
         let url = url::Url::parse("http://localhost/Items?StartIndex=nope&Limit=nope").unwrap();
 
         assert_eq!(
-            Pagination::from_url(&url),
+            CatalogQuery::from_url(&url).pagination,
             Pagination {
                 start_index: 0,
                 limit: None,
@@ -713,7 +728,7 @@ mod tests {
         .into_response(&url, ResponseShape::Bare);
 
         assert!(matches!(
-            CatalogQuery::from_url(&url).policy(false).sort,
+            CatalogQuery::from_url(&url).policy().sort,
             SortPolicy::Random
         ));
         let items = response.into_items();

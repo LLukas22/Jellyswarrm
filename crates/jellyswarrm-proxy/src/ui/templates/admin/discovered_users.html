@@ -1,0 +1,24 @@
+{% match result %}
+{% when Err with (message) %}
+<small>{{ message }}</small>
+{% when Ok with (accounts) %}
+{% if accounts.is_empty() %}
+<small>No accounts on this server.</small>
+{% else %}
+{% for account in accounts %}
+<div class="account-row" data-account="{{ account.username }}" data-linked="{{ !account.linked_local_users.is_empty() }}">
+    <div>
+        <strong>{{ account.username }}</strong>
+        {% if account.is_administrator %}<span class="badge muted">Admin</span>{% endif %}
+        {% if account.linked_local_users.is_empty() %}
+        <small>Unlinked</small>
+        {% else %}
+        <small>Linked to <span data-local>{{ account.linked_local_users|join(", ") }}</span></small>
+        {% endif %}
+    </div>
+    <button type="button" class="outline server-action" aria-label="Choose {{ account.username }}">Choose</button>
+</div>
+{% endfor %}
+<small data-empty hidden>No matching accounts on this server.</small>
+{% endif %}
+{% endmatch %}

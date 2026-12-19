@@ -47,7 +47,7 @@ where
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-        match auth_session.user {
+        match auth_session.user().await {
             Some(user) => Ok(AuthenticatedUser(user)),
             None => Err(StatusCode::UNAUTHORIZED),
         }

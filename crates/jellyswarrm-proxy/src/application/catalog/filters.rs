@@ -8,10 +8,7 @@ use super::{
     request_policy::replace_aggregate_parent_id,
 };
 use crate::application::media_services::MediaServices;
-use crate::{
-    application::request::input::OperationRequest,
-    translation::response_processor::ResponseProcessingProfile,
-};
+use crate::application::request::input::OperationRequest;
 
 /// Facet IDs remain source-owned. Partition OR lists for each backend instead
 /// of sending another server's virtual IDs (or accidentally dropping a filter).
@@ -21,38 +18,45 @@ pub(super) async fn restrict_named_ids(
     server_id: crate::domain::ids::ServerId,
 ) -> Result<bool, ApplicationError> {
     let guide = CatalogEndpoint::from_url(url) == CatalogEndpoint::LiveTvPrograms;
-    for key in ["GenreIds", "StudioIds"]
-        .into_iter()
-        .chain(guide.then_some("ChannelIds"))
-    {
-        let ids = url
-            .query_pairs()
-            .filter(|(name, _)| name.eq_ignore_ascii_case(key))
-            .flat_map(|(_, value)| {
-                value
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|id| !id.is_empty())
-                    .map(str::to_string)
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
-        if ids.is_empty() {
+    const FILTERS: &[&str] = &[
+        "GenreIds",
+        "StudioIds",
+        "ArtistIds",
+        "AlbumArtistIds",
+        "ContributingArtistIds",
+        "AlbumId",
+        "AlbumIds",
+        "ExcludeArtistIds",
+    ];
+    let mut filters = std::collections::BTreeMap::<&str, Vec<String>>::new();
+    for (name, value) in url.query_pairs() {
+        let Some(key) = FILTERS
+            .iter()
+            .copied()
+            .chain(guide.then_some("ChannelIds"))
+            .find(|key| name.eq_ignore_ascii_case(key))
+        else {
             continue;
+        };
+        for id in value.split(',').map(str::trim).filter(|id| !id.is_empty()) {
+            filters.entry(key).or_default().push(id.to_owned());
         }
+    }
+    for (key, ids) in filters {
         let mut selected = Vec::new();
         for id in ids {
             if state
-                .media_storage
-                .get_media_mapping_by_virtual(&id.as_str().into())
+                .translation
+                .url_processor
+                .mapping_on_server(&id.as_str().into(), None, server_id)
                 .await
                 .map_err(ApplicationError::Storage)?
-                .is_some_and(|mapping| mapping.server_id == server_id)
+                .is_some()
             {
                 selected.push(id);
             }
         }
-        if selected.is_empty() {
+        if selected.is_empty() && key != "ExcludeArtistIds" {
             return Ok(false);
         }
         let pairs = url
@@ -60,10 +64,10 @@ pub(super) async fn restrict_named_ids(
             .filter(|(name, _)| !name.eq_ignore_ascii_case(key))
             .map(|(name, value)| (name.into_owned(), value.into_owned()))
             .collect::<Vec<_>>();
-        url.query_pairs_mut()
-            .clear()
-            .extend_pairs(pairs)
-            .append_pair(key, &selected.join(","));
+        url.query_pairs_mut().clear().extend_pairs(pairs);
+        if !selected.is_empty() {
+            url.query_pairs_mut().append_pair(key, &selected.join(","));
+        }
     }
     Ok(true)
 }
@@ -74,6 +78,20 @@ pub(crate) async fn get_filters(
     state: &MediaServices,
     preprocessed: OperationRequest,
 ) -> Result<Value, ApplicationError> {
+    let modern = preprocessed
+        .original_request
+        .url()
+        .path_segments()
+        .and_then(Iterator::last)
+        .is_some_and(|s| s.eq_ignore_ascii_case("Filters2"));
+    let projection = if modern {
+        super::derived::Projection::Filters2
+    } else {
+        super::derived::Projection::Filters
+    };
+    if let Some(value) = super::derived::read(state, &preprocessed, projection).await {
+        return Ok(value);
+    }
     let targets = match resolve_catalog_plan(state, &preprocessed).await? {
         CatalogPlan::EmptyVirtual => {
             return Ok(json!({"Genres":[],"Tags":[],"Years":[],"OfficialRatings":[]}))
@@ -97,10 +115,7 @@ pub(crate) async fn get_filters(
                 parent: None,
             }]
         }
-        CatalogPlan::Virtual { targets, .. }
-        | CatalogPlan::Interleaved(targets)
-        | CatalogPlan::AutomaticRoot(targets)
-        | CatalogPlan::ConfiguredRoot(targets) => targets,
+        CatalogPlan::Virtual { targets, .. } | CatalogPlan::Interleaved(targets) => targets,
     };
     let token = preprocessed
         .context
@@ -125,12 +140,9 @@ pub(crate) async fn get_filters(
             let request = state.request_builder().build(&authorized, &request).await?;
             tokio::time::timeout(
                 timeout,
-                state.execute_processed_json(
-                    request,
-                    &target.server,
-                    ResponseProcessingProfile::Media,
-                    token,
-                ),
+                state
+                    .catalog_snapshots
+                    .metadata(state, request, &authorized, token),
             )
             .await
             .map_err(|error| {

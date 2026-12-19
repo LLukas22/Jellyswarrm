@@ -1,42 +1,128 @@
-//! Manage configured library groups, member assignments, and collection-type constraints.
+//! Index virtual library definitions and manage configured assignments.
 use super::*;
 
-impl VirtualLibraryService {
-    pub(crate) async fn list_groups(&self) -> Result<Vec<LibraryGroup>, sqlx::Error> {
-        let rows: Vec<(String, String, i32, Option<String>)> = sqlx::query_as(
-            "SELECT virtual_id, name, sort_order, collection_type \
-             FROM library_groups ORDER BY sort_order, name",
-        )
-        .fetch_all(&self.pool)
-        .await?;
+/// One immutable local view for the admin board and every viewer's root.
+/// It holds group definitions only. Viewer access is checked separately.
+#[derive(Debug, Default)]
+pub(crate) struct LibraryIndex {
+    pub(crate) groups: Vec<(LibraryGroup, Vec<LibraryGroupMemberRecord>)>,
+    by_id: HashMap<String, usize>,
+    automatic_by_key: HashMap<String, String>,
+    pub(super) automatic: HashMap<String, AutomaticVirtualLibrary>,
+    by_member: HashMap<(ServerId, String), usize>,
+}
 
-        Ok(rows
-            .into_iter()
-            .map(
-                |(virtual_id, name, sort_order, collection_type)| LibraryGroup {
-                    virtual_id,
-                    name,
-                    sort_order,
-                    collection_type,
-                },
+impl LibraryIndex {
+    pub(crate) fn group(&self, id: &str) -> Option<&LibraryGroup> {
+        Some(&self.groups[*self.by_id.get(id)?].0)
+    }
+
+    pub(crate) fn automatic_group(&self, key: &str) -> Option<&AutomaticVirtualLibrary> {
+        self.automatic.get(self.automatic_by_key.get(key)?)
+    }
+
+    pub(crate) fn position(&self, server: ServerId, id: &str) -> Option<usize> {
+        self.by_member
+            .get(&(server, normalize_library_id(id)))
+            .copied()
+    }
+
+    pub(crate) fn assignment(&self, server: ServerId, id: &str) -> Option<&LibraryGroup> {
+        Some(&self.groups[self.position(server, id)?].0)
+    }
+}
+
+impl VirtualLibraryService {
+    pub(crate) async fn index(&self) -> Result<Arc<LibraryIndex>, sqlx::Error> {
+        self.index.get_or_load((), self.load_index()).await
+    }
+
+    async fn load_index(&self) -> Result<Arc<LibraryIndex>, sqlx::Error> {
+        // Keep empty groups and read names, types and membership at the same revision.
+        #[derive(sqlx::FromRow)]
+        struct Row {
+            #[sqlx(flatten)]
+            group: LibraryGroup,
+            server_id: Option<i64>,
+            original_library_id: Option<String>,
+            library_name: Option<String>,
+        }
+        let mut tx = self.pool.begin().await?;
+        let rows = sqlx::query_as::<_, Row>(
+                "SELECT g.virtual_id, g.name,
+                        (SELECT CASE COUNT(DISTINCT COALESCE(o.collection_type, d.collection_type))
+                                WHEN 0 THEN NULL
+                                WHEN 1 THEN COALESCE(
+                                    NULLIF(MIN(COALESCE(o.collection_type, d.collection_type)), ''),
+                                    'mixed')
+                                ELSE 'mixed' END
+                         FROM library_group_members gm
+                         JOIN discovered_libraries d USING (server_id, original_library_id)
+                         LEFT JOIN library_type_overrides o
+                           ON o.server_id = d.server_id
+                          AND o.original_library_id = d.original_library_id
+                         WHERE gm.group_virtual_id = g.virtual_id) AS collection_type,
+                        m.server_id, m.original_library_id, m.library_name
+                 FROM library_groups g LEFT JOIN library_group_members m ON m.group_virtual_id = g.virtual_id
+                 ORDER BY g.sort_order, g.name, m.library_name, m.server_id, m.original_library_id",
             )
-            .collect())
+            .fetch_all(&mut *tx)
+            .await?;
+        let automatic = sqlx::query_as::<_, AutomaticVirtualLibrary>(
+            "SELECT virtual_id, collection_type, name FROM merged_libraries",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let mut index = LibraryIndex::default();
+        for library in automatic {
+            index
+                .automatic_by_key
+                .insert(library.collection_type.clone(), library.virtual_id.clone());
+            index.automatic.insert(library.virtual_id.clone(), library);
+        }
+        for row in rows {
+            if index
+                .groups
+                .last()
+                .is_none_or(|(g, _)| g.virtual_id != row.group.virtual_id)
+            {
+                index
+                    .by_id
+                    .insert(row.group.virtual_id.clone(), index.groups.len());
+                index.groups.push((row.group, Vec::new()));
+            }
+            if let (Some(server), Some(original_library_id), Some(library_name)) =
+                (row.server_id, row.original_library_id, row.library_name)
+            {
+                let server_id = ServerId::new(server);
+                let position = index.groups.len() - 1;
+                index.by_member.insert(
+                    (server_id, normalize_library_id(&original_library_id)),
+                    position,
+                );
+                index.groups[position].1.push(LibraryGroupMemberRecord {
+                    server_id,
+                    original_library_id,
+                    library_name,
+                });
+            }
+        }
+        Ok(Arc::new(index))
     }
 
     pub(crate) async fn create_group(&self, name: &str) -> Result<LibraryGroup, sqlx::Error> {
         let virtual_id = Uuid::new_v4().simple().to_string();
-        sqlx::query(
+        let group = sqlx::query_as(
             "INSERT INTO library_groups (virtual_id, name, sort_order) \
-             SELECT ?, ?, COALESCE(MAX(sort_order), -1) + 1 FROM library_groups",
+             SELECT ?, ?, COALESCE(MAX(sort_order), -1) + 1 FROM library_groups RETURNING virtual_id, name, collection_type",
         )
         .bind(&virtual_id)
         .bind(name.trim())
-        .execute(&self.pool)
+        .fetch_one(&self.pool)
         .await?;
-
-        self.get_group(&virtual_id)
-            .await?
-            .ok_or(sqlx::Error::RowNotFound)
+        self.assignments_changed();
+        Ok(group)
     }
 
     pub(crate) async fn rename_group(
@@ -50,6 +136,7 @@ impl VirtualLibraryService {
             .bind(virtual_id)
             .execute(&self.pool)
             .await?;
+        self.assignments_changed();
         Ok(result.rows_affected() > 0)
     }
 
@@ -59,6 +146,7 @@ impl VirtualLibraryService {
             .bind(virtual_id)
             .execute(&self.pool)
             .await?;
+        self.assignments_changed();
         Ok(result.rows_affected() > 0)
     }
 
@@ -73,45 +161,15 @@ impl VirtualLibraryService {
         let group_virtual_id = normalize_library_id(group_virtual_id);
         let original_library_id = normalize_library_id(original_library_id);
         let collection_type = collection_type.trim().to_ascii_lowercase();
-        if collection_type.is_empty() {
-            return Err(AssignLibraryError::MissingCollectionType);
-        }
-        let mut tx = self.pool.begin().await?;
-
-        let previous_group: Option<(String,)> = sqlx::query_as(
-            "SELECT group_virtual_id FROM library_group_members \
-             WHERE server_id = ? AND original_library_id = ?",
-        )
-        .bind(server_id.as_i64())
-        .bind(&original_library_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-
-        let type_update = sqlx::query(
-            "UPDATE library_groups SET collection_type = COALESCE(collection_type, ?) \
-             WHERE virtual_id = ? \
-               AND (collection_type IS NULL OR LOWER(collection_type) = ?)",
-        )
-        .bind(&collection_type)
-        .bind(&group_virtual_id)
-        .bind(&collection_type)
-        .execute(&mut *tx)
-        .await?;
-
-        if type_update.rows_affected() == 0 {
-            let existing: Option<(Option<String>,)> =
-                sqlx::query_as("SELECT collection_type FROM library_groups WHERE virtual_id = ?")
-                    .bind(&group_virtual_id)
-                    .fetch_optional(&mut *tx)
-                    .await?;
-            return match existing {
-                Some((Some(group_type),)) => Err(AssignLibraryError::CollectionTypeMismatch {
-                    group_type,
-                    library_type: collection_type,
-                }),
-                Some((None,)) => Err(AssignLibraryError::Database(sqlx::Error::RowNotFound)),
-                None => Err(AssignLibraryError::GroupNotFound),
-            };
+        let index = self.index().await?;
+        let group = index
+            .group(&group_virtual_id)
+            .ok_or(AssignLibraryError::GroupNotFound)?;
+        if !collection_types_compatible(group.collection_type.as_deref(), &collection_type) {
+            return Err(AssignLibraryError::CollectionTypeMismatch {
+                group_type: group.collection_type.clone().unwrap_or_default(),
+                library_type: collection_type,
+            });
         }
 
         sqlx::query(
@@ -126,16 +184,9 @@ impl VirtualLibraryService {
         .bind(server_id.as_i64())
         .bind(&original_library_id)
         .bind(library_name.trim())
-        .execute(&mut *tx)
+        .execute(&self.pool)
         .await?;
-
-        if let Some((previous_group,)) = previous_group {
-            if previous_group != group_virtual_id {
-                reset_empty_group_type(&mut tx, &previous_group).await?;
-            }
-        }
-
-        tx.commit().await?;
+        self.assignments_changed();
 
         debug!(
             "Assigned library {} on server {} to group {}",
@@ -152,7 +203,6 @@ impl VirtualLibraryService {
     ) -> Result<bool, sqlx::Error> {
         let group_virtual_id = normalize_library_id(group_virtual_id);
         let original_library_id = normalize_library_id(original_library_id);
-        let mut tx = self.pool.begin().await?;
         let result = sqlx::query(
             "DELETE FROM library_group_members \
              WHERE group_virtual_id = ? AND server_id = ? AND original_library_id = ?",
@@ -160,101 +210,21 @@ impl VirtualLibraryService {
         .bind(&group_virtual_id)
         .bind(server_id.as_i64())
         .bind(&original_library_id)
-        .execute(&mut *tx)
+        .execute(&self.pool)
         .await?;
-        if result.rows_affected() > 0 {
-            reset_empty_group_type(&mut tx, &group_virtual_id).await?;
-        }
-        tx.commit().await?;
+        self.assignments_changed();
         Ok(result.rows_affected() > 0)
     }
 
-    pub(crate) async fn list_members(
-        &self,
-        group_virtual_id: &str,
-    ) -> Result<Vec<LibraryGroupMemberRecord>, sqlx::Error> {
-        let group_virtual_id = normalize_library_id(group_virtual_id);
-        let rows: Vec<(String, i64, String, String)> = sqlx::query_as(
-            "SELECT group_virtual_id, server_id, original_library_id, library_name \
-             FROM library_group_members WHERE group_virtual_id = ? \
-             ORDER BY library_name, server_id, original_library_id",
-        )
-        .bind(group_virtual_id)
-        .fetch_all(&self.pool)
-        .await?;
-
-        Ok(rows
-            .into_iter()
-            .map(
-                |(group_virtual_id, server_id, original_library_id, library_name)| {
-                    LibraryGroupMemberRecord {
-                        group_virtual_id,
-                        server_id: ServerId::new(server_id),
-                        original_library_id,
-                        library_name,
-                    }
-                },
-            )
-            .collect())
-    }
-
-    pub(crate) async fn get_assignments(
-        &self,
-    ) -> Result<HashMap<(ServerId, String), LibraryAssignment>, sqlx::Error> {
-        let rows: Vec<(i64, String, String, String, i32, Option<String>)> = sqlx::query_as(
-            "SELECT m.server_id, m.original_library_id, g.virtual_id, g.name, g.sort_order, \
-                    g.collection_type \
-             FROM library_group_members m \
-             JOIN library_groups g ON g.virtual_id = m.group_virtual_id",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-
-        Ok(rows
-            .into_iter()
-            .map(
-                |(
-                    server_id,
-                    original_library_id,
-                    group_virtual_id,
-                    group_name,
-                    group_sort_order,
-                    collection_type,
-                )| {
-                    (
-                        (ServerId::new(server_id), original_library_id),
-                        LibraryAssignment {
-                            group_virtual_id,
-                            group_name,
-                            group_sort_order,
-                            collection_type,
-                        },
-                    )
-                },
-            )
-            .collect())
-    }
-
+    #[cfg(test)]
     pub(crate) async fn get_group(
         &self,
         virtual_id: &str,
     ) -> Result<Option<LibraryGroup>, sqlx::Error> {
-        let virtual_id = normalize_library_id(virtual_id);
-        let row: Option<(String, String, i32, Option<String>)> = sqlx::query_as(
-            "SELECT virtual_id, name, sort_order, collection_type \
-             FROM library_groups WHERE virtual_id = ?",
-        )
-        .bind(&virtual_id)
-        .fetch_optional(&self.pool)
-        .await?;
-
-        Ok(row.map(
-            |(virtual_id, name, sort_order, collection_type)| LibraryGroup {
-                virtual_id,
-                name,
-                sort_order,
-                collection_type,
-            },
-        ))
+        Ok(self
+            .index()
+            .await?
+            .group(&normalize_library_id(virtual_id))
+            .cloned())
     }
 }

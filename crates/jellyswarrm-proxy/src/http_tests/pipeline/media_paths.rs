@@ -298,8 +298,13 @@ async fn media_path_contract(scenario: Scenario, media: Media, mode: MediaStream
 
     let mut played_owners = std::collections::BTreeSet::new();
     // reqwest otherwise copies the full query into cross-origin Referer headers,
-    // unlike a browser's strict-origin-when-cross-origin default.
-    let player = reqwest::Client::builder().referer(false).build().unwrap();
+    // unlike a browser's strict-origin-when-cross-origin default. Redirects
+    // are not followed: Apple players must never see one for HLS (§8.18).
+    let player = reqwest::Client::builder()
+        .referer(false)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
     for id in ids {
         let detail = catalog(
             &f,
@@ -375,23 +380,48 @@ async fn media_path_contract(scenario: Scenario, media: Media, mode: MediaStream
                 (Some("hls1/main/0.ts"), "application/vnd.apple.mpegurl"),
                 (None, "video/mp2t"),
             ] {
-                // Native video/Hls.js follows redirects and resolves child URIs
-                // against the final response URL. No Authorization or query repairs.
+                // Players resolve child URIs against the playlist URL. No
+                // Authorization or query repairs.
                 let response = player.get(url.clone()).send().await.unwrap();
                 assert_eq!(response.status(), StatusCode::OK, "{url}");
                 assert_eq!(response.headers()["Content-Type"], expected_type);
-                let base = response.url().clone();
-                let expected_origin = if mode == MediaStreamingMode::Proxy {
-                    &f.url
+                // Playlists always come from the proxy. In Redirect mode the
+                // media segment is linked straight to its backend instead.
+                let direct = next.is_none() && mode == MediaStreamingMode::Redirect;
+                let expected_origin = if direct {
+                    f.upstreams[owner].uri()
                 } else {
-                    &f.upstreams[owner].uri()
+                    f.url.clone()
                 };
-                assert!(base.as_str().starts_with(expected_origin));
+                assert_eq!(
+                    url.origin(),
+                    url::Url::parse(&expected_origin).unwrap().origin()
+                );
+                let base = response.url().clone();
+                assert_eq!(base, url, "no redirect was followed");
                 let bytes = response.bytes().await.unwrap();
                 if let Some(next) = next {
                     let manifest = std::str::from_utf8(&bytes).unwrap();
                     assert!(manifest.starts_with("#EXTM3U\n"));
-                    if mode == MediaStreamingMode::Proxy {
+                    for upstream in &f.upstreams {
+                        assert!(
+                            manifest
+                                .lines()
+                                .filter(|line| line.starts_with(&upstream.uri()))
+                                .all(|line| !line.contains(&f.user.fixture_token)),
+                            "proxy credential sent towards a backend: {manifest}"
+                        );
+                    }
+                    let links_media = mode == MediaStreamingMode::Redirect && next.ends_with(".ts");
+                    if links_media {
+                        // A direct link carries this backend's own credential.
+                        let other = format!("backend-token-{}", 1 - owner);
+                        assert!(
+                            manifest.contains(&format!("backend-token-{owner}")),
+                            "{manifest}"
+                        );
+                        assert!(!manifest.contains(&other), "{manifest}");
+                    } else {
                         assert!(
                             !manifest.contains("backend-token-"),
                             "backend credentials leaked: {manifest}"
@@ -430,7 +460,6 @@ async fn media_path_contract(scenario: Scenario, media: Media, mode: MediaStream
                     .send().await.unwrap();
                 assert_eq!(response.status(), StatusCode::NO_CONTENT, "{endpoint}");
             }
-            crate::application::forwarding::wait_for_playback_reports(f.user.id.as_str()).await;
             let after = request_counts(&f).await;
             assert_eq!(
                 after[1 - owner],
@@ -472,4 +501,48 @@ async fn media_path_contract(scenario: Scenario, media: Media, mode: MediaStream
             assert!(!identity.contains(&f.user.fixture_token));
         }
     }
+}
+
+#[tokio::test]
+async fn get_playback_info_keeps_method_and_translates_owner_and_sources() {
+    let f = Fixture::new().await;
+    f.healthy().await;
+    let original = f.original(1).await;
+    Mock::given(method("GET"))
+        .and(path(format!("/Items/{original}/PlaybackInfo")))
+        .and(query_param("UserId","backend-user-1"))
+        .respond_with(|request: &wiremock::Request| {
+            assert!(request.body.is_empty());
+            ResponseTemplate::new(200).set_body_json(json!({
+                "PlaySessionId":"play-1","MediaSources":[{"Id":SOURCE,"Type":"Default","Protocol":"File"}]
+            }))
+        })
+        .expect(1).mount(&f.upstreams[1]).await;
+    let info = catalog(
+        &f,
+        &format!("/Items/{}/PlaybackInfo?UserId={}", f.items[1], f.user.id),
+    )
+    .await;
+    let id = info["MediaSources"][0]["Id"].as_str().unwrap();
+    assert_ne!(id, SOURCE);
+    assert!(!id.is_empty());
+    assert!(f.upstreams[0].received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn get_playback_info_can_report_no_compatible_stream_without_a_session() {
+    let f = Fixture::new().await;
+    f.healthy().await;
+    let original = f.original(0).await;
+    let error = json!({"MediaSources":[],"ErrorCode":"NoCompatibleStream"});
+    Mock::given(method("GET"))
+        .and(path(format!("/Items/{original}/PlaybackInfo")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&error))
+        .expect(1)
+        .mount(&f.upstreams[0])
+        .await;
+    assert_eq!(
+        catalog(&f, &format!("/Items/{}/PlaybackInfo", f.items[0])).await,
+        error
+    );
 }

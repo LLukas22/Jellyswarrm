@@ -52,7 +52,10 @@ impl Drop for UncommittedLogin {
         let id = self.retirement_id;
         tokio::spawn(async move {
             if let Err(error) = authorization.release_retirement(id).await {
-                tracing::error!(%error,"Could not advance pending logout");
+                tracing::error!(
+                    error = &error as &dyn std::error::Error,
+                    "Could not advance pending logout"
+                );
             }
         });
     }
@@ -87,7 +90,10 @@ impl AuthenticatedMapping {
     pub(crate) async fn close(self) {
         if matches!(self.credential_owner, CredentialOwner::TemporarySession) {
             if let Err(error) = self.client.logout().await {
-                tracing::debug!(%error, "Could not close temporary backend session");
+                tracing::debug!(
+                    error = &error as &dyn std::error::Error,
+                    "Could not close temporary backend session"
+                );
             }
         }
     }
@@ -98,7 +104,7 @@ impl AuthenticatedMapping {
 pub(crate) struct MappingAuthenticator {
     authorization: Arc<crate::auth::UserAuthorizationService>,
     mapping_locks: moka::future::Cache<i64, Arc<tokio::sync::Mutex<()>>>,
-    failed_keys: moka::future::Cache<(i64, i64), ()>,
+    failed_bindings: moka::future::Cache<(i64, i64, chrono::DateTime<chrono::Utc>), ()>,
     transport: reqwest::Client,
     admin_password: crate::domain::security::Password,
 }
@@ -158,7 +164,10 @@ impl MappingAuthenticator {
                 .authenticate_by_name(mapping.auth.username(), password.as_str())
                 .await?;
             if let Err(error) = client.logout().await {
-                tracing::debug!(%error, "Could not close temporary credential-validation session");
+                tracing::debug!(
+                    error = &error as &dyn std::error::Error,
+                    "Could not close temporary credential-validation session"
+                );
             }
             self.authorization
                 .upgrade_validated_password_mapping(&mapping, &password)
@@ -217,7 +226,7 @@ impl MappingAuthenticator {
             mapping_locks: moka::future::Cache::builder()
                 .time_to_idle(std::time::Duration::from_secs(3600))
                 .build(),
-            failed_keys: moka::future::Cache::builder()
+            failed_bindings: moka::future::Cache::builder()
                 .time_to_live(std::time::Duration::from_secs(600))
                 .build(),
             transport,
@@ -235,19 +244,37 @@ impl MappingAuthenticator {
         loop {
             tokio::select! {_=tick.tick()=>{},_=changed.changed()=>{}}
             if let Err(error) = self.drain_logouts().await {
-                tracing::warn!(%error,"Failed to process upstream logouts");
+                tracing::warn!(
+                    error = &error as &dyn std::error::Error,
+                    "Failed to process upstream logouts"
+                );
             }
         }
     }
 
     pub(crate) async fn drain_logouts(&self) -> Result<(), sqlx::Error> {
         let pool = &self.authorization.pool;
-        sqlx::query(
-            "DELETE FROM pending_upstream_logouts WHERE created_at < unixepoch()-604800
-             OR NOT EXISTS (SELECT 1 FROM servers WHERE url=server_url)",
+        // Even a zero-row DELETE or UPDATE competes for SQLite's writer slot.
+        // Leave an empty queue or a queue in backoff entirely read-only.
+        let (cleanup, due): (bool, bool) = sqlx::query_as(
+            "SELECT EXISTS(SELECT 1 FROM pending_upstream_logouts
+                    WHERE created_at < unixepoch()-604800
+                       OR NOT EXISTS (SELECT 1 FROM servers WHERE url=server_url)),
+                    EXISTS(SELECT 1 FROM pending_upstream_logouts WHERE next_attempt<=unixepoch())",
         )
-        .execute(pool)
+        .fetch_one(pool)
         .await?;
+        if cleanup {
+            sqlx::query(
+                "DELETE FROM pending_upstream_logouts WHERE created_at < unixepoch()-604800
+                 OR NOT EXISTS (SELECT 1 FROM servers WHERE url=server_url)",
+            )
+            .execute(pool)
+            .await?;
+        }
+        if !due {
+            return Ok(());
+        }
         loop {
             // Claim the entry before network I/O. A lost acknowledgement or a
             // stopped worker leaves it eligible for another idempotent attempt.
@@ -289,7 +316,10 @@ impl MappingAuthenticator {
                         .execute(pool)
                         .await?;
                 }
-                Err(_) => tracing::warn!(logout_id = id, "Will retry upstream logout"),
+                Err(error) => {
+                    let error = &error as &dyn std::error::Error;
+                    tracing::warn!(logout_id = id, url, error, "Will retry upstream logout")
+                }
             }
         }
         Ok(())
@@ -301,84 +331,105 @@ impl MappingAuthenticator {
         login_id: i64,
         servers: &crate::servers::ServerStorageService,
     ) -> Result<(), sqlx::Error> {
+        self.ensure_sessions(user, login_id, servers, false).await
+    }
+
+    pub(crate) async fn ensure_sessions(
+        &self,
+        user: &LocalUser,
+        login_id: i64,
+        servers: &crate::servers::ServerStorageService,
+        library_request: bool,
+    ) -> Result<(), sqlx::Error> {
         use crate::domain::ids::ServerId;
-        let bindings: Vec<(i64, i64, bool, bool)> = sqlx::query_as(
-            "SELECT m.id, m.server_id, m.key_password_rejected, a.id IS NOT NULL
-             FROM client_logins l JOIN server_mappings m ON m.user_id=l.user_id
-             LEFT JOIN login_sessions a ON a.login_id=l.id AND a.mapping_id=m.id
-             WHERE l.user_id=? AND l.id=? AND l.api_key_id IS NOT NULL",
-        )
-        .bind(&user.id)
-        .bind(login_id)
-        .fetch_all(&self.authorization.pool)
-        .await?;
+        let bindings = self
+            .authorization
+            .session_bindings(&user.id, login_id)
+            .await?;
         let mut usable = false;
         let mut missing = Vec::new();
-        for (mapping_id, server_id, rejected, bound) in bindings {
+        for &(mapping_id, server_id, rejected, bound, updated_at) in bindings.iter() {
             if servers
                 .server_status(ServerId::new(server_id))
                 .await
                 .is_healthy()
             {
                 usable |= bound;
-                if !bound && !rejected && !self.failed_keys.contains_key(&(login_id, mapping_id)) {
+                if !bound
+                    && !rejected
+                    && !self
+                        .failed_bindings
+                        .contains_key(&(login_id, mapping_id, updated_at))
+                {
                     missing.push(mapping_id);
                 }
             }
         }
 
+        // Give a library refresh one shared budget to include fast new servers.
+        // Existing playback never waits for another server to sign in.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
         for mapping_id in missing {
-            // Serialize automatic password attempts across all keys for this mapping.
+            // Serialize password attempts across logins for this mapping.
             let lock = self
                 .mapping_locks
                 .get_with(mapping_id, async { Arc::new(tokio::sync::Mutex::new(())) })
                 .await;
-            let guard = if usable {
-                let Ok(guard) = lock.try_lock_owned() else {
+            let guard = if usable && !library_request {
+                let Ok(guard) = lock.clone().try_lock_owned() else {
                     continue;
                 };
-                guard
+                Some(guard)
             } else {
-                lock.lock_owned().await
+                None
             };
             let service = self.clone();
             let user = user.clone();
             // Finish recording a rejection even if the initiating request disconnects.
             let task = tokio::spawn(async move {
-                let _guard = guard;
+                // Even if the request times out, each device gets its turn.
+                let _guard = match guard {
+                    Some(guard) => guard,
+                    None => lock.lock_owned().await,
+                };
                 service
-                    .bind_key_mapping(&user, login_id, mapping_id)
+                    .bind_mapping(&user, login_id, mapping_id)
                     .await
                     .inspect_err(|error| {
-                        tracing::warn!(%error, mapping_id, "Failed to bind API key");
+                        tracing::warn!(
+                            error = error as &dyn std::error::Error,
+                            mapping_id,
+                            "Failed to bind mapped server"
+                        );
                     })
             });
             if !usable {
                 task.await.map_err(|_| sqlx::Error::WorkerCrashed)??;
+            } else if library_request {
+                // Dropping a timed-out handle detaches the login so it can finish.
+                let _ = tokio::time::timeout_at(deadline, task).await;
             }
         }
         Ok(())
     }
 
-    async fn bind_key_mapping(
+    async fn bind_mapping(
         &self,
         user: &LocalUser,
         login_id: i64,
         mapping_id: i64,
     ) -> Result<(), sqlx::Error> {
+        let _changed = crate::auth::service::AuthChange;
         use sqlx::{FromRow, Row};
         let pool = &self.authorization.pool;
-        if self.failed_keys.contains_key(&(login_id, mapping_id)) {
-            return Ok(());
-        }
-        // Recheck under the mapping lock. Another key may have observed a rejection.
+        // Recheck under the mapping lock. Another login may have observed a rejection.
         let row = sqlx::query(
-            "SELECT m.*, l.device_id, l.client, s.name AS server_name,
+            "SELECT m.*, l.device_id, l.client, l.device, l.version, l.api_key_id, s.name AS server_name,
                     s.url AS server_url_full, s.priority, s.media_streaming_mode,
                     s.created_at AS server_created_at,s.updated_at AS server_updated_at
              FROM client_logins l JOIN server_mappings m ON m.user_id=l.user_id
              JOIN servers s ON s.id=m.server_id
-             WHERE l.user_id=? AND l.id=? AND l.api_key_id IS NOT NULL
+             WHERE l.user_id=? AND l.id=?
              AND m.id=? AND NOT m.key_password_rejected
              AND NOT EXISTS(SELECT 1 FROM login_sessions a WHERE a.login_id=l.id AND a.mapping_id=m.id)")
             .bind(&user.id)
@@ -389,19 +440,85 @@ impl MappingAuthenticator {
         let Some(row) = row else { return Ok(()) };
         let mapping = ServerMapping::from_row(&row)?;
         let server = Server::from_session_join_row(&row)?;
-        let device_id: String = row.try_get("device_id")?;
-        let info = ClientInfo {
-            device_id: device_id.clone(),
+        // Use the original login metadata, never headers from a later request.
+        let device = crate::protocol::authorization::Authorization {
             client: row.try_get("client")?,
-            device: "Integration".into(),
-            version: "1".into(),
+            device: row.try_get("device")?,
+            device_id: row.try_get("device_id")?,
+            version: row.try_get("version")?,
+            token: None,
         };
-        let login = match self
-            .authenticate_login(user, &server, &mapping, None, info)
+        let player = row.try_get::<Option<i64>, _>("api_key_id")?.is_none();
+        let _device_guard = if player {
+            self.authorization.lock_preserved_device(&device).await
+        } else {
+            None
+        };
+        if _device_guard.is_some()
+            && !self
+                .authorization
+                .login_exists(&user.id, Some(login_id))
+                .await?
+        {
+            return Ok(());
+        }
+        let device = if player {
+            self.authorization.upstream_login_device(&device)
+        } else {
+            device
+        };
+        let info = ClientInfo {
+            device_id: device.device_id.clone(),
+            client: device.client,
+            device: device.device,
+            version: device.version,
+        };
+        let Some(login) = self
+            .automatic_login(user, &server, &mapping, info, login_id)
+            .await?
+        else {
+            return Ok(());
+        };
+        let backend = BackendLogin {
+            server,
+            mapping: Some(mapping),
+            login,
+        };
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        if self
+            .authorization
+            .insert_backend(&mut tx, user, login_id, &device.device_id, &backend)
+            .await?
+        {
+            tx.commit().await?;
+            drop(_changed);
+            let _ = self
+                .authorization
+                .library_changes
+                .send((user.id.to_string(), Some(login_id)));
+        }
+        Ok(())
+    }
+
+    async fn automatic_login(
+        &self,
+        user: &LocalUser,
+        server: &Server,
+        mapping: &ServerMapping,
+        info: ClientInfo,
+        login_id: i64,
+    ) -> Result<Option<MappingLogin>, sqlx::Error> {
+        let mapping_id = mapping.id;
+        let attempt = (login_id, mapping_id, mapping.updated_at);
+        if self.failed_bindings.contains_key(&attempt) {
+            return Ok(None);
+        }
+        match self
+            .authenticate_login(user, server, mapping, None, info)
             .await
         {
-            Ok(login) => login,
-            Err(MappingAuthenticationError::Storage(error)) => return Err(error),
+            Ok(login) => Ok(Some(login)),
+            Err(MappingAuthenticationError::Storage(error)) => Err(error),
             Err(MappingAuthenticationError::Backend(
                 jellyfin_api::error::Error::AuthenticationFailed(_),
             )) => {
@@ -414,33 +531,75 @@ impl MappingAuthenticator {
                     .bind(mapping_id)
                     .bind(username)
                     .bind(password.as_str())
-                    .execute(pool)
+                    .execute(&self.authorization.pool)
                     .await?;
                     if updated.rows_affected() > 0 {
-                        tracing::warn!(mapping_id, "Jellyfin rejected the saved password. Update the mapping to resume automatic API-key sign-in");
+                        drop(crate::auth::service::AuthChange);
+                        tracing::warn!(mapping_id, "Jellyfin rejected the saved password. Update the mapping to resume automatic sign-in");
                     }
                 }
-                return Ok(());
+                Ok(None)
             }
             Err(_) => {
-                self.failed_keys.insert((login_id, mapping.id), ()).await;
-                return Ok(());
+                self.failed_bindings.insert(attempt, ()).await;
+                Ok(None)
             }
-        };
-        let backend = BackendLogin {
-            server,
-            mapping: Some(mapping),
-            login,
-        };
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-        if self
-            .authorization
-            .insert_backend(&mut tx, user, login_id, &device_id, &backend)
-            .await?
-        {
-            tx.commit().await?;
         }
-        Ok(())
+    }
+
+    /// The catalog owns its temporary Jellyfin login. Never mint a proxy login
+    /// or share the device ID (and therefore logout) of an interactive player.
+    pub(crate) async fn index_login(
+        &self,
+        user: &LocalUser,
+        server: &Server,
+        mapping: &ServerMapping,
+    ) -> Result<
+        Option<(
+            crate::auth::service::AuthorizationSession,
+            Option<UncommittedLogin>,
+        )>,
+        sqlx::Error,
+    > {
+        let lock = self
+            .mapping_locks
+            .get_with(mapping.id, async { Arc::new(tokio::sync::Mutex::new(())) })
+            .await;
+        let _guard = lock.lock().await;
+        let current = sqlx::query_as::<_, ServerMapping>(
+            "SELECT m.* FROM server_mappings m JOIN servers s ON s.id=m.server_id
+             WHERE m.id=? AND m.user_id=? AND m.server_id=? AND s.url=? AND NOT m.key_password_rejected"
+        ).bind(mapping.id).bind(&user.id).bind(server.id.as_i64()).bind(server.url.as_str())
+          .fetch_optional(&self.authorization.pool).await?;
+        if !current.is_some_and(|m| m.auth == mapping.auth) {
+            return Ok(None);
+        }
+        let info = ClientInfo {
+            device_id: match mapping.auth {
+                MappingAuth::QuickConnect { .. } => mapping_device_id(server, &user.id),
+                MappingAuth::Password { .. } => format!("catalog-{}", uuid::Uuid::new_v4()),
+            },
+            ..crate::config::CLIENT_INFO.clone()
+        };
+        let Some(login) = self
+            .automatic_login(user, server, mapping, info.clone(), 0)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let session = crate::auth::service::AuthorizationSession {
+            user_id: user.id.clone(),
+            device: crate::protocol::device::Device {
+                client: info.client,
+                device: info.device,
+                device_id: info.device_id,
+                version: info.version,
+            },
+            upstream_device_id: None,
+            jellyfin_token: login.response.access_token,
+            original_user_id: login.response.user.id,
+        };
+        Ok(Some((session, login.guard)))
     }
 
     fn validate_owner(
@@ -618,6 +777,51 @@ mod tests {
         matchers::{header_regex, method, path},
         Mock, MockServer, ResponseTemplate,
     };
+
+    #[tokio::test]
+    async fn logout_backoff_needs_no_writer_and_still_retires_expired_entries() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        MIGRATOR.run(&pool).await.unwrap();
+        let auth = MappingAuthenticator::new(
+            Arc::new(UserAuthorizationService::new(pool.clone())),
+            reqwest::Client::new(),
+            AppConfig::default().password,
+        );
+        sqlx::query("INSERT INTO servers(name,url) VALUES('Backend','http://example.test')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO pending_upstream_logouts(server_url, encrypted_token, next_attempt)
+            VALUES('http://example.test','token',unixepoch()+3600)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("PRAGMA query_only=ON")
+            .execute(&pool)
+            .await
+            .unwrap();
+        auth.drain_logouts().await.unwrap();
+        sqlx::query("PRAGMA query_only=OFF")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE pending_upstream_logouts SET created_at=0")
+            .execute(&pool)
+            .await
+            .unwrap();
+        auth.drain_logouts().await.unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pending_upstream_logouts")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+    }
 
     #[tokio::test]
     async fn client_login_accepts_verified_legacy_password_without_registering_a_session() {

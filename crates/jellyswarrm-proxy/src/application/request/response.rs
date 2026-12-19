@@ -1,11 +1,18 @@
 //! Decode upstream JSON documents into typed workflow results.
-use crate::application::error::ApplicationError;
+use crate::application::error::{ApplicationError, PayloadError};
 use crate::upstream::json;
 
 pub(crate) fn response_json_to_payload<T: serde::de::DeserializeOwned>(
     payload: serde_json::Value,
 ) -> Result<T, ApplicationError> {
-    serde_json::from_value(payload).map_err(ApplicationError::InvalidProcessedJson)
+    // Tracking the path slows decoding, so only a failed payload is decoded again for it.
+    T::deserialize(&payload).map_err(|cause| {
+        let path = serde_path_to_error::deserialize::<_, T>(&payload)
+            .err()
+            .map(|error| error.path().to_string())
+            .unwrap_or_default();
+        ApplicationError::InvalidProcessedJson(PayloadError { path, cause })
+    })
 }
 
 /// Decode the original document here, never through a JSON Value intermediary.
@@ -63,6 +70,26 @@ mod tests {
         let error = response_json_to_payload::<Vec<String>>(serde_json::json!({})).unwrap_err();
         assert!(matches!(error, ApplicationError::InvalidProcessedJson(_)));
         assert!(error.source().unwrap().is::<serde_json::Error>());
+    }
+
+    #[test]
+    fn processed_payload_failure_names_the_field_but_not_its_value() {
+        use crate::protocol::models::ItemsResponseWithCount;
+        for (item, expected) in [
+            (
+                serde_json::json!({"Id": "a", "Type": "Movie", "MediaSources": [{"Name": "x"}]}),
+                "invalid processed JSON at Items[0].MediaSources[0]: missing field `Id`",
+            ),
+            (
+                serde_json::json!({"Id": "a", "Type": "Movie", "ProductionYear": "a \"private\" value"}),
+                "invalid processed JSON at Items[0].ProductionYear: \
+                 invalid type: string \"…\", expected i32",
+            ),
+        ] {
+            let page = serde_json::json!({"Items": [item], "TotalRecordCount": 1, "StartIndex": 0});
+            let error = response_json_to_payload::<ItemsResponseWithCount>(page).unwrap_err();
+            assert_eq!(error.to_string(), expected);
+        }
     }
 
     #[test]

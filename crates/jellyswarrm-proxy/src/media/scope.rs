@@ -6,6 +6,7 @@ pub(crate) enum MediaScopeKind {
     Configured,
     Automatic,
     Aggregate,
+    Catalog,
     Latest,
     Search,
     Resume,
@@ -15,13 +16,6 @@ pub(crate) enum MediaScopeKind {
 }
 
 impl MediaScopeKind {
-    /// Per-viewer feeds (Recently Added, search, Continue Watching, Next Up,
-    /// home rows). Their membership is a recent window that is only ever
-    /// added to, never an inventory that a complete scan could prune.
-    pub(crate) fn is_feed(self) -> bool {
-        self.is_viewer_feed()
-    }
-
     /// Additive, viewer-first scopes whose library is optional.
     fn is_viewer_feed(self) -> bool {
         matches!(
@@ -46,6 +40,7 @@ impl<'a> MediaCatalogScope<'a> {
         let kind = match parts.next()? {
             "configured" => MediaScopeKind::Configured,
             "automatic" => MediaScopeKind::Automatic,
+            "catalog" => MediaScopeKind::Catalog,
             "aggregate" => MediaScopeKind::Aggregate,
             "latest" => MediaScopeKind::Latest,
             "search" => MediaScopeKind::Search,
@@ -84,6 +79,7 @@ impl fmt::Display for MediaCatalogScope<'_> {
         let kind = match self.kind {
             MediaScopeKind::Configured => "configured",
             MediaScopeKind::Automatic => "automatic",
+            MediaScopeKind::Catalog => "catalog",
             MediaScopeKind::Aggregate => "aggregate",
             MediaScopeKind::Latest => "latest",
             MediaScopeKind::Search => "search",
@@ -109,6 +105,7 @@ mod tests {
             "configured:library:viewer",
             "automatic:library:viewer",
             "aggregate:show:viewer",
+            "catalog:all:viewer",
             "latest:viewer:",
             "latest:viewer:library",
             "search:viewer:",
