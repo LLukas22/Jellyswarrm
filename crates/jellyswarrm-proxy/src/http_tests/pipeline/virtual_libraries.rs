@@ -1398,6 +1398,18 @@ async fn library_type_override_lets_a_mixed_library_merge_and_be_assigned() {
         .add_member(&group.virtual_id, mixed, LIBRARY, "Anime", "tvshows")
         .await
         .unwrap();
+    let typed = servers.iter().find(|server| server.id != mixed).unwrap().id;
+    f.state
+        .virtual_library_service
+        .add_member(&group.virtual_id, typed, LIBRARY, "Anime", "tvshows")
+        .await
+        .unwrap();
+    // Movies combine with a TV virtual library; music does not.
+    f.state
+        .virtual_library_service
+        .set_library_type_override(mixed, LIBRARY, Some("movies"))
+        .await
+        .unwrap();
     assert!(matches!(
         f.state
             .virtual_library_service

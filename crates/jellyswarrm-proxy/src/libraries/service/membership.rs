@@ -50,12 +50,17 @@ impl VirtualLibraryService {
         let mut tx = self.pool.begin().await?;
         let rows = sqlx::query_as::<_, Row>(
                 "SELECT g.virtual_id, g.name,
-                        (SELECT CASE COUNT(DISTINCT d.collection_type)
+                        (SELECT CASE COUNT(DISTINCT COALESCE(o.collection_type, d.collection_type))
                                 WHEN 0 THEN NULL
-                                WHEN 1 THEN COALESCE(NULLIF(MIN(d.collection_type), ''), 'mixed')
+                                WHEN 1 THEN COALESCE(
+                                    NULLIF(MIN(COALESCE(o.collection_type, d.collection_type)), ''),
+                                    'mixed')
                                 ELSE 'mixed' END
                          FROM library_group_members gm
                          JOIN discovered_libraries d USING (server_id, original_library_id)
+                         LEFT JOIN library_type_overrides o
+                           ON o.server_id = d.server_id
+                          AND o.original_library_id = d.original_library_id
                          WHERE gm.group_virtual_id = g.virtual_id) AS collection_type,
                         m.server_id, m.original_library_id, m.library_name
                  FROM library_groups g LEFT JOIN library_group_members m ON m.group_virtual_id = g.virtual_id
