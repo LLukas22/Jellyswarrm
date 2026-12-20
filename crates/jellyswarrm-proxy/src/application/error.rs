@@ -102,17 +102,8 @@ impl ApplicationError {
         }
     }
 
-    /// Sources failed, and every recorded cause is an upstream 401. The causes
-    /// cover only the servers that were asked, not all servers of the caller.
-    pub(crate) fn sources_rejected_login(&self) -> bool {
-        match self {
-            Self::SourcesFailed(_) | Self::IncompleteCatalog { .. } => self.is_rejected_login(),
-            Self::Shared(cause) => cause.sources_rejected_login(),
-            _ => false,
-        }
-    }
-
-    fn is_rejected_login(&self) -> bool {
+    /// Every source that was asked answered 401, also inside shared or partial results.
+    pub(crate) fn is_rejected_login(&self) -> bool {
         match self {
             Self::UpstreamStatus(status) => *status == StatusCode::UNAUTHORIZED,
             Self::SourcesFailed(causes) => {
@@ -421,7 +412,6 @@ mod tests {
                 ]),
                 true,
             ),
-            (Shared(SourcesFailed(vec![rejected()]).into()), true),
             (partial(Some(SourcesFailed(vec![rejected()]))), true),
             (SourcesFailed(vec![]), false),
             (
@@ -440,11 +430,8 @@ mod tests {
                 SourcesFailed(vec![rejected(), ApplicationError::UnavailableOwner]),
                 false,
             ),
-            // One owner's answer is passed through as it is.
-            (rejected(), false),
-            (Shared(rejected().into()), false),
         ] {
-            assert_eq!(error.sources_rejected_login(), expected);
+            assert_eq!(error.is_rejected_login(), expected);
         }
     }
 

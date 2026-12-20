@@ -56,7 +56,6 @@ impl MediaFixture {
         ));
         let user_authorization = Arc::new(authorization);
         let playback_registry = Arc::new(PlaybackRegistry::new());
-        let catalog_cache = config.startup_config().catalog_cache;
         let url_prefix = config.url_prefix.as_ref().map(ToString::to_string);
         let mapping_authenticator = crate::auth::mapping_authentication::MappingAuthenticator::new(
             user_authorization.clone(),
@@ -110,9 +109,9 @@ impl MediaFixture {
             url_selection,
             translation,
             client_sessions: Arc::new(ClientSessionService::new(ConnectionHub::default())),
-            catalog_snapshots: Arc::new(application::catalog::snapshots::CatalogSnapshots::new(
-                catalog_cache,
-            )),
+            catalog_snapshots: Arc::new(
+                application::catalog::snapshots::CatalogSnapshots::default(),
+            ),
             version_hints: Arc::new(crate::media::version_preference::VersionHints::new()),
             url_prefix,
         });
