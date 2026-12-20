@@ -228,7 +228,11 @@ Know these before touching the areas; each has tests under `src/http_tests/` or 
   only for items that have theme media on their server. `just ui` (and so `checks` and the integration test) builds the
   UI **without** the patches; the `Dockerfile` and the CI job `web` apply them. `just ui-patches` checks that they apply
   in order; to see a patch at work, build the UI with it applied (Node 24) and serve `ui/dist`, or build the image.
-- **"Abyss" theme, the default** (2.3.0, `patches/jellyfin-web/0003-abyss-theme.patch`): `src/themes/abyss/` holds
+- **"Aurora" theme, the default** (2.3.0 as "Abyss", renamed in 2.7.0; `patches/jellyfin-web/0003-abyss-theme.patch`).
+  Only the **display name** changed (`config.json`): the theme id, the folder and the selectors stay `abyss`, so users
+  who picked it keep it. Its own background (2.7.0, `theme.scss` `$aurora-background`): dark grey with soft amber /
+  yellow / orange streaks, gradients only (no image, no filter), where there is no item backdrop and on the home when the
+  banner's background is off. `src/themes/abyss/` holds
   `abyss.css` from [AumGupta/abyss-jellyfin](https://github.com/AumGupta/abyss-jellyfin) (MIT, `LICENSE.abyss`; the commit
   is in its header) **unchanged except** `html[data-theme="dark"]` → `html[data-theme="abyss"]`, and `theme.scss`, which
   loads it on top of `_base` and adds the fork's rules: on phones the modern app's tabbed pages get no top padding (Abyss
@@ -250,26 +254,34 @@ Know these before touching the areas; each has tests under `src/http_tests/` or 
   like Spotlight's meta pills** (grey glass, thin border, semibold; one row; sizes per layout, TV about 13 px against
   Spotlight's 17 px; margins, no flex gap). Since 2.4.1: no icons (2.4.0 had Material icons, unreadable on the TV) and **never Dolby/DTS logos**
   (trademarks, the maintainer's choice); on narrow phone posters only resolution + HDR.
-- **Spotlight banner of the home tab** (2.5.0, `patches/jellyfin-web/0005-home-spotlight.patch`): `src/scripts/homeSpotlight.ts`
-  (imported by `src/index.jsx`) and `homeSpotlight.scss`. **Built into the page, no iframe**: a `<section class="homeSpotlight">`
-  inserted at the top of `#indexPage #homeTab` with the Abyss Spotlight look (backdrop, logo or title, meta pills,
-  progress, overview, Play / Info buttons, dots) for Continue Watching first, then the latest movies and series (items with
-  a backdrop, at most 8). Play and Info are plain `<button>`s, so **Jellyfin's own TV navigation** moves to them like any
-  other control; entering the banner from elsewhere lands on Play (`focusin`); Left on Play / Right on Info change
-  slide (2.5.1). The buttons are built once and keep the focus across slides. Play:
-  `playbackManager.play` (resumes at the saved position); Info: `appRouter.showItem` (the series for an episode). The
-  carousel turns every 9 s while on screen and waits only 12 s after the last remote key on the banner (2.5.1: 2.5.0
-  stopped for as long as the banner had the focus, and Jellyfin focuses Play when the home opens on a TV, so it never
-  turned there). While it shows,
-  `html.homeSpotlight-visible` gives the home a background that **follows the carousel** (2.6.0; 2.5.x kept the first
-  item's): the slide's backdrop fetched 64 px wide and stretched (soft like a blur, no filter), darkened, cross-faded;
-  Jellyfin's own full-size blurred backdrops (`.backdropContainer`) stay hidden on the home, too heavy for the TV. Banner
-  buttons on TVs: glass at rest, white when focused, like the theme. CSS avoids `inset`, `clamp()` and flex
-  `gap`, the TS avoids `append`/`replaceWith`/`replaceChildren` (older TV browsers). History: 2.4.0/2.4.1 loaded the
-  Abyss Spotlight add-on (MIT) in an iframe; on the LG webOS TV the remote could not move through it (2.4.1's key
-  forwarding did not fix it), so 2.5.0 replaced it. Checked against a dev Jellyfin (`docker compose --file
-  dev/docker-compose.yml up -d jellyfin-movies` + `run --rm jellyfin-movies-init`, user `test`/`test`) with the patched
-  client served locally: arrow keys in the TV layout, Enter on Play starts the video, on Info opens the item.
+- **Spotlight banner of the home tab and Aurora's settings** (2.5.0–2.7.0, `patches/jellyfin-web/0005-home-spotlight.patch`):
+  `src/scripts/homeSpotlight.ts` + `.scss` (imported by `src/index.jsx`), `src/scripts/auroraSettings.ts`, the two
+  Settings > Display pages and the strings (`AuroraSpotlight*` in `en-us.json` / `it.json`).
+  - **Only with Aurora** (`<html data-theme="abyss">`) and as set per device in **Settings > Display** (2.7.0; shown only
+    while Aurora is selected, in both the legacy page `components/displaySettings/` used on TVs and the modern React page
+    `apps/modern/features/preferences/`): banner on/off, style **contained** (default: a rounded box with the cards'
+    rounding, Jellyfin's `padded-left/right` plus the cards' inner margin so it lines up with the posters) or **free**
+    (full width under the transparent header), and **background follows the banner** (default on). Keys
+    `auroraSpotlight`, `auroraSpotlightStyle`, `auroraSpotlightBackground` (userSettings, local). Theme or setting
+    changes apply at once (MutationObserver on `data-theme`, `Events.on(currentSettings, 'change')`).
+  - **Built into the page, no iframe**: a `<section class="homeSpotlight">` at the top of `#indexPage #homeTab`, the
+    Abyss Spotlight look (backdrop, logo or title, meta pills, progress, overview, Play / Info, dots), Continue Watching
+    first, then the latest movies and series (with a backdrop, at most 8). Slides (image + text) **move right to left**
+    (2.7.0, transform transitions); Play / Info are plain `<button>`s outside the slides, so **Jellyfin's own TV navigation**
+    reaches them, they keep the focus across slides and act on the slide on screen; entering the banner lands on Play;
+    Left on Play / Right on Info change slide. Play: `playbackManager.play` (resumes); Info: `appRouter.showItem` (the
+    series for an episode). The carousel turns every 9 s while on screen and waits 12 s after the last remote key on
+    the banner (Jellyfin focuses Play when the home opens on a TV).
+  - **Home background**: while the banner shows, Jellyfin's full-size blurred backdrops (`.backdropContainer`) are hidden
+    (too heavy on TVs); with "follows the banner" (`html.homeSpotlight-followBackground`) the slide's backdrop is fetched
+    as a **96 px PNG** and stretched (soft like a blur, no filter), darkened, cross-faded; without it, Aurora's own
+    background. PNG on purpose: a 64 px JPEG (2.6.0) showed its 8x8 compression squares once stretched on the TV.
+  - Older TV browsers: no `inset`, `clamp()`, `min()` or flex `gap` in CSS, no `append` / `replaceWith` /
+    `replaceChildren` in TS. TV focus: glass at rest, white when focused, like the theme.
+  - History: 2.4.0/2.4.1 loaded the Abyss Spotlight add-on (MIT) in an iframe; the LG webOS remote could not move
+    through it, so 2.5.0 replaced it. Checked against a dev Jellyfin (`docker compose --file dev/docker-compose.yml up -d
+    jellyfin-movies` + `run --rm jellyfin-movies-init`, user `test`/`test`) with the patched client served locally;
+    open Settings > Display from the settings menu (the modern page needs `?userId=`).
 - **LAN discovery** (`discovery.rs`): answers Jellyfin's UDP 7359 broadcast; configurable (`autodiscovery`) and
   never fatal if the port is busy.
 

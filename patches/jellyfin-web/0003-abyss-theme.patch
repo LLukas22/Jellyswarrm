@@ -1,12 +1,12 @@
 diff --git a/src/config.json b/src/config.json
-index badf87e..a40e8dd 100644
+index badf87e..3ae6ba3 100644
 --- a/src/config.json
 +++ b/src/config.json
 @@ -3,6 +3,11 @@
    "multiserver": false,
    "themes": [
      {
-+      "name": "Abyss",
++      "name": "Aurora",
 +      "id": "abyss",
 +      "color": "#121212",
 +      "default": true
@@ -3144,17 +3144,42 @@ index 0000000..fccd6f0
 +export default theme;
 diff --git a/src/themes/abyss/theme.scss b/src/themes/abyss/theme.scss
 new file mode 100644
-index 0000000..0a5b0ac
+index 0000000..a1efc61
 --- /dev/null
 +++ b/src/themes/abyss/theme.scss
-@@ -0,0 +1,113 @@
+@@ -0,0 +1,138 @@
 +/*
-+ * "Abyss" (JellyProxy-NG), the default theme: the Abyss theme for Jellyfin
-+ * (abyss.css, vendored unchanged apart from the theme id) on top of "Dark".
++ * "Aurora" (JellyProxy-NG), the default theme. Its id stays "abyss" (users who picked
++ * it keep it): it starts from the Abyss theme for Jellyfin (abyss.css, vendored
++ * unchanged apart from the theme id) on top of "Dark", with the fork's changes below.
 + * Fonts come from Google Fonts and jsDelivr, as upstream.
 + */
 +@use '../_base/theme';
 +@use 'abyss';
++
++/*
++ * Aurora's own background: dark grey with soft amber / yellow / orange streaks, drawn
++ * with gradients only (no image, no blur filter: light on TVs). Shown where there is
++ * no item backdrop, and on the home while the Spotlight banner shows without the
++ * background that follows it (homeSpotlight.scss).
++ */
++$aurora-background:
++    radial-gradient(ellipse 55% 42% at 88% 6%, rgba(255, 176, 46, 0.17), rgba(255, 176, 46, 0) 70%),
++    radial-gradient(ellipse 48% 36% at 6% 94%, rgba(255, 118, 28, 0.15), rgba(255, 118, 28, 0) 70%),
++    radial-gradient(ellipse 40% 22% at 55% 48%, rgba(255, 206, 84, 0.05), rgba(255, 206, 84, 0) 70%),
++    linear-gradient(118deg, rgba(255, 150, 40, 0) 28%, rgba(255, 192, 72, 0.1) 41%, rgba(255, 140, 36, 0.14) 48%, rgba(255, 150, 40, 0) 60%),
++    linear-gradient(118deg, rgba(255, 110, 30, 0) 55%, rgba(255, 120, 30, 0.09) 66%, rgba(255, 110, 30, 0) 78%),
++    linear-gradient(118deg, rgba(255, 214, 90, 0) 8%, rgba(255, 214, 90, 0.05) 16%, rgba(255, 214, 90, 0) 25%),
++    linear-gradient(180deg, #1d1d20 0%, #151517 55%, #111113 100%);
++
++html {
++    background-color: #121214;
++}
++
++.backgroundContainer:not(.withBackdrop),
++html.homeSpotlight-visible:not(.homeSpotlight-followBackground) .backgroundContainer {
++    background: $aurora-background !important;
++}
 +
 +/* Same card backgrounds as "Dark" */
 +.defaultCardBackground1 { background-color: #00455c; }
