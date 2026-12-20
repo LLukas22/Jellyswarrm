@@ -351,3 +351,43 @@ async fn head_on_image_resource_preserves_metadata_without_response_bytes() {
     assert!(response.bytes().await.unwrap().is_empty());
     assert!(f.upstreams[0].received_requests().await.unwrap().is_empty());
 }
+
+scenario_test!(
+    catalog_answers_unauthorized_only_when_every_server_rejects_the_login,
+    unauthorized_only_when_every_server_rejects
+);
+async fn unauthorized_only_when_every_server_rejects(scenario: Scenario) {
+    for (a, b, expected) in [
+        (401, 401, StatusCode::UNAUTHORIZED),
+        (401, 503, StatusCode::SERVICE_UNAVAILABLE),
+        (503, 503, StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let f = Fixture::for_scenario(scenario).await;
+        f.healthy().await;
+        for (upstream, status) in f.upstreams.iter().zip([a, b]) {
+            upstream.reset().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(status).set_body_json(json!({})))
+                .mount(upstream)
+                .await;
+        }
+        for route in [
+            "/UserViews",
+            "/Items?Recursive=true",
+            "/Items?Recursive=true&SearchTerm=film",
+            "/Items/Latest",
+            "/UserItems/Resume",
+            "/Shows/NextUp",
+            "/Items/Filters",
+            "/Library/MediaFolders",
+            &format!("/Items?Ids={}", f.items.join(",")),
+        ] {
+            let response = f
+                .request(reqwest::Method::GET, route, &f.user, "tv")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{route}: A={a}, B={b}");
+        }
+    }
+}
