@@ -33,7 +33,7 @@ impl AdapterFixture {
     pub(crate) async fn new(pool: sqlx::SqlitePool, config: AppConfig) -> Self {
         Self::from_media(MediaFixture::new(pool, config)).await
     }
-    pub(crate) async fn from_media(media: MediaFixture) -> Self {
+    pub(crate) async fn from_media(mut media: MediaFixture) -> Self {
         let config = media.config.read().await;
         let paths = AdapterPaths::new(&config.startup_config());
         let credentials = config.admin_credentials();
@@ -52,6 +52,8 @@ impl AdapterFixture {
             client.clone(),
             credentials.password(),
         );
+        // Like production, everything shares one set of mapping locks.
+        media.services.mapping_authenticator = mapping_authenticator.clone();
         let sessions = application::client_sessions::SessionOperations::new(
             media.user_authorization.clone(),
             media.client_sessions.clone(),

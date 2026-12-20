@@ -4,7 +4,7 @@ use crate::application::error::{ApplicationError, FailureStage};
 use hyper::HeaderMap;
 use tracing::{debug, error, info, warn};
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use crate::{
     application::media_services::MediaServices,
@@ -231,6 +231,10 @@ pub(crate) async fn server_info(
     })
 }
 
+/// Once one server accepted a login, how long it still waits for the others.
+/// Later logins are added to the stored login when they arrive.
+const SLOW_SERVER_GRACE: Duration = Duration::from_secs(3);
+
 // Authenticates a user by trying all configured servers in parallel
 pub(crate) async fn authenticate_by_name(
     state: &AuthenticationService,
@@ -265,8 +269,8 @@ pub(crate) async fn authenticate_by_name(
         servers.len()
     );
 
-    // The operation owns all attempts. Cancellation aborts unfinished work
-    // instead of detaching backend logins after the local request has ended.
+    // The operation owns all attempts until the login is stored. Cancellation
+    // before that aborts unfinished work instead of detaching backend logins.
     let mut auth_tasks = tokio::task::JoinSet::new();
 
     let existing_user = state
@@ -297,7 +301,7 @@ pub(crate) async fn authenticate_by_name(
         return Err(unauthenticated());
     }
 
-    let _device_guard = state
+    let device_guard = state
         .user_authorization
         .lock_preserved_device(&authentication)
         .await;
@@ -305,6 +309,7 @@ pub(crate) async fn authenticate_by_name(
         .user_authorization
         .upstream_login_device(&authentication);
     let is_existing_user = existing_user.is_some();
+    let mut mapping_locks = Vec::new();
 
     if let Some(user) = existing_user {
         let server_mappings = state
@@ -323,6 +328,14 @@ pub(crate) async fn authenticate_by_name(
                     info!(
                         "Using server mapping for user '{}' on server '{}'",
                         &payload.username, server.name
+                    );
+                    // Automatic logins wait until this attempt is stored
+                    // instead of starting another one in the same stall.
+                    mapping_locks.extend(
+                        state
+                            .mapping_authenticator
+                            .try_lock_mapping(server_mapping.id)
+                            .await,
                     );
                     {
                         let state = state.clone();
@@ -377,17 +390,27 @@ pub(crate) async fn authenticate_by_name(
         }
     }
 
-    // Wait for all authentication attempts to complete
+    // Wait for every attempt, or for the grace period after the first success.
     let mut successful_auths = Vec::new();
     let mut storage_failure = None;
     let mut failures = Vec::new();
     let total_servers = auth_tasks.len();
+    let mut deadline = None;
 
-    while let Some(task) = auth_tasks.join_next().await {
+    loop {
+        let next = match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, auth_tasks.join_next())
+                .await
+                .ok()
+                .flatten(),
+            None => auth_tasks.join_next().await,
+        };
+        let Some(task) = next else { break };
         match task {
             Ok((order, Ok(auth_response))) => {
                 info!("Successfully authenticated user: {}", payload.username);
                 successful_auths.push((order, auth_response));
+                deadline.get_or_insert_with(|| tokio::time::Instant::now() + SLOW_SERVER_GRACE);
             }
             Ok((
                 _,
@@ -443,6 +466,30 @@ pub(crate) async fn authenticate_by_name(
                 e => ApplicationError::Storage(e),
             })?;
         user.login_id = Some(login_id);
+        if !auth_tasks.is_empty() {
+            info!(
+                "Not waiting for {} slow servers during login of user '{}'",
+                auth_tasks.len(),
+                payload.username
+            );
+            let authorization = state.user_authorization.clone();
+            let user = user.clone();
+            let device_id = upstream_auth.device_id.clone();
+            tokio::spawn(async move {
+                // A late login must not overtake a newer one from the same device.
+                let _locks = (device_guard, mapping_locks);
+                while let Some(task) = auth_tasks.join_next().await {
+                    let Ok((_, Ok(backend))) = task else { continue };
+                    // A login that is not added retires its token when dropped.
+                    if let Err(error) = authorization
+                        .attach_backend(&user, login_id, &device_id, &backend)
+                        .await
+                    {
+                        warn!(%error, server = %backend.server.name, "Could not add a slow server to the login");
+                    }
+                }
+            });
+        }
         let auth_response = decorate_auth_response(
             state,
             &user,
