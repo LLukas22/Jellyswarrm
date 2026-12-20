@@ -23,6 +23,14 @@ use crate::protocol::routes::{
     USER_ID_PATH_TAGS, USER_ID_QUERY_TAGS,
 };
 
+/// The application chooses how to address media. The playlist parser
+/// always uses Proxy for child playlists and control references.
+#[derive(Clone, Copy)]
+pub(crate) enum HlsLink<'a> {
+    Proxy,
+    Direct { backend_token: Option<&'a str> },
+}
+
 fn path_media_source_id(url: &url::Url) -> Option<String> {
     decoded_path_segments(url.path())
         .windows(4)
@@ -147,19 +155,30 @@ impl UrlProcessor {
         Ok(())
     }
 
-    /// HLS references are resolved against the upstream playlist, then returned
-    /// as proxy-root paths. Never send a proxy credential to an external origin.
+    /// Resolve once against the backend playlist. Never attach credentials
+    /// to external URLs, or virtualize the IDs of direct media links.
     pub(crate) async fn server_to_client_hls_url(
         &self,
         value: &str,
         playlist: &url::Url,
         server: &Server,
         proxy_api_key: Option<&str>,
+        link: HlsLink<'_>,
         viewer: Option<&str>,
     ) -> Result<String> {
         let mut url = playlist.join(value)?;
         if url.origin() != server.url.origin() {
             return Ok(value.to_string());
+        }
+        if let HlsLink::Direct { backend_token } = link {
+            use crate::protocol::media::MediaResource;
+            match MediaResource::classify(&server.url, &url) {
+                MediaResource::Segment | MediaResource::ItemStream => {
+                    return super::delivery_urls::direct_media_url(url, server, backend_token);
+                }
+                MediaResource::Playlist | MediaResource::Subtitle => {}
+                _ => anyhow::bail!("unsupported HLS media path"),
+            }
         }
         self.remap_delivery_url_path(&mut url, server).await?;
         self.remap_delivery_url_query(&mut url, server, proxy_api_key)
@@ -167,6 +186,9 @@ impl UrlProcessor {
 
         let mut pairs = Vec::new();
         for (key, value) in url.query_pairs() {
+            if crate::protocol::media::is_token_alias(&key) {
+                continue;
+            }
             let value = if key.eq_ignore_ascii_case("LiveStreamId") {
                 match viewer {
                     Some(user) => self
@@ -215,6 +237,8 @@ impl UrlProcessor {
                 path.trim_start_matches('/')
             )
         };
+        // A network-path reference would send the proxy token to another host.
+        anyhow::ensure!(!path.starts_with("//"), "invalid HLS proxy path");
         url.set_path(&path);
         Ok(relative_url_from_parts(&url))
     }

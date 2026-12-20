@@ -2,7 +2,8 @@
 use crate::application::error::ApplicationError;
 use crate::media::presentation::CatalogItem;
 use crate::protocol::models::enums::BaseItemKind;
-use std::collections::{BTreeSet, HashMap};
+use futures_util::StreamExt;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::application::media_services::MediaServices;
 use crate::{
@@ -18,11 +19,11 @@ use crate::{
 };
 
 use super::{
-    fetch::{fetch_catalog, FetchMode, FetchedCatalog},
+    fetch::{fetch_catalog, fetch_items_from_server, FetchMode, FetchedCatalog},
     library_resolution::CatalogFetchTarget,
-    postprocessing::{FederatedItems, ServerItems},
+    postprocessing::{FederatedItems, Pagination, ServerItems},
     query::CatalogEndpoint,
-    request_policy::CatalogRequestPolicy,
+    request_policy::{CatalogRequestPolicy, UPSTREAM_SCAN_CONCURRENCY},
     CatalogResponse,
 };
 
@@ -89,6 +90,7 @@ async fn get_reconciled_catalog(
         &preprocessed,
         query,
         &targets,
+        skipped_targets,
         &catalog_scope_key,
     )
     .await;
@@ -155,9 +157,9 @@ async fn get_reconciled_catalog_uncached(
         FetchMode::VirtualLibrary
     };
     let FetchedCatalog {
-        server_items,
+        mut server_items,
         response_shape,
-        report,
+        mut report,
     } = fetch_catalog(
         state,
         &original_request,
@@ -167,6 +169,23 @@ async fn get_reconciled_catalog_uncached(
         skipped_targets,
     )
     .await?;
+
+    if matches!(
+        policy.endpoint(),
+        CatalogEndpoint::Resume | CatalogEndpoint::NextUp
+    ) && policy.reconcile_playback
+        && policy.is_upstream_window()
+    {
+        complete_playback_window(
+            state,
+            &policy,
+            &preprocessed.context,
+            &original_request,
+            &mut server_items,
+            &mut report,
+        )
+        .await?;
+    }
 
     // Jellyfin owns progress. Rebuild routing after restart or playback
     // outside this proxy, before the merge replaces member IDs.
@@ -242,6 +261,110 @@ async fn get_reconciled_catalog_uncached(
         .await?,
         report,
     })
+}
+
+/// A completed copy disappears from Resume, and a show's furthest episode
+/// may fall outside another server's Next Up page. Check only known siblings
+/// of visible entries, then run the ordinary merge once.
+async fn complete_playback_window(
+    state: &MediaServices,
+    policy: &CatalogRequestPolicy,
+    context: &crate::application::request::context::RequestContext,
+    request: &reqwest::Request,
+    sources: &mut [super::fetch::FetchedServerItems],
+    report: &mut super::scan::CatalogReport,
+) -> Result<(), ApplicationError> {
+    let url = request.url();
+    // A group from a broader inventory cannot widen a library-specific read.
+    let narrowed = url
+        .query_pairs()
+        .any(|(k, _)| k.eq_ignore_ascii_case("ParentId") || k.eq_ignore_ascii_case("SeriesId"));
+    let Some(scope) = context.access_scope().filter(|_| !narrowed) else {
+        return Ok(());
+    };
+    let resume_path = policy.endpoint().resume_listing_path(url.path());
+    let listed = sources
+        .iter()
+        .flat_map(|source| source.server_items.response.items())
+        .filter_map(|item| match resume_path {
+            Some(_) => Some(item.id.as_str()),
+            None => item.series_id.as_deref(),
+        })
+        .map(|id| VirtualItemId::from(id).normalized())
+        .collect::<HashSet<_>>();
+    let storage = &state.media_storage;
+    let groups = storage
+        .media_parent_groups(listed.clone(), scope.user_id(), None)
+        .await
+        .map_err(ApplicationError::Storage)?;
+    let mut copies = HashMap::<_, Vec<String>>::new();
+    for group in groups.into_values().collect::<HashSet<_>>() {
+        for member in storage
+            .get_media_version_members_by_virtual_id(&group)
+            .await
+            .map_err(ApplicationError::Storage)?
+        {
+            let id = member.mapping.virtual_media_id;
+            if !listed.contains(&id.normalized()) {
+                copies
+                    .entry(member.server.id)
+                    .or_default()
+                    .push(id.into_string());
+            }
+        }
+    }
+
+    let mut checks = Vec::new();
+    for (index, source) in sources.iter().enumerate() {
+        let server = &source.server_items.server;
+        let Some(ids) = copies.remove(&server.id) else {
+            continue;
+        };
+        let target = context
+            .target(server.id)
+            .map_err(|_| ApplicationError::UnavailableOwner)?;
+        let session = target.session().ok_or(ApplicationError::UnavailableOwner)?;
+        // Jellyfin accepts several item IDs, but only one SeriesId for Next Up.
+        let (key, size) = match resume_path {
+            Some(_) => ("Ids", 100),
+            None => ("SeriesId", 1),
+        };
+        for ids in ids.chunks(size) {
+            let mut lookup = request
+                .try_clone()
+                .ok_or(ApplicationError::MissingIdentity("cloneable feed request"))?;
+            let url = lookup.url_mut();
+            url.set_path(resume_path.as_deref().unwrap_or(request.url().path()));
+            url.query_pairs_mut().append_pair(key, &ids.join(","));
+            // Keeps the client's fields, but drops its playback filters.
+            policy.prepare_upstream(url, true);
+            let page = Pagination {
+                start_index: 0,
+                limit: Some(ids.len()),
+            };
+            let fetch = fetch_items_from_server(
+                index,
+                state.clone(),
+                lookup,
+                session.clone(),
+                server.clone(),
+                page,
+            );
+            checks.push(async move { (index, fetch.await) });
+        }
+    }
+    let mut checks = futures_util::stream::iter(checks).buffered(UPSTREAM_SCAN_CONCURRENCY);
+    while let Some((index, found)) = checks.next().await {
+        let source = &mut sources[index].server_items;
+        match found {
+            Ok(found) => source
+                .response
+                .items_mut()
+                .extend(found.response.into_items()),
+            Err(_) => report.incomplete_source(source.server.id),
+        }
+    }
+    Ok(())
 }
 
 struct ReconciliationContext<'a> {

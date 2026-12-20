@@ -14,6 +14,7 @@ use crate::{
     protocol::caller::JellyfinAuthorization,
     protocol::models::{ItemsResponseVariants, ItemsResponseWithCount},
     servers::storage::Server,
+    statistics::inventory::IndexedItem,
     translation::response_processor::ResponseProcessingProfile,
 };
 
@@ -23,8 +24,9 @@ use super::{
     postprocessing::{Pagination, ResponseShape, ServerItems, SortKey, SortPolicy},
     query::CatalogEndpoint,
     request_policy::{
-        normalize_upstream_pagination, replace_aggregate_parent_id, set_upstream_page,
-        CatalogRequestPolicy, UPSTREAM_PAGE_SIZE, UPSTREAM_SCAN_CONCURRENCY,
+        complete_library_listing, narrows_library, normalize_upstream_pagination,
+        replace_aggregate_parent_id, set_upstream_page, CatalogRequestPolicy, UPSTREAM_PAGE_SIZE,
+        UPSTREAM_SCAN_CONCURRENCY,
     },
     scan::{CatalogReport, FetchOutcome, PartialReason, ScanProgress, SourceOutcome},
     shared_items::{Assembled, PageRecords, SharedScan},
@@ -141,6 +143,8 @@ struct SourceRequest {
     target: CatalogFetchTarget,
     pagination: Pagination,
     upstream_limited: bool,
+    /// Where a cold feed keeps this source's answer.
+    keep_as: Option<String>,
 }
 
 /// Raw folders and translated media use the same per-source decision. Keep
@@ -194,9 +198,11 @@ async fn fetch_server_items(
                 target,
                 pagination,
                 upstream_limited,
+                keep_as,
                 ..
             } = source;
             if upstream_limited {
+                let snapshots = Arc::clone(&state.catalog_snapshots);
                 let items = fetch_items_from_server(
                     index,
                     state,
@@ -204,9 +210,17 @@ async fn fetch_server_items(
                     target.session,
                     target.server,
                     pagination,
-                )
-                .await?;
-                Ok((items.response, FetchOutcome::BoundedFeed))
+                );
+                let response = async { Ok(items.await?.response) };
+                let response = match keep_as {
+                    Some(key) => snapshots
+                        .feed_sources
+                        .try_get_with(key, response)
+                        .await
+                        .map_err(ApplicationError::Shared)?,
+                    None => response.await?,
+                };
+                Ok((response, FetchOutcome::BoundedFeed))
             } else {
                 let response = scan_items(
                     index,
@@ -373,28 +387,53 @@ async fn fetch_compact_source(
             })
             .map(|items| (keys, items))
     };
-    let shape = scan_pages(
-        index,
-        &state,
-        request,
-        &target.session,
-        &target.server,
-        ScanPolicy::Items,
-        Box::new(prepare),
-        |(page_keys, items)| {
-            keys.extend(page_keys);
-            listing.extend_prepared(items);
-            Ok(())
-        },
-    )
-    .await?;
-    if let (Some(plan), ResponseShape::Counted) = (changes, &shape) {
-        plan.record(index, keys.len());
-    }
+    let cached = match &changes {
+        Some(plan) => plan.restore(index).await,
+        None => None,
+    };
+    let (shape, outcome) = if let Some(response) = cached {
+        let shape = ResponseShape::from_responses([&response]);
+        let (cached_keys, items) = tokio::task::spawn_blocking(move || prepare(response, None))
+            .await
+            .map_err(|e| ApplicationError::Internal(e.into()))??;
+        keys = cached_keys;
+        listing.extend_prepared(items);
+        (shape, FetchOutcome::Reused)
+    } else {
+        let shape = scan_pages(
+            index,
+            &state,
+            request,
+            &target.session,
+            &target.server,
+            ScanPolicy::Items,
+            Box::new(prepare),
+            |(page_keys, items)| {
+                keys.extend(page_keys);
+                listing.extend_prepared(items);
+                Ok(())
+            },
+        )
+        .await?;
+        let counted = shape == ResponseShape::Counted;
+        match changes {
+            Some(plan) if plan.keeps_directory(index) => {
+                listing = tokio::task::spawn_blocking(move || {
+                    plan.capture_listing(index, &listing, counted);
+                    listing
+                })
+                .await
+                .map_err(|e| ApplicationError::Internal(e.into()))?;
+            }
+            Some(plan) if counted => plan.record(index, keys.len()),
+            _ => {}
+        }
+        (shape, FetchOutcome::Complete)
+    };
     Ok((
         FetchedServerItems {
             server_items: CompactSource { listing, keys },
-            outcome: FetchOutcome::Complete,
+            outcome,
             source_parent_id: None,
         },
         shape,
@@ -483,9 +522,9 @@ where
                     replace_aggregate_parent_id(request.url(), &parent.requested, &parent.member);
             }
         }
-        // A bounded row needs only each backend's first `Limit` items, in one
+        // A bounded row needs each backend's first `StartIndex + Limit` items in one
         // request that keeps the client's `EnableTotalRecordCount=false`.
-        let upstream_limited = policy.endpoint().is_upstream_limited() || policy.is_bounded_row();
+        let upstream_limited = policy.is_upstream_window();
         let pagination = policy.pagination;
         let fetch = fetch_source(SourceRequest {
             changes: policy.changes.clone(),
@@ -495,6 +534,10 @@ where
             target,
             pagination,
             upstream_limited,
+            keep_as: policy
+                .cold_feed
+                .as_ref()
+                .map(|feed| format!("{feed}|{index}")),
         });
         join_set.spawn(async move {
             let result = fetch.await.map(|(mut fetched, shape)| {
@@ -512,11 +555,17 @@ where
             report: CatalogReport::new(outcomes, unavailable_targets),
         });
     }
-    let (indexed_results, _) =
-        collect_federated_results(join_set, failures, &mut outcomes, |(items, _)| {
-            items.outcome
-        })
-        .await?;
+    let (indexed_results, _) = collect_federated_results(
+        join_set,
+        failures,
+        &mut outcomes,
+        policy
+            .cold_feed
+            .is_some()
+            .then_some(super::snapshots::FEED_WAIT),
+        |(items, _)| items.outcome,
+    )
+    .await?;
     let mut response_shape = ResponseShape::Bare;
     let server_items = indexed_results
         .into_iter()
@@ -535,15 +584,32 @@ where
     })
 }
 
+/// After `patience`, sources that have not answered count as failed if another
+/// one has. Their requests go on.
 async fn collect_federated_results<T: Send + 'static>(
     mut join_set: JoinSet<(usize, Result<T, ApplicationError>)>,
     mut failures: usize,
     outcomes: &mut [SourceOutcome],
+    patience: Option<Duration>,
     outcome: impl Fn(&T) -> FetchOutcome,
 ) -> Result<(Vec<(usize, T)>, usize), ApplicationError> {
     let mut indexed_results = Vec::new();
     let mut causes = Vec::new();
-    while let Some(result) = join_set.join_next().await {
+    let deadline = tokio::time::sleep(patience.unwrap_or_default());
+    tokio::pin!(deadline);
+    loop {
+        let result = tokio::select! {
+            biased;
+            result = join_set.join_next() => match result {
+                Some(result) => result,
+                None => break,
+            },
+            () = &mut deadline, if patience.is_some() && !indexed_results.is_empty() => {
+                failures += join_set.len();
+                join_set.detach_all();
+                break;
+            }
+        };
         match result {
             Ok((index, Ok(items))) => {
                 let result = outcome(&items);
@@ -608,7 +674,7 @@ pub(super) async fn fetch_inventory(
     .await
 }
 
-async fn fetch_items_from_server(
+pub(super) async fn fetch_items_from_server(
     index: usize,
     state: MediaServices,
     request: reqwest::Request,
@@ -690,11 +756,21 @@ async fn scan_pages<P: Send + 'static>(
 ) -> Result<ResponseShape, ApplicationError> {
     let proxy_api_key = JellyfinAuthorization::from_headers_url(request.headers(), request.url())
         .and_then(|auth| auth.token_ref().map(str::to_string));
-    let request = prepare_backend_request(request, state, session, server).await?;
+    let mut request = prepare_backend_request(request, state, session, server).await?;
     let types = super::query::CatalogQuery::from_url(request.url())
         .policy()
         .inventory_types;
     let inventory = matches!(policy, ScanPolicy::Items) && !types.is_empty();
+    // The admin statistics follow every account's complete library.
+    let whole_library = inventory
+        && !request
+            .url()
+            .query_pairs()
+            .any(|(key, _)| narrows_library(&key));
+    if whole_library {
+        complete_library_listing(request.url_mut());
+    }
+    let mut indexed = Vec::new();
     let began = std::time::Instant::now();
     if inventory {
         tracing::info!(server = %server.name, server_id = %server.id, ?types, "Starting backend media scan");
@@ -737,6 +813,7 @@ async fn scan_pages<P: Send + 'static>(
         permits: state.catalog_snapshots.scan_permits(server.id),
         page_timeout,
         translate: matches!(policy, ScanPolicy::Items),
+        whole_library,
         prepare,
     });
     let mut in_flight = InFlight {
@@ -779,6 +856,7 @@ async fn scan_pages<P: Send + 'static>(
         let FetchedPage {
             meta,
             libraries: discovered,
+            indexed: page_index,
             processed,
         } = task
             .await
@@ -793,6 +871,7 @@ async fn scan_pages<P: Send + 'static>(
         let step = progress.accept_meta(&meta)?;
         libraries.extend(discovered);
         accept_page(processed?)?;
+        indexed.extend(page_index);
         if step == super::scan::ScanStep::Complete || bare_inventory {
             break;
         }
@@ -821,6 +900,14 @@ async fn scan_pages<P: Send + 'static>(
     }
     if matches!(policy, ScanPolicy::Items) {
         track_libraries(state, server, &libraries).await;
+    }
+    if whole_library {
+        let saved = state
+            .statistics
+            .save_index(server.id, &session.user_id, indexed);
+        if let Err(error) = saved.await {
+            warn!(error = &error as &dyn std::error::Error, server = %server.name, "Could not update library statistics");
+        }
     }
     Ok(if counted {
         ResponseShape::Counted
@@ -889,6 +976,8 @@ impl PageError {
 struct FetchedPage<P> {
     meta: super::scan::PageMeta,
     libraries: Vec<DiscoveredLibrary>,
+    /// The page's items for the admin statistics, if the scan feeds them.
+    indexed: Vec<IndexedItem>,
     processed: Result<P, ApplicationError>,
 }
 
@@ -911,6 +1000,8 @@ struct PageJob<P> {
     page_timeout: Duration,
     /// Item scans translate their pages; inventory scans keep them raw.
     translate: bool,
+    /// The scan also feeds the admin statistics.
+    whole_library: bool,
     prepare: Box<PreparePage<P>>,
 }
 
@@ -929,10 +1020,16 @@ impl<P: Send + 'static> PageJob<P> {
             return Ok(FetchedPage {
                 meta,
                 libraries: Vec::new(),
+                indexed: Vec::new(),
                 processed: (self.prepare)(page, None),
             });
         }
         let libraries = discovered_libraries_from_response(self.server.id, &page);
+        // Translation replaces the IDs, and keeps every item in place.
+        let mut ids = Vec::new();
+        if self.whole_library {
+            ids.extend(page.items().iter().map(|item| item.id.clone()));
+        }
         let processed = match &self.shared {
             Some(scan) => {
                 self.translate_shared(
@@ -955,9 +1052,19 @@ impl<P: Send + 'static> PageJob<P> {
             .await
             .map(|page| (page, None)),
         };
+        let indexed = processed.as_ref().map_or_else(
+            |_| Vec::new(),
+            |(page, _)| {
+                ids.iter()
+                    .zip(page.items())
+                    .filter_map(|(id, item)| IndexedItem::new(id, item))
+                    .collect()
+            },
+        );
         Ok(FetchedPage {
             meta,
             libraries,
+            indexed,
             processed: processed.and_then(|(page, records)| (self.prepare)(page, records)),
         })
     }
@@ -1198,8 +1305,8 @@ async fn fetch_library_inventory(
     // must not make a partial inventory look authoritative.
     let libraries = discovered_libraries_from_response(server.id, &response);
     if let Some(generation) = generation {
-        // A folder without a usable name or type was skipped by discovery.
-        // Its absence from the typed list cannot justify removing a route.
+        // A folder without a usable name was skipped by discovery.
+        // Its absence from the list cannot justify removing a route.
         let complete = unfiltered
             && response
                 .items()
@@ -1682,7 +1789,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let (visible, failures) =
-            collect_federated_results(tasks, 0, &mut outcomes, |outcome| *outcome)
+            collect_federated_results(tasks, 0, &mut outcomes, None, |outcome| *outcome)
                 .await
                 .unwrap();
         assert_eq!(visible, vec![(0, FetchOutcome::Complete)]);

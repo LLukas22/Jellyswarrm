@@ -116,6 +116,10 @@ impl<T> MediaDedupPlan<T> {
         }
     }
 
+    pub(crate) fn into_groups(self) -> Vec<CatalogGroup<T>> {
+        self.groups
+    }
+
     pub(crate) fn joined(
         self,
         stable_groups: &HashMap<VirtualItemId, StableMediaGroup>,

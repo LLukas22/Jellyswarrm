@@ -378,7 +378,7 @@ async fn fetch_member_sources(
         match result {
             Ok(Ok(hosted)) => sources.push(hosted),
             Ok(Err(error)) => warn!(
-                error = %error,
+                error = &error as &dyn std::error::Error,
                 "Media version detail fetch failed"
             ),
             Err(join_error) => error!("Media version detail task aborted: {join_error}"),

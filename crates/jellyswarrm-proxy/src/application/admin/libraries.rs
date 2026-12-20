@@ -87,7 +87,10 @@ impl LibraryAdministration {
         let servers = match self.servers.list_servers().await {
             Ok(servers) => servers,
             Err(error) => {
-                tracing::error!(%error,"Could not list servers for library discovery");
+                tracing::error!(
+                    error = &error as &dyn std::error::Error,
+                    "Could not list servers for library discovery"
+                );
                 return vec![DiscoveryIssue {
                     server: None,
                     user: None,

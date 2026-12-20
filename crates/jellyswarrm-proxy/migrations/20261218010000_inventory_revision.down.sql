@@ -1,0 +1,3 @@
+DROP INDEX idx_movie_version_group_ids_group;
+DROP TRIGGER invalidate_inventory_on_server_delete;
+ALTER TABLE movie_catalog_scopes DROP COLUMN inventory_revision;

@@ -1134,7 +1134,10 @@ async fn valid_live_sources_do_not_publish_when_translation_or_reconciliation_fa
                 } else {
                     "CREATE TRIGGER fail_reconciliation BEFORE UPDATE OF sources_generation ON movie_version_members BEGIN SELECT RAISE(ABORT, 'reconciliation failure'); END".into()
                 };
-                sqlx::query(&trigger).execute(&fixture.pool).await.unwrap();
+                sqlx::query(sqlx::AssertSqlSafe(trigger))
+                    .execute(&fixture.pool)
+                    .await
+                    .unwrap();
                 let source = json!({"Id":source_id,"LiveStreamId":"backend-live", "StreamUrl":format!("/Videos/{original}/stream?LiveStreamId=backend-live")});
                 let response = if open {
                     json!({"MediaSource":source})
@@ -1247,7 +1250,7 @@ async fn stale_reconciliation_drops_live_identity_with_its_unroutable_source() {
         let source = "feedfeedfeedfeedfeedfeedfeedfeed";
         // Translation creates this mapping after the request's generation was
         // captured. Simulate a newer source inventory committing at that point.
-        sqlx::query(&format!("CREATE TRIGGER newer_inventory AFTER INSERT ON media_mappings WHEN NEW.original_media_id = '{source}' BEGIN UPDATE movie_version_members SET sources_generation = 9000000000; END"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE TRIGGER newer_inventory AFTER INSERT ON media_mappings WHEN NEW.original_media_id = '{source}' BEGIN UPDATE movie_version_members SET sources_generation = 9000000000; END")))
             .execute(&fixture.pool).await.unwrap();
         let source = json!({"Id":source,"LiveStreamId":"stale-live"});
         Mock::given(method("POST"))

@@ -18,6 +18,7 @@ use crate::{
 
 pub(crate) mod admin;
 pub(crate) mod auth;
+pub(crate) mod bandwidth;
 pub(crate) mod release_status;
 pub(crate) mod root;
 pub(crate) mod server_status;
@@ -33,7 +34,11 @@ fn render<T: askama::Template>(template: T) -> Response {
     match template.render() {
         Ok(html) => axum::response::Html(html).into_response(),
         Err(error) => {
-            tracing::error!(template = std::any::type_name::<T>(), %error, "Failed to render template");
+            tracing::error!(
+                template = std::any::type_name::<T>(),
+                error = &error as &dyn std::error::Error,
+                "Failed to render template"
+            );
             (StatusCode::INTERNAL_SERVER_ERROR, "Template error").into_response()
         }
     }
@@ -90,6 +95,7 @@ pub(crate) fn ui_routes() -> axum::Router<AppState> {
         .route("/servers", get(admin::servers::servers_page))
         .route("/servers", post(admin::servers::add_server))
         .route("/servers/list", get(admin::servers::get_server_list))
+        .route("/servers/bandwidth", get(bandwidth::admin_graph))
         .route(
             "/servers/{id}",
             axum::routing::delete(admin::servers::delete_server),
@@ -134,6 +140,16 @@ pub(crate) fn ui_routes() -> axum::Router<AppState> {
             "/libraries/groups/{virtual_id}/rename",
             post(admin::libraries::rename_group),
         )
+        .route(
+            "/statistics",
+            get(admin::statistics::page).post(admin::statistics::refresh),
+        )
+        .route("/statistics/progress", get(admin::statistics::progress))
+        .route("/statistics/titles", get(admin::statistics::titles))
+        .route(
+            "/statistics/titles/results",
+            get(admin::statistics::results),
+        )
         // Settings
         .route("/settings", get(admin::settings::settings_page))
         .route("/settings/form", get(admin::settings::settings_form))
@@ -149,6 +165,7 @@ pub(crate) fn ui_routes() -> axum::Router<AppState> {
             get(release_status::jellyswarrm_release_status),
         )
         .route("/user/servers", get(user::servers::get_user_servers))
+        .route("/user/servers/bandwidth", get(bandwidth::user_graph))
         .route(
             "/user/servers/{id}",
             axum::routing::delete(user::servers::delete_server_mapping),

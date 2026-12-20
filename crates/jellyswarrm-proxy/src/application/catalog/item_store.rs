@@ -1219,7 +1219,17 @@ impl StoredListing {
     /// Write the items as one JSON array, a chunk at a time, so a large
     /// listing never exists as one JSON tree. Locks are held only while a
     /// chunk is expanded, not while it is written.
-    pub(super) fn write_items(&self, mut out: impl std::io::Write) -> std::io::Result<()> {
+    pub(super) fn write_items(&self, out: impl std::io::Write) -> std::io::Result<()> {
+        self.write_entries(out, true)
+    }
+
+    /// [`Self::write_items`] without the names this listing presents
+    /// differently: items keep the fields their records hold.
+    pub(super) fn write_unpresented_items(&self, out: impl std::io::Write) -> std::io::Result<()> {
+        self.write_entries(out, false)
+    }
+
+    fn write_entries(&self, mut out: impl std::io::Write, presented: bool) -> std::io::Result<()> {
         out.write_all(b"[")?;
         let mut first = true;
         for chunk in self.entries.chunks(CHUNK) {
@@ -1245,6 +1255,11 @@ impl StoredListing {
                     && item.starts_with(b"{")
                     && overlay.len() >= 2
                     && overlay.starts_with(b"{");
+                if overrides && objects && !presented {
+                    // The item's own fields win over the overlay's.
+                    write_merged(&mut out, &overlay, &item)?;
+                    continue;
+                }
                 if overrides || !objects {
                     write_merged(&mut out, &item, &overlay)?;
                     continue;

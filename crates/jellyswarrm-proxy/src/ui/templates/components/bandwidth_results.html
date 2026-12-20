@@ -1,0 +1,5 @@
+<div class="bandwidth-results" hx-get="/{{ ui_route }}/{{ bandwidth_path }}"
+     hx-trigger="measure, change from:closest details"
+     hx-include="closest details" hx-sync="this:replace">
+    <small>Loading connections…</small>
+</div>

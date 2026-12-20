@@ -172,6 +172,7 @@ impl RequestedItems {
             &probe,
             probe.catalog_query(),
             &targets,
+            super::library_resolution::unavailable_source_count(&probe, &targets),
             "lookup",
         )
         .await;

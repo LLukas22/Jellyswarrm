@@ -1,0 +1,2 @@
+DROP INDEX idx_movie_version_sources_by_member;
+DROP INDEX idx_movie_version_sources_by_source;

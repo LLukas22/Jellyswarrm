@@ -435,10 +435,11 @@ impl UserAuthorizationService {
             MappingAuth::Password { password, .. } => ("mapped_password", password.as_str()),
             MappingAuth::QuickConnect { token, .. } => ("encrypted_token", token.as_str()),
         };
-        let updated = sqlx::query(&format!(
+        // Only the two column literals above enter the statement. Values are bound.
+        let updated = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE server_mappings SET {column} = ?, credential_format = 'session_v1', updated_at = CURRENT_TIMESTAMP \
              WHERE id = ? AND credential_format = 'legacy' AND {column} = ?"
-        ))
+        )))
         .bind(ciphertext.as_str()).bind(mapping.id).bind(old_value)
         .execute(&self.pool).await?;
         if updated.rows_affected() == 0 {
