@@ -220,7 +220,7 @@ Know these before touching the areas; each has tests under `src/http_tests/` or 
   Jellyfin 12 reads only the `Authorization` header (not `X-Emby-Authorization`).
 - **"TV cinema" theme and display defaults** (2.2.0, `patches/jellyfin-web/0002-tv-cinema-theme-and-defaults.patch`):
   a new theme `tvcinema` in the bundled web client (`src/themes/tvcinema/`), registered in `src/themes/index.ts`,
-  `styles.d.ts` and `config.json`, where it is the **default** theme (a user who picked another theme keeps it). It is
+  `styles.d.ts` and `config.json`; it was the **default** theme up to 2.2.0 (since 2.3.0 the default is "Abyss", below). It is
   "Dark" everywhere except the TV layout (`.layout-tv`), which gets full-screen backdrops, a large play button, rounded
   cards and a thin focus ring; the player, menus (action sheets), search, lists and settings follow the same rules
   (amber accent, white focus with dark text: the `--jf-palette-*` variables are overridden on `html.layout-tv`). The same patch turns **backdrops, theme songs and theme videos on by default**
@@ -228,6 +228,16 @@ Know these before touching the areas; each has tests under `src/http_tests/` or 
   only for items that have theme media on their server. `just ui` (and so `checks` and the integration test) builds the
   UI **without** the patches; the `Dockerfile` and the CI job `web` apply them. `just ui-patches` checks that they apply
   in order; to see a patch at work, build the UI with it applied (Node 24) and serve `ui/dist`, or build the image.
+- **"Abyss" theme, the default** (2.3.0, `patches/jellyfin-web/0003-abyss-theme.patch`): `src/themes/abyss/` holds
+  `abyss.css` from [AumGupta/abyss-jellyfin](https://github.com/AumGupta/abyss-jellyfin) (MIT, `LICENSE.abyss`; the commit
+  is in its header) **unchanged except** `html[data-theme="dark"]` → `html[data-theme="abyss"]`, and `theme.scss`, which
+  loads it on top of `_base` and adds the fork's rules: on phones the modern app's tabbed pages get no top padding (Abyss
+  leaves room for a tab row that Jellyfin 12.4 does not show there); in the TV layout every focusable control turns white
+  with dark text, the focused tab and the play button get a ring; in Italian the play button reads "Riproduci"/"Riprendi"
+  (Abyss writes "Play"/"Resume"). Fonts come from Google Fonts and jsDelivr on purpose (the maintainer's choice), frosted
+  glass is kept on TVs too. The default is set in `config.json` ("TV cinema" stays selectable). To update Abyss, replace
+  `abyss.css` with the new upstream file, redo the one substitution and look at it in the four layouts (TV, phone,
+  landscape phone, desktop) before regenerating the patch.
 - **LAN discovery** (`discovery.rs`): answers Jellyfin's UDP 7359 broadcast; configurable (`autodiscovery`) and
   never fatal if the port is busy.
 
