@@ -1,0 +1,484 @@
+diff --git a/src/index.jsx b/src/index.jsx
+index ca6b67c..73d7183 100644
+--- a/src/index.jsx
++++ b/src/index.jsx
+@@ -40,6 +40,8 @@ import './components/playback/playerSelectionMenu';
+ import './components/themeMediaPlayer';
+ import './scripts/mouseManager';
+ import './scripts/screensavermanager';
++// JellyProxy-NG: quality badges on posters
++import './scripts/qualityBadges';
+ 
+ // Import site styles
+ import './styles/site.scss';
+diff --git a/src/scripts/qualityBadgeIcons.ts b/src/scripts/qualityBadgeIcons.ts
+new file mode 100644
+index 0000000..b861a41
+--- /dev/null
++++ b/src/scripts/qualityBadgeIcons.ts
+@@ -0,0 +1,71 @@
++/**
++ * JellyProxy-NG: icons of the quality badges (SVG paths drawn on a 24x24 grid).
++ * 4k, hd, sd, hdr_on, surround_sound: Material Icons, round style
++ * (google/material-design-icons, Apache-2.0). No brand logos on purpose: Dolby and
++ * DTS formats are named in plain text.
++ */
++const PATHS = {
++    uhd: 'M19 3H5c-1.1 0-2 .9-2 2v14c0 1.1.89 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.89-2-2-2zm-7 9.76c0 .41-.34.75-.75.75H11v.74c0 .41-.34.75-.75.75s-.75-.34-.75-.75v-.75h-2c-.55 0-1-.45-1-1V9.75c0-.41.34-.75.75-.75s.75.34.75.75V12h1.5V9.75c0-.41.34-.75.75-.75s.75.34.75.75V12h.25c.41 0 .75.34.75.75v.01zm5.47 1.14c.22.33.13.77-.2.98-.12.08-.26.12-.39.12-.23 0-.45-.11-.59-.32L14.5 12v2.24c0 .41-.34.75-.75.75-.41.01-.75-.33-.75-.74v-4.5c0-.41.34-.75.75-.75s.75.34.75.75v2.24l1.79-2.68c.22-.33.66-.41.98-.2.33.22.41.66.2.98L16.2 12l1.27 1.9z',
++    hd: 'M19 3H5c-1.11 0-2 .9-2 2v14c0 1.1.89 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm-8.75 12c-.41 0-.75-.34-.75-.75V13h-2v1.25c0 .41-.34.75-.75.75S6 14.66 6 14.25v-4.5c0-.41.34-.75.75-.75s.75.34.75.75v1.75h2V9.75c0-.41.34-.75.75-.75s.75.34.75.75v4.5c0 .41-.34.75-.75.75zm3.25-6H17c.55 0 1 .45 1 1v4c0 .55-.45 1-1 1h-3.5c-.28 0-.5-.22-.5-.5v-5c0-.28.22-.5.5-.5zm1 4.5h2v-3h-2v3z',
++    sd: 'M20,4H4C2.89,4,2,4.9,2,6v12c0,1.1,0.89,2,2,2h16c1.1,0,2-0.9,2-2V6C22,4.9,21.1,4,20,4z M13,9h4c0.55,0,1,0.45,1,1v4 c0,0.55-0.45,1-1,1h-4V9z M9.5,13.5v-1H7c-0.55,0-1-0.45-1-1V10c0-0.55,0.45-1,1-1h3c0.55,0,1,0.45,1,1v1H9.5v-0.5h-2v1H10 c0.55,0,1,0.45,1,1V14c0,0.55-0.45,1-1,1H7c-0.55,0-1-0.45-1-1v-1h1.5v0.5H9.5z M14.5,13.5h2v-3h-2V13.5z',
++    hdr: 'M7.25 9c-.41 0-.75.34-.75.75V11h-2V9.75c0-.41-.34-.75-.75-.75S3 9.34 3 9.75v4.5c0 .41.34.75.75.75s.75-.34.75-.75V12.5h2v1.75c0 .41.34.75.75.75s.75-.34.75-.75v-4.5C8 9.34 7.66 9 7.25 9zM21 11.5v-1c0-.83-.67-1.5-1.5-1.5H17c-.55 0-1 .45-1 1v4.25c0 .41.34.75.75.75s.75-.34.75-.75V13h1.1l.72 1.59c.11.25.36.41.63.41.5 0 .83-.51.64-.96l-.49-1.14c.5-.3.9-.8.9-1.4zm-3.5 0v-1h2v1h-2zM13 9h-3c-.28 0-.5.22-.5.5v5c0 .28.22.5.5.5h3c.82 0 1.5-.68 1.5-1.5v-3c0-.82-.68-1.5-1.5-1.5zm0 4.5h-2v-3h2v3z',
++    surround: 'M20 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zM7.11 16.89c-.43.43-1.14.39-1.51-.09C4.53 15.39 4 13.69 4 12s.53-3.38 1.59-4.8c.37-.48 1.08-.53 1.51-.1.35.35.39.9.1 1.29C6.4 9.46 6 10.73 6 12s.4 2.53 1.2 3.6c.3.39.26.94-.09 1.29zM12 16c-2.21 0-4-1.79-4-4s1.79-4 4-4 4 1.79 4 4-1.79 4-4 4zm4.9.9c-.35-.35-.39-.9-.09-1.29C17.6 14.54 18 13.27 18 12s-.4-2.53-1.2-3.6c-.3-.39-.26-.95.09-1.3.43-.43 1.14-.39 1.51.09 1.07 1.41 1.6 3.1 1.6 4.8 0 1.69-.53 3.38-1.59 4.8-.37.49-1.08.54-1.51.11zM12 10c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z'
++} as const;
++
++type IconName = keyof typeof PATHS;
++
++/** How each badge is drawn: an icon, optionally followed by a short text. */
++const BADGE_LOOK = new Map<string, { icon: IconName, text?: string }>([
++    [ '4K', { icon: 'uhd' } ],
++    [ '1080p', { icon: 'hd', text: '1080p' } ],
++    [ '720p', { icon: 'hd', text: '720p' } ],
++    [ 'SD', { icon: 'sd' } ],
++    [ 'DV', { icon: 'hdr', text: 'DV' } ],
++    [ 'HDR10+', { icon: 'hdr', text: '10+' } ],
++    [ 'HDR10', { icon: 'hdr', text: '10' } ],
++    [ 'HLG', { icon: 'hdr', text: 'HLG' } ],
++    [ 'HDR', { icon: 'hdr' } ],
++    [ 'Atmos', { icon: 'surround', text: 'Atmos' } ],
++    [ 'TrueHD', { icon: 'surround', text: 'TrueHD' } ],
++    [ 'DTS:X', { icon: 'surround', text: 'DTS:X' } ],
++    [ 'DTS-HD', { icon: 'surround', text: 'DTS-HD' } ],
++    [ '7.1', { icon: 'surround', text: '7.1' } ],
++    [ '5.1', { icon: 'surround', text: '5.1' } ]
++]);
++
++/** View boxes cropped to each drawing, so the icons are not tiny in a square box. */
++const VIEW_BOX: Record<IconName, string> = {
++    uhd: '3 3 18 18',
++    hd: '3 3 18 18',
++    sd: '2 4 20 16',
++    hdr: '3 9 18 6',
++    surround: '2 4 20 16'
++};
++
++const SVG_NS = 'http://www.w3.org/2000/svg';
++
++/** Fills a badge element with its icon and text (plain text when the badge is unknown). */
++export function fillBadge(element: HTMLElement, badge: string) {
++    const look = BADGE_LOOK.get(badge);
++    element.dataset.badge = badge;
++    element.title = badge;
++    if (!look) {
++        element.textContent = badge;
++        return;
++    }
++    const svg = document.createElementNS(SVG_NS, 'svg');
++    svg.setAttribute('viewBox', VIEW_BOX[look.icon]);
++    svg.setAttribute('class', `qualityBadgeIcon qualityBadgeIcon-${look.icon}`);
++    svg.setAttribute('aria-hidden', 'true');
++    const path = document.createElementNS(SVG_NS, 'path');
++    path.setAttribute('d', PATHS[look.icon]);
++    path.setAttribute('fill', 'currentColor');
++    svg.appendChild(path);
++    element.appendChild(svg);
++    if (look.text) {
++        const text = document.createElement('span');
++        text.className = 'qualityBadgeText';
++        text.textContent = look.text;
++        element.appendChild(text);
++    }
++}
+diff --git a/src/scripts/qualityBadgeRules.test.ts b/src/scripts/qualityBadgeRules.test.ts
+new file mode 100644
+index 0000000..0ef6ca8
+--- /dev/null
++++ b/src/scripts/qualityBadgeRules.test.ts
+@@ -0,0 +1,51 @@
++import type { MediaStream } from '@jellyfin/sdk/lib/generated-client/models/media-stream';
++import { describe, expect, it } from 'vitest';
++
++import { getAudioBadge, getDynamicRangeBadge, getQualityBadges, getResolutionBadge } from './qualityBadgeRules';
++
++const video = (s: Partial<MediaStream>) => ({ Type: 'Video', ...s }) as MediaStream;
++const audio = (s: Partial<MediaStream>) => ({ Type: 'Audio', ...s }) as MediaStream;
++
++describe('Quality badges', () => {
++    it('names the resolution, including cropped widescreen and portrait-ish sizes', () => {
++        expect(getResolutionBadge(video({ Width: 3840, Height: 1600 }))).toBe('4K');
++        expect(getResolutionBadge(video({ Width: 1920, Height: 800 }))).toBe('1080p');
++        expect(getResolutionBadge(video({ Width: 1280, Height: 536 }))).toBe('720p');
++        expect(getResolutionBadge(video({ Width: 720, Height: 576 }))).toBe('SD');
++        expect(getResolutionBadge(video({}))).toBeUndefined();
++        expect(getResolutionBadge(undefined)).toBeUndefined();
++    });
++
++    it('names the dynamic range, Dolby Vision first', () => {
++        expect(getDynamicRangeBadge(video({ VideoRange: 'HDR', VideoRangeType: 'DOVIWithHDR10' }))).toBe('DV');
++        expect(getDynamicRangeBadge(video({ VideoRange: 'HDR', VideoRangeType: 'HDR10Plus' }))).toBe('HDR10+');
++        expect(getDynamicRangeBadge(video({ VideoRange: 'HDR', VideoRangeType: 'HDR10' }))).toBe('HDR10');
++        expect(getDynamicRangeBadge(video({ VideoRange: 'HDR', VideoRangeType: 'HLG' }))).toBe('HLG');
++        expect(getDynamicRangeBadge(video({ VideoRange: 'HDR', VideoRangeType: 'DOVIInvalid' }))).toBe('HDR');
++        expect(getDynamicRangeBadge(video({ VideoRange: 'SDR', VideoRangeType: 'SDR' }))).toBeUndefined();
++    });
++
++    it('picks the best audio track of the item', () => {
++        expect(getAudioBadge([
++            audio({ Codec: 'ac3', Channels: 6 }),
++            audio({ Codec: 'eac3', Channels: 8, Profile: 'Dolby Digital Plus + Dolby Atmos' })
++        ])).toBe('Atmos');
++        expect(getAudioBadge([ audio({ Codec: 'dts', Channels: 8, Profile: 'DTS:X' }) ])).toBe('DTS:X');
++        expect(getAudioBadge([ audio({ Codec: 'truehd', Channels: 8 }) ])).toBe('TrueHD');
++        expect(getAudioBadge([ audio({ Codec: 'dts', Channels: 6, Profile: 'DTS-HD MA' }) ])).toBe('DTS-HD');
++        expect(getAudioBadge([ audio({ Codec: 'aac', Channels: 8 }) ])).toBe('7.1');
++        expect(getAudioBadge([ audio({ Codec: 'ac3', Channels: 6 }) ])).toBe('5.1');
++        expect(getAudioBadge([ audio({ Codec: 'aac', Channels: 2 }) ])).toBeUndefined();
++        expect(getAudioBadge([])).toBeUndefined();
++    });
++
++    it('combines resolution, dynamic range and audio, in that order', () => {
++        expect(getQualityBadges({
++            MediaStreams: [
++                video({ Width: 3840, Height: 2160, VideoRange: 'HDR', VideoRangeType: 'HDR10' }),
++                audio({ Codec: 'ac3', Channels: 6 })
++            ]
++        })).toEqual([ '4K', 'HDR10', '5.1' ]);
++        expect(getQualityBadges({})).toEqual([]);
++    });
++});
+diff --git a/src/scripts/qualityBadgeRules.ts b/src/scripts/qualityBadgeRules.ts
+new file mode 100644
+index 0000000..a906485
+--- /dev/null
++++ b/src/scripts/qualityBadgeRules.ts
+@@ -0,0 +1,51 @@
++/**
++ * JellyProxy-NG: which quality badges an item gets (resolution, dynamic range,
++ * audio), from its media streams. Pure functions, used by qualityBadges.ts.
++ */
++import type { BaseItemDto } from '@jellyfin/sdk/lib/generated-client/models/base-item-dto';
++import type { MediaStream } from '@jellyfin/sdk/lib/generated-client/models/media-stream';
++
++export function getResolutionBadge(video: MediaStream | undefined): string | undefined {
++    const width = video?.Width ?? 0;
++    const height = video?.Height ?? 0;
++    if (!width && !height) return undefined;
++    if (width >= 3800 || height >= 2100) return '4K';
++    if (width >= 1900 || height >= 1060) return '1080p';
++    if (width >= 1260 || height >= 700) return '720p';
++    return 'SD';
++}
++
++export function getDynamicRangeBadge(video: MediaStream | undefined): string | undefined {
++    const type = video?.VideoRangeType ?? '';
++    if (type.startsWith('DOVI') && type !== 'DOVIInvalid') return 'DV';
++    if (type === 'HDR10Plus') return 'HDR10+';
++    if (type === 'HDR10') return 'HDR10';
++    if (type === 'HLG') return 'HLG';
++    if (video?.VideoRange === 'HDR') return 'HDR';
++    return undefined;
++}
++
++/** The best audio track: Atmos, DTS:X, TrueHD, DTS-HD, then the channel layout (7.1, 5.1). */
++export function getAudioBadge(audio: MediaStream[]): string | undefined {
++    const text = (s: MediaStream) => `${s.Profile ?? ''} ${s.DisplayTitle ?? ''} ${s.Title ?? ''}`.toLowerCase();
++    const codec = (s: MediaStream) => (s.Codec ?? '').toLowerCase();
++    if (audio.some(s => text(s).includes('atmos'))) return 'Atmos';
++    if (audio.some(s => text(s).includes('dts:x') || text(s).includes('dts-x'))) return 'DTS:X';
++    if (audio.some(s => codec(s) === 'truehd')) return 'TrueHD';
++    if (audio.some(s => codec(s) === 'dts' && text(s).includes('dts-hd'))) return 'DTS-HD';
++    const channels = Math.max(0, ...audio.map(s => s.Channels ?? 0));
++    if (channels >= 8) return '7.1';
++    if (channels >= 6) return '5.1';
++    return undefined;
++}
++
++export function getQualityBadges(item: BaseItemDto): string[] {
++    const streams = item.MediaStreams ?? [];
++    const video = streams.find(s => s.Type === 'Video');
++    const audio = streams.filter(s => s.Type === 'Audio');
++    return [
++        getResolutionBadge(video),
++        getDynamicRangeBadge(video),
++        getAudioBadge(audio)
++    ].filter((badge): badge is string => !!badge);
++}
+diff --git a/src/scripts/qualityBadges.scss b/src/scripts/qualityBadges.scss
+new file mode 100644
+index 0000000..4132f7c
+--- /dev/null
++++ b/src/scripts/qualityBadges.scss
+@@ -0,0 +1,108 @@
++// JellyProxy-NG: quality badges (see qualityBadges.ts and qualityBadgeIcons.ts).
++// On posters: top left of the image (the played / count indicators sit top right
++// and the progress bar at the bottom). Frosted pills, to match the Abyss theme.
++
++.cardScalable {
++    > .qualityBadges {
++        position: absolute;
++        top: 0.45em;
++        left: 0.45em;
++        z-index: 2;
++        display: flex;
++        flex-wrap: wrap;
++        gap: 0.25em;
++        max-width: calc(100% - 3.2em);
++        pointer-events: none;
++    }
++}
++
++.qualityBadge {
++    display: inline-flex;
++    align-items: center;
++    gap: 0.3em;
++    box-sizing: border-box;
++    height: 1.75em;
++    padding: 0 0.35em;
++    border-radius: 0.4em;
++    background: rgba(0, 0, 0, 0.6);
++    backdrop-filter: blur(6px);
++    border: 1px solid rgba(255, 255, 255, 0.18);
++    color: #fff;
++    font-size: 0.8em;
++    font-weight: 700;
++    line-height: 1;
++    letter-spacing: 0.02em;
++    white-space: nowrap;
++}
++
++// Every icon has the same height and the badge the same height and side padding,
++// so all badges keep the same distance from their border. The view boxes are
++// cropped to each drawing (qualityBadgeIcons.ts); the HDR letters are as tall as
++// the text, the boxed icons as tall as the badge allows.
++.qualityBadgeIcon {
++    display: block;
++    flex-shrink: 0;
++    height: 1.05em;
++    width: auto;
++}
++
++.qualityBadgeIcon-hdr {
++    height: 0.72em;
++}
++
++// Formats in color, so HDR and lossless / object audio stand out from the rest
++.qualityBadge[data-badge='DV'] {
++    background: linear-gradient(90deg, rgba(52, 18, 92, 0.88), rgba(20, 20, 60, 0.88));
++}
++
++.qualityBadge[data-badge^='HDR'],
++.qualityBadge[data-badge='HLG'] {
++    background: linear-gradient(90deg, rgba(120, 70, 0, 0.88), rgba(70, 30, 0, 0.88));
++}
++
++.qualityBadge[data-badge='Atmos'],
++.qualityBadge[data-badge='TrueHD'] {
++    background: linear-gradient(90deg, rgba(10, 40, 90, 0.88), rgba(10, 20, 50, 0.88));
++}
++
++.qualityBadge[data-badge^='DTS'] {
++    background: linear-gradient(90deg, rgba(90, 30, 20, 0.88), rgba(50, 15, 10, 0.88));
++}
++
++.layout-tv .qualityBadge {
++    font-size: 0.85em;
++}
++
++.layout-mobile .qualityBadge {
++    font-size: 0.68em;
++}
++
++// Narrow portrait posters on phones: one row, resolution and dynamic range only
++// (three badges would wrap and cover the poster).
++.layout-mobile .portraitCard,
++.layout-mobile .overflowPortraitCard {
++    .cardScalable > .qualityBadges {
++        flex-wrap: nowrap;
++        max-width: calc(100% - 0.9em);
++        overflow: hidden;
++    }
++
++    .qualityBadge:nth-child(n + 3),
++    .qualityBadge[data-badge$='0p'] .qualityBadgeText {
++        display: none;
++    }
++}
++
++// Details page: a larger row above the Video / Audio / Subtitles rows
++.qualityBadges-detail {
++    display: flex;
++    flex-wrap: wrap;
++    gap: 0.5em;
++    margin: 0.4em 0 0.9em;
++}
++
++.qualityBadges-detail .qualityBadge-logo {
++    border-radius: 0.45em;
++    border-color: rgba(255, 255, 255, 0.3);
++    font-size: 1.05em;
++}
+diff --git a/src/scripts/qualityBadges.ts b/src/scripts/qualityBadges.ts
+new file mode 100644
+index 0000000..3f0f3a4
+--- /dev/null
++++ b/src/scripts/qualityBadges.ts
+@@ -0,0 +1,160 @@
++/**
++ * JellyProxy-NG: quality badges on posters (resolution, HDR / Dolby Vision, audio),
++ * as the Jellyfin Enhanced plugin shows them, rebuilt in the client because the
++ * proxy serves its own web client and server plugins do not reach it.
++ *
++ * Works on every card renderer (legacy cardBuilder and React cards) without
++ * changing their queries: it watches the page for new cards of playable videos,
++ * asks the server once for the media streams of all of them (in batches), keeps
++ * the result in memory and adds the badges to the card image. On an item's
++ * details page the same badges, larger, go above the
++ * Video / Audio / Subtitles rows.
++ */
++import type { BaseItemDto } from '@jellyfin/sdk/lib/generated-client/models/base-item-dto';
++import { ItemFields } from '@jellyfin/sdk/lib/generated-client/models/item-fields';
++
++import ServerConnections from 'lib/jellyfin-apiclient/ServerConnections';
++
++import { fillBadge } from './qualityBadgeIcons';
++import { getQualityBadges } from './qualityBadgeRules';
++
++import './qualityBadges.scss';
++
++const VIDEO_TYPES = new Set([ 'Movie', 'Episode', 'Video', 'MusicVideo' ]);
++const BATCH_SIZE = 50;
++const SCAN_DELAY_MS = 200;
++const DONE_ATTR = 'data-quality-badges';
++
++/** id -> badge labels (empty: nothing to show); a pending lookup is a Promise. */
++const cache = new Map<string, string[] | Promise<void>>();
++let scanTimer: number | undefined;
++
++function render(card: Element, badges: string[]) {
++    const target = card.querySelector('.cardScalable');
++    if (!target || !badges.length || target.querySelector('.qualityBadges')) return;
++    const box = document.createElement('div');
++    box.className = 'qualityBadges';
++    box.setAttribute('aria-hidden', 'true');
++    for (const label of badges) {
++        const badge = document.createElement('span');
++        badge.className = 'qualityBadge';
++        fillBadge(badge, label);
++        box.appendChild(badge);
++    }
++    target.appendChild(box);
++}
++
++function renderDetail(trackSelections: Element, id: string, badges: string[]) {
++    const container = trackSelections.parentElement;
++    if (!container) return;
++    const existing = container.querySelector(':scope > .qualityBadges-detail');
++    if (existing instanceof HTMLElement && existing.dataset.itemId === id) return;
++    existing?.remove();
++    if (!badges.length) return;
++    const box = document.createElement('div');
++    box.className = 'qualityBadges qualityBadges-detail';
++    box.dataset.itemId = id;
++    for (const label of badges) {
++        const badge = document.createElement('span');
++        badge.className = 'qualityBadge qualityBadge-logo';
++        fillBadge(badge, label);
++        box.appendChild(badge);
++    }
++    container.insertBefore(box, trackSelections);
++}
++
++/** The item of the details page on screen, from the route (#/details?id=…&serverId=…). */
++function getDetailTarget() {
++    const [ route, query = '' ] = window.location.hash.split('?');
++    if (!route.endsWith('/details')) return undefined;
++    const trackSelections = document.querySelector('#itemDetailPage:not(.hide) .trackSelections');
++    const params = new URLSearchParams(query);
++    const id = params.get('id');
++    const serverId = params.get('serverId') ?? ServerConnections.currentApiClient()?.serverId();
++    if (!trackSelections || !id || !serverId) return undefined;
++    return { trackSelections, id, serverId };
++}
++
++function renderCached(card: Element, id: string): boolean {
++    const badges = cache.get(id);
++    if (!Array.isArray(badges)) return false;
++    render(card, badges);
++    card.setAttribute(DONE_ATTR, '');
++    return true;
++}
++
++async function lookup(serverId: string, ids: string[]) {
++    const apiClient = ServerConnections.getApiClient(serverId);
++    const userId = apiClient?.getCurrentUserId();
++    try {
++        if (!apiClient || !userId) return;
++        const result = await apiClient.getItems(userId, {
++            Ids: ids.join(','),
++            Fields: ItemFields.MediaStreams,
++            EnableImages: false,
++            EnableUserData: false,
++            EnableTotalRecordCount: false
++        });
++        for (const item of (result?.Items ?? []) as BaseItemDto[]) {
++            if (item.Id) cache.set(item.Id, getQualityBadges(item));
++        }
++    } catch (err) {
++        console.warn('[QualityBadges] lookup failed', err);
++    } finally {
++        // Items the server did not return show nothing (and are not asked again).
++        for (const id of ids) {
++            if (!Array.isArray(cache.get(id))) cache.set(id, []);
++        }
++    }
++}
++
++function scan() {
++    scanTimer = undefined;
++    const cards = document.querySelectorAll(`.card[data-id][data-type]:not([${DONE_ATTR}])`);
++    const missing = new Map<string, Set<string>>();
++    const want = (serverId: string, id: string) => {
++        if (!missing.has(serverId)) missing.set(serverId, new Set());
++        missing.get(serverId)?.add(id);
++    };
++
++    const detail = getDetailTarget();
++    if (detail) {
++        const badges = cache.get(detail.id);
++        if (Array.isArray(badges)) renderDetail(detail.trackSelections, detail.id, badges);
++        else if (!badges) want(detail.serverId, detail.id);
++    }
++
++    cards.forEach(card => {
++        const id = card.getAttribute('data-id');
++        const serverId = card.getAttribute('data-serverid');
++        if (!id || !serverId || !VIDEO_TYPES.has(card.getAttribute('data-type') ?? '')) {
++            card.setAttribute(DONE_ATTR, '');
++            return;
++        }
++        if (renderCached(card, id) || cache.has(id)) return;
++        want(serverId, id);
++    });
++
++    missing.forEach((idSet, serverId) => {
++        const ids = [ ...idSet ];
++        for (let i = 0; i < ids.length; i += BATCH_SIZE) {
++            const batch = ids.slice(i, i + BATCH_SIZE);
++            const pending = lookup(serverId, batch).then(() => scheduleScan());
++            for (const id of batch) cache.set(id, pending);
++        }
++    });
++}
++
++function scheduleScan() {
++    if (scanTimer === undefined) scanTimer = window.setTimeout(scan, SCAN_DELAY_MS);
++}
++
++function start() {
++    new MutationObserver(scheduleScan).observe(document.body, { childList: true, subtree: true });
++    scheduleScan();
++}
++
++if (typeof document !== 'undefined' && typeof MutationObserver === 'function') {
++    if (document.body) start();
++    else document.addEventListener('DOMContentLoaded', start, { once: true });
++}
