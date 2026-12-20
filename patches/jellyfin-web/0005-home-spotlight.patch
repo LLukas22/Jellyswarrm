@@ -13,10 +13,10 @@ index 73d7183..7080154 100644
  import './styles/site.scss';
 diff --git a/src/scripts/homeSpotlight.scss b/src/scripts/homeSpotlight.scss
 new file mode 100644
-index 0000000..ceb2f3a
+index 0000000..9f31fb8
 --- /dev/null
 +++ b/src/scripts/homeSpotlight.scss
-@@ -0,0 +1,267 @@
+@@ -0,0 +1,273 @@
 +// JellyProxy-NG: the Spotlight banner of the home tab (homeSpotlight.ts), with the look
 +// of the Abyss Spotlight add-on, and the home's static background while it shows.
 +// Written for older TV browsers too: no inset, clamp() or flex gap (margins instead);
@@ -97,11 +97,17 @@ index 0000000..ceb2f3a
 +    align-items: flex-start;
 +}
 +
-+.homeSpotlight .homeSpotlight-content > * {
++.homeSpotlight-text {
++    display: flex;
++    flex-direction: column;
++    align-items: flex-start;
++}
++
++.homeSpotlight .homeSpotlight-text > * {
 +    margin: 0;
 +}
 +
-+.homeSpotlight .homeSpotlight-content > * + * {
++.homeSpotlight .homeSpotlight-text > * + * {
 +    margin-top: 0.75em;
 +}
 +
@@ -169,7 +175,7 @@ index 0000000..ceb2f3a
 +.homeSpotlight-buttons {
 +    display: flex;
 +    align-items: center;
-+    padding-top: 0.3em;
++    padding-top: 1.05em;
 +}
 +
 +.homeSpotlight-play,
@@ -286,10 +292,10 @@ index 0000000..ceb2f3a
 +}
 diff --git a/src/scripts/homeSpotlight.ts b/src/scripts/homeSpotlight.ts
 new file mode 100644
-index 0000000..cf748a9
+index 0000000..bc292ed
 --- /dev/null
 +++ b/src/scripts/homeSpotlight.ts
-@@ -0,0 +1,330 @@
+@@ -0,0 +1,373 @@
 +/**
 + * JellyProxy-NG: a "Spotlight" banner at the top of the home tab (Continue Watching
 + * first, then the latest movies and series), with the look of the Abyss Spotlight
@@ -297,8 +303,11 @@ index 0000000..cf748a9
 + * reaches like any other control. (2.4.x loaded the add-on in an iframe; the LG webOS
 + * remote could not move through it.)
 + *
-+ * - The carousel turns every few seconds and stops while the banner holds the focus,
-+ *   so the buttons do not change under the remote.
++ * - The carousel turns every few seconds. While the remote is being used on the banner it
++ *   waits (IDLE_MS after the last key); Left on Play / Right on Info change slide by hand.
++ *   The buttons are built once and keep the focus across slides (Jellyfin focuses Play
++ *   when the home opens on a TV, so pausing for as long as the banner had the focus kept
++ *   the carousel still).
 + * - Play goes through the client's playback manager (resuming where the user stopped),
 + *   Info opens the item.
 + * - While the banner shows, html.homeSpotlight-visible gives the home a static background
@@ -317,6 +326,7 @@ index 0000000..cf748a9
 +
 +const MAX_ITEMS = 8;
 +const ROTATE_MS = 9000;
++const IDLE_MS = 12000;
 +const VISIBLE_CLASS = 'homeSpotlight-visible';
 +const FIELDS = 'Overview,RunTimeTicks,OfficialRating,CommunityRating,SeriesName,SeriesId,ParentIndexNumber,IndexNumber,ImageTags,BackdropImageTags,ParentBackdropImageTags,ParentLogoImageTag,ParentLogoItemId';
 +
@@ -325,6 +335,8 @@ index 0000000..cf748a9
 +    items: BaseItemDto[]
 +    index: number
 +    timer?: number
++    /** time of the last remote key on the banner */
++    lastKey: number
 +}
 +
 +let banner: Banner | undefined;
@@ -473,24 +485,36 @@ index 0000000..cf748a9
 +    Promise.resolve(appRouter.showItem(target)).catch((err: unknown) => console.warn('[HomeSpotlight] navigation failed', err));
 +}
 +
-+function appendButtons(content: Element, item: BaseItemDto, title: string) {
++function createButtons(b: Banner) {
 +    const buttons = el('div', 'homeSpotlight-buttons');
 +    const playButton = el('button', 'homeSpotlight-play emby-button');
 +    playButton.type = 'button';
 +    playButton.innerHTML = '<span class="material-icons play_arrow" aria-hidden="true"></span>';
-+    playButton.appendChild(el('span', '', isResume(item) ? translate('ButtonResume', 'Resume') : translate('Play', 'Play')));
-+    playButton.addEventListener('click', () => play(item));
++    playButton.appendChild(el('span', 'homeSpotlight-playLabel'));
++    playButton.addEventListener('click', () => {
++        const item = b.items[b.index];
++        if (item) play(item);
++    });
 +
 +    const infoButton = el('button', 'homeSpotlight-info emby-button');
 +    infoButton.type = 'button';
 +    infoButton.title = translate('ButtonInfo', 'Info');
-+    infoButton.setAttribute('aria-label', `${translate('ButtonInfo', 'Info')}: ${title}`);
 +    infoButton.innerHTML = '<span class="material-icons info_outline" aria-hidden="true"></span>';
-+    infoButton.addEventListener('click', () => showDetails(item));
++    infoButton.addEventListener('click', () => {
++        const item = b.items[b.index];
++        if (item) showDetails(item);
++    });
 +
 +    buttons.appendChild(playButton);
 +    buttons.appendChild(infoButton);
-+    content.appendChild(buttons);
++    return buttons;
++}
++
++/** Labels of the (persistent) buttons for the current slide. */
++function updateButtons(b: Banner, item: BaseItemDto, title: string) {
++    const label = b.root.querySelector('.homeSpotlight-playLabel');
++    if (label) label.textContent = isResume(item) ? translate('ButtonResume', 'Resume') : translate('Play', 'Play');
++    b.root.querySelector('.homeSpotlight-info')?.setAttribute('aria-label', `${translate('ButtonInfo', 'Info')}: ${title}`);
 +}
 +
 +function renderSlide(b: Banner) {
@@ -505,12 +529,12 @@ index 0000000..cf748a9
 +        image.src = backdrop;
 +    }
 +
-+    const content = b.root.querySelector('.homeSpotlight-content');
-+    if (content) {
-+        clear(content);
-+        const title = appendTitle(content, item, logo);
-+        appendDetails(content, item);
-+        appendButtons(content, item, title);
++    const text = b.root.querySelector('.homeSpotlight-text');
++    if (text) {
++        clear(text);
++        const title = appendTitle(text, item, logo);
++        appendDetails(text, item);
++        updateButtons(b, item, title);
 +    }
 +
 +    const dots = b.root.querySelector('.homeSpotlight-dots');
@@ -533,22 +557,60 @@ index 0000000..cf748a9
 +    return !!page && !page.classList.contains('hide') && !!tab && tab.classList.contains('is-active') && b.root.getClientRects().length > 0;
 +}
 +
++function showSlide(b: Banner, index: number) {
++    b.index = (index + b.items.length) % b.items.length;
++    renderSlide(b);
++}
++
 +function schedule(b: Banner) {
 +    window.clearTimeout(b.timer);
 +    b.timer = window.setTimeout(() => {
 +        if (b !== banner) return;
-+        // Stay on the slide while the banner has the focus (the buttons must not change
-+        // under the remote) or while it is not on screen.
-+        if (!hasFocus(b) && isShown(b) && b.items.length > 1) {
-+            b.index = (b.index + 1) % b.items.length;
-+            renderSlide(b);
-+        }
++        // Turn while on screen, but not while the remote is being used on the banner
++        const busy = hasFocus(b) && Date.now() - b.lastKey < IDLE_MS;
++        if (!busy && isShown(b) && b.items.length > 1) showSlide(b, b.index + 1);
 +        schedule(b);
 +    }, ROTATE_MS);
 +}
 +
 +function syncVisibility() {
 +    document.documentElement.classList.toggle(VISIBLE_CLASS, !!banner && isShown(banner));
++}
++
++/**
++ * Remote control on the banner: entering it from elsewhere lands on Play; Left on Play
++ * and Right on Info change slide (instead of leaving the banner sideways); any key pauses
++ * the carousel for IDLE_MS.
++ */
++function listenToRemote(b: Banner) {
++    const { root } = b;
++    root.addEventListener('focusin', (event: FocusEvent) => {
++        const from = event.relatedTarget as Node | null;
++        const target = event.target as HTMLElement;
++        if (from && !root.contains(from)) b.lastKey = Date.now();
++        if (target.classList.contains('homeSpotlight-info') && (!from || !root.contains(from))) {
++            root.querySelector<HTMLElement>('.homeSpotlight-play')?.focus();
++        }
++    });
++    root.addEventListener('keydown', (event: KeyboardEvent) => {
++        b.lastKey = Date.now();
++        const target = event.target as HTMLElement;
++        // keyCode: older TV browsers may not fill event.key
++        // eslint-disable-next-line @typescript-eslint/no-deprecated
++        const code = event.keyCode;
++        const left = event.key === 'ArrowLeft' || code === 37;
++        const right = event.key === 'ArrowRight' || code === 39;
++        let step = 0;
++        if (left && target.classList.contains('homeSpotlight-play')) step = -1;
++        if (right && target.classList.contains('homeSpotlight-info')) step = 1;
++        if (!step) return;
++        event.preventDefault();
++        event.stopPropagation();
++        if (b.items.length > 1) {
++            showSlide(b, b.index + step);
++            schedule(b);
++        }
++    });
 +}
 +
 +async function install(homeTab: Element) {
@@ -562,29 +624,16 @@ index 0000000..cf748a9
 +        backdropImage.alt = '';
 +        root.appendChild(backdropImage);
 +        root.appendChild(el('div', 'homeSpotlight-shade'));
-+        root.appendChild(el('div', 'homeSpotlight-content'));
++        const content = el('div', 'homeSpotlight-content');
++        content.appendChild(el('div', 'homeSpotlight-text'));
++        root.appendChild(content);
 +        root.appendChild(el('div', 'homeSpotlight-dots'));
-+        // Remote control: entering the banner from elsewhere lands on Play; Right on Info
-+        // (the last button) stays in the banner instead of jumping to a card below.
-+        root.addEventListener('focusin', (event: FocusEvent) => {
-+            const from = event.relatedTarget as Node | null;
-+            const target = event.target as HTMLElement;
-+            if (target.classList.contains('homeSpotlight-info') && (!from || !root.contains(from))) {
-+                root.querySelector<HTMLElement>('.homeSpotlight-play')?.focus();
-+            }
-+        });
-+        root.addEventListener('keydown', (event: KeyboardEvent) => {
-+            const target = event.target as HTMLElement;
-+            // keyCode: older TV browsers may not fill event.key
-+            // eslint-disable-next-line @typescript-eslint/no-deprecated
-+            if (target.classList.contains('homeSpotlight-info') && (event.key === 'ArrowRight' || event.keyCode === 39)) {
-+                event.preventDefault();
-+                event.stopPropagation();
-+            }
-+        });
-+        homeTab.insertBefore(root, homeTab.firstChild);
 +        if (banner) window.clearTimeout(banner.timer);
-+        banner = { root, items, index: 0 };
++        const b: Banner = { root, items, index: 0, lastKey: 0 };
++        content.appendChild(createButtons(b));
++        listenToRemote(b);
++        homeTab.insertBefore(root, homeTab.firstChild);
++        banner = b;
 +        setBackground(items[0]);
 +        renderSlide(banner);
 +        schedule(banner);

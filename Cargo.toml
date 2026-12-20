@@ -8,7 +8,7 @@ authors = ["lukaskreussel@gmail.com"]
 edition = "2021"
 rust-version = "1.99"
 repository = "https://github.com/kibit86/jellyproxy-ng"
-version = "2.5.0"
+version = "2.5.1"
 
 [workspace.dependencies]
 
