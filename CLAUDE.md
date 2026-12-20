@@ -232,7 +232,13 @@ Know these before touching the areas; each has tests under `src/http_tests/` or 
   Only the **display name** changed (`config.json`): the theme id, the folder and the selectors stay `abyss`, so users
   who picked it keep it. Its own background (2.7.0, `theme.scss` `$aurora-background`): dark grey with soft amber /
   yellow / orange streaks, gradients only (no image, no filter), where there is no item backdrop and on the home when the
-  banner's background is off. `src/themes/abyss/` holds
+  banner's background is off — **never during playback**: Jellyfin then makes `.backgroundContainer` transparent
+  (`.backgroundContainer-transparent`, `html.transparentDocument`) to show the video underneath, and 2.7.0's rule (same
+  specificity, `!important`, loaded later) covered the video; 2.7.1 excludes those states, in `homeSpotlight.scss` too.
+  **TV sizes** (2.7.1): on TV browsers Jellyfin loads `styles/fonts.sized.scss` (root font 20 px from 720 px high, 27 px
+  from 1000 px), which made everything too large on a 55-65" TV; Aurora sets `html.layout-tv` to 16 / 21 px. Chrome
+  with the TV layout does not load `fonts.sized.scss` (`browser.tv` is false): to see what the TV sees, add
+  `html { font-size: 27px }` (min-height 1000px) before testing. `src/themes/abyss/` holds
   `abyss.css` from [AumGupta/abyss-jellyfin](https://github.com/AumGupta/abyss-jellyfin) (MIT, `LICENSE.abyss`; the commit
   is in its header) **unchanged except** `html[data-theme="dark"]` → `html[data-theme="abyss"]`, and `theme.scss`, which
   loads it on top of `_base` and adds the fork's rules: on phones the modern app's tabbed pages get no top padding (Abyss
@@ -273,15 +279,26 @@ Know these before touching the areas; each has tests under `src/http_tests/` or 
     series for an episode). The carousel turns every 9 s while on screen and waits 12 s after the last remote key on
     the banner (Jellyfin focuses Play when the home opens on a TV).
   - **Home background**: while the banner shows, Jellyfin's full-size blurred backdrops (`.backdropContainer`) are hidden
-    (too heavy on TVs); with "follows the banner" (`html.homeSpotlight-followBackground`) the slide's backdrop is fetched
-    as a **96 px PNG** and stretched (soft like a blur, no filter), darkened, cross-faded; without it, Aurora's own
-    background. PNG on purpose: a 64 px JPEG (2.6.0) showed its 8x8 compression squares once stretched on the TV.
+    (too heavy on TVs); with "follows the banner" (`html.homeSpotlight-followBackground`) the slide's backdrop is **blurred by the
+    server** (`maxWidth: 480, quality: 80, blur: 40`, Jellyfin's image `blur` option, cached by the server) and only
+    stretched by the TV, darkened, cross-faded; without it, Aurora's own background. Stretching tiny images left squares
+    on the TV (64 px JPEG in 2.6.0, 96 px PNG in 2.7.0). The banner text sits between the top of the box and the buttons
+    (flex, bottom-aligned, logo `max-height` in vh) so it cannot overflow the box (2.7.0 cut the logo with the TV fonts).
   - Older TV browsers: no `inset`, `clamp()`, `min()` or flex `gap` in CSS, no `append` / `replaceWith` /
     `replaceChildren` in TS. TV focus: glass at rest, white when focused, like the theme.
   - History: 2.4.0/2.4.1 loaded the Abyss Spotlight add-on (MIT) in an iframe; the LG webOS remote could not move
     through it, so 2.5.0 replaced it. Checked against a dev Jellyfin (`docker compose --file dev/docker-compose.yml up -d
     jellyfin-movies` + `run --rm jellyfin-movies-init`, user `test`/`test`) with the patched client served locally;
     open Settings > Display from the settings menu (the modern page needs `?userId=`).
+- **Dashboard theme kept on the device** (2.7.1, `patches/jellyfin-web/0006-dashboard-theme.patch`): Jellyfin saves the
+  dashboard theme (`dashboardTheme`) in the server's display preferences, which the proxy shares with the **servers'
+  own web clients (the server panels)**. Through the proxy users are not administrators, so the dashboard theme field is
+  hidden but every Save wrote the default theme there (`tvcinema` since 2.2.0, `abyss` since 2.3.0); the panels then
+  asked for a theme they do not have and showed their dashboard and plugin pages **without any style** (white buttons,
+  transparent dialogs). Now `userSettings.dashboardTheme()` is stored locally (like `appTheme`), `setUserInfo` removes a
+  fork theme id (`abyss`, `tvcinema`) found in the server's `CustomPrefs.dashboardTheme`, and the dashboard defaults to
+  "Dark" (`useUserTheme`, both settings pages). Rule: **never save a fork-only value in the server's display
+  preferences** (the stock clients read them).
 - **LAN discovery** (`discovery.rs`): answers Jellyfin's UDP 7359 broadcast; configurable (`autodiscovery`) and
   never fatal if the port is busy.
 
