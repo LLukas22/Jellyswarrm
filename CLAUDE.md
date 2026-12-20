@@ -293,6 +293,12 @@ Know these before touching the areas; each has tests under `src/http_tests/` or 
     through it, so 2.5.0 replaced it. Checked against a dev Jellyfin (`docker compose --file dev/docker-compose.yml up -d
     jellyfin-movies` + `run --rm jellyfin-movies-init`, user `test`/`test`) with the patched client served locally;
     open Settings > Display from the settings menu (the modern page needs `?userId=`).
+- **Aurora's settings with no saved theme** (2.9.0, `patches/jellyfin-web/0010-aurora-settings-default.patch`): Aurora is
+  the default, so most devices never save a theme. The legacy Settings > Display page (TVs) decided the Aurora block's
+  visibility before `fillThemes` (asynchronous) had selected the default, so the block stayed hidden until Aurora was
+  picked again; it now decides after the list is filled. The modern page fell back to "Dark" when the default theme was
+  not loaded yet (hidden block, and a Save switched the theme); it now reads the configured default
+  (`webSettings.getThemes`). Checked with no saved theme in the TV and desktop layouts.
 - **Home by server, as Plex does** (2.8.0, `patches/jellyfin-web/0007-server-groups.patch`, any theme): with the proxy's
   `merge_libraries = false` each library is named "<name> [<server>]". `components/homesections/sections/serverGroupRules.ts`
   (pure, unit-tested by `serverGroups.test.ts`) reads that suffix; `serverGroups.ts` + `.scss` render:
