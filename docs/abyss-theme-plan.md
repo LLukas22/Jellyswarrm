@@ -1,6 +1,6 @@
 # Abyss theme, Spotlight banner and plugin features: plan
 
-Started 2026-12-20. Steps 1–3 are done (theme in 2.3.0, quality badges and Spotlight in 2.4.0, TV fixes in 2.4.1); step 4 is still to do.
+Started 2026-12-20. Steps 1–3 are done (theme in 2.3.0, quality badges in 2.4.x, Spotlight banner built into the page in 2.5.0); step 4 is still to do.
 
 ## Why this lives in the proxy
 
@@ -30,13 +30,12 @@ On posters and, a bit larger, on the item page above the Video / Audio / Subtitl
 in `CLAUDE.md`. 2.4.1, after the maintainer saw 2.4.0 on the TV: text pills like Spotlight's (the icons were too big and
 unreadable there).
 
-## 3. Spotlight banner: done (2.4.0, patch 0005)
+## 3. Spotlight banner: done (2.5.0, patch 0005)
 
-Spotlight 1.2.3 (`bd6362a`) bundled in `src/assets/spotlight/` with the changes listed in `CLAUDE.md`; the remote
-navigation in and out of the banner was fixed for Jellyfin 12 and checked with arrow keys in the TV layout.
-2.4.1, after the maintainer tried 2.4.0 on the TV: remote keys handed to the banner by the page (on webOS the remote
-only scrolled), Play through the client's playback manager, and a static home background (no changing backdrops, no
-slow zoom on TVs: too heavy there).
+2.4.0 bundled the Abyss Spotlight add-on in an iframe; on the LG webOS TV the remote could not move through it, even
+with 2.4.1's key forwarding. 2.5.0 rebuilt the banner in the page (`homeSpotlight.ts`), same look, plain buttons that
+Jellyfin's own TV navigation reaches, and a static home background (a tiny backdrop stretched: soft, no blur filter).
+Details in `CLAUDE.md`.
 
 ## 4. Remaining plugin features (next, one patch each)
 

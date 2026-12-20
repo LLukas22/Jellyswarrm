@@ -127,12 +127,13 @@ index 0000000..a906485
 +}
 diff --git a/src/scripts/qualityBadges.scss b/src/scripts/qualityBadges.scss
 new file mode 100644
-index 0000000..e76173e
+index 0000000..55d9140
 --- /dev/null
 +++ b/src/scripts/qualityBadges.scss
 @@ -0,0 +1,65 @@
 +// JellyProxy-NG: quality badges (see qualityBadges.ts), styled like the meta pills of
 +// the Spotlight banner: grey frosted glass, thin border, semibold text, no icons.
++// No flex gap (older TV browsers): margins instead.
 +// On posters: one row at the top left of the image (the played / count indicators
 +// sit top right and the progress bar at the bottom).
 +
@@ -144,7 +145,6 @@ index 0000000..e76173e
 +        z-index: 2;
 +        display: flex;
 +        flex-wrap: nowrap;
-+        gap: 0.3em;
 +        max-width: calc(100% - 1em);
 +        overflow: hidden;
 +        pointer-events: none;
@@ -154,6 +154,7 @@ index 0000000..e76173e
 +.qualityBadge {
 +    display: inline-flex;
 +    flex-shrink: 0;
++    margin-right: 0.3em;
 +    align-items: center;
 +    padding: 0.3em 0.6em;
 +    border-radius: 0.55em;
@@ -179,7 +180,6 @@ index 0000000..e76173e
 +.qualityBadges-detail {
 +    display: flex;
 +    flex-wrap: wrap;
-+    gap: 0.4em;
 +    margin: 0.4em 0 0.9em;
 +
 +    .qualityBadge {
