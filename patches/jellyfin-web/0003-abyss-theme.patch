@@ -3144,10 +3144,10 @@ index 0000000..fccd6f0
 +export default theme;
 diff --git a/src/themes/abyss/theme.scss b/src/themes/abyss/theme.scss
 new file mode 100644
-index 0000000..a0282b9
+index 0000000..5e89378
 --- /dev/null
 +++ b/src/themes/abyss/theme.scss
-@@ -0,0 +1,157 @@
+@@ -0,0 +1,203 @@
 +/*
 + * "Aurora" (JellyProxy-NG), the default theme. Its id stays "abyss" (users who picked
 + * it keep it): it starts from the Abyss theme for Jellyfin (abyss.css, vendored
@@ -3224,6 +3224,11 @@ index 0000000..a0282b9
 +$tv-focus-bg: rgb(var(--abyss-accent));
 +$tv-focus-ink: #121212;
 +
++/* rounded menu items (TV menus, see below) */
++.layout-tv .actionSheetMenuItem {
++    border-radius: 0.6em !important;
++}
++
 +.layout-tv .headerButton,
 +.layout-tv .paper-icon-button-light.show-focus {
 +    border-radius: 50%;
@@ -3282,6 +3287,47 @@ index 0000000..a0282b9
 +.layout-tv .card:focus .cardBox:not(.visualCardBox) .cardScalable {
 +    outline: none !important;
 +    box-shadow: 0 0.8em 1.8em rgba(0, 0, 0, 0.7), 0 0 0 1px rgba(255, 255, 255, 0.14) !important;
++}
++
++/*
++ * TV menus (the "more" menu, audio / subtitles / quality choices). On TVs Jellyfin opens
++ * them full screen; here they are a rounded glass panel in the middle over a darkened
++ * page, like a context menu (as "TV cinema" did).
++ */
++.layout-tv .actionSheet.actionsheet-fullscreen {
++    background: rgba(8, 8, 10, 0.55) !important;
++    backdrop-filter: none !important;
++}
++
++.layout-tv .actionSheetScroller,
++.layout-tv .actionSheetScroller-tv {
++    min-width: 20em;
++    max-height: 80vh;
++    padding: 0.5em !important;
++    border-radius: 1em;
++    background: rgba(34, 34, 38, 0.95);
++    border: 1px solid rgba(255, 255, 255, 0.1);
++    box-shadow: 0 1.5em 4em rgba(0, 0, 0, 0.6);
++}
++
++.layout-tv .actionSheetTitle {
++    margin: 0.4em 0.6em 0.5em;
++    font-size: 1.15em;
++    font-weight: 700;
++}
++
++.layout-tv .actionsheetDivider {
++    background: rgba(255, 255, 255, 0.08);
++}
++
++/*
++ * Grids (library pages): abyss.css grows the focused card by 10%, which in a grid covers
++ * the rows above and below (titles, badges). In grids it grows only a little; in the
++ * horizontal rows of the home the 10% stays.
++ */
++.itemsContainer.vertical-wrap .card.show-animation:focus > .cardBox,
++.itemsContainer.vertical-wrap .card.show-animation:hover > .cardBox {
++    transform: scale(1.035) !important;
 +}
 +
 +/* abyss.css writes "Play" / "Resume" next to the play icon in English; in Italian

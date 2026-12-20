@@ -1,0 +1,733 @@
+diff --git a/src/components/homesections/homesections.js b/src/components/homesections/homesections.js
+index 1a03637..6352266 100644
+--- a/src/components/homesections/homesections.js
++++ b/src/components/homesections/homesections.js
+@@ -13,6 +13,7 @@ import { loadLiveTV } from './sections/liveTv';
+ import { loadNextUp } from './sections/nextUp';
+ import { loadRecentlyAdded } from './sections/recentlyAdded';
+ import { loadResume } from './sections/resume';
++import { getServerFilter, groupByServer, loadServerTiles, serverHomeTitleHtml, viewsOfServer } from './sections/serverGroups';
+ 
+ import 'elements/emby-button/paper-icon-button-light';
+ import 'elements/emby-itemscontainer/emby-itemscontainer';
+@@ -61,10 +62,22 @@ export function loadSections(elem, apiClient, user, userSettings) {
+     return queryClient
+         .fetchQuery(getUserViewsQuery(api, { userId }))
+         .then(result => result.Items || [])
+-        .then(function (userViews) {
++        .then(function (allViews) {
+             let html = '';
++            // JellyProxy-NG: the main home shows "My servers"; #/home?server=<name> is that server's home
++            const serverGroups = groupByServer(allViews);
++            const multiServer = serverGroups.some(group => group.server);
++            let server = getServerFilter();
++            if (server && !serverGroups.some(group => group.server === server)) server = undefined;
++            const userViews = server ? viewsOfServer(allViews, server) : allViews;
++            elem.dataset.server = getServerFilter() ?? '';
++            const homeOptions = {
++                serverGroups: multiServer && !server ? serverGroups : undefined,
++                parentIds: server ? userViews.map(view => view.Id) : undefined
++            };
+ 
+             if (userViews.length) {
++                if (server) html += serverHomeTitleHtml(server);
+                 // TV layout can have an extra section to ensure libraries are visible
+                 const totalSectionCount = layoutManager.tv ? MAX_SECTIONS_TV : MAX_SECTIONS;
+                 for (let i = 0; i < totalSectionCount; i++) {
+@@ -76,7 +89,7 @@ export function loadSections(elem, apiClient, user, userSettings) {
+ 
+                 const promises = getAllSectionsToShow(userSettings)
+                     .map((section, index) => (
+-                        loadSection(elem, apiClient, user, userSettings, userViews, section, index)
++                        loadSection(elem, apiClient, user, userSettings, { ...homeOptions, userViews }, section, index)
+                     ));
+ 
+                 return Promise.all(promises)
+@@ -138,9 +151,21 @@ export function resume(elem, options) {
+     return Promise.all(promises);
+ }
+ 
+-function loadSection(page, apiClient, user, userSettings, userViews, section, index) {
++function loadSection(page, apiClient, user, userSettings, homeOptions, section, index) {
++    const userViews = homeOptions.userViews;
+     const elem = page.querySelector('.section' + index);
+-    const options = { enableOverflow: enableScrollX() };
++    const options = { enableOverflow: enableScrollX(), parentIds: homeOptions.parentIds };
++
++    // JellyProxy-NG: on the main home with several servers, the libraries are "My servers"
++    if (homeOptions.serverGroups && (section === HomeSectionType.SmallLibraryTiles || section === HomeSectionType.LibraryButtons)) {
++        loadServerTiles(elem, homeOptions.serverGroups);
++        return Promise.resolve();
++    }
++    // Live TV is not per server
++    if (homeOptions.parentIds && (section === HomeSectionType.LiveTv || section === HomeSectionType.ActiveRecordings)) {
++        elem.innerHTML = '';
++        return Promise.resolve();
++    }
+ 
+     switch (section) {
+         case HomeSectionType.ActiveRecordings:
+diff --git a/src/components/homesections/sections/libraryTiles.ts b/src/components/homesections/sections/libraryTiles.ts
+index f786967..a26e8f8 100644
+--- a/src/components/homesections/sections/libraryTiles.ts
++++ b/src/components/homesections/sections/libraryTiles.ts
+@@ -6,6 +6,34 @@ import imageLoader from 'components/images/imageLoader';
+ import globalize from 'lib/globalize';
+ 
+ import type { SectionOptions } from './section';
++import { groupByServer, serverHeaderHtml, withoutServer } from './serverGroups';
++
++function getTilesRowHtml(views: BaseItemDto[], enableOverflow?: boolean) {
++    let html = '';
++    if (enableOverflow) {
++        html += '<div is="emby-scroller" class="padded-top-focusscale padded-bottom-focusscale" data-centerfocus="true">';
++        html += '<div is="emby-itemscontainer" class="itemsContainer scrollSlider focuscontainer-x">';
++    } else {
++        html += '<div is="emby-itemscontainer" class="itemsContainer padded-left padded-right focuscontainer-x vertical-wrap">';
++    }
++
++    html += cardBuilder.getCardsHtml({
++        items: views,
++        shape: getBackdropShape(enableOverflow),
++        showTitle: true,
++        centerText: true,
++        overlayText: false,
++        lazy: true,
++        transition: false,
++        allowBottomPadding: !enableOverflow
++    });
++
++    if (enableOverflow) {
++        html += '</div>';
++    }
++    html += '</div>';
++    return html;
++}
+ 
+ export function loadLibraryTiles(
+     elem: HTMLElement,
+@@ -17,28 +45,11 @@ export function loadLibraryTiles(
+     let html = '';
+     if (userViews.length) {
+         html += '<h2 class="sectionTitle sectionTitle-cards padded-left">' + globalize.translate('HeaderMyMedia') + '</h2>';
+-        if (enableOverflow) {
+-            html += '<div is="emby-scroller" class="padded-top-focusscale padded-bottom-focusscale" data-centerfocus="true">';
+-            html += '<div is="emby-itemscontainer" class="itemsContainer scrollSlider focuscontainer-x">';
+-        } else {
+-            html += '<div is="emby-itemscontainer" class="itemsContainer padded-left padded-right focuscontainer-x vertical-wrap">';
+-        }
+-
+-        html += cardBuilder.getCardsHtml({
+-            items: userViews,
+-            shape: getBackdropShape(enableOverflow),
+-            showTitle: true,
+-            centerText: true,
+-            overlayText: false,
+-            lazy: true,
+-            transition: false,
+-            allowBottomPadding: !enableOverflow
+-        });
+-
+-        if (enableOverflow) {
+-            html += '</div>';
++        // JellyProxy-NG: one row per server when the proxy shows each server's libraries
++        for (const group of groupByServer(userViews)) {
++            if (group.server) html += serverHeaderHtml(group.server);
++            html += getTilesRowHtml(group.server ? group.views.map(withoutServer) : group.views, enableOverflow);
+         }
+-        html += '</div>';
+     }
+ 
+     elem.innerHTML = html;
+diff --git a/src/components/homesections/sections/nextUp.ts b/src/components/homesections/sections/nextUp.ts
+index ef4c361..567389b 100644
+--- a/src/components/homesections/sections/nextUp.ts
++++ b/src/components/homesections/sections/nextUp.ts
+@@ -19,14 +19,16 @@ import type { SectionContainerElement, SectionOptions } from './section';
+ function getNextUpFetchFn(
+     apiClient: ApiClient,
+     userSettings: UserSettings,
+-    { enableOverflow }: SectionOptions
++    { enableOverflow, parentIds }: SectionOptions
+ ) {
+     return function () {
+         const api = ServerConnections.getApi(apiClient.serverId());
+         const oldestDateForNextUp = new Date();
+         oldestDateForNextUp.setDate(oldestDateForNextUp.getDate() - userSettings.maxDaysForNextUp());
+-        return queryClient
++        // JellyProxy-NG: a server's home asks each of its libraries and merges
++        const fetchFor = (parentId?: string) => queryClient
+             .fetchQuery(getNextUpQuery(api, {
++                parentId,
+                 userId: apiClient.getCurrentUserId(),
+                 limit: enableOverflow ? 24 : 15,
+                 fields: [
+@@ -46,6 +48,11 @@ function getNextUpFetchFn(
+                 enableResumable: false,
+                 enableRewatching: userSettings.enableRewatchingInNextUp()
+             }));
++        if (parentIds?.length) {
++            return Promise.all(parentIds.map(fetchFor))
++                .then(results => ({ Items: results.flatMap(result => result.Items ?? []).slice(0, enableOverflow ? 24 : 15) }));
++        }
++        return fetchFor();
+     };
+ }
+ 
+diff --git a/src/components/homesections/sections/recentlyAdded.ts b/src/components/homesections/sections/recentlyAdded.ts
+index 3edd575..3c7a301 100644
+--- a/src/components/homesections/sections/recentlyAdded.ts
++++ b/src/components/homesections/sections/recentlyAdded.ts
+@@ -17,6 +17,7 @@ import ServerConnections from 'lib/jellyfin-apiclient/ServerConnections';
+ import { queryClient } from 'utils/query/queryClient';
+ 
+ import type { SectionContainerElement, SectionOptions } from './section';
++import { groupByServer, serverHeaderHtml, withoutServer } from './serverGroups';
+ 
+ function getFetchLatestItemsFn(
+     apiClient: ApiClient,
+@@ -156,20 +157,29 @@ export function loadRecentlyAdded(
+     const excludeViewTypes = ['playlists', 'livetv', 'boxsets', 'channels', 'folders'];
+     const userExcludeItems = user.Configuration?.LatestItemsExcludes ?? [];
+ 
+-    userViews.forEach(item => {
++    const shown = userViews.filter(item => {
+         if (!item.Id || userExcludeItems.includes(item.Id)) {
+-            return;
++            return false;
+         }
++        return !(item.CollectionType && excludeViewTypes.includes(item.CollectionType));
++    });
+ 
+-        if (item.CollectionType && excludeViewTypes.includes(item.CollectionType)) {
+-            return;
++    // JellyProxy-NG: the "Latest" rows grouped under a header per server (see serverGroups)
++    for (const group of groupByServer(shown)) {
++        if (group.server) {
++            const header = document.createElement('div');
++            header.classList.add('verticalSection', 'serverGroup');
++            header.innerHTML = serverHeaderHtml(group.server);
++            elem.appendChild(header);
+         }
+ 
+-        const frag = document.createElement('div');
+-        frag.classList.add('verticalSection');
+-        frag.classList.add('hide');
+-        elem.appendChild(frag);
++        for (const item of group.views) {
++            const frag = document.createElement('div');
++            frag.classList.add('verticalSection');
++            frag.classList.add('hide');
++            elem.appendChild(frag);
+ 
+-        renderLatestSection(frag, apiClient, user, item, options);
+-    });
++            renderLatestSection(frag, apiClient, user, group.server ? withoutServer(item) : item, options);
++        }
++    }
+ }
+diff --git a/src/components/homesections/sections/resume.ts b/src/components/homesections/sections/resume.ts
+index 610d98a..44d33a5 100644
+--- a/src/components/homesections/sections/resume.ts
++++ b/src/components/homesections/sections/resume.ts
+@@ -22,7 +22,7 @@ const dataMonitorHints: Record<string, string> = {
+ function getItemsToResumeFn(
+     apiClient: ApiClient,
+     mediaType: MediaType,
+-    { enableOverflow }: SectionOptions
++    { enableOverflow, parentIds }: SectionOptions
+ ) {
+     return function () {
+         const api = ServerConnections.getApi(apiClient.serverId());
+@@ -42,6 +42,17 @@ function getItemsToResumeFn(
+             mediaTypes: [ mediaType ]
+         };
+ 
++        // JellyProxy-NG: a server's home asks each of its libraries and merges, latest played first
++        if (parentIds?.length) {
++            return Promise.all(parentIds.map(parentId => queryClient.fetchQuery(getResumeItemsQuery(api, { ...options, parentId }))))
++                .then(results => ({
++                    Items: results
++                        .flatMap(result => result.Items ?? [])
++                        .sort((a, b) => (b.UserData?.LastPlayedDate ?? '').localeCompare(a.UserData?.LastPlayedDate ?? ''))
++                        .slice(0, limit)
++                }));
++        }
++
+         return queryClient
+             .fetchQuery(getResumeItemsQuery(api, options));
+     };
+diff --git a/src/components/homesections/sections/section.d.ts b/src/components/homesections/sections/section.d.ts
+index 9307ba7..350962f 100644
+--- a/src/components/homesections/sections/section.d.ts
++++ b/src/components/homesections/sections/section.d.ts
+@@ -2,6 +2,8 @@ import type { BaseItemDto } from '@jellyfin/sdk/lib/generated-client/models/base
+ import type { BaseItemDtoQueryResult } from '@jellyfin/sdk/lib/generated-client/models/base-item-dto-query-result';
+ 
+ export interface SectionOptions {
++    /** JellyProxy-NG: limit the section to these libraries (a server's home) */
++    parentIds?: string[]
+     enableOverflow: boolean
+ }
+ 
+diff --git a/src/components/homesections/sections/serverGroupRules.ts b/src/components/homesections/sections/serverGroupRules.ts
+new file mode 100644
+index 0000000..02524e6
+--- /dev/null
++++ b/src/components/homesections/sections/serverGroupRules.ts
+@@ -0,0 +1,56 @@
++/**
++ * JellyProxy-NG: the pure part of the home by server (serverGroups.ts), unit-tested by
++ * serverGroups.test.ts. With merge_libraries off the proxy names each library
++ * "<name> [<server>]".
++ */
++import type { BaseItemDto } from '@jellyfin/sdk/lib/generated-client/models/base-item-dto';
++
++const SERVER_SUFFIX = /^(.*\S)\s+\[([^\]]+)\]$/;
++
++export interface ServerGroup {
++    /** undefined: libraries without a server suffix */
++    server?: string
++    views: BaseItemDto[]
++}
++
++/** "Film [Texd86]" -> { name: "Film", server: "Texd86" } */
++export function splitServerName(name: string | null | undefined): { name: string, server?: string } {
++    const match = SERVER_SUFFIX.exec(name ?? '');
++    return match ? { name: match[1], server: match[2] } : { name: name ?? '' };
++}
++
++/** The library with the server suffix removed from its name (a copy). */
++export function withoutServer(view: BaseItemDto): BaseItemDto {
++    return { ...view, Name: splitServerName(view.Name).name };
++}
++
++/**
++ * Libraries grouped by server, in the order the servers first appear. Returns a single
++ * group without a server when fewer than two servers are present (nothing to separate).
++ */
++export function groupByServer(views: BaseItemDto[]): ServerGroup[] {
++    const groups: ServerGroup[] = [];
++    for (const view of views) {
++        const { server } = splitServerName(view.Name);
++        let group = groups.find(g => g.server === server);
++        if (!group) {
++            group = { server, views: [] };
++            groups.push(group);
++        }
++        group.views.push(view);
++    }
++    const servers = groups.filter(g => g.server);
++    return servers.length < 2 ? [ { views } ] : groups;
++}
++
++/** The server of the server home on screen (#/home?server=<name>), if any. */
++export function getServerFilter(): string | undefined {
++    const [ route, query = '' ] = window.location.hash.split('?');
++    if (!route.endsWith('/home') && !route.endsWith('/home.html')) return undefined;
++    return new URLSearchParams(query).get('server') || undefined;
++}
++
++/** The libraries of one server, names without the suffix. */
++export function viewsOfServer(views: BaseItemDto[], server: string): BaseItemDto[] {
++    return views.filter(view => splitServerName(view.Name).server === server).map(withoutServer);
++}
+diff --git a/src/components/homesections/sections/serverGroups.scss b/src/components/homesections/sections/serverGroups.scss
+new file mode 100644
+index 0000000..4aaefa6
+--- /dev/null
++++ b/src/components/homesections/sections/serverGroups.scss
+@@ -0,0 +1,136 @@
++// JellyProxy-NG: header of a server group on the home (serverGroups.ts): the server's
++// name in small capitals with an icon and a thin rule, as Plex's server headers.
++.serverGroupTitle {
++    display: flex;
++    align-items: center;
++    margin: 1.6em 0 0.3em;
++    color: rgba(255, 255, 255, 0.62);
++    font-size: 0.95em;
++    font-weight: 700;
++    letter-spacing: 0.1em;
++    text-transform: uppercase;
++
++    .material-icons {
++        margin-right: 0.5em;
++        font-size: 1.25em;
++        opacity: 0.85;
++    }
++
++    &::after {
++        content: "";
++        flex: 1;
++        height: 1px;
++        margin: 0 3.3% 0 0.9em;
++        background: rgba(255, 255, 255, 0.12);
++    }
++}
++
++.verticalSection.serverGroup {
++    margin-bottom: 0;
++}
++
++// "My servers" on the main home: small tiles (about a quarter of a library tile), the
++// server's name and its libraries over a darkened cover; a tile opens that server's home.
++.serverTile {
++    position: relative;
++    display: block;
++    flex-shrink: 0;
++    width: 16em;
++    height: 5.4em;
++    margin: 0 0.9em 0 0;
++    padding: 0;
++    overflow: hidden;
++    border: 1px solid rgba(255, 255, 255, 0.12);
++    border-radius: var(--jf-card-borderRadius, 12px);
++    background: rgba(40, 40, 44, 0.8);
++    color: #fff;
++    font: inherit;
++    text-align: left;
++    cursor: pointer;
++    transition: transform 0.2s ease, box-shadow 0.2s ease;
++}
++
++.serverTile-image,
++.serverTile-shade {
++    position: absolute;
++    top: 0;
++    right: 0;
++    bottom: 0;
++    left: 0;
++}
++
++.serverTile-image {
++    background-position: center;
++    background-size: cover;
++}
++
++.serverTile-shade {
++    background: linear-gradient(90deg, rgba(10, 10, 12, 0.85) 0%, rgba(10, 10, 12, 0.6) 100%);
++}
++
++.serverTile-text {
++    position: absolute;
++    top: 0;
++    right: 0.9em;
++    bottom: 0;
++    left: 0.9em;
++    display: flex;
++    flex-direction: column;
++    justify-content: center;
++}
++
++.serverTile-name {
++    display: flex;
++    align-items: center;
++    font-size: 1.15em;
++    font-weight: 700;
++    letter-spacing: 0.04em;
++    text-transform: uppercase;
++
++    .material-icons {
++        margin-right: 0.4em;
++        font-size: 1.1em;
++        opacity: 0.85;
++    }
++}
++
++.serverTile-libraries {
++    margin-top: 0.3em;
++    overflow: hidden;
++    color: rgba(255, 255, 255, 0.7);
++    font-size: 0.8em;
++    white-space: nowrap;
++    text-overflow: ellipsis;
++}
++
++// a plain <button> (no emby-button): no theme's button focus applies; on TVs the
++// focused tile lifts like a card, with a white edge
++.serverTile:hover,
++.serverTile:focus {
++    outline: none;
++    border-color: rgba(255, 255, 255, 0.85);
++    box-shadow: 0 0.6em 1.4em rgba(0, 0, 0, 0.6);
++    transform: scale(1.06);
++}
++
++.layout-mobile .serverTile {
++    width: 13em;
++    height: 4.6em;
++}
++
++// The title of a server's home (#/home?server=…)
++.serverHomeTitle {
++    display: flex;
++    align-items: center;
++    margin: 0.6em 0 0.2em;
++    font-size: 1.5em;
++    font-weight: 700;
++    letter-spacing: 0.06em;
++    text-transform: uppercase;
++
++    .material-icons {
++        margin-right: 0.45em;
++        font-size: 1.1em;
++        opacity: 0.8;
++    }
++}
+diff --git a/src/components/homesections/sections/serverGroups.test.ts b/src/components/homesections/sections/serverGroups.test.ts
+new file mode 100644
+index 0000000..ccfa657
+--- /dev/null
++++ b/src/components/homesections/sections/serverGroups.test.ts
+@@ -0,0 +1,47 @@
++import { describe, expect, it } from 'vitest';
++
++import { getServerFilter, groupByServer, splitServerName, viewsOfServer, withoutServer } from './serverGroupRules';
++
++describe('Server groups', () => {
++    it('reads the server from the proxy suffix', () => {
++        expect(splitServerName('Film [Texd86]')).toEqual({ name: 'Film', server: 'Texd86' });
++        expect(splitServerName('Serie TV [Morlupo]')).toEqual({ name: 'Serie TV', server: 'Morlupo' });
++        expect(splitServerName('Film')).toEqual({ name: 'Film' });
++        expect(splitServerName('[Texd86]')).toEqual({ name: '[Texd86]' });
++        expect(splitServerName(undefined)).toEqual({ name: '' });
++    });
++
++    it('groups libraries by server in order of appearance, names without the suffix', () => {
++        const groups = groupByServer([
++            { Id: '1', Name: 'Collezioni [Texd86]' },
++            { Id: '2', Name: 'Film [Morlupo]' },
++            { Id: '3', Name: 'Film [Texd86]' }
++        ]);
++        expect(groups.map(g => g.server)).toEqual([ 'Texd86', 'Morlupo' ]);
++        expect(groups[0].views.map(v => v.Id)).toEqual([ '1', '3' ]);
++        expect(withoutServer(groups[1].views[0]).Name).toBe('Film');
++    });
++
++    it('keeps a single group when there is nothing to separate', () => {
++        expect(groupByServer([ { Name: 'Film' }, { Name: 'Serie TV' } ])).toHaveLength(1);
++        expect(groupByServer([ { Name: 'Film [Texd86]' }, { Name: 'Serie TV [Texd86]' } ])[0].server).toBeUndefined();
++    });
++
++    it('reads the server of a server home from the address', () => {
++        window.location.hash = '#/home?server=Morlupo';
++        expect(getServerFilter()).toBe('Morlupo');
++        window.location.hash = '#/home';
++        expect(getServerFilter()).toBeUndefined();
++        window.location.hash = '#/details?server=Morlupo';
++        expect(getServerFilter()).toBeUndefined();
++    });
++
++    it('keeps only the libraries of one server', () => {
++        const views = viewsOfServer([
++            { Id: '1', Name: 'Film [Texd86]' },
++            { Id: '2', Name: 'Film [Morlupo]' },
++            { Id: '3', Name: 'Serie TV [Morlupo]' }
++        ], 'Morlupo');
++        expect(views.map(v => `${v.Id} ${v.Name}`)).toEqual([ '2 Film', '3 Serie TV' ]);
++    });
++});
+diff --git a/src/components/homesections/sections/serverGroups.ts b/src/components/homesections/sections/serverGroups.ts
+new file mode 100644
+index 0000000..e1b9f2a
+--- /dev/null
++++ b/src/components/homesections/sections/serverGroups.ts
+@@ -0,0 +1,93 @@
++/**
++ * JellyProxy-NG: the home by server, as Plex does. With merge_libraries off the proxy
++ * names each library "<name> [<server>]".
++ * - Main home: "My servers", a small tile per server, and the "Latest" rows under a header
++ *   per server (names without the suffix).
++ * - Server home (#/home?server=<name>, opened from a tile; the router keeps it as its own
++ *   page): only that server's libraries, Continue Watching, Next Up, Latest and Spotlight
++ *   banner. Back returns to the main home.
++ * With a single server (or merged libraries) the home is unchanged.
++ */
++import escapeHtml from 'escape-html';
++
++import { appRouter } from 'components/router/appRouter';
++import globalize from 'lib/globalize';
++import ServerConnections from 'lib/jellyfin-apiclient/ServerConnections';
++
++import { type ServerGroup, getServerFilter, splitServerName } from './serverGroupRules';
++
++import './serverGroups.scss';
++
++export * from './serverGroupRules';
++
++/** The header of a server group (icon + name), shared by the home sections. */
++export function serverHeaderHtml(server: string) {
++    return '<h2 class="serverGroupTitle padded-left">'
++        + '<span class="material-icons dns" aria-hidden="true"></span>'
++        + `<span>${escapeHtml(server)}</span>`
++        + '</h2>';
++}
++
++function translate(key: string, fallback: string) {
++    const text = globalize.translate(key);
++    return text && text !== key ? text : fallback;
++}
++
++/** "My servers": a small tile per server, opening its home. */
++export function loadServerTiles(elem: HTMLElement, groups: ServerGroup[]) {
++    const apiClient = ServerConnections.currentApiClient();
++    let html = '<h2 class="sectionTitle sectionTitle-cards padded-left">' + escapeHtml(translate('HeaderMyServers', 'My servers')) + '</h2>';
++    html += '<div is="emby-scroller" class="padded-top-focusscale padded-bottom-focusscale" data-centerfocus="true">';
++    html += '<div is="emby-itemscontainer" class="itemsContainer scrollSlider focuscontainer-x serverTiles">';
++    for (const group of groups) {
++        if (!group.server) continue;
++        const cover = group.views.find(view => view.ImageTags?.Primary);
++        // the library image has its name written on it: blurred by the server, only a color wash
++        const image = cover?.Id && apiClient ? apiClient.getScaledImageUrl(cover.Id, { type: 'Primary', maxWidth: 320, quality: 80, blur: 18, tag: cover.ImageTags?.Primary }) : '';
++        const libraries = group.views.map(view => splitServerName(view.Name).name).join(' · ');
++        html += `<button type="button" class="serverTile" data-server="${escapeHtml(group.server)}">`
++            + `<span class="serverTile-image" style="background-image:url('${escapeHtml(image)}')"></span>`
++            + '<span class="serverTile-shade"></span>'
++            + '<span class="serverTile-text">'
++            + `<span class="serverTile-name"><span class="material-icons dns" aria-hidden="true"></span>${escapeHtml(group.server)}</span>`
++            + `<span class="serverTile-libraries">${escapeHtml(libraries)}</span>`
++            + '</span></button>';
++    }
++    html += '</div></div>';
++    elem.innerHTML = html;
++    elem.querySelectorAll<HTMLElement>('.serverTile').forEach(tile => {
++        tile.addEventListener('click', () => {
++            void appRouter.show(`/home?server=${encodeURIComponent(tile.dataset.server ?? '')}`);
++            refreshAfterNavigation(true);
++        });
++    });
++}
++
++/** Title of a server home. */
++export function serverHomeTitleHtml(server: string) {
++    return `<h1 class="serverHomeTitle padded-left"><span class="material-icons dns" aria-hidden="true"></span>${escapeHtml(server)}</h1>`;
++}
++
++/**
++ * The TV layout opens #/home?server=… as a new page, but other layouts may reuse the home
++ * page on screen when only the query changes: once the router has settled, a home whose
++ * sections were rendered for another server (data-server) is rendered again, through
++ * the home tab's own "settingschange" path.
++ */
++function refreshAfterNavigation(fromTile = false) {
++    window.setTimeout(() => {
++        // When the page is reused (phone, desktop) no new view is shown, so appRouter.show()
++        // would wait forever and every later navigation would wait behind it (the app looked
++        // frozen after Back). Settle it: a no-op when a new page was shown (TV layout).
++        if (fromTile) appRouter.onViewShow();
++        const sections = document.querySelector<HTMLElement>('#indexPage:not(.hide) #homeTab .sections.homeSectionsContainer');
++        if (!sections || (sections.dataset.server ?? '') === (getServerFilter() ?? '')) return;
++        sections.dispatchEvent(new CustomEvent('settingschange'));
++    }, 400);
++}
++
++if (typeof window !== 'undefined') {
++    // pushState navigation fires neither event: the tiles call it themselves
++    window.addEventListener('hashchange', () => refreshAfterNavigation());
++    window.addEventListener('popstate', () => refreshAfterNavigation());
++}
+diff --git a/src/scripts/homeSpotlight.ts b/src/scripts/homeSpotlight.ts
+index 6633008..78d3908 100644
+--- a/src/scripts/homeSpotlight.ts
++++ b/src/scripts/homeSpotlight.ts
+@@ -25,6 +25,7 @@ import type { BaseItemDto } from '@jellyfin/sdk/lib/generated-client/models/base
+ 
+ import { playbackManager } from 'components/playback/playbackmanager';
+ import { appRouter } from 'components/router/appRouter';
++import { getServerFilter, viewsOfServer } from 'components/homesections/sections/serverGroups';
+ import globalize from 'lib/globalize';
+ import ServerConnections from 'lib/jellyfin-apiclient/ServerConnections';
+ import { currentSettings } from 'scripts/settings/userSettings';
+@@ -41,7 +42,7 @@ const VISIBLE_CLASS = 'homeSpotlight-visible';
+ const BACKGROUND_CLASS = 'homeSpotlight-followBackground';
+ const FREE_CLASS = 'homeSpotlight-free';
+ const SLIDE_MS = 650;
+-const FIELDS = 'Overview,RunTimeTicks,OfficialRating,CommunityRating,SeriesName,SeriesId,ParentIndexNumber,IndexNumber,ImageTags,BackdropImageTags,ParentBackdropImageTags,ParentLogoImageTag,ParentLogoItemId';
++const FIELDS = 'DateCreated,Overview,RunTimeTicks,OfficialRating,CommunityRating,SeriesName,SeriesId,ParentIndexNumber,IndexNumber,ImageTags,BackdropImageTags,ParentBackdropImageTags,ParentLogoImageTag,ParentLogoItemId';
+ 
+ interface Banner {
+     root: HTMLElement
+@@ -77,10 +78,27 @@ async function fetchItems(): Promise<BaseItemDto[]> {
+         apiClient.getJSON(apiClient.getUrl(path, { Fields: FIELDS, EnableTotalRecordCount: false, ...params }))
+             .then((r: { Items?: BaseItemDto[] }) => r?.Items ?? [])
+             .catch(() => [] as BaseItemDto[]);
++    // JellyProxy-NG: on a server's home (#/home?server=…) only that server's libraries
++    const server = getServerFilter();
++    let parents: (string | undefined)[] = [ undefined ];
++    if (server) {
++        const views = await get(`Users/${userId}/Views`, {});
++        parents = viewsOfServer(views, server).map(view => view.Id ?? undefined).filter(Boolean);
++        if (!parents.length) return [];
++    }
++    const byDate = (a: BaseItemDto, b: BaseItemDto) => (b.DateCreated ?? '').localeCompare(a.DateCreated ?? '');
++    // several libraries: merge their lists, latest first (one library: already in order)
++    const all = (path: string, params: Record<string, unknown>, sort = false) =>
++        Promise.all(parents.map(ParentId => get(path, ParentId ? { ...params, ParentId } : params)))
++            .then(lists => {
++                const items = lists.flat();
++                if (sort && lists.length > 1) items.sort(byDate);
++                return items;
++            });
+     const [ resume, movies, series ] = await Promise.all([
+-        get(`Users/${userId}/Items/Resume`, { Limit: 3, Recursive: true, IncludeItemTypes: 'Movie,Episode', MediaTypes: 'Video' }),
+-        get(`Users/${userId}/Items`, { Limit: MAX_ITEMS, Recursive: true, SortBy: 'DateCreated', SortOrder: 'Descending', IncludeItemTypes: 'Movie' }),
+-        get(`Users/${userId}/Items`, { Limit: 4, Recursive: true, SortBy: 'DateCreated', SortOrder: 'Descending', IncludeItemTypes: 'Series' })
++        all(`Users/${userId}/Items/Resume`, { Limit: 3, Recursive: true, IncludeItemTypes: 'Movie,Episode', MediaTypes: 'Video' }),
++        all(`Users/${userId}/Items`, { Limit: MAX_ITEMS, Recursive: true, SortBy: 'DateCreated', SortOrder: 'Descending', IncludeItemTypes: 'Movie' }, true),
++        all(`Users/${userId}/Items`, { Limit: 4, Recursive: true, SortBy: 'DateCreated', SortOrder: 'Descending', IncludeItemTypes: 'Series' }, true)
+     ]);
+     const seen = new Set<string>();
+     const items: BaseItemDto[] = [];
+@@ -358,11 +376,17 @@ function listenToRemote(b: Banner) {
+ async function install(homeTab: Element, settings: AuroraSettings) {
+     installing = true;
+     try {
++        const server = getServerFilter() ?? '';
+         const items = await fetchItems();
+         if (!items.length || !homeTab.isConnected || homeTab.querySelector(':scope > .homeSpotlight')) return;
++        if ((getServerFilter() ?? '') !== server) {
++            scheduleCheck();
++            return;
++        }
+         // contained: Jellyfin's padded-left / -right put the box at the rows' edges
+         const padding = settings.spotlightStyle === 'contained' ? ' padded-left padded-right' : '';
+         const root = el('section', `homeSpotlight homeSpotlight-${settings.spotlightStyle}${padding}`);
++        root.dataset.server = server;
+         root.setAttribute('aria-label', 'Spotlight');
+         const box = el('div', 'homeSpotlight-box');
+         box.appendChild(el('div', 'homeSpotlight-stage'));
+@@ -399,7 +423,9 @@ function check() {
+     document.querySelectorAll<HTMLElement>('.homeSpotlight').forEach(root => {
+         const styleChanged = !root.classList.contains(`homeSpotlight-${settings.spotlightStyle}`);
+         const backgroundChanged = banner?.root === root && banner.settings.spotlightBackground !== settings.spotlightBackground;
+-        if (!enabled || styleChanged || backgroundChanged) remove(root);
++        // the main home and a server's home have different banners
++        const serverChanged = (root.dataset.server ?? '') !== (getServerFilter() ?? '');
++        if (!enabled || styleChanged || backgroundChanged || serverChanged) remove(root);
+     });
+     const homeTab = document.querySelector('#indexPage:not(.hide) #homeTab');
+     if (enabled && homeTab && !homeTab.querySelector(':scope > .homeSpotlight') && !installing) void install(homeTab, settings);
+diff --git a/src/strings/en-us.json b/src/strings/en-us.json
+index d4f48e9..919d3d2 100755
+--- a/src/strings/en-us.json
++++ b/src/strings/en-us.json
+@@ -504,6 +504,7 @@
+     "HeaderMoreLikeThis": "More Like This",
+     "HeaderMusicQuality": "Music Quality",
+     "HeaderMyMedia": "My Media",
++    "HeaderMyServers": "My servers",
+     "HeaderMyMediaSmall": "My Media (small)",
+     "HeaderNavigation": "Navigation",
+     "HeaderNetworking": "IP Protocols",
+diff --git a/src/strings/it.json b/src/strings/it.json
+index 54598d4..0410c42 100644
+--- a/src/strings/it.json
++++ b/src/strings/it.json
+@@ -285,6 +285,7 @@
+     "HeaderMoreLikeThis": "Contenuti simili",
+     "HeaderMusicQuality": "Qualità musica",
+     "HeaderMyMedia": "I miei media",
++    "HeaderMyServers": "I miei server",
+     "HeaderMyMediaSmall": "I miei media (piccolo)",
+     "HeaderNewApiKey": "Nuova chiave API",
+     "HeaderNewDevices": "Nuovi dispositivi",

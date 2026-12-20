@@ -245,7 +245,10 @@ Know these before touching the areas; each has tests under `src/http_tests/` or 
   leaves room for a tab row that Jellyfin 12.4 does not show there); in the TV layout the focus is **Apple TV-like** (2.6.0,
   the maintainer's choice; no rings): buttons and tabs are glass at rest and turn white with dark text, slightly larger,
   when focused (so the play button and the active tab, white in abyss.css, are glass on TVs until focused); the focused
-  card grows and lifts with a soft shadow instead of abyss.css's outline; in Italian the play button reads "Riproduci"/"Riprendi"
+  card grows and lifts with a soft shadow instead of abyss.css's outline; TV menus (action sheets: "more", audio,
+  subtitles) are a rounded glass panel in the middle over a darkened page instead of a full-screen list (2.8.0, as
+  "TV cinema" did); in library **grids** the focused card grows 3.5% instead of abyss.css's 10%, which covered the rows
+  above and below (2.8.0); in Italian the play button reads "Riproduci"/"Riprendi"
   (Abyss writes "Play"/"Resume"). Fonts come from Google Fonts and jsDelivr on purpose (the maintainer's choice), frosted
   glass is kept on TVs too. The default is set in `config.json` ("TV cinema" stays selectable). To update Abyss, replace
   `abyss.css` with the new upstream file, redo the one substitution and look at it in the four layouts (TV, phone,
@@ -290,6 +293,21 @@ Know these before touching the areas; each has tests under `src/http_tests/` or 
     through it, so 2.5.0 replaced it. Checked against a dev Jellyfin (`docker compose --file dev/docker-compose.yml up -d
     jellyfin-movies` + `run --rm jellyfin-movies-init`, user `test`/`test`) with the patched client served locally;
     open Settings > Display from the settings menu (the modern page needs `?userId=`).
+- **Home by server, as Plex does** (2.8.0, `patches/jellyfin-web/0007-server-groups.patch`, any theme): with the proxy's
+  `merge_libraries = false` each library is named "<name> [<server>]". `components/homesections/sections/serverGroupRules.ts`
+  (pure, unit-tested by `serverGroups.test.ts`) reads that suffix; `serverGroups.ts` + `.scss` render:
+  - **Main home**: "My servers" (`HeaderMyServers`) replaces "My media": a small tile per server (name, its libraries,
+    the first library's image blurred by the server); the "Latest" rows stay, under a header per server, names without the
+    suffix. Continue Watching / Next Up stay merged.
+  - **A server's home** (`#/home?server=<name>`, opened from a tile; Back returns): the server's name as title, then
+    "My media", Continue Watching, Next Up and Latest of that server only (`SectionOptions.parentIds`: resume and next up
+    ask each library and merge), and a Spotlight banner of that server (`homeSpotlight.ts`, `data-server` on the banner).
+    Live TV sections are hidden there. The TV layout opens it as a new page; the desktop app reuses the home page, so
+    `serverGroups.ts` re-renders a home whose `data-server` does not match (after the tile click, `hashchange`, `popstate`).
+    On a reused page no new view is shown, so `appRouter.show()` never settles and **every later navigation waits behind
+    it** (rc2 froze the phone app after Back): the tile click settles it with `appRouter.onViewShow()`.
+  - With fewer than two servers (or merged libraries) the home is unchanged. Not yet by server: the desktop app bar and
+    the navigation drawer (they still show "Film [Texd86]").
 - **Dashboard theme kept on the device** (2.7.1, `patches/jellyfin-web/0006-dashboard-theme.patch`): Jellyfin saves the
   dashboard theme (`dashboardTheme`) in the server's display preferences, which the proxy shares with the **servers'
   own web clients (the server panels)**. Through the proxy users are not administrators, so the dashboard theme field is
