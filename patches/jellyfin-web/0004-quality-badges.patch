@@ -11,83 +11,6 @@ index ca6b67c..73d7183 100644
  
  // Import site styles
  import './styles/site.scss';
-diff --git a/src/scripts/qualityBadgeIcons.ts b/src/scripts/qualityBadgeIcons.ts
-new file mode 100644
-index 0000000..b861a41
---- /dev/null
-+++ b/src/scripts/qualityBadgeIcons.ts
-@@ -0,0 +1,71 @@
-+/**
-+ * JellyProxy-NG: icons of the quality badges (SVG paths drawn on a 24x24 grid).
-+ * 4k, hd, sd, hdr_on, surround_sound: Material Icons, round style
-+ * (google/material-design-icons, Apache-2.0). No brand logos on purpose: Dolby and
-+ * DTS formats are named in plain text.
-+ */
-+const PATHS = {
-+    uhd: 'M19 3H5c-1.1 0-2 .9-2 2v14c0 1.1.89 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.89-2-2-2zm-7 9.76c0 .41-.34.75-.75.75H11v.74c0 .41-.34.75-.75.75s-.75-.34-.75-.75v-.75h-2c-.55 0-1-.45-1-1V9.75c0-.41.34-.75.75-.75s.75.34.75.75V12h1.5V9.75c0-.41.34-.75.75-.75s.75.34.75.75V12h.25c.41 0 .75.34.75.75v.01zm5.47 1.14c.22.33.13.77-.2.98-.12.08-.26.12-.39.12-.23 0-.45-.11-.59-.32L14.5 12v2.24c0 .41-.34.75-.75.75-.41.01-.75-.33-.75-.74v-4.5c0-.41.34-.75.75-.75s.75.34.75.75v2.24l1.79-2.68c.22-.33.66-.41.98-.2.33.22.41.66.2.98L16.2 12l1.27 1.9z',
-+    hd: 'M19 3H5c-1.11 0-2 .9-2 2v14c0 1.1.89 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm-8.75 12c-.41 0-.75-.34-.75-.75V13h-2v1.25c0 .41-.34.75-.75.75S6 14.66 6 14.25v-4.5c0-.41.34-.75.75-.75s.75.34.75.75v1.75h2V9.75c0-.41.34-.75.75-.75s.75.34.75.75v4.5c0 .41-.34.75-.75.75zm3.25-6H17c.55 0 1 .45 1 1v4c0 .55-.45 1-1 1h-3.5c-.28 0-.5-.22-.5-.5v-5c0-.28.22-.5.5-.5zm1 4.5h2v-3h-2v3z',
-+    sd: 'M20,4H4C2.89,4,2,4.9,2,6v12c0,1.1,0.89,2,2,2h16c1.1,0,2-0.9,2-2V6C22,4.9,21.1,4,20,4z M13,9h4c0.55,0,1,0.45,1,1v4 c0,0.55-0.45,1-1,1h-4V9z M9.5,13.5v-1H7c-0.55,0-1-0.45-1-1V10c0-0.55,0.45-1,1-1h3c0.55,0,1,0.45,1,1v1H9.5v-0.5h-2v1H10 c0.55,0,1,0.45,1,1V14c0,0.55-0.45,1-1,1H7c-0.55,0-1-0.45-1-1v-1h1.5v0.5H9.5z M14.5,13.5h2v-3h-2V13.5z',
-+    hdr: 'M7.25 9c-.41 0-.75.34-.75.75V11h-2V9.75c0-.41-.34-.75-.75-.75S3 9.34 3 9.75v4.5c0 .41.34.75.75.75s.75-.34.75-.75V12.5h2v1.75c0 .41.34.75.75.75s.75-.34.75-.75v-4.5C8 9.34 7.66 9 7.25 9zM21 11.5v-1c0-.83-.67-1.5-1.5-1.5H17c-.55 0-1 .45-1 1v4.25c0 .41.34.75.75.75s.75-.34.75-.75V13h1.1l.72 1.59c.11.25.36.41.63.41.5 0 .83-.51.64-.96l-.49-1.14c.5-.3.9-.8.9-1.4zm-3.5 0v-1h2v1h-2zM13 9h-3c-.28 0-.5.22-.5.5v5c0 .28.22.5.5.5h3c.82 0 1.5-.68 1.5-1.5v-3c0-.82-.68-1.5-1.5-1.5zm0 4.5h-2v-3h2v3z',
-+    surround: 'M20 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zM7.11 16.89c-.43.43-1.14.39-1.51-.09C4.53 15.39 4 13.69 4 12s.53-3.38 1.59-4.8c.37-.48 1.08-.53 1.51-.1.35.35.39.9.1 1.29C6.4 9.46 6 10.73 6 12s.4 2.53 1.2 3.6c.3.39.26.94-.09 1.29zM12 16c-2.21 0-4-1.79-4-4s1.79-4 4-4 4 1.79 4 4-1.79 4-4 4zm4.9.9c-.35-.35-.39-.9-.09-1.29C17.6 14.54 18 13.27 18 12s-.4-2.53-1.2-3.6c-.3-.39-.26-.95.09-1.3.43-.43 1.14-.39 1.51.09 1.07 1.41 1.6 3.1 1.6 4.8 0 1.69-.53 3.38-1.59 4.8-.37.49-1.08.54-1.51.11zM12 10c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z'
-+} as const;
-+
-+type IconName = keyof typeof PATHS;
-+
-+/** How each badge is drawn: an icon, optionally followed by a short text. */
-+const BADGE_LOOK = new Map<string, { icon: IconName, text?: string }>([
-+    [ '4K', { icon: 'uhd' } ],
-+    [ '1080p', { icon: 'hd', text: '1080p' } ],
-+    [ '720p', { icon: 'hd', text: '720p' } ],
-+    [ 'SD', { icon: 'sd' } ],
-+    [ 'DV', { icon: 'hdr', text: 'DV' } ],
-+    [ 'HDR10+', { icon: 'hdr', text: '10+' } ],
-+    [ 'HDR10', { icon: 'hdr', text: '10' } ],
-+    [ 'HLG', { icon: 'hdr', text: 'HLG' } ],
-+    [ 'HDR', { icon: 'hdr' } ],
-+    [ 'Atmos', { icon: 'surround', text: 'Atmos' } ],
-+    [ 'TrueHD', { icon: 'surround', text: 'TrueHD' } ],
-+    [ 'DTS:X', { icon: 'surround', text: 'DTS:X' } ],
-+    [ 'DTS-HD', { icon: 'surround', text: 'DTS-HD' } ],
-+    [ '7.1', { icon: 'surround', text: '7.1' } ],
-+    [ '5.1', { icon: 'surround', text: '5.1' } ]
-+]);
-+
-+/** View boxes cropped to each drawing, so the icons are not tiny in a square box. */
-+const VIEW_BOX: Record<IconName, string> = {
-+    uhd: '3 3 18 18',
-+    hd: '3 3 18 18',
-+    sd: '2 4 20 16',
-+    hdr: '3 9 18 6',
-+    surround: '2 4 20 16'
-+};
-+
-+const SVG_NS = 'http://www.w3.org/2000/svg';
-+
-+/** Fills a badge element with its icon and text (plain text when the badge is unknown). */
-+export function fillBadge(element: HTMLElement, badge: string) {
-+    const look = BADGE_LOOK.get(badge);
-+    element.dataset.badge = badge;
-+    element.title = badge;
-+    if (!look) {
-+        element.textContent = badge;
-+        return;
-+    }
-+    const svg = document.createElementNS(SVG_NS, 'svg');
-+    svg.setAttribute('viewBox', VIEW_BOX[look.icon]);
-+    svg.setAttribute('class', `qualityBadgeIcon qualityBadgeIcon-${look.icon}`);
-+    svg.setAttribute('aria-hidden', 'true');
-+    const path = document.createElementNS(SVG_NS, 'path');
-+    path.setAttribute('d', PATHS[look.icon]);
-+    path.setAttribute('fill', 'currentColor');
-+    svg.appendChild(path);
-+    element.appendChild(svg);
-+    if (look.text) {
-+        const text = document.createElement('span');
-+        text.className = 'qualityBadgeText';
-+        text.textContent = look.text;
-+        element.appendChild(text);
-+    }
-+}
 diff --git a/src/scripts/qualityBadgeRules.test.ts b/src/scripts/qualityBadgeRules.test.ts
 new file mode 100644
 index 0000000..0ef6ca8
@@ -204,124 +127,81 @@ index 0000000..a906485
 +}
 diff --git a/src/scripts/qualityBadges.scss b/src/scripts/qualityBadges.scss
 new file mode 100644
-index 0000000..4132f7c
+index 0000000..e76173e
 --- /dev/null
 +++ b/src/scripts/qualityBadges.scss
-@@ -0,0 +1,108 @@
-+// JellyProxy-NG: quality badges (see qualityBadges.ts and qualityBadgeIcons.ts).
-+// On posters: top left of the image (the played / count indicators sit top right
-+// and the progress bar at the bottom). Frosted pills, to match the Abyss theme.
+@@ -0,0 +1,65 @@
++// JellyProxy-NG: quality badges (see qualityBadges.ts), styled like the meta pills of
++// the Spotlight banner: grey frosted glass, thin border, semibold text, no icons.
++// On posters: one row at the top left of the image (the played / count indicators
++// sit top right and the progress bar at the bottom).
 +
 +.cardScalable {
 +    > .qualityBadges {
 +        position: absolute;
-+        top: 0.45em;
-+        left: 0.45em;
++        top: 0.5em;
++        left: 0.5em;
 +        z-index: 2;
 +        display: flex;
-+        flex-wrap: wrap;
-+        gap: 0.25em;
-+        max-width: calc(100% - 3.2em);
++        flex-wrap: nowrap;
++        gap: 0.3em;
++        max-width: calc(100% - 1em);
++        overflow: hidden;
 +        pointer-events: none;
 +    }
 +}
 +
 +.qualityBadge {
 +    display: inline-flex;
++    flex-shrink: 0;
 +    align-items: center;
-+    gap: 0.3em;
-+    box-sizing: border-box;
-+    height: 1.75em;
-+    padding: 0 0.35em;
-+    border-radius: 0.4em;
-+    background: rgba(0, 0, 0, 0.6);
-+    backdrop-filter: blur(6px);
-+    border: 1px solid rgba(255, 255, 255, 0.18);
-+    color: #fff;
-+    font-size: 0.8em;
-+    font-weight: 700;
++    padding: 0.3em 0.6em;
++    border-radius: 0.55em;
++    background: rgba(40, 40, 40, 0.75);
++    backdrop-filter: blur(8px);
++    border: 1px solid rgba(255, 255, 255, 0.15);
++    color: rgba(255, 255, 255, 0.85);
++    font-size: 0.7em;
++    font-weight: 600;
 +    line-height: 1;
-+    letter-spacing: 0.02em;
 +    white-space: nowrap;
 +}
 +
-+// Every icon has the same height and the badge the same height and side padding,
-+// so all badges keep the same distance from their border. The view boxes are
-+// cropped to each drawing (qualityBadgeIcons.ts); the HDR letters are as tall as
-+// the text, the boxed icons as tall as the badge allows.
-+.qualityBadgeIcon {
-+    display: block;
-+    flex-shrink: 0;
-+    height: 1.05em;
-+    width: auto;
-+}
-+
-+.qualityBadgeIcon-hdr {
-+    height: 0.72em;
-+}
-+
-+// Formats in color, so HDR and lossless / object audio stand out from the rest
-+.qualityBadge[data-badge='DV'] {
-+    background: linear-gradient(90deg, rgba(52, 18, 92, 0.88), rgba(20, 20, 60, 0.88));
-+}
-+
-+.qualityBadge[data-badge^='HDR'],
-+.qualityBadge[data-badge='HLG'] {
-+    background: linear-gradient(90deg, rgba(120, 70, 0, 0.88), rgba(70, 30, 0, 0.88));
-+}
-+
-+.qualityBadge[data-badge='Atmos'],
-+.qualityBadge[data-badge='TrueHD'] {
-+    background: linear-gradient(90deg, rgba(10, 40, 90, 0.88), rgba(10, 20, 50, 0.88));
-+}
-+
-+.qualityBadge[data-badge^='DTS'] {
-+    background: linear-gradient(90deg, rgba(90, 30, 20, 0.88), rgba(50, 15, 10, 0.88));
-+}
-+
 +.layout-tv .qualityBadge {
-+    font-size: 0.85em;
++    font-size: 0.8em;
 +}
 +
 +.layout-mobile .qualityBadge {
-+    font-size: 0.68em;
++    font-size: 0.62em;
 +}
 +
-+// Narrow portrait posters on phones: one row, resolution and dynamic range only
-+// (three badges would wrap and cover the poster).
-+.layout-mobile .portraitCard,
-+.layout-mobile .overflowPortraitCard {
-+    .cardScalable > .qualityBadges {
-+        flex-wrap: nowrap;
-+        max-width: calc(100% - 0.9em);
-+        overflow: hidden;
-+    }
-+
-+    .qualityBadge:nth-child(n + 3),
-+    .qualityBadge[data-badge$='0p'] .qualityBadgeText {
-+        display: none;
-+    }
-+}
-+
-+// Details page: a larger row above the Video / Audio / Subtitles rows
++// Details page: the same pills, a bit larger, above the Video / Audio / Subtitles rows
 +.qualityBadges-detail {
 +    display: flex;
 +    flex-wrap: wrap;
-+    gap: 0.5em;
++    gap: 0.4em;
 +    margin: 0.4em 0 0.9em;
++
++    .qualityBadge {
++        font-size: 0.85em;
++    }
++
++    .layout-tv & .qualityBadge {
++        font-size: 0.9em;
++    }
 +}
 +
-+.qualityBadges-detail .qualityBadge-logo {
-+    border-radius: 0.45em;
-+    border-color: rgba(255, 255, 255, 0.3);
-+    font-size: 1.05em;
++// Narrow portrait posters on phones: resolution and dynamic range only
++.layout-mobile .portraitCard .qualityBadge:nth-child(n + 3),
++.layout-mobile .overflowPortraitCard .qualityBadge:nth-child(n + 3) {
++    display: none;
 +}
 diff --git a/src/scripts/qualityBadges.ts b/src/scripts/qualityBadges.ts
 new file mode 100644
-index 0000000..3f0f3a4
+index 0000000..9028542
 --- /dev/null
 +++ b/src/scripts/qualityBadges.ts
-@@ -0,0 +1,160 @@
+@@ -0,0 +1,162 @@
 +/**
 + * JellyProxy-NG: quality badges on posters (resolution, HDR / Dolby Vision, audio),
 + * as the Jellyfin Enhanced plugin shows them, rebuilt in the client because the
@@ -331,7 +211,7 @@ index 0000000..3f0f3a4
 + * changing their queries: it watches the page for new cards of playable videos,
 + * asks the server once for the media streams of all of them (in batches), keeps
 + * the result in memory and adds the badges to the card image. On an item's
-+ * details page the same badges, larger, go above the
++ * details page the same badges, a bit larger, go above the
 + * Video / Audio / Subtitles rows.
 + */
 +import type { BaseItemDto } from '@jellyfin/sdk/lib/generated-client/models/base-item-dto';
@@ -339,7 +219,6 @@ index 0000000..3f0f3a4
 +
 +import ServerConnections from 'lib/jellyfin-apiclient/ServerConnections';
 +
-+import { fillBadge } from './qualityBadgeIcons';
 +import { getQualityBadges } from './qualityBadgeRules';
 +
 +import './qualityBadges.scss';
@@ -353,6 +232,15 @@ index 0000000..3f0f3a4
 +const cache = new Map<string, string[] | Promise<void>>();
 +let scanTimer: number | undefined;
 +
++/** A text pill, styled like the Spotlight banner's (qualityBadges.scss). */
++function createBadge(label: string) {
++    const badge = document.createElement('span');
++    badge.className = 'qualityBadge';
++    badge.dataset.badge = label;
++    badge.textContent = label;
++    return badge;
++}
++
 +function render(card: Element, badges: string[]) {
 +    const target = card.querySelector('.cardScalable');
 +    if (!target || !badges.length || target.querySelector('.qualityBadges')) return;
@@ -360,10 +248,7 @@ index 0000000..3f0f3a4
 +    box.className = 'qualityBadges';
 +    box.setAttribute('aria-hidden', 'true');
 +    for (const label of badges) {
-+        const badge = document.createElement('span');
-+        badge.className = 'qualityBadge';
-+        fillBadge(badge, label);
-+        box.appendChild(badge);
++        box.appendChild(createBadge(label));
 +    }
 +    target.appendChild(box);
 +}
@@ -379,10 +264,7 @@ index 0000000..3f0f3a4
 +    box.className = 'qualityBadges qualityBadges-detail';
 +    box.dataset.itemId = id;
 +    for (const label of badges) {
-+        const badge = document.createElement('span');
-+        badge.className = 'qualityBadge qualityBadge-logo';
-+        fillBadge(badge, label);
-+        box.appendChild(badge);
++        box.appendChild(createBadge(label));
 +    }
 +    container.insertBefore(box, trackSelections);
 +}
