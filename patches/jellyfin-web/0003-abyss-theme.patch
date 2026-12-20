@@ -3144,10 +3144,10 @@ index 0000000..fccd6f0
 +export default theme;
 diff --git a/src/themes/abyss/theme.scss b/src/themes/abyss/theme.scss
 new file mode 100644
-index 0000000..30fd3b4
+index 0000000..5e89378
 --- /dev/null
 +++ b/src/themes/abyss/theme.scss
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,203 @@
 +/*
 + * "Aurora" (JellyProxy-NG), the default theme. Its id stays "abyss" (users who picked
 + * it keep it): it starts from the Abyss theme for Jellyfin (abyss.css, vendored
@@ -3318,6 +3318,16 @@ index 0000000..30fd3b4
 +
 +.layout-tv .actionsheetDivider {
 +    background: rgba(255, 255, 255, 0.08);
++}
++
++/*
++ * Grids (library pages): abyss.css grows the focused card by 10%, which in a grid covers
++ * the rows above and below (titles, badges). In grids it grows only a little; in the
++ * horizontal rows of the home the 10% stays.
++ */
++.itemsContainer.vertical-wrap .card.show-animation:focus > .cardBox,
++.itemsContainer.vertical-wrap .card.show-animation:hover > .cardBox {
++    transform: scale(1.035) !important;
 +}
 +
 +/* abyss.css writes "Play" / "Resume" next to the play icon in English; in Italian
