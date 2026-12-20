@@ -1,0 +1,258 @@
+diff --git a/src/components/homesections/sections/libraryTiles.ts b/src/components/homesections/sections/libraryTiles.ts
+index f786967..a26e8f8 100644
+--- a/src/components/homesections/sections/libraryTiles.ts
++++ b/src/components/homesections/sections/libraryTiles.ts
+@@ -6,6 +6,34 @@ import imageLoader from 'components/images/imageLoader';
+ import globalize from 'lib/globalize';
+ 
+ import type { SectionOptions } from './section';
++import { groupByServer, serverHeaderHtml, withoutServer } from './serverGroups';
++
++function getTilesRowHtml(views: BaseItemDto[], enableOverflow?: boolean) {
++    let html = '';
++    if (enableOverflow) {
++        html += '<div is="emby-scroller" class="padded-top-focusscale padded-bottom-focusscale" data-centerfocus="true">';
++        html += '<div is="emby-itemscontainer" class="itemsContainer scrollSlider focuscontainer-x">';
++    } else {
++        html += '<div is="emby-itemscontainer" class="itemsContainer padded-left padded-right focuscontainer-x vertical-wrap">';
++    }
++
++    html += cardBuilder.getCardsHtml({
++        items: views,
++        shape: getBackdropShape(enableOverflow),
++        showTitle: true,
++        centerText: true,
++        overlayText: false,
++        lazy: true,
++        transition: false,
++        allowBottomPadding: !enableOverflow
++    });
++
++    if (enableOverflow) {
++        html += '</div>';
++    }
++    html += '</div>';
++    return html;
++}
+ 
+ export function loadLibraryTiles(
+     elem: HTMLElement,
+@@ -17,28 +45,11 @@ export function loadLibraryTiles(
+     let html = '';
+     if (userViews.length) {
+         html += '<h2 class="sectionTitle sectionTitle-cards padded-left">' + globalize.translate('HeaderMyMedia') + '</h2>';
+-        if (enableOverflow) {
+-            html += '<div is="emby-scroller" class="padded-top-focusscale padded-bottom-focusscale" data-centerfocus="true">';
+-            html += '<div is="emby-itemscontainer" class="itemsContainer scrollSlider focuscontainer-x">';
+-        } else {
+-            html += '<div is="emby-itemscontainer" class="itemsContainer padded-left padded-right focuscontainer-x vertical-wrap">';
+-        }
+-
+-        html += cardBuilder.getCardsHtml({
+-            items: userViews,
+-            shape: getBackdropShape(enableOverflow),
+-            showTitle: true,
+-            centerText: true,
+-            overlayText: false,
+-            lazy: true,
+-            transition: false,
+-            allowBottomPadding: !enableOverflow
+-        });
+-
+-        if (enableOverflow) {
+-            html += '</div>';
++        // JellyProxy-NG: one row per server when the proxy shows each server's libraries
++        for (const group of groupByServer(userViews)) {
++            if (group.server) html += serverHeaderHtml(group.server);
++            html += getTilesRowHtml(group.server ? group.views.map(withoutServer) : group.views, enableOverflow);
+         }
+-        html += '</div>';
+     }
+ 
+     elem.innerHTML = html;
+diff --git a/src/components/homesections/sections/recentlyAdded.ts b/src/components/homesections/sections/recentlyAdded.ts
+index 3edd575..3c7a301 100644
+--- a/src/components/homesections/sections/recentlyAdded.ts
++++ b/src/components/homesections/sections/recentlyAdded.ts
+@@ -17,6 +17,7 @@ import ServerConnections from 'lib/jellyfin-apiclient/ServerConnections';
+ import { queryClient } from 'utils/query/queryClient';
+ 
+ import type { SectionContainerElement, SectionOptions } from './section';
++import { groupByServer, serverHeaderHtml, withoutServer } from './serverGroups';
+ 
+ function getFetchLatestItemsFn(
+     apiClient: ApiClient,
+@@ -156,20 +157,29 @@ export function loadRecentlyAdded(
+     const excludeViewTypes = ['playlists', 'livetv', 'boxsets', 'channels', 'folders'];
+     const userExcludeItems = user.Configuration?.LatestItemsExcludes ?? [];
+ 
+-    userViews.forEach(item => {
++    const shown = userViews.filter(item => {
+         if (!item.Id || userExcludeItems.includes(item.Id)) {
+-            return;
++            return false;
+         }
++        return !(item.CollectionType && excludeViewTypes.includes(item.CollectionType));
++    });
+ 
+-        if (item.CollectionType && excludeViewTypes.includes(item.CollectionType)) {
+-            return;
++    // JellyProxy-NG: the "Latest" rows grouped under a header per server (see serverGroups)
++    for (const group of groupByServer(shown)) {
++        if (group.server) {
++            const header = document.createElement('div');
++            header.classList.add('verticalSection', 'serverGroup');
++            header.innerHTML = serverHeaderHtml(group.server);
++            elem.appendChild(header);
+         }
+ 
+-        const frag = document.createElement('div');
+-        frag.classList.add('verticalSection');
+-        frag.classList.add('hide');
+-        elem.appendChild(frag);
++        for (const item of group.views) {
++            const frag = document.createElement('div');
++            frag.classList.add('verticalSection');
++            frag.classList.add('hide');
++            elem.appendChild(frag);
+ 
+-        renderLatestSection(frag, apiClient, user, item, options);
+-    });
++            renderLatestSection(frag, apiClient, user, group.server ? withoutServer(item) : item, options);
++        }
++    }
+ }
+diff --git a/src/components/homesections/sections/serverGroups.scss b/src/components/homesections/sections/serverGroups.scss
+new file mode 100644
+index 0000000..4ffd55a
+--- /dev/null
++++ b/src/components/homesections/sections/serverGroups.scss
+@@ -0,0 +1,30 @@
++// JellyProxy-NG: header of a server group on the home (serverGroups.ts): the server's
++// name in small capitals with an icon and a thin rule, as Plex's server headers.
++.serverGroupTitle {
++    display: flex;
++    align-items: center;
++    margin: 1.6em 0 0.3em;
++    color: rgba(255, 255, 255, 0.62);
++    font-size: 0.95em;
++    font-weight: 700;
++    letter-spacing: 0.1em;
++    text-transform: uppercase;
++
++    .material-icons {
++        margin-right: 0.5em;
++        font-size: 1.25em;
++        opacity: 0.85;
++    }
++
++    &::after {
++        content: "";
++        flex: 1;
++        height: 1px;
++        margin: 0 3.3% 0 0.9em;
++        background: rgba(255, 255, 255, 0.12);
++    }
++}
++
++.verticalSection.serverGroup {
++    margin-bottom: 0;
++}
+diff --git a/src/components/homesections/sections/serverGroups.test.ts b/src/components/homesections/sections/serverGroups.test.ts
+new file mode 100644
+index 0000000..6482ef2
+--- /dev/null
++++ b/src/components/homesections/sections/serverGroups.test.ts
+@@ -0,0 +1,29 @@
++import { describe, expect, it } from 'vitest';
++
++import { groupByServer, splitServerName, withoutServer } from './serverGroups';
++
++describe('Server groups', () => {
++    it('reads the server from the proxy suffix', () => {
++        expect(splitServerName('Film [Texd86]')).toEqual({ name: 'Film', server: 'Texd86' });
++        expect(splitServerName('Serie TV [Morlupo]')).toEqual({ name: 'Serie TV', server: 'Morlupo' });
++        expect(splitServerName('Film')).toEqual({ name: 'Film' });
++        expect(splitServerName('[Texd86]')).toEqual({ name: '[Texd86]' });
++        expect(splitServerName(undefined)).toEqual({ name: '' });
++    });
++
++    it('groups libraries by server in order of appearance, names without the suffix', () => {
++        const groups = groupByServer([
++            { Id: '1', Name: 'Collezioni [Texd86]' },
++            { Id: '2', Name: 'Film [Morlupo]' },
++            { Id: '3', Name: 'Film [Texd86]' }
++        ]);
++        expect(groups.map(g => g.server)).toEqual([ 'Texd86', 'Morlupo' ]);
++        expect(groups[0].views.map(v => v.Id)).toEqual([ '1', '3' ]);
++        expect(withoutServer(groups[1].views[0]).Name).toBe('Film');
++    });
++
++    it('keeps a single group when there is nothing to separate', () => {
++        expect(groupByServer([ { Name: 'Film' }, { Name: 'Serie TV' } ])).toHaveLength(1);
++        expect(groupByServer([ { Name: 'Film [Texd86]' }, { Name: 'Serie TV [Texd86]' } ])[0].server).toBeUndefined();
++    });
++});
+diff --git a/src/components/homesections/sections/serverGroups.ts b/src/components/homesections/sections/serverGroups.ts
+new file mode 100644
+index 0000000..a196588
+--- /dev/null
++++ b/src/components/homesections/sections/serverGroups.ts
+@@ -0,0 +1,57 @@
++/**
++ * JellyProxy-NG: the home groups libraries by server, as Plex does. With
++ * merge_libraries off the proxy names each library "<name> [<server>]"; the home shows
++ * the libraries and their "Latest" rows under a header per server and drops the
++ * suffix from the names. With a single server (or merged libraries) nothing changes.
++ */
++import type { BaseItemDto } from '@jellyfin/sdk/lib/generated-client/models/base-item-dto';
++
++import escapeHtml from 'escape-html';
++
++import './serverGroups.scss';
++
++const SERVER_SUFFIX = /^(.*\S)\s+\[([^\]]+)\]$/;
++
++export interface ServerGroup {
++    /** undefined: libraries without a server suffix */
++    server?: string
++    views: BaseItemDto[]
++}
++
++/** "Film [Texd86]" -> { name: "Film", server: "Texd86" } */
++export function splitServerName(name: string | null | undefined): { name: string, server?: string } {
++    const match = SERVER_SUFFIX.exec(name ?? '');
++    return match ? { name: match[1], server: match[2] } : { name: name ?? '' };
++}
++
++/** The library with the server suffix removed from its name (a copy). */
++export function withoutServer(view: BaseItemDto): BaseItemDto {
++    return { ...view, Name: splitServerName(view.Name).name };
++}
++
++/**
++ * Libraries grouped by server, in the order the servers first appear. Returns a single
++ * group without a server when fewer than two servers are present (nothing to separate).
++ */
++export function groupByServer(views: BaseItemDto[]): ServerGroup[] {
++    const groups: ServerGroup[] = [];
++    for (const view of views) {
++        const { server } = splitServerName(view.Name);
++        let group = groups.find(g => g.server === server);
++        if (!group) {
++            group = { server, views: [] };
++            groups.push(group);
++        }
++        group.views.push(view);
++    }
++    const servers = groups.filter(g => g.server);
++    return servers.length < 2 ? [ { views } ] : groups;
++}
++
++/** The header of a server group (icon + name), shared by the home sections. */
++export function serverHeaderHtml(server: string) {
++    return '<h2 class="serverGroupTitle padded-left">'
++        + '<span class="material-icons dns" aria-hidden="true"></span>'
++        + `<span>${escapeHtml(server)}</span>`
++        + '</h2>';
++}
