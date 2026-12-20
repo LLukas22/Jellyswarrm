@@ -1,4 +1,4 @@
-//! Forward the backends' library notifications to the user's connected clients.
+//! Forward the backends' library and user data notifications to the user's connected clients.
 //!
 //! Jellyfin clients refresh their lists when the server sends `LibraryChanged` over the
 //! WebSocket. The proxy's WebSocket is its own (client sessions, SyncPlay), so without
@@ -289,13 +289,19 @@ impl LibraryEvents {
         let Ok(message) = serde_json::from_str::<Value>(text) else {
             return;
         };
-        if message.get("MessageType").and_then(Value::as_str) != Some("LibraryChanged") {
-            return;
-        }
-        let Some(data) = self
-            .translate(user_id, server, message.get("Data").unwrap_or(&Value::Null))
-            .await
-        else {
+        let data = message.get("Data").unwrap_or(&Value::Null);
+        let (message_type, data) = match message.get("MessageType").and_then(Value::as_str) {
+            Some("LibraryChanged") => (
+                "LibraryChanged",
+                self.translate(user_id, server, data).await,
+            ),
+            Some("UserDataChanged") => (
+                "UserDataChanged",
+                self.translate_user_data(user_id, server, data).await,
+            ),
+            _ => return,
+        };
+        let Some(data) = data else {
             return;
         };
         for session in self.inner.sessions.for_user(user_id).await {
@@ -304,8 +310,46 @@ impl LibraryEvents {
                 .inner
                 .sessions
                 .connections
-                .send(&session.id, "LibraryChanged", &data);
+                .send(&session.id, message_type, &data);
         }
+    }
+
+    /// `UserDataChanged` (played, position, favorite changed on another device) for the
+    /// proxy user: the backend user id becomes the proxy user's, each item id its virtual
+    /// id. Items the proxy never mapped were never shown and are dropped; `None` when
+    /// nothing is left.
+    pub(crate) async fn translate_user_data(
+        &self,
+        user_id: &str,
+        server: &Server,
+        data: &Value,
+    ) -> Option<Value> {
+        let mut translated = Vec::new();
+        for entry in data
+            .get("UserDataList")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let Some(original) = entry.get("ItemId").and_then(Value::as_str) else {
+                continue;
+            };
+            let Ok(Some(mapping)) = self
+                .inner
+                .media
+                .get_media_mapping_by_original(&BackendItemId::from(original), server.id)
+                .await
+            else {
+                continue;
+            };
+            let mut entry = entry.clone();
+            entry["ItemId"] = json!(mapping.virtual_media_id.as_str());
+            translated.push(entry);
+        }
+        if translated.is_empty() {
+            return None;
+        }
+        Some(json!({ "UserId": user_id, "UserDataList": translated }))
     }
 
     /// `LibraryChanged` data with virtual ids; `None` when nothing the client knows changed.

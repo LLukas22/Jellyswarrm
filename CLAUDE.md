@@ -344,7 +344,10 @@ Know these before touching the areas; each has tests under `src/http_tests/` or 
   sessions the backend's `LibraryChanged` with virtual ids: items and folders through their media mappings (added /
   updated items get one; a removed item never mapped was never shown and is dropped), a backend library also as the
   virtual libraries containing it (`VirtualLibraryService::virtual_libraries_containing`: configured groups, automatic
-  merged libraries); a change with no item ids is not sent. Backend sockets close 60 s after the user's last client
+  merged libraries); a change with no item ids is not sent. `UserDataChanged` (played, position, favorite changed on
+  another device) is forwarded the same way: `UserId` becomes the proxy user's, each `ItemId` its virtual id (lookup
+  only; unmapped items dropped). Checked against real Jellyfin: a movie marked played from another device reaches the
+  proxy client in under a second. Backend sockets close 60 s after the user's last client
   socket. **Authentication is untouched**: no login, nothing stored; the socket uses an existing session's token with
   the device that token was issued to (`backend_device_id(server, original_username, session device)`, as at login and
   in session recovery) in the `Authorization` header (no token in the URL). Checked against real Jellyfin 12.4: the

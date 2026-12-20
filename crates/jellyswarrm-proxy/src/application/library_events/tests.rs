@@ -350,3 +350,42 @@ async fn a_backend_library_is_also_named_as_the_virtual_library_that_contains_it
         "the group and the library's own virtual id: {folders:?}"
     );
 }
+
+#[tokio::test]
+async fn user_data_changes_reach_the_clients_as_the_proxy_user() {
+    let mut s = setup().await;
+    let watched = s
+        .fixture
+        .media_storage
+        .get_or_create_media_mapping(&"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(), &s.server)
+        .await
+        .unwrap();
+    let mut received = client(&s.fixture, &s.user).await;
+    let events = events(&s.fixture);
+    let _guard = events.watch(s.user.id.as_str()).await;
+    tokio::time::timeout(Duration::from_secs(5), s.backend_auth.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    s.backend_messages
+        .send(
+            json!({"MessageType": "UserDataChanged", "Data": {
+                "UserId": "backend-user",
+                "UserDataList": [
+                    {"ItemId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "Played": true, "PlaybackPositionTicks": 0, "IsFavorite": false, "Key": "tt123"},
+                    {"ItemId": "cccccccccccccccccccccccccccccccc", "Played": true}
+                ]
+            }})
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    let message = next(&mut received).await;
+    assert_eq!(message["MessageType"], "UserDataChanged");
+    assert_eq!(message["Data"]["UserId"], json!(s.user.id.as_str()));
+    let list = message["Data"]["UserDataList"].as_array().unwrap();
+    assert_eq!(list.len(), 1, "the never-mapped item is dropped: {list:?}");
+    assert_eq!(list[0]["ItemId"], json!(watched.virtual_media_id.as_str()));
+    assert_eq!(list[0]["Played"], json!(true));
+    assert!(!message.to_string().contains("backend-user"));
+}
