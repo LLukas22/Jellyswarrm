@@ -47,6 +47,8 @@ pub(crate) struct SessionOperations {
     groups: Arc<SyncPlayService>,
     settings: SettingsView,
     access: access::MediaAccess,
+    /// Backend library notifications for connected clients; off unless set (tests).
+    library_events: Option<crate::application::library_events::LibraryEvents>,
 }
 
 impl SessionOperations {
@@ -63,7 +65,23 @@ impl SessionOperations {
             groups,
             settings,
             access,
+            library_events: None,
         }
+    }
+
+    /// Forward the backends' `LibraryChanged` to the clients (startup turns it on).
+    pub(crate) fn with_library_events(
+        mut self,
+        events: crate::application::library_events::LibraryEvents,
+    ) -> Self {
+        self.library_events = Some(events);
+        self
+    }
+
+    pub(crate) fn library_events(
+        &self,
+    ) -> Option<&crate::application::library_events::LibraryEvents> {
+        self.library_events.as_ref()
     }
 
     pub(crate) async fn authenticate(

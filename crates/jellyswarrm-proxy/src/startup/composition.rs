@@ -84,13 +84,20 @@ pub(super) fn adapter_state(
         media_storage.clone(),
         selection.clone(),
     );
+    let library_events = application::library_events::LibraryEvents::new(
+        user_authorization.clone(),
+        media_storage.clone(),
+        virtual_library_service.clone(),
+        client_sessions.clone(),
+    );
     let session_operations = SessionOperations::new(
         user_authorization.clone(),
         client_sessions.clone(),
         syncplay.clone(),
         settings.clone(),
         media_access.clone(),
-    );
+    )
+    .with_library_events(library_events);
     let syncplay_operations = SyncPlayOperations::new(syncplay, media_access);
     let mapping_authenticator = MappingAuthenticator::new(
         user_authorization.clone(),

@@ -169,6 +169,37 @@ impl VirtualLibraryService {
         Ok(result.rows_affected() > 0)
     }
 
+    /// The virtual libraries a backend library belongs to: configured groups (by the backend
+    /// library id) and, for `user_id`, automatic merged libraries (by the library's virtual
+    /// id). Read-only; used to translate the backends' library notifications.
+    pub(crate) async fn virtual_libraries_containing(
+        &self,
+        user_id: &str,
+        server_id: ServerId,
+        original_library_id: &str,
+        virtual_library_id: &str,
+    ) -> Result<Vec<String>, sqlx::Error> {
+        let mut ids: Vec<String> = sqlx::query_scalar(
+            "SELECT group_virtual_id FROM library_group_members \
+             WHERE server_id = ? AND original_library_id = ?",
+        )
+        .bind(server_id.as_i64())
+        .bind(normalize_library_id(original_library_id))
+        .fetch_all(&self.pool)
+        .await?;
+        let automatic: Vec<String> = sqlx::query_scalar(
+            "SELECT automatic_virtual_id FROM automatic_library_members \
+             WHERE user_id = ? AND server_id = ? AND virtual_library_id = ?",
+        )
+        .bind(user_id)
+        .bind(server_id.as_i64())
+        .bind(virtual_library_id)
+        .fetch_all(&self.pool)
+        .await?;
+        ids.extend(automatic);
+        Ok(ids)
+    }
+
     pub(crate) async fn list_members(
         &self,
         group_virtual_id: &str,

@@ -336,8 +336,24 @@ Know these before touching the areas; each has tests under `src/http_tests/` or 
   changes made elsewhere. After deleting a movie the client goes **back** instead of to its `ParentId`, which is the
   folder on disk ("movies"), not the library (title page legacy + modern, `deleteHelper`); episodes still go to the
   season / series. Checked with a faked server (DELETE answered 204, the item dropped from later lists): back to the
-  home, rows refetched, item gone. Forwarding the servers' `LibraryChanged` through the proxy (ids translated) is the
-  complete fix, not done yet.
+  home, rows refetched, item gone. Since 2.9.0 the proxy also forwards the servers' `LibraryChanged` (below), so
+  changes made elsewhere reach open clients too; the 2-minute reload stays as a fallback.
+- **Backend library notifications forwarded** (2.9.0, `application/library_events.rs`, tests in
+  `application/library_events/tests.rs`): while a user has a client WebSocket open (`/socket`, `watch` returns a guard),
+  the proxy keeps one WebSocket to each backend the user has a session on and sends the user's connected client
+  sessions the backend's `LibraryChanged` with virtual ids: items and folders through their media mappings (added /
+  updated items get one; a removed item never mapped was never shown and is dropped), a backend library also as the
+  virtual libraries containing it (`VirtualLibraryService::virtual_libraries_containing`: configured groups, automatic
+  merged libraries); a change with no item ids is not sent. Backend sockets close 60 s after the user's last client
+  socket. **Authentication is untouched**: no login, nothing stored; the socket uses an existing session's token with
+  the device that token was issued to (`backend_device_id(server, original_username, session device)`, as at login and
+  in session recovery) in the `Authorization` header (no token in the URL). Checked against real Jellyfin 12.4: the
+  backend's devices and sessions of the user are identical before and with the relay open, the proxy's requests keep
+  working; with the session row's own device id (the client's) Jellyfin listed the socket as an extra session.
+  A refused token only ends that attempt (retry 2 s → 60 s with whatever token the session then holds); repairing
+  sessions stays with the request path. Enabled only by startup (`SessionOperations::with_library_events`): the HTTP
+  test fixture has no relay, so tests that count backend requests are unaffected. Jellyfin batches library changes
+  and sends them about 30 s later.
 - **Dashboard theme kept on the device** (2.7.1, `patches/jellyfin-web/0006-dashboard-theme.patch`): Jellyfin saves the
   dashboard theme (`dashboardTheme`) in the server's display preferences, which the proxy shares with the **servers'
   own web clients (the server panels)**. Through the proxy users are not administrators, so the dashboard theme field is

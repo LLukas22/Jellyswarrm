@@ -55,6 +55,11 @@ async fn handle(
         .groups
         .register_websocket(session.session_id.clone(), tx)
         .await;
+    // The backends' library notifications reach this socket while it is open
+    let _library_events = match operations.library_events() {
+        Some(events) => Some(events.watch(session.user.id.as_str()).await),
+        None => None,
+    };
     let connections = &operations.sessions.connections;
     let mut interval = tokio::time::interval(Duration::from_millis(250));
     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
