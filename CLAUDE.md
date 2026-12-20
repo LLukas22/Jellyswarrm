@@ -253,9 +253,12 @@ Know these before touching the areas; each has tests under `src/http_tests/` or 
   inserted at the top of `#indexPage #homeTab` with the Abyss Spotlight look (backdrop, logo or title, meta pills,
   progress, overview, Play / Info buttons, dots) for Continue Watching first, then the latest movies and series (items with
   a backdrop, at most 8). Play and Info are plain `<button>`s, so **Jellyfin's own TV navigation** moves to them like any
-  other control; entering the banner from elsewhere lands on Play (`focusin`), Right on Info stays in the banner. Play:
+  other control; entering the banner from elsewhere lands on Play (`focusin`); Left on Play / Right on Info change
+  slide (2.5.1). The buttons are built once and keep the focus across slides. Play:
   `playbackManager.play` (resumes at the saved position); Info: `appRouter.showItem` (the series for an episode). The
-  carousel turns every 9 s, not while the banner holds the focus or is off screen. While it shows,
+  carousel turns every 9 s while on screen and waits only 12 s after the last remote key on the banner (2.5.1: 2.5.0
+  stopped for as long as the banner had the focus, and Jellyfin focuses Play when the home opens on a TV, so it never
+  turned there). While it shows,
   `html.homeSpotlight-visible` gives the home a **static background**: the first item's backdrop fetched 64 px wide and
   stretched (soft like a blur, no filter), darkened; `.backdropContainer` hidden. CSS avoids `inset`, `clamp()` and flex
   `gap`, the TS avoids `append`/`replaceWith`/`replaceChildren` (older TV browsers). History: 2.4.0/2.4.1 loaded the
