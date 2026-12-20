@@ -326,6 +326,18 @@ Know these before touching the areas; each has tests under `src/http_tests/` or 
   - **Lighter**: TV posters at quality 85 instead of 96 (`cardbuilder/utils/url.ts`, about half the bytes); no glass
     (`backdrop-filter`) inside cards on TVs (`tvPerformance.scss`: badges, indicators, progress bars); the Spotlight
     banner's images carry their tag (cached a year) and the next slide's images are fetched in advance.
+- **Lists follow the library without the servers' notifications** (2.9.0, `patches/jellyfin-web/0009-library-refresh.patch`):
+  Jellyfin's lists refresh on the server's WebSocket `LibraryChanged`; **the proxy does not forward the servers' library
+  events** (its WebSocket is its own, for SyncPlay and remote control) and the client keeps lists in a query cache saved
+  on the device, so after a delete the home still showed the item (an empty page when opened) until the app restarted.
+  `scripts/libraryRefresh.ts`: after a delete (`deleteHelper.deleteItem`) the cached queries are dropped, every
+  `.itemsContainer` refreshes (hidden pages when shown again) and the Spotlight banner is rebuilt
+  (`jellyproxy:librarychanged`); a home shown again after 2 minutes reloads its lists (`homesections.resume`), for
+  changes made elsewhere. After deleting a movie the client goes **back** instead of to its `ParentId`, which is the
+  folder on disk ("movies"), not the library (title page legacy + modern, `deleteHelper`); episodes still go to the
+  season / series. Checked with a faked server (DELETE answered 204, the item dropped from later lists): back to the
+  home, rows refetched, item gone. Forwarding the servers' `LibraryChanged` through the proxy (ids translated) is the
+  complete fix, not done yet.
 - **Dashboard theme kept on the device** (2.7.1, `patches/jellyfin-web/0006-dashboard-theme.patch`): Jellyfin saves the
   dashboard theme (`dashboardTheme`) in the server's display preferences, which the proxy shares with the **servers'
   own web clients (the server panels)**. Through the proxy users are not administrators, so the dashboard theme field is
