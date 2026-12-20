@@ -529,10 +529,10 @@ index 0000000..ccfa657
 +});
 diff --git a/src/components/homesections/sections/serverGroups.ts b/src/components/homesections/sections/serverGroups.ts
 new file mode 100644
-index 0000000..2d0c9ff
+index 0000000..e1b9f2a
 --- /dev/null
 +++ b/src/components/homesections/sections/serverGroups.ts
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,93 @@
 +/**
 + * JellyProxy-NG: the home by server, as Plex does. With merge_libraries off the proxy
 + * names each library "<name> [<server>]".
@@ -593,8 +593,7 @@ index 0000000..2d0c9ff
 +    elem.querySelectorAll<HTMLElement>('.serverTile').forEach(tile => {
 +        tile.addEventListener('click', () => {
 +            void appRouter.show(`/home?server=${encodeURIComponent(tile.dataset.server ?? '')}`);
-+            // the modern app's router does not settle the promise for a query-only change
-+            refreshAfterNavigation();
++            refreshAfterNavigation(true);
 +        });
 +    });
 +}
@@ -610,8 +609,12 @@ index 0000000..2d0c9ff
 + * sections were rendered for another server (data-server) is rendered again, through
 + * the home tab's own "settingschange" path.
 + */
-+function refreshAfterNavigation() {
++function refreshAfterNavigation(fromTile = false) {
 +    window.setTimeout(() => {
++        // When the page is reused (phone, desktop) no new view is shown, so appRouter.show()
++        // would wait forever and every later navigation would wait behind it (the app looked
++        // frozen after Back). Settle it: a no-op when a new page was shown (TV layout).
++        if (fromTile) appRouter.onViewShow();
 +        const sections = document.querySelector<HTMLElement>('#indexPage:not(.hide) #homeTab .sections.homeSectionsContainer');
 +        if (!sections || (sections.dataset.server ?? '') === (getServerFilter() ?? '')) return;
 +        sections.dispatchEvent(new CustomEvent('settingschange'));
@@ -620,8 +623,8 @@ index 0000000..2d0c9ff
 +
 +if (typeof window !== 'undefined') {
 +    // pushState navigation fires neither event: the tiles call it themselves
-+    window.addEventListener('hashchange', refreshAfterNavigation);
-+    window.addEventListener('popstate', refreshAfterNavigation);
++    window.addEventListener('hashchange', () => refreshAfterNavigation());
++    window.addEventListener('popstate', () => refreshAfterNavigation());
 +}
 diff --git a/src/scripts/homeSpotlight.ts b/src/scripts/homeSpotlight.ts
 index 6633008..78d3908 100644
