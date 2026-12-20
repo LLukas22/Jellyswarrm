@@ -294,10 +294,10 @@ index 0000000..d003ba5
 +}
 diff --git a/src/scripts/homeSpotlight.scss b/src/scripts/homeSpotlight.scss
 new file mode 100644
-index 0000000..0d6c122
+index 0000000..98befbb
 --- /dev/null
 +++ b/src/scripts/homeSpotlight.scss
-@@ -0,0 +1,359 @@
+@@ -0,0 +1,361 @@
 +// JellyProxy-NG: the Spotlight banner of the home tab (homeSpotlight.ts), with the look
 +// of the Abyss Spotlight add-on, and the home's background while it shows.
 +// Written for older TV browsers too: no inset, clamp(), min() or flex gap (margins and
@@ -311,12 +311,12 @@ index 0000000..0d6c122
 +    display: none !important;
 +}
 +
-+// The slide's backdrop, a 96 px PNG stretched to the screen (set by homeSpotlight.ts):
-+// soft like a blur but without a filter, cross-faded when the slide changes. Darkened
-+// so the rows stay readable.
-+html.homeSpotlight-followBackground {
-+    .backgroundContainer,
-+    .backgroundContainer.withBackdrop {
++// The slide's backdrop, blurred by the server and stretched to the screen (set by
++// homeSpotlight.ts), cross-faded when the slide changes, darkened so the rows stay
++// readable. Never during playback (the background is then transparent for the video).
++html.homeSpotlight-followBackground:not(.transparentDocument) {
++    .backgroundContainer:not(.backgroundContainer-transparent),
++    .backgroundContainer.withBackdrop:not(.backgroundContainer-transparent) {
 +        transition: background-image 0.9s ease;
 +        background:
 +            linear-gradient(180deg, rgba(12, 13, 15, 0.55) 0%, rgba(12, 13, 15, 0.82) 45%, rgba(12, 13, 15, 0.94) 100%),
@@ -421,13 +421,18 @@ index 0000000..0d6c122
 +// text above the buttons, both at the rows' left edge (free) or inside the box
 +.homeSpotlight-text {
 +    position: absolute;
++    // between the top of the box and the buttons: with the large TV fonts the block was
++    // taller than the box and the logo was cut at the top; now the logo shrinks instead
++    top: 7%;
 +    left: 4.4%;
 +    bottom: calc(11% + 4.4em);
 +    width: 46%;
 +    max-width: 42em;
 +    display: flex;
 +    flex-direction: column;
++    justify-content: flex-end;
 +    align-items: flex-start;
++    overflow: hidden;
 +}
 +
 +.homeSpotlight .homeSpotlight-text > * {
@@ -440,14 +445,16 @@ index 0000000..0d6c122
 +
 +.homeSpotlight-logo {
 +    display: block;
++    flex-shrink: 1;
++    min-height: 0;
 +    max-width: 100%;
-+    max-height: 8.5em;
++    max-height: 18vh;
 +    object-fit: contain;
 +    object-position: left bottom;
 +}
 +
 +.homeSpotlight-contained .homeSpotlight-logo {
-+    max-height: 6.5em;
++    max-height: 13vh;
 +}
 +
 +.homeSpotlight-title {
@@ -615,12 +622,6 @@ index 0000000..0d6c122
 +    height: 52vh;
 +}
 +
-+// read from the sofa: a bit larger
-+.layout-tv .homeSpotlight-text,
-+.layout-tv .homeSpotlight-buttons {
-+    font-size: 1.15em;
-+}
-+
 +.layout-mobile .homeSpotlight-free .homeSpotlight-box {
 +    height: 78vh;
 +    max-height: 40em;
@@ -632,6 +633,7 @@ index 0000000..0d6c122
 +}
 +
 +.layout-mobile .homeSpotlight-text {
++    top: 6%;
 +    left: 5%;
 +    right: 5%;
 +    bottom: 6.6em;
@@ -651,7 +653,7 @@ index 0000000..0d6c122
 +}
 +
 +.layout-mobile .homeSpotlight-logo {
-+    max-height: 5.5em;
++    max-height: 12vh;
 +}
 +
 +.layout-mobile .homeSpotlight-overview {
@@ -659,10 +661,10 @@ index 0000000..0d6c122
 +}
 diff --git a/src/scripts/homeSpotlight.ts b/src/scripts/homeSpotlight.ts
 new file mode 100644
-index 0000000..f2aadab
+index 0000000..6633008
 --- /dev/null
 +++ b/src/scripts/homeSpotlight.ts
-@@ -0,0 +1,428 @@
+@@ -0,0 +1,429 @@
 +/**
 + * JellyProxy-NG: a "Spotlight" banner at the top of the home tab (Continue Watching
 + * first, then the latest movies and series), with the look of the Abyss Spotlight
@@ -675,8 +677,8 @@ index 0000000..f2aadab
 + * - "contained": a rounded box as wide as the rows, under the header; "free": full
 + *   width, under the transparent header;
 + * - the home background follows the slide (html.homeSpotlight-followBackground): the
-+ *   slide's backdrop fetched as a 96 px PNG and stretched to the screen, soft like a
-+ *   blur without a filter, darkened and cross-faded. Off: the theme's own background.
++ *   slide's backdrop blurred by the server (480 px, Jellyfin's "blur" option) and
++ *   stretched to the screen, darkened and cross-faded: no blur filter on the TV. Off: the theme's own background.
 + *   Jellyfin's full-size blurred backdrops stay hidden on the home: too heavy on TVs.
 + *
 + * Slides move right to left (image and text); the Play / Info buttons stay in place,
@@ -772,9 +774,10 @@ index 0000000..f2aadab
 +        style.removeProperty('--homeSpotlight-background');
 +        return;
 +    }
-+    // 96 px PNG: small enough to be soft when stretched, and without JPEG blocks (a
-+    // 64 px JPEG stretched to the screen showed its 8x8 compression squares on the TV)
-+    const url = apiClient.getScaledImageUrl(owner, { type: 'Backdrop', maxWidth: 96, format: 'Png' });
++    // Blurred by the server (Jellyfin's "blur" image option, cached there): the TV only
++    // stretches a soft 480 px image. Stretching a tiny image left squares on the TV (a
++    // 64 px JPEG in 2.6.0, still visible with a 96 px PNG in 2.7.0).
++    const url = apiClient.getScaledImageUrl(owner, { type: 'Backdrop', maxWidth: 480, quality: 80, blur: 40 });
 +    style.setProperty('--homeSpotlight-background', `url("${url}")`);
 +}
 +

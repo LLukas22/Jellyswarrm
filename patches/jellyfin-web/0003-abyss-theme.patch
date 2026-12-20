@@ -3144,10 +3144,10 @@ index 0000000..fccd6f0
 +export default theme;
 diff --git a/src/themes/abyss/theme.scss b/src/themes/abyss/theme.scss
 new file mode 100644
-index 0000000..a1efc61
+index 0000000..a0282b9
 --- /dev/null
 +++ b/src/themes/abyss/theme.scss
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,157 @@
 +/*
 + * "Aurora" (JellyProxy-NG), the default theme. Its id stays "abyss" (users who picked
 + * it keep it): it starts from the Abyss theme for Jellyfin (abyss.css, vendored
@@ -3172,12 +3172,31 @@ index 0000000..a1efc61
 +    linear-gradient(118deg, rgba(255, 214, 90, 0) 8%, rgba(255, 214, 90, 0.05) 16%, rgba(255, 214, 90, 0) 25%),
 +    linear-gradient(180deg, #1d1d20 0%, #151517 55%, #111113 100%);
 +
-+html {
++html:not(.transparentDocument) {
 +    background-color: #121214;
 +}
 +
-+.backgroundContainer:not(.withBackdrop),
-+html.homeSpotlight-visible:not(.homeSpotlight-followBackground) .backgroundContainer {
++/*
++ * TV sizes. On TV browsers (webOS, Tizen) Jellyfin loads fonts.sized.scss, which sets
++ * the root font to 20 px from 720 px high and 27 px from 1000 px: every button, text
++ * and margin is measured on it, too large on a 55-65" screen. Aurora uses about 20%
++ * less, so more fits on each screen (the cards' widths follow the screen, not the font).
++ */
++html.layout-tv {
++    @media all and (min-height: 720px) {
++        font-size: 16px;
++    }
++
++    @media all and (min-height: 1000px) {
++        font-size: 21px;
++    }
++}
++
++// Never during playback: Jellyfin then makes the background transparent
++// (.backgroundContainer-transparent / html.transparentDocument) to show the video
++// underneath; 2.7.0 covered it.
++html:not(.transparentDocument) .backgroundContainer:not(.withBackdrop):not(.backgroundContainer-transparent),
++html.homeSpotlight-visible:not(.homeSpotlight-followBackground):not(.transparentDocument) .backgroundContainer:not(.backgroundContainer-transparent) {
 +    background: $aurora-background !important;
 +}
 +
