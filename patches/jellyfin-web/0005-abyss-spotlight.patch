@@ -1,9 +1,9 @@
 diff --git a/src/assets/spotlight/spotlight-loader.js b/src/assets/spotlight/spotlight-loader.js
 new file mode 100644
-index 0000000..b55ee9b
+index 0000000..87f7943
 --- /dev/null
 +++ b/src/assets/spotlight/spotlight-loader.js
-@@ -0,0 +1,478 @@
+@@ -0,0 +1,510 @@
 +/* eslint-disable */
 +// Abyss Spotlight 1.2.3 by Aum Gupta (MIT, see src/themes/abyss/LICENSE.abyss), from
 +// https://github.com/AumGupta/abyss-jellyfin/tree/bd6362a08a4a67c07cee1c2de91764549fc12d28/scripts/spotlight
@@ -11,7 +11,10 @@ index 0000000..b55ee9b
 +// of the banner look for cards, tabs and buttons too (Jellyfin 12 cards have no
 +// "focusable" class, so the remote could not leave the banner), distances are measured
 +// to the facing edge, moving up out of the banner goes to the active header tab and
-+// moving down from the header enters the banner.
++// moving down from the header enters the banner. While the banner is selected this page
++// takes the remote's keys and hands them to the frame (webOS kept them here, so the
++// remote only scrolled); the banner's backdrops are not copied behind the page (static
++// home background, see the abyss theme).
 +"use strict";
 +
 +(function () {
@@ -226,9 +229,34 @@ index 0000000..b55ee9b
 +    postToFrame(iframe, "tv-focus");
 +  }
 +
++  // JellyProxy-NG: the remote's keys while the banner is selected. On webOS they can stay
++  // with this page instead of reaching the frame (the page then only scrolled): this page
++  // takes them and hands them to the frame, which moves its own selection.
++  var FORWARD_KEYS = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Left", "Right", "Up", "Down",
++    "Enter", " ", "Backspace", "Escape", "GoBack"];
++  var FORWARD_KEYCODES = [13, 37, 38, 39, 40, 461, 10009];
++
++  function forwardKey(iframe, event) {
++    if (FORWARD_KEYS.indexOf(event.key) < 0 && FORWARD_KEYCODES.indexOf(event.keyCode) < 0) return false;
++    event.preventDefault();
++    event.stopPropagation();
++    safe(function () {
++      iframe.contentWindow.postMessage(
++        { type: "abyss-spotlight", action: "key", key: event.key, keyCode: event.keyCode },
++        window.location.origin
++      );
++    });
++    return true;
++  }
++
 +  document.addEventListener("keydown", function (event) {
-+    if (spotlightFocused) return; // events go straight to the iframe's own document while it holds focus
 +    if (!currentIframe || !currentIframe.isConnected) return;
++    var tvLayout = document.documentElement.classList.contains("layout-tv");
++    if (tvLayout && (spotlightFocused || document.activeElement === currentIframe)) {
++      spotlightFocused = true;
++      forwardKey(currentIframe, event);
++      return;
++    }
 +    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
 +
 +    var active = document.activeElement;
@@ -283,9 +311,8 @@ index 0000000..b55ee9b
 +      return;
 +    }
 +    if (event.data.action === "backdrop-sync") {
-+      if (document.documentElement.classList.contains("abyss-spotlight-visible")) {
-+        setSpotlightBackdrop(event.data.url);
-+      }
++      // JellyProxy-NG: the home keeps a static background (abyss theme.scss); changing,
++      // blurred backdrops behind the page cost too much on TVs.
 +      return;
 +    }
 +  });
@@ -398,6 +425,11 @@ index 0000000..b55ee9b
 +        iframe.src = spotlightUrl;
 +        iframe.title = "Abyss Spotlight";
 +        iframe.addEventListener("blur", function () { spotlightFocused = false; });
++        // JellyProxy-NG: selected by the page (e.g. Jellyfin's first focus on the home tab)
++        iframe.addEventListener("focus", function () {
++          spotlightFocused = true;
++          postToFrame(iframe, "tv-focus");
++        });
 +        var sections = homeTab.querySelector ? homeTab.querySelector(".sections") : null;
 +        homeTab.insertBefore(iframe, sections || homeTab.firstChild);
 +      }
@@ -1165,17 +1197,19 @@ index 0000000..c6f7628
 \ No newline at end of file
 diff --git a/src/assets/spotlight/spotlight.html b/src/assets/spotlight/spotlight.html
 new file mode 100644
-index 0000000..1ef62b3
+index 0000000..a9224ef
 --- /dev/null
 +++ b/src/assets/spotlight/spotlight.html
-@@ -0,0 +1,749 @@
+@@ -0,0 +1,780 @@
 +<!DOCTYPE html>
 +<!--
 +  Abyss Spotlight 1.2.3 by Aum Gupta (MIT, see src/themes/abyss/LICENSE.abyss), from
 +  https://github.com/AumGupta/abyss-jellyfin/tree/bd6362a08a4a67c07cee1c2de91764549fc12d28/scripts/spotlight
 +  JellyProxy-NG changes (search "JellyProxy-NG"): server and login from the host web
 +  client's ApiClient, TV layout detected on <html>, Italian labels, no update check
-+  against GitHub (and no update toast). Loaded by spotlight-loader.js from src/index.html.
++  against GitHub (and no update toast), remote keys also accepted when forwarded by the
++  host page, no slow zoom on TVs, playback through the host client's playback manager.
++  Loaded by spotlight-loader.js (src/scripts/abyssSpotlight.ts).
 +-->
 +<html lang="en">
 +
@@ -1296,42 +1330,54 @@ index 0000000..1ef62b3
 +
 +			const BACK_KEYCODES = new Set([461, 10009]); // webOS Back, Tizen Back
 +
-+			document.addEventListener('keydown', event => {
-+				if (!tvMode || paused || disposed) return;
-+				switch (event.key) {
++			// JellyProxy-NG: the keys are handled in one function, called by this frame's own
++			// keydown and by the host page, which forwards the remote's keys while the banner
++			// is selected (on webOS the keys can stay with the host page instead of reaching
++			// this frame, so the remote only scrolled the page). Arrow names from key or keyCode
++			// (older TV browsers may not fill event.key).
++			const KEY_NAMES = { 13: 'Enter', 37: 'ArrowLeft', 38: 'ArrowUp', 39: 'ArrowRight', 40: 'ArrowDown' };
++
++			function handleTvKey(key, keyCode) {
++				if (!tvMode || paused || disposed) return false;
++				const name = KEY_NAMES[keyCode] || key;
++				// First key with nothing highlighted yet: highlight the play button only
++				if (!tvActive) {
++					enterTvFocus();
++					if (name === 'ArrowLeft' || name === 'ArrowRight') return true;
++				}
++				switch (name) {
 +					case 'ArrowRight':
-+						event.preventDefault();
 +						setTvFocus(tvFocusIndex + 1);
-+						break;
++						return true;
 +					case 'ArrowLeft':
-+						event.preventDefault();
 +						setTvFocus(tvFocusIndex - 1);
-+						break;
++						return true;
 +					case 'Enter':
 +					case ' ':
-+						event.preventDefault();
 +						tvFocusables[tvFocusIndex]?.click();
-+						break;
++						return true;
 +					case 'ArrowDown':
-+						event.preventDefault();
 +						leaveWidget('down');
-+						break;
++						return true;
 +					case 'ArrowUp':
-+						event.preventDefault();
 +						leaveWidget('up');
-+						break;
++						return true;
 +					case 'Backspace':
 +					case 'Escape':
 +					case 'GoBack':
-+						event.preventDefault();
 +						leaveWidget('down');
-+						break;
++						return true;
 +					default:
-+						if (BACK_KEYCODES.has(event.keyCode)) {
-+							event.preventDefault();
++						if (BACK_KEYCODES.has(keyCode)) {
 +							leaveWidget('down');
++							return true;
 +						}
++						return false;
 +				}
++			}
++
++			document.addEventListener('keydown', event => {
++				if (handleTvKey(event.key, event.keyCode)) event.preventDefault();
 +			});
 +
 +			function normalizeAddress(value) {
@@ -1391,9 +1437,11 @@ index 0000000..1ef62b3
 +				return pill;
 +			}
 +
-+			// JellyProxy-NG: Italian labels when the web client is in Italian
-+			const ITALIAN = (() => { try { return /^it\b/i.test(window.top.document.documentElement.lang); } catch { return false; } })();
-+			const tr = (en, it) => (ITALIAN ? it : en);
++			// JellyProxy-NG: Italian labels when the web client is in Italian. Read at each
++			// use: the client sets <html lang> after loading its translations, which can be
++			// after this frame has started.
++			const isItalian = () => { try { return /^it\b/i.test(window.top.document.documentElement.lang); } catch { return false; } };
++			const tr = (en, it) => (isItalian() ? it : en);
 +
 +			function navigateTo(route) {
 +				try { window.top.location.hash = route; }
@@ -1448,7 +1496,8 @@ index 0000000..1ef62b3
 +				zoomAnimation?.cancel();
 +				zoomAnimation = null;
 +				image.style.transform = 'scale(1) translate(0, 0)';
-+				if (paused || reducedMotion.matches) return;
++				// JellyProxy-NG: no slow zoom on TVs, it costs too much there
++				if (paused || reducedMotion.matches || tvMode) return;
 +				const angle = Math.random() * Math.PI * 2;
 +				const panX = Math.cos(angle) * 1.5;
 +				const panY = Math.sin(angle) * 1.5;
@@ -1641,6 +1690,18 @@ index 0000000..1ef62b3
 +			}
 +
 +			function triggerPlayback(item, route) {
++				// JellyProxy-NG: play through the host client's playback manager (abyssSpotlight.ts),
++				// resuming where the user stopped; clicking a card does not play in the TV layout.
++				try {
++					const bridge = window.top.jellyproxySpotlight;
++					if (bridge) {
++						const resumeTicks = item._source === 'resume' ? item.UserData?.PlaybackPositionTicks || 0 : 0;
++						bridge.play({ id: item.Id, serverId: item.ServerId, startPositionTicks: resumeTicks });
++						return;
++					}
++				} catch (error) {
++					console.warn('[Abyss Spotlight] Could not play through the host client:', error);
++				}
 +				try {
 +					const parentDoc = window.top.document;
 +					const actionButton = parentDoc.querySelector(
@@ -1898,6 +1959,8 @@ index 0000000..1ef62b3
 +				if (action === 'pause') pause();
 +				if (action === 'resume') resume();
 +				if (action === 'tv-focus') enterTvFocus();
++				// JellyProxy-NG: a remote key forwarded by the host page
++				if (action === 'key') handleTvKey(event.data.key, event.data.keyCode);
 +			});
 +			document.addEventListener('visibilitychange', () => { document.hidden ? pause() : resume(); });
 +			window.addEventListener('pagehide', dispose, { once: true });
@@ -1932,17 +1995,68 @@ index 73d7183..13a2bcf 100644
  
  // Import site styles
  import './styles/site.scss';
+diff --git a/src/scripts/abyssSpotlight.scss b/src/scripts/abyssSpotlight.scss
+new file mode 100644
+index 0000000..fbdf959
+--- /dev/null
++++ b/src/scripts/abyssSpotlight.scss
+@@ -0,0 +1,18 @@
++// JellyProxy-NG: static background on the home tab while the Spotlight banner shows
++// (the loader sets html.abyss-spotlight-visible). No changing, blurred item backdrops
++// behind the page, which cost too much on TVs: a dark, softly lit background instead,
++// in the spirit of Plex's.
++
++html.abyss-spotlight-visible {
++    .backdropContainer {
++        display: none !important;
++    }
++
++    .backgroundContainer,
++    .backgroundContainer.withBackdrop {
++        background:
++            radial-gradient(ellipse 80% 60% at 15% 0%, rgba(229, 160, 13, 0.1), transparent 60%),
++            radial-gradient(ellipse 70% 60% at 100% 100%, rgba(40, 70, 110, 0.22), transparent 65%),
++            linear-gradient(180deg, #16171a 0%, #0c0d0f 100%) !important;
++    }
++}
 diff --git a/src/scripts/abyssSpotlight.ts b/src/scripts/abyssSpotlight.ts
 new file mode 100644
-index 0000000..48fec82
+index 0000000..29366e1
 --- /dev/null
 +++ b/src/scripts/abyssSpotlight.ts
-@@ -0,0 +1,16 @@
+@@ -0,0 +1,43 @@
 +/**
 + * JellyProxy-NG: loads the Abyss Spotlight banner of the home tab. Its files are
 + * in src/assets/spotlight and are copied to the build as they are; the loader is
 + * added as a plain script (a <script> in index.html would be bundled by webpack).
++ * abyssSpotlight.scss gives the home a static background while the banner shows.
++ * window.jellyproxySpotlight lets the banner start playback through the client's own
++ * playback manager (clicking a card does not play in the TV layout).
 + */
++import { playbackManager } from 'components/playback/playbackmanager';
++
++import './abyssSpotlight.scss';
++
++interface SpotlightPlayRequest {
++    id: string
++    serverId?: string
++    startPositionTicks?: number
++}
++
++declare global {
++    interface Window {
++        jellyproxySpotlight?: { play: (request: SpotlightPlayRequest) => Promise<unknown> }
++    }
++}
++
++window.jellyproxySpotlight = {
++    play: ({ id, serverId, startPositionTicks }) => playbackManager.play({
++        ids: [ id ],
++        serverId: serverId ?? window.ApiClient?.serverId(),
++        startPositionTicks: startPositionTicks ?? 0
++    })
++};
++
 +function load() {
 +    const script = document.createElement('script');
 +    script.src = 'assets/spotlight/spotlight-loader.js';

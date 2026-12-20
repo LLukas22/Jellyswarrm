@@ -1,6 +1,6 @@
 # Abyss theme, Spotlight banner and plugin features: plan
 
-Started 2026-12-20. Steps 1–3 are done (theme in 2.3.0, quality badges and Spotlight in 2.4.0); step 4 is still to do.
+Started 2026-12-20. Steps 1–3 are done (theme in 2.3.0, quality badges and Spotlight in 2.4.0, TV fixes in 2.4.1); step 4 is still to do.
 
 ## Why this lives in the proxy
 
@@ -18,7 +18,7 @@ The way to customise is a numbered patch in `patches/jellyfin-web/`, as for "TV 
 - Frosted glass (`backdrop-filter`) stays as upstream, on TVs too.
 - Quality badges and Spotlight ship together with the theme in **one deployed version, 2.4.0** (2.3.0, the
   theme alone, was published but never deployed).
-- **No brand logos** (Dolby, DTS): Material icons and plain text only.
+- **No brand logos** (Dolby, DTS); since 2.4.1 the badges are text pills, styled like Spotlight's.
 - Plugin features to rebuild as client patches: quality badges (done), automatic intro/outro skipping,
   subtitle styling, bookmarks in the player, spoiler-free mode.
 
@@ -26,13 +26,17 @@ The way to customise is a numbered patch in `patches/jellyfin-web/`, as for "TV 
 
 ## 2. Quality badges: done (2.4.0, patch 0004)
 
-On posters and, larger, on the item page above the Video / Audio / Subtitles rows. How it works: "Fork features"
-in `CLAUDE.md`.
+On posters and, a bit larger, on the item page above the Video / Audio / Subtitles rows. How it works: "Fork features"
+in `CLAUDE.md`. 2.4.1, after the maintainer saw 2.4.0 on the TV: text pills like Spotlight's (the icons were too big and
+unreadable there).
 
 ## 3. Spotlight banner: done (2.4.0, patch 0005)
 
 Spotlight 1.2.3 (`bd6362a`) bundled in `src/assets/spotlight/` with the changes listed in `CLAUDE.md`; the remote
 navigation in and out of the banner was fixed for Jellyfin 12 and checked with arrow keys in the TV layout.
+2.4.1, after the maintainer tried 2.4.0 on the TV: remote keys handed to the banner by the page (on webOS the remote
+only scrolled), Play through the client's playback manager, and a static home background (no changing backdrops, no
+slow zoom on TVs: too heavy there).
 
 ## 4. Remaining plugin features (next, one patch each)
 
