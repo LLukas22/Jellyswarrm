@@ -310,6 +310,22 @@ Know these before touching the areas; each has tests under `src/http_tests/` or 
     on Back there instead of returning to the main home.
   - With fewer than two servers (or merged libraries) the home is unchanged. Not yet by server: the desktop app bar and
     the navigation drawer (they still show "Film [Texd86]").
+- **Smoother TVs** (2.9.0, `patches/jellyfin-web/0008-tv-performance.patch`, any theme):
+  - **Rows move as one GPU layer on LG TVs.** `lib/scroller/index.js` forced the browser's own smooth scroll on webOS
+    (`browser.web0s`, for the Magic Remote wheel): it repaints the whole row on every frame and stuttered. In the TV layout
+    the animated (transform) scroll is used, as on the other TVs; the wheel is bounded at both ends there (the TV layout
+    bounds `slideTo` only at the start, for the centered focus, so the wheel "ran off the screen"). The page scrolls
+    smoothly between rows on webOS too (`appSettings.enableSmoothScroll` default; Settings can turn it off).
+    Chrome on a Mac shows 60 fps either way, also with the CPU slowed 6x: the gain can only be measured on the TV.
+  - **Images ahead of the remote** (`scripts/tvPrefetch.ts`, rules in `tvPrefetchRules.ts`, unit-tested): when the
+    focus rests on a card (250 ms), the next 8 / previous 3 posters of a row, or the rest of the grid row and the next
+    two rows, are fetched, at most 4 at a time, and shown through Jellyfin's own loader; after 600 ms on a card its
+    backdrop is fetched at the exact address of `components/backdrop/backdrop.js` (same options, same order), so the
+    title page opens with it (checked: the page then asks nothing from the network). In rows on TVs the images are no
+    longer emptied when they leave the screen (`imageLoader.keepLoaded`); grids still release theirs.
+  - **Lighter**: TV posters at quality 85 instead of 96 (`cardbuilder/utils/url.ts`, about half the bytes); no glass
+    (`backdrop-filter`) inside cards on TVs (`tvPerformance.scss`: badges, indicators, progress bars); the Spotlight
+    banner's images carry their tag (cached a year) and the next slide's images are fetched in advance.
 - **Dashboard theme kept on the device** (2.7.1, `patches/jellyfin-web/0006-dashboard-theme.patch`): Jellyfin saves the
   dashboard theme (`dashboardTheme`) in the server's display preferences, which the proxy shares with the **servers'
   own web clients (the server panels)**. Through the proxy users are not administrators, so the dashboard theme field is
