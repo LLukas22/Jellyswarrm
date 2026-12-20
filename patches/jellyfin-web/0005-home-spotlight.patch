@@ -1,3 +1,223 @@
+diff --git a/src/apps/modern/features/preferences/components/DisplayPreferences.tsx b/src/apps/modern/features/preferences/components/DisplayPreferences.tsx
+index 9f653db..dd4c633 100644
+--- a/src/apps/modern/features/preferences/components/DisplayPreferences.tsx
++++ b/src/apps/modern/features/preferences/components/DisplayPreferences.tsx
+@@ -16,6 +16,7 @@ import { LayoutMode } from 'constants/layoutMode';
+ import { useApi } from 'hooks/useApi';
+ import { useThemes } from 'hooks/useThemes';
+ import globalize from 'lib/globalize';
++import { AURORA_THEME_ID } from 'scripts/auroraSettings';
+ 
+ import { useScreensavers } from '../hooks/useScreensavers';
+ import type { DisplaySettingsValues } from '../types/displaySettingsValues';
+@@ -76,6 +77,60 @@ export function DisplayPreferences({ onChange, values }: Readonly<DisplayPrefere
+                 </FormControl>
+             ) }
+ 
++            { /* JellyProxy-NG: settings of the Aurora theme, only while it is selected */ }
++            { values.theme === AURORA_THEME_ID && (
++                <Fragment>
++                    <FormControl fullWidth>
++                        <FormControlLabel
++                            aria-describedby='display-settings-aurora-spotlight-description'
++                            control={
++                                <Checkbox
++                                    checked={values.auroraSpotlight}
++                                    onChange={onChange}
++                                />
++                            }
++                            label={globalize.translate('AuroraSpotlight')}
++                            name='auroraSpotlight'
++                        />
++                        <FormHelperText id='display-settings-aurora-spotlight-description'>
++                            {globalize.translate('AuroraSpotlightHelp')}
++                        </FormHelperText>
++                    </FormControl>
++
++                    <FormControl fullWidth disabled={!values.auroraSpotlight}>
++                        <InputLabel id='display-settings-aurora-style-label'>{globalize.translate('AuroraSpotlightStyle')}</InputLabel>
++                        <Select
++                            inputProps={{
++                                name: 'auroraSpotlightStyle'
++                            }}
++                            labelId='display-settings-aurora-style-label'
++                            onChange={onChange}
++                            value={values.auroraSpotlightStyle}
++                        >
++                            <MenuItem value='contained'>{globalize.translate('AuroraSpotlightStyleContained')}</MenuItem>
++                            <MenuItem value='free'>{globalize.translate('AuroraSpotlightStyleFree')}</MenuItem>
++                        </Select>
++                    </FormControl>
++
++                    <FormControl fullWidth disabled={!values.auroraSpotlight}>
++                        <FormControlLabel
++                            aria-describedby='display-settings-aurora-background-description'
++                            control={
++                                <Checkbox
++                                    checked={values.auroraSpotlightBackground}
++                                    onChange={onChange}
++                                />
++                            }
++                            label={globalize.translate('AuroraSpotlightBackground')}
++                            name='auroraSpotlightBackground'
++                        />
++                        <FormHelperText id='display-settings-aurora-background-description'>
++                            {globalize.translate('AuroraSpotlightBackgroundHelp')}
++                        </FormHelperText>
++                    </FormControl>
++                </Fragment>
++            ) }
++
+             <FormControl fullWidth>
+                 <FormControlLabel
+                     aria-describedby='display-settings-disable-css-description'
+diff --git a/src/apps/modern/features/preferences/hooks/useDisplaySettings.ts b/src/apps/modern/features/preferences/hooks/useDisplaySettings.ts
+index ad608fc..a5802b6 100644
+--- a/src/apps/modern/features/preferences/hooks/useDisplaySettings.ts
++++ b/src/apps/modern/features/preferences/hooks/useDisplaySettings.ts
+@@ -7,6 +7,7 @@ import layoutManager from 'components/layoutManager';
+ import { AppFeature } from 'constants/appFeature';
+ import { useApi } from 'hooks/useApi';
+ import themeManager from 'scripts/themeManager';
++import { getAuroraSettings, setAuroraSettings, type SpotlightStyle } from 'scripts/auroraSettings';
+ import { currentSettings, UserSettings } from 'scripts/settings/userSettings';
+ 
+ import type { DisplaySettingsValues } from '../types/displaySettingsValues';
+@@ -83,7 +84,11 @@ async function loadDisplaySettings({
+ 
+     await settings.setUserInfo(userId, api);
+ 
++    const aurora = getAuroraSettings(settings);
+     const displaySettings = {
++        auroraSpotlight: aurora.spotlight,
++        auroraSpotlightBackground: aurora.spotlightBackground,
++        auroraSpotlightStyle: aurora.spotlightStyle,
+         customCss: settings.customCss() || '',
+         dashboardTheme: settings.dashboardTheme() || defaultTheme?.id || FALLBACK_THEME_ID,
+         dateTimeLocale: settings.dateTimeLocale() || 'auto',
+@@ -151,6 +156,11 @@ async function saveDisplaySettings({
+     userSettings.backdropScreensaverInterval(newDisplaySettings.backdropScreensaverInterval);
+     userSettings.slideshowInterval(newDisplaySettings.slideshowInterval);
+     userSettings.theme(newDisplaySettings.theme);
++    setAuroraSettings(userSettings, {
++        spotlight: newDisplaySettings.auroraSpotlight,
++        spotlightStyle: newDisplaySettings.auroraSpotlightStyle as SpotlightStyle,
++        spotlightBackground: newDisplaySettings.auroraSpotlightBackground
++    });
+ 
+     layoutManager.setLayout(normalizeValue(newDisplaySettings.layout));
+ 
+diff --git a/src/apps/modern/features/preferences/types/displaySettingsValues.ts b/src/apps/modern/features/preferences/types/displaySettingsValues.ts
+index 961fc1d..2e876e7 100644
+--- a/src/apps/modern/features/preferences/types/displaySettingsValues.ts
++++ b/src/apps/modern/features/preferences/types/displaySettingsValues.ts
+@@ -1,4 +1,8 @@
+ export interface DisplaySettingsValues {
++    // JellyProxy-NG: Aurora theme (scripts/auroraSettings)
++    auroraSpotlight: boolean;
++    auroraSpotlightBackground: boolean;
++    auroraSpotlightStyle: string;
+     customCss: string;
+     dashboardTheme: string;
+     dateTimeLocale: string;
+diff --git a/src/components/displaySettings/displaySettings.js b/src/components/displaySettings/displaySettings.js
+index 1205f39..068c984 100644
+--- a/src/components/displaySettings/displaySettings.js
++++ b/src/components/displaySettings/displaySettings.js
+@@ -16,6 +16,7 @@ import globalize from '../../lib/globalize';
+ import loading from '../loading/loading';
+ import skinManager from '../../scripts/themeManager';
+ import Events from '../../utils/events.ts';
++import { AURORA_THEME_ID, getAuroraSettings, setAuroraSettings } from '../../scripts/auroraSettings';
+ import toast from '../toast/toast';
+ 
+ import template from './displaySettings.template.html';
+@@ -74,6 +75,20 @@ function showOrHideMissingEpisodesField(context) {
+     context.querySelector('.fldDisplayMissingEpisodes').classList.remove('hide');
+ }
+ 
++// JellyProxy-NG: the Aurora theme's settings, visible only while it is the selected theme
++function updateAuroraVisibility(context) {
++    const isAurora = context.querySelector('#selectTheme').value === AURORA_THEME_ID;
++    context.querySelector('.fldAurora').classList.toggle('hide', !isAurora);
++}
++
++function loadAurora(context, userSettings) {
++    const aurora = getAuroraSettings(userSettings);
++    context.querySelector('#chkAuroraSpotlight').checked = aurora.spotlight;
++    context.querySelector('#selectAuroraSpotlightStyle').value = aurora.spotlightStyle;
++    context.querySelector('#chkAuroraSpotlightBackground').checked = aurora.spotlightBackground;
++    updateAuroraVisibility(context);
++}
++
+ function loadForm(context, user, userSettings) {
+     if (appHost.supports(AppFeature.DisplayLanguage)) {
+         context.querySelector('.languageSection').classList.remove('hide');
+@@ -113,6 +128,7 @@ function loadForm(context, user, userSettings) {
+     }
+ 
+     fillThemes(context.querySelector('#selectTheme'), userSettings.theme());
++    loadAurora(context, userSettings);
+     fillThemes(context.querySelector('#selectDashboardTheme'), userSettings.dashboardTheme());
+ 
+     loadScreensavers(context, userSettings);
+@@ -161,6 +177,11 @@ function saveUser(context, user, userSettingsInstance, apiClient) {
+     userSettingsInstance.enableThemeSongs(context.querySelector('#chkThemeSong').checked);
+     userSettingsInstance.enableThemeVideos(context.querySelector('#chkThemeVideo').checked);
+     userSettingsInstance.theme(context.querySelector('#selectTheme').value);
++    setAuroraSettings(userSettingsInstance, {
++        spotlight: context.querySelector('#chkAuroraSpotlight').checked,
++        spotlightStyle: context.querySelector('#selectAuroraSpotlightStyle').value,
++        spotlightBackground: context.querySelector('#chkAuroraSpotlightBackground').checked
++    });
+     userSettingsInstance.dashboardTheme(context.querySelector('#selectDashboardTheme').value);
+     userSettingsInstance.screensaver(context.querySelector('.selectScreensaver').value);
+     userSettingsInstance.backdropScreensaverInterval(context.querySelector('#txtBackdropScreensaverInterval').value);
+@@ -226,6 +247,7 @@ function onSubmit(e) {
+ function embed(options, self) {
+     options.element.innerHTML = globalize.translateHtml(template, 'core');
+     options.element.querySelector('form').addEventListener('submit', onSubmit.bind(self));
++    options.element.querySelector('#selectTheme').addEventListener('change', () => updateAuroraVisibility(options.element));
+     if (options.enableSaveButton) {
+         options.element.querySelector('.btnSave').classList.remove('hide');
+     }
+diff --git a/src/components/displaySettings/displaySettings.template.html b/src/components/displaySettings/displaySettings.template.html
+index 8f5a1c7..6c7ef3b 100644
+--- a/src/components/displaySettings/displaySettings.template.html
++++ b/src/components/displaySettings/displaySettings.template.html
+@@ -181,6 +181,32 @@ <h2 class="sectionTitle">
+         <select id="selectTheme" is="emby-select" label="${LabelTheme}"></select>
+     </div>
+ 
++    <!-- JellyProxy-NG: settings of the Aurora theme, shown only while it is selected -->
++    <div class="fldAurora hide">
++        <div class="checkboxContainer checkboxContainer-withDescription">
++            <label>
++                <input type="checkbox" is="emby-checkbox" id="chkAuroraSpotlight" />
++                <span>${AuroraSpotlight}</span>
++            </label>
++            <div class="fieldDescription checkboxFieldDescription">${AuroraSpotlightHelp}</div>
++        </div>
++
++        <div class="selectContainer">
++            <select id="selectAuroraSpotlightStyle" is="emby-select" label="${AuroraSpotlightStyle}">
++                <option value="contained">${AuroraSpotlightStyleContained}</option>
++                <option value="free">${AuroraSpotlightStyleFree}</option>
++            </select>
++        </div>
++
++        <div class="checkboxContainer checkboxContainer-withDescription">
++            <label>
++                <input type="checkbox" is="emby-checkbox" id="chkAuroraSpotlightBackground" />
++                <span>${AuroraSpotlightBackground}</span>
++            </label>
++            <div class="fieldDescription checkboxFieldDescription">${AuroraSpotlightBackgroundHelp}</div>
++        </div>
++    </div>
++
+     <div class="checkboxContainer checkboxContainer-withDescription">
+         <label>
+             <input type="checkbox" is="emby-checkbox" id="chkDisableCustomCss" />
 diff --git a/src/index.jsx b/src/index.jsx
 index 73d7183..7080154 100644
 --- a/src/index.jsx
@@ -11,26 +231,90 @@ index 73d7183..7080154 100644
  
  // Import site styles
  import './styles/site.scss';
+diff --git a/src/scripts/auroraSettings.ts b/src/scripts/auroraSettings.ts
+new file mode 100644
+index 0000000..d003ba5
+--- /dev/null
++++ b/src/scripts/auroraSettings.ts
+@@ -0,0 +1,55 @@
++/**
++ * JellyProxy-NG: settings of the "Aurora" theme (theme id "abyss": the id stays so the
++ * users who picked it keep it). They are shown in Settings > Display only while Aurora
++ * is the selected theme, and take effect only with it. Stored per device, like the
++ * other display settings (a TV and a phone can differ).
++ */
++import type { UserSettings } from 'scripts/settings/userSettings';
++
++export const AURORA_THEME_ID = 'abyss';
++
++export type SpotlightStyle = 'contained' | 'free';
++
++export interface AuroraSettings {
++    /** the Spotlight banner at the top of the home tab */
++    spotlight: boolean
++    /** in a rounded box as wide as the rows, or full width under the header */
++    spotlightStyle: SpotlightStyle
++    /** the home background follows the banner's slide */
++    spotlightBackground: boolean
++}
++
++export const AURORA_SETTING_KEYS = [ 'auroraSpotlight', 'auroraSpotlightStyle', 'auroraSpotlightBackground' ];
++
++export const AURORA_DEFAULTS: AuroraSettings = {
++    spotlight: true,
++    spotlightStyle: 'contained',
++    spotlightBackground: true
++};
++
++function readBoolean(settings: UserSettings, key: string, fallback: boolean) {
++    const value = settings.get(key, false);
++    if (value === 'true') return true;
++    if (value === 'false') return false;
++    return fallback;
++}
++
++export function getAuroraSettings(settings: UserSettings): AuroraSettings {
++    const style = settings.get('auroraSpotlightStyle', false);
++    return {
++        spotlight: readBoolean(settings, 'auroraSpotlight', AURORA_DEFAULTS.spotlight),
++        spotlightStyle: style === 'free' || style === 'contained' ? style : AURORA_DEFAULTS.spotlightStyle,
++        spotlightBackground: readBoolean(settings, 'auroraSpotlightBackground', AURORA_DEFAULTS.spotlightBackground)
++    };
++}
++
++export function setAuroraSettings(settings: UserSettings, values: AuroraSettings) {
++    settings.set('auroraSpotlight', String(values.spotlight), false);
++    settings.set('auroraSpotlightStyle', values.spotlightStyle, false);
++    settings.set('auroraSpotlightBackground', String(values.spotlightBackground), false);
++}
++
++/** The theme on screen is Aurora (the theme manager sets <html data-theme>). */
++export function isAuroraActive() {
++    return document.documentElement.getAttribute('data-theme') === AURORA_THEME_ID;
++}
 diff --git a/src/scripts/homeSpotlight.scss b/src/scripts/homeSpotlight.scss
 new file mode 100644
-index 0000000..4f52332
+index 0000000..0d6c122
 --- /dev/null
 +++ b/src/scripts/homeSpotlight.scss
-@@ -0,0 +1,277 @@
+@@ -0,0 +1,359 @@
 +// JellyProxy-NG: the Spotlight banner of the home tab (homeSpotlight.ts), with the look
 +// of the Abyss Spotlight add-on, and the home's background while it shows.
-+// Written for older TV browsers too: no inset, clamp() or flex gap (margins instead);
-+// mask-image (autoprefixed) for the fade at the bottom.
++// Written for older TV browsers too: no inset, clamp(), min() or flex gap (margins and
++// width + max-width instead); mask-image (autoprefixed) for the fade of the free banner.
 +
-+// ---------- home background (follows the banner) ----------
-+html.homeSpotlight-visible {
-+    .backdropContainer {
-+        display: none !important;
-+    }
++// ---------- home background ----------
++// Jellyfin's full-size, blurred backdrops are hidden on the home while the banner
++// shows (too heavy on TVs); the theme's own background stays, unless the background
++// follows the banner.
++html.homeSpotlight-visible .backdropContainer {
++    display: none !important;
++}
 +
-+    // The slide's backdrop, 64 px wide, stretched to the screen (set by homeSpotlight.ts):
-+    // soft like a blur but without a filter, cross-faded when the slide changes. Darkened
-+    // so the rows stay readable; the gradient alone when there is no image.
++// The slide's backdrop, a 96 px PNG stretched to the screen (set by homeSpotlight.ts):
++// soft like a blur but without a filter, cross-faded when the slide changes. Darkened
++// so the rows stay readable.
++html.homeSpotlight-followBackground {
 +    .backgroundContainer,
 +    .backgroundContainer.withBackdrop {
 +        transition: background-image 0.9s ease;
@@ -39,37 +323,77 @@ index 0000000..4f52332
 +            var(--homeSpotlight-background, none) center / cover no-repeat,
 +            linear-gradient(180deg, #16171a 0%, #0c0d0f 100%) !important;
 +    }
++}
 +
-+    // the banner starts under the (transparent) header
-+    #indexPage.homePage {
-+        padding-top: 0 !important;
-+    }
++// The free banner starts under the (transparent) header
++html.homeSpotlight-free #indexPage.homePage {
++    padding-top: 0 !important;
 +}
 +
 +// ---------- banner ----------
 +.homeSpotlight {
++    color: #fff;
++}
++
++.homeSpotlight-box {
 +    position: relative;
++    overflow: hidden;
++}
++
++.homeSpotlight-free .homeSpotlight-box {
 +    height: 64vh;
 +    min-height: 22em;
 +    max-height: 48em;
 +    margin-bottom: 1.2em;
++}
++
++// In a box as wide as the rows (the section has Jellyfin's padded-left / -right),
++// with the cards' rounding
++.homeSpotlight-contained {
++    margin: 0.4em 0 1.4em;
++}
++
++.homeSpotlight-contained .homeSpotlight-box {
++    // the cards' inner margin, so the box lines up with the posters below
++    margin: 0 0.95em;
++    height: 46vh;
++    min-height: 18em;
++    max-height: 34em;
++    border-radius: var(--jf-card-borderRadius, 12px);
++    background: #0c0d0f;
++    box-shadow: 0 0.8em 2em rgba(0, 0, 0, 0.45);
++}
++
++.homeSpotlight-stage {
++    position: absolute;
++    top: 0;
++    right: 0;
++    bottom: 0;
++    left: 0;
 +    overflow: hidden;
-+    color: #fff;
++}
++
++// One slide (image, shade, text); a new one comes in from the right and pushes the old
++// one out to the left (homeSpotlight.ts sets the transforms)
++.homeSpotlight-slide {
++    position: absolute;
++    top: 0;
++    right: 0;
++    bottom: 0;
++    left: 0;
++    transition: transform 0.65s cubic-bezier(0.22, 0.61, 0.36, 1);
 +}
 +
 +.homeSpotlight-backdrop {
 +    position: absolute;
 +    top: 0;
-+    right: 0;
-+    bottom: 0;
 +    left: 0;
 +    width: 100%;
 +    height: 100%;
 +    object-fit: cover;
 +    object-position: center 20%;
 +    opacity: 0;
-+    transition: opacity 0.6s ease;
-+    mask-image: linear-gradient(180deg, #000 55%, transparent 100%);
++    transition: opacity 0.5s ease;
 +
 +    &.is-loaded {
 +        opacity: 1;
@@ -78,27 +402,29 @@ index 0000000..4f52332
 +
 +.homeSpotlight-shade {
 +    position: absolute;
-+    mask-image: linear-gradient(180deg, #000 55%, transparent 100%);
 +    top: 0;
 +    right: 0;
 +    bottom: 0;
 +    left: 0;
 +    background:
 +        linear-gradient(90deg, rgba(12, 13, 15, 0.85) 0%, rgba(12, 13, 15, 0.5) 38%, rgba(12, 13, 15, 0) 70%),
-+        linear-gradient(180deg, rgba(12, 13, 15, 0.55) 0%, rgba(12, 13, 15, 0) 22%);
++        linear-gradient(0deg, rgba(12, 13, 15, 0.6) 0%, rgba(12, 13, 15, 0) 40%),
++        linear-gradient(180deg, rgba(12, 13, 15, 0.45) 0%, rgba(12, 13, 15, 0) 22%);
 +}
 +
-+.homeSpotlight-content {
-+    position: absolute;
-+    left: 4.4%; // as the rows' padded-left
-+    bottom: 11%;
-+    max-width: min(46%, 42em);
-+    display: flex;
-+    flex-direction: column;
-+    align-items: flex-start;
++// the free banner fades into the page
++.homeSpotlight-free .homeSpotlight-backdrop,
++.homeSpotlight-free .homeSpotlight-shade {
++    mask-image: linear-gradient(180deg, #000 55%, transparent 100%);
 +}
 +
++// text above the buttons, both at the rows' left edge (free) or inside the box
 +.homeSpotlight-text {
++    position: absolute;
++    left: 4.4%;
++    bottom: calc(11% + 4.4em);
++    width: 46%;
++    max-width: 42em;
 +    display: flex;
 +    flex-direction: column;
 +    align-items: flex-start;
@@ -114,10 +440,14 @@ index 0000000..4f52332
 +
 +.homeSpotlight-logo {
 +    display: block;
-+    max-width: min(28em, 100%);
++    max-width: 100%;
 +    max-height: 8.5em;
 +    object-fit: contain;
 +    object-position: left bottom;
++}
++
++.homeSpotlight-contained .homeSpotlight-logo {
++    max-height: 6.5em;
 +}
 +
 +.homeSpotlight-title {
@@ -151,7 +481,8 @@ index 0000000..4f52332
 +}
 +
 +.homeSpotlight-progress {
-+    width: min(24em, 100%);
++    width: 24em;
++    max-width: 100%;
 +    height: 0.2em;
 +    border-radius: 0.2em;
 +    background: rgba(255, 255, 255, 0.2);
@@ -173,10 +504,23 @@ index 0000000..4f52332
 +    line-height: 1.45;
 +}
 +
++.homeSpotlight-contained .homeSpotlight-overview {
++    -webkit-line-clamp: 2;
++}
++
++// the buttons stay while the slides move
 +.homeSpotlight-buttons {
++    position: absolute;
++    left: 4.4%;
++    bottom: 11%;
++    z-index: 2;
 +    display: flex;
 +    align-items: center;
-+    padding-top: 1.05em;
++}
++
++.homeSpotlight-contained .homeSpotlight-text,
++.homeSpotlight-contained .homeSpotlight-buttons {
++    left: 4%;
 +}
 +
 +.homeSpotlight-play,
@@ -187,7 +531,7 @@ index 0000000..4f52332
 +    border: 0;
 +    cursor: pointer;
 +    font: inherit;
-+    transition: transform 0.15s ease, background-color 0.15s ease, color 0.15s ease, outline-color 0.15s ease;
++    transition: transform 0.15s ease, background-color 0.15s ease, color 0.15s ease;
 +}
 +
 +.homeSpotlight-play {
@@ -217,9 +561,9 @@ index 0000000..4f52332
 +    transform: scale(1.04);
 +}
 +
-+// Remote control, Apple TV-like (as the abyss theme on TVs): glass at rest, white with
-+// dark text and slightly larger when focused, no ring (Jellyfin also removes the
-+// outline of focused buttons, hence !important).
++// Remote control, Apple TV-like (as the theme on TVs): glass at rest, white with dark
++// text and slightly larger when focused, no ring (Jellyfin also removes the outline of
++// focused buttons, hence !important).
 +.homeSpotlight-play:focus,
 +.homeSpotlight-info:focus {
 +    outline: none !important;
@@ -242,6 +586,7 @@ index 0000000..4f52332
 +    position: absolute;
 +    left: 50%;
 +    bottom: 1.2em;
++    z-index: 2;
 +    display: flex;
 +    transform: translateX(-50%);
 +}
@@ -261,34 +606,52 @@ index 0000000..4f52332
 +}
 +
 +// ---------- layouts ----------
-+.layout-tv .homeSpotlight {
++.layout-tv .homeSpotlight-free .homeSpotlight-box {
 +    height: 66vh;
 +}
 +
++.layout-tv .homeSpotlight-contained .homeSpotlight-box {
++    margin: 0;
++    height: 52vh;
++}
++
 +// read from the sofa: a bit larger
-+.layout-tv .homeSpotlight-content {
++.layout-tv .homeSpotlight-text,
++.layout-tv .homeSpotlight-buttons {
 +    font-size: 1.15em;
 +}
 +
-+.layout-mobile .homeSpotlight {
-+    height: min(78vh, 40em);
++.layout-mobile .homeSpotlight-free .homeSpotlight-box {
++    height: 78vh;
++    max-height: 40em;
 +}
 +
-+.layout-mobile .homeSpotlight-content {
++.layout-mobile .homeSpotlight-contained .homeSpotlight-box {
++    height: 60vh;
++    max-height: 32em;
++}
++
++.layout-mobile .homeSpotlight-text {
 +    left: 5%;
 +    right: 5%;
-+    bottom: 3.5em;
++    bottom: 6.6em;
++    width: auto;
 +    max-width: none;
++}
++
++.layout-mobile .homeSpotlight-buttons {
++    left: 5%;
++    bottom: 3em;
 +}
 +
 +.layout-mobile .homeSpotlight-shade {
 +    background:
-+        linear-gradient(0deg, rgba(12, 13, 15, 0.6) 0%, rgba(12, 13, 15, 0.45) 40%, rgba(12, 13, 15, 0) 75%),
++        linear-gradient(0deg, rgba(12, 13, 15, 0.75) 0%, rgba(12, 13, 15, 0.45) 45%, rgba(12, 13, 15, 0) 75%),
 +        linear-gradient(180deg, rgba(12, 13, 15, 0.55) 0%, rgba(12, 13, 15, 0) 22%);
 +}
 +
 +.layout-mobile .homeSpotlight-logo {
-+    max-height: 6em;
++    max-height: 5.5em;
 +}
 +
 +.layout-mobile .homeSpotlight-overview {
@@ -296,10 +659,10 @@ index 0000000..4f52332
 +}
 diff --git a/src/scripts/homeSpotlight.ts b/src/scripts/homeSpotlight.ts
 new file mode 100644
-index 0000000..7637830
+index 0000000..f2aadab
 --- /dev/null
 +++ b/src/scripts/homeSpotlight.ts
-@@ -0,0 +1,374 @@
+@@ -0,0 +1,428 @@
 +/**
 + * JellyProxy-NG: a "Spotlight" banner at the top of the home tab (Continue Watching
 + * first, then the latest movies and series), with the look of the Abyss Spotlight
@@ -307,18 +670,21 @@ index 0000000..7637830
 + * reaches like any other control. (2.4.x loaded the add-on in an iframe; the LG webOS
 + * remote could not move through it.)
 + *
-+ * - The carousel turns every few seconds. While the remote is being used on the banner it
-+ *   waits (IDLE_MS after the last key); Left on Play / Right on Info change slide by hand.
-+ *   The buttons are built once and keep the focus across slides (Jellyfin focuses Play
-+ *   when the home opens on a TV, so pausing for as long as the banner had the focus kept
-+ *   the carousel still).
-+ * - Play goes through the client's playback manager (resuming where the user stopped),
-+ *   Info opens the item.
-+ * - While the banner shows, html.homeSpotlight-visible gives the home a background that
-+ *   follows the carousel (homeSpotlight.scss): the backdrop of the slide on screen, fetched
-+ *   64 px wide and stretched to the screen, so it looks blurred without a blur filter,
-+ *   darkened, with a cross-fade. Jellyfin's own full-size blurred backdrops stay hidden
-+ *   on the home: they were too heavy for the TV.
++ * Only with the Aurora theme, and as set in Settings > Display (auroraSettings.ts):
++ * - the banner on or off;
++ * - "contained": a rounded box as wide as the rows, under the header; "free": full
++ *   width, under the transparent header;
++ * - the home background follows the slide (html.homeSpotlight-followBackground): the
++ *   slide's backdrop fetched as a 96 px PNG and stretched to the screen, soft like a
++ *   blur without a filter, darkened and cross-faded. Off: the theme's own background.
++ *   Jellyfin's full-size blurred backdrops stay hidden on the home: too heavy on TVs.
++ *
++ * Slides move right to left (image and text); the Play / Info buttons stay in place,
++ * so they keep the focus across slides and act on the slide on screen. The carousel
++ * turns every few seconds and waits IDLE_MS after the last remote key on the banner
++ * (Jellyfin focuses Play when the home opens on a TV); Left on Play / Right on Info
++ * change slide by hand. Play goes through the playback manager (resuming), Info opens
++ * the item.
 + */
 +import type { BaseItemDto } from '@jellyfin/sdk/lib/generated-client/models/base-item-dto';
 +
@@ -326,6 +692,10 @@ index 0000000..7637830
 +import { appRouter } from 'components/router/appRouter';
 +import globalize from 'lib/globalize';
 +import ServerConnections from 'lib/jellyfin-apiclient/ServerConnections';
++import { currentSettings } from 'scripts/settings/userSettings';
++import Events from 'utils/events';
++
++import { AURORA_SETTING_KEYS, getAuroraSettings, isAuroraActive, type AuroraSettings } from './auroraSettings';
 +
 +import './homeSpotlight.scss';
 +
@@ -333,6 +703,9 @@ index 0000000..7637830
 +const ROTATE_MS = 9000;
 +const IDLE_MS = 12000;
 +const VISIBLE_CLASS = 'homeSpotlight-visible';
++const BACKGROUND_CLASS = 'homeSpotlight-followBackground';
++const FREE_CLASS = 'homeSpotlight-free';
++const SLIDE_MS = 650;
 +const FIELDS = 'Overview,RunTimeTicks,OfficialRating,CommunityRating,SeriesName,SeriesId,ParentIndexNumber,IndexNumber,ImageTags,BackdropImageTags,ParentBackdropImageTags,ParentLogoImageTag,ParentLogoItemId';
 +
 +interface Banner {
@@ -342,6 +715,7 @@ index 0000000..7637830
 +    timer?: number
 +    /** time of the last remote key on the banner */
 +    lastKey: number
++    settings: AuroraSettings
 +}
 +
 +let banner: Banner | undefined;
@@ -389,7 +763,7 @@ index 0000000..7637830
 +    return !!(item.BackdropImageTags?.length || item.ParentBackdropImageTags?.length);
 +}
 +
-+/** The home background: the slide's backdrop, tiny and stretched (soft without a blur filter). */
++/** The home background: the slide's backdrop, small and stretched (soft without a blur filter). */
 +function setBackground(item: BaseItemDto | undefined) {
 +    const apiClient = item && (ServerConnections.getApiClient(item.ServerId ?? '') ?? ServerConnections.currentApiClient());
 +    const owner = item && (item.BackdropImageTags?.length ? item.Id : (item.ParentBackdropItemId ?? item.SeriesId));
@@ -398,7 +772,9 @@ index 0000000..7637830
 +        style.removeProperty('--homeSpotlight-background');
 +        return;
 +    }
-+    const url = apiClient.getScaledImageUrl(owner, { type: 'Backdrop', maxWidth: 64, quality: 70 });
++    // 96 px PNG: small enough to be soft when stretched, and without JPEG blocks (a
++    // 64 px JPEG stretched to the screen showed its 8x8 compression squares on the TV)
++    const url = apiClient.getScaledImageUrl(owner, { type: 'Backdrop', maxWidth: 96, format: 'Png' });
 +    style.setProperty('--homeSpotlight-background', `url("${url}")`);
 +}
 +
@@ -522,26 +898,46 @@ index 0000000..7637830
 +    b.root.querySelector('.homeSpotlight-info')?.setAttribute('aria-label', `${translate('ButtonInfo', 'Info')}: ${title}`);
 +}
 +
-+function renderSlide(b: Banner) {
-+    const item = b.items[b.index];
-+    if (!item) return;
++function buildSlide(item: BaseItemDto, b: Banner) {
 +    const { backdrop, logo } = imageUrls(item);
++    const slide = el('div', 'homeSpotlight-slide');
++    const image = el('img', 'homeSpotlight-backdrop');
++    image.alt = '';
++    image.onload = () => image.classList.add('is-loaded');
++    if (backdrop) image.src = backdrop;
++    slide.appendChild(image);
++    slide.appendChild(el('div', 'homeSpotlight-shade'));
++    const text = el('div', 'homeSpotlight-text');
++    const title = appendTitle(text, item, logo);
++    appendDetails(text, item);
++    slide.appendChild(text);
++    updateButtons(b, item, title);
++    return slide;
++}
 +
-+    const image = b.root.querySelector<HTMLImageElement>('.homeSpotlight-backdrop');
-+    if (image && backdrop) {
-+        image.classList.remove('is-loaded');
-+        image.onload = () => image.classList.add('is-loaded');
-+        image.src = backdrop;
++/** Shows the current slide; direction 1 / -1 slides it in from the right / left. */
++function renderSlide(b: Banner, direction = 0) {
++    const item = b.items[b.index];
++    const stage = b.root.querySelector('.homeSpotlight-stage');
++    if (!item || !stage) return;
++
++    const next = buildSlide(item, b);
++    const previous = stage.lastElementChild as HTMLElement | null;
++    if (previous && direction) {
++        next.style.transform = `translateX(${direction * 100}%)`;
++        stage.appendChild(next);
++        // next frame: both slides move, the old one leaves on the other side
++        window.requestAnimationFrame(() => window.requestAnimationFrame(() => {
++            next.style.transform = 'translateX(0)';
++            previous.style.transform = `translateX(${-direction * 100}%)`;
++        }));
++        window.setTimeout(() => previous.parentNode?.removeChild(previous), SLIDE_MS + 100);
++    } else {
++        clear(stage);
++        stage.appendChild(next);
 +    }
 +
-+    const text = b.root.querySelector('.homeSpotlight-text');
-+    if (text) {
-+        clear(text);
-+        const title = appendTitle(text, item, logo);
-+        appendDetails(text, item);
-+        updateButtons(b, item, title);
-+    }
-+    setBackground(item);
++    if (b.settings.spotlightBackground) setBackground(item);
 +
 +    const dots = b.root.querySelector('.homeSpotlight-dots');
 +    if (dots) {
@@ -563,9 +959,9 @@ index 0000000..7637830
 +    return !!page && !page.classList.contains('hide') && !!tab && tab.classList.contains('is-active') && b.root.getClientRects().length > 0;
 +}
 +
-+function showSlide(b: Banner, index: number) {
++function showSlide(b: Banner, index: number, direction: number) {
 +    b.index = (index + b.items.length) % b.items.length;
-+    renderSlide(b);
++    renderSlide(b, direction);
 +}
 +
 +function schedule(b: Banner) {
@@ -574,13 +970,17 @@ index 0000000..7637830
 +        if (b !== banner) return;
 +        // Turn while on screen, but not while the remote is being used on the banner
 +        const busy = hasFocus(b) && Date.now() - b.lastKey < IDLE_MS;
-+        if (!busy && isShown(b) && b.items.length > 1) showSlide(b, b.index + 1);
++        if (!busy && isShown(b) && b.items.length > 1) showSlide(b, b.index + 1, 1);
 +        schedule(b);
 +    }, ROTATE_MS);
 +}
 +
 +function syncVisibility() {
-+    document.documentElement.classList.toggle(VISIBLE_CLASS, !!banner && isShown(banner));
++    const shown = !!banner && isShown(banner);
++    const html = document.documentElement.classList;
++    html.toggle(VISIBLE_CLASS, shown);
++    html.toggle(BACKGROUND_CLASS, shown && !!banner?.settings.spotlightBackground);
++    html.toggle(FREE_CLASS, shown && banner?.settings.spotlightStyle === 'free');
 +}
 +
 +/**
@@ -613,30 +1013,28 @@ index 0000000..7637830
 +        event.preventDefault();
 +        event.stopPropagation();
 +        if (b.items.length > 1) {
-+            showSlide(b, b.index + step);
++            showSlide(b, b.index + step, step);
 +            schedule(b);
 +        }
 +    });
 +}
 +
-+async function install(homeTab: Element) {
++async function install(homeTab: Element, settings: AuroraSettings) {
 +    installing = true;
 +    try {
 +        const items = await fetchItems();
 +        if (!items.length || !homeTab.isConnected || homeTab.querySelector(':scope > .homeSpotlight')) return;
-+        const root = el('section', 'homeSpotlight');
++        // contained: Jellyfin's padded-left / -right put the box at the rows' edges
++        const padding = settings.spotlightStyle === 'contained' ? ' padded-left padded-right' : '';
++        const root = el('section', `homeSpotlight homeSpotlight-${settings.spotlightStyle}${padding}`);
 +        root.setAttribute('aria-label', 'Spotlight');
-+        const backdropImage = el('img', 'homeSpotlight-backdrop');
-+        backdropImage.alt = '';
-+        root.appendChild(backdropImage);
-+        root.appendChild(el('div', 'homeSpotlight-shade'));
-+        const content = el('div', 'homeSpotlight-content');
-+        content.appendChild(el('div', 'homeSpotlight-text'));
-+        root.appendChild(content);
-+        root.appendChild(el('div', 'homeSpotlight-dots'));
++        const box = el('div', 'homeSpotlight-box');
++        box.appendChild(el('div', 'homeSpotlight-stage'));
++        root.appendChild(box);
 +        if (banner) window.clearTimeout(banner.timer);
-+        const b: Banner = { root, items, index: 0, lastKey: 0 };
-+        content.appendChild(createButtons(b));
++        const b: Banner = { root, items, index: 0, lastKey: 0, settings };
++        box.appendChild(createButtons(b));
++        box.appendChild(el('div', 'homeSpotlight-dots'));
 +        listenToRemote(b);
 +        homeTab.insertBefore(root, homeTab.firstChild);
 +        banner = b;
@@ -648,11 +1046,27 @@ index 0000000..7637830
 +    }
 +}
 +
++function remove(root: HTMLElement) {
++    if (banner?.root === root) {
++        window.clearTimeout(banner.timer);
++        banner = undefined;
++    }
++    root.parentNode?.removeChild(root);
++}
++
 +let checkTimer: number | undefined;
 +function check() {
 +    checkTimer = undefined;
++    const settings = getAuroraSettings(currentSettings);
++    const enabled = isAuroraActive() && settings.spotlight;
++    // Settings or theme changed: drop the banners that no longer match
++    document.querySelectorAll<HTMLElement>('.homeSpotlight').forEach(root => {
++        const styleChanged = !root.classList.contains(`homeSpotlight-${settings.spotlightStyle}`);
++        const backgroundChanged = banner?.root === root && banner.settings.spotlightBackground !== settings.spotlightBackground;
++        if (!enabled || styleChanged || backgroundChanged) remove(root);
++    });
 +    const homeTab = document.querySelector('#indexPage:not(.hide) #homeTab');
-+    if (homeTab && !homeTab.querySelector(':scope > .homeSpotlight') && !installing) void install(homeTab);
++    if (enabled && homeTab && !homeTab.querySelector(':scope > .homeSpotlight') && !installing) void install(homeTab, settings);
 +    syncVisibility();
 +}
 +
@@ -661,9 +1075,12 @@ index 0000000..7637830
 +}
 +
 +function start() {
-+    // childList: the home being (re)built; attributes "class": tab / page switches
-+    new MutationObserver(scheduleCheck).observe(document.body, {
-+        childList: true, subtree: true, attributes: true, attributeFilter: [ 'class' ]
++    // childList: the home being (re)built; "class": tab / page switches; "data-theme": theme change
++    new MutationObserver(scheduleCheck).observe(document.documentElement, {
++        childList: true, subtree: true, attributes: true, attributeFilter: [ 'class', 'data-theme' ]
++    });
++    Events.on(currentSettings, 'change', (_event: unknown, name: string) => {
++        if (AURORA_SETTING_KEYS.includes(name)) scheduleCheck();
 +    });
 +    window.addEventListener('hashchange', scheduleCheck);
 +    document.addEventListener('visibilitychange', scheduleCheck);
@@ -674,3 +1091,41 @@ index 0000000..7637830
 +    if (document.body) start();
 +    else document.addEventListener('DOMContentLoaded', start, { once: true });
 +}
+diff --git a/src/strings/en-us.json b/src/strings/en-us.json
+index 596b96f..d4f48e9 100755
+--- a/src/strings/en-us.json
++++ b/src/strings/en-us.json
+@@ -77,6 +77,14 @@
+     "AutoSubtitleStylingHelp": "This mode will automatically switch between the native and custom subtitle styling mechanisms based on your device type.",
+     "Backdrop": "Backdrop",
+     "Backdrops": "Backdrops",
++    "AuroraSettings": "Aurora theme",
++    "AuroraSpotlight": "Spotlight banner on the home screen",
++    "AuroraSpotlightHelp": "Show Continue Watching and the latest movies and series in a banner at the top of the home screen.",
++    "AuroraSpotlightStyle": "Banner style",
++    "AuroraSpotlightStyleContained": "In a box, as wide as the rows",
++    "AuroraSpotlightStyleFree": "Full width",
++    "AuroraSpotlightBackground": "Home background follows the banner",
++    "AuroraSpotlightBackgroundHelp": "The home background shows the banner's title, softly blurred. When off, the theme's own background is used.",
+     "BackdropScreensaver": "Backdrop Screensaver",
+     "BackupsPageLoadError": "Failed to load backups page",
+     "Banner": "Banner",
+diff --git a/src/strings/it.json b/src/strings/it.json
+index 8284d32..54598d4 100644
+--- a/src/strings/it.json
++++ b/src/strings/it.json
+@@ -33,6 +33,14 @@
+     "AspectRatio": "Proporzioni",
+     "Backdrop": "Sfondo",
+     "Backdrops": "Sfondi",
++    "AuroraSettings": "Tema Aurora",
++    "AuroraSpotlight": "Banner in evidenza nella home",
++    "AuroraSpotlightHelp": "Mostra Continua a guardare e gli ultimi film e serie in un banner in cima alla home.",
++    "AuroraSpotlightStyle": "Stile del banner",
++    "AuroraSpotlightStyleContained": "In un riquadro, largo come le file",
++    "AuroraSpotlightStyleFree": "A tutta larghezza",
++    "AuroraSpotlightBackground": "Lo sfondo della home segue il banner",
++    "AuroraSpotlightBackgroundHelp": "Lo sfondo della home mostra il titolo del banner, sfocato. Se disattivato si usa lo sfondo del tema.",
+     "BirthDateValue": "Nato il: {0}",
+     "BirthLocation": "Luogo di nascita",
+     "BirthPlaceValue": "Luogo di nascita: {0}",
