@@ -232,8 +232,10 @@ Know these before touching the areas; each has tests under `src/http_tests/` or 
   `abyss.css` from [AumGupta/abyss-jellyfin](https://github.com/AumGupta/abyss-jellyfin) (MIT, `LICENSE.abyss`; the commit
   is in its header) **unchanged except** `html[data-theme="dark"]` → `html[data-theme="abyss"]`, and `theme.scss`, which
   loads it on top of `_base` and adds the fork's rules: on phones the modern app's tabbed pages get no top padding (Abyss
-  leaves room for a tab row that Jellyfin 12.4 does not show there); in the TV layout every focusable control turns white
-  with dark text, the focused tab and the play button get a ring; in Italian the play button reads "Riproduci"/"Riprendi"
+  leaves room for a tab row that Jellyfin 12.4 does not show there); in the TV layout the focus is **Apple TV-like** (2.6.0,
+  the maintainer's choice; no rings): buttons and tabs are glass at rest and turn white with dark text, slightly larger,
+  when focused (so the play button and the active tab, white in abyss.css, are glass on TVs until focused); the focused
+  card grows and lifts with a soft shadow instead of abyss.css's outline; in Italian the play button reads "Riproduci"/"Riprendi"
   (Abyss writes "Play"/"Resume"). Fonts come from Google Fonts and jsDelivr on purpose (the maintainer's choice), frosted
   glass is kept on TVs too. The default is set in `config.json` ("TV cinema" stays selectable). To update Abyss, replace
   `abyss.css` with the new upstream file, redo the one substitution and look at it in the four layouts (TV, phone,
@@ -259,8 +261,10 @@ Know these before touching the areas; each has tests under `src/http_tests/` or 
   carousel turns every 9 s while on screen and waits only 12 s after the last remote key on the banner (2.5.1: 2.5.0
   stopped for as long as the banner had the focus, and Jellyfin focuses Play when the home opens on a TV, so it never
   turned there). While it shows,
-  `html.homeSpotlight-visible` gives the home a **static background**: the first item's backdrop fetched 64 px wide and
-  stretched (soft like a blur, no filter), darkened; `.backdropContainer` hidden. CSS avoids `inset`, `clamp()` and flex
+  `html.homeSpotlight-visible` gives the home a background that **follows the carousel** (2.6.0; 2.5.x kept the first
+  item's): the slide's backdrop fetched 64 px wide and stretched (soft like a blur, no filter), darkened, cross-faded;
+  Jellyfin's own full-size blurred backdrops (`.backdropContainer`) stay hidden on the home, too heavy for the TV. Banner
+  buttons on TVs: glass at rest, white when focused, like the theme. CSS avoids `inset`, `clamp()` and flex
   `gap`, the TS avoids `append`/`replaceWith`/`replaceChildren` (older TV browsers). History: 2.4.0/2.4.1 loaded the
   Abyss Spotlight add-on (MIT) in an iframe; on the LG webOS TV the remote could not move through it (2.4.1's key
   forwarding did not fix it), so 2.5.0 replaced it. Checked against a dev Jellyfin (`docker compose --file

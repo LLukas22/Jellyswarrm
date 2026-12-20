@@ -35,7 +35,8 @@ unreadable there).
 2.4.0 bundled the Abyss Spotlight add-on in an iframe; on the LG webOS TV the remote could not move through it, even
 with 2.4.1's key forwarding. 2.5.0 rebuilt the banner in the page (`homeSpotlight.ts`), same look, plain buttons that
 Jellyfin's own TV navigation reaches, and a static home background (a tiny backdrop stretched: soft, no blur filter).
-Details in `CLAUDE.md`.
+Details in `CLAUDE.md`. 2.5.1: the carousel turns on TVs. 2.6.0: the home background follows the banner again (still
+the light, stretched tiny image) and the TV focus is Apple TV-like (no rings).
 
 ## 4. Remaining plugin features (next, one patch each)
 

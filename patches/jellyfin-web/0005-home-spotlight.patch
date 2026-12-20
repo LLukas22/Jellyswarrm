@@ -13,26 +13,27 @@ index 73d7183..7080154 100644
  import './styles/site.scss';
 diff --git a/src/scripts/homeSpotlight.scss b/src/scripts/homeSpotlight.scss
 new file mode 100644
-index 0000000..9f31fb8
+index 0000000..4f52332
 --- /dev/null
 +++ b/src/scripts/homeSpotlight.scss
-@@ -0,0 +1,273 @@
+@@ -0,0 +1,277 @@
 +// JellyProxy-NG: the Spotlight banner of the home tab (homeSpotlight.ts), with the look
-+// of the Abyss Spotlight add-on, and the home's static background while it shows.
++// of the Abyss Spotlight add-on, and the home's background while it shows.
 +// Written for older TV browsers too: no inset, clamp() or flex gap (margins instead);
 +// mask-image (autoprefixed) for the fade at the bottom.
 +
-+// ---------- static home background ----------
++// ---------- home background (follows the banner) ----------
 +html.homeSpotlight-visible {
 +    .backdropContainer {
 +        display: none !important;
 +    }
 +
-+    // A 64 px backdrop stretched to the screen (set by homeSpotlight.ts): soft like a
-+    // blur, but drawn once and without a filter. Darkened so the rows stay readable;
-+    // the gradient alone when there is no image.
++    // The slide's backdrop, 64 px wide, stretched to the screen (set by homeSpotlight.ts):
++    // soft like a blur but without a filter, cross-faded when the slide changes. Darkened
++    // so the rows stay readable; the gradient alone when there is no image.
 +    .backgroundContainer,
 +    .backgroundContainer.withBackdrop {
++        transition: background-image 0.9s ease;
 +        background:
 +            linear-gradient(180deg, rgba(12, 13, 15, 0.55) 0%, rgba(12, 13, 15, 0.82) 45%, rgba(12, 13, 15, 0.94) 100%),
 +            var(--homeSpotlight-background, none) center / cover no-repeat,
@@ -216,18 +217,21 @@ index 0000000..9f31fb8
 +    transform: scale(1.04);
 +}
 +
-+// remote control: a clear ring on the focused button (Jellyfin removes the outline of
-+// focused buttons, hence !important)
++// Remote control, Apple TV-like (as the abyss theme on TVs): glass at rest, white with
++// dark text and slightly larger when focused, no ring (Jellyfin also removes the
++// outline of focused buttons, hence !important).
 +.homeSpotlight-play:focus,
 +.homeSpotlight-info:focus {
-+    outline: 0.2em solid #f5f5f7 !important;
-+    outline-offset: 0.22em !important;
-+    transform: scale(1.06);
-+}
-+
-+.homeSpotlight-info:focus {
++    outline: none !important;
 +    background: #f5f5f7 !important;
 +    color: #121212 !important;
++    transform: scale(1.08);
++}
++
++.layout-tv .homeSpotlight-play:not(:focus) {
++    background: rgba(255, 255, 255, 0.16);
++    color: #fff;
++    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.2);
 +}
 +
 +.homeSpotlight .homeSpotlight-buttons > .homeSpotlight-info {
@@ -292,10 +296,10 @@ index 0000000..9f31fb8
 +}
 diff --git a/src/scripts/homeSpotlight.ts b/src/scripts/homeSpotlight.ts
 new file mode 100644
-index 0000000..bc292ed
+index 0000000..7637830
 --- /dev/null
 +++ b/src/scripts/homeSpotlight.ts
-@@ -0,0 +1,373 @@
+@@ -0,0 +1,374 @@
 +/**
 + * JellyProxy-NG: a "Spotlight" banner at the top of the home tab (Continue Watching
 + * first, then the latest movies and series), with the look of the Abyss Spotlight
@@ -310,10 +314,11 @@ index 0000000..bc292ed
 + *   the carousel still).
 + * - Play goes through the client's playback manager (resuming where the user stopped),
 + *   Info opens the item.
-+ * - While the banner shows, html.homeSpotlight-visible gives the home a static background
-+ *   (homeSpotlight.scss): the backdrop of the first banner item, fetched 64 px wide and
-+ *   stretched to the screen, so it looks blurred without a blur filter, darkened. It does
-+ *   not change with the carousel: changing, blurred backdrops were too heavy for the TV.
++ * - While the banner shows, html.homeSpotlight-visible gives the home a background that
++ *   follows the carousel (homeSpotlight.scss): the backdrop of the slide on screen, fetched
++ *   64 px wide and stretched to the screen, so it looks blurred without a blur filter,
++ *   darkened, with a cross-fade. Jellyfin's own full-size blurred backdrops stay hidden
++ *   on the home: they were too heavy for the TV.
 + */
 +import type { BaseItemDto } from '@jellyfin/sdk/lib/generated-client/models/base-item-dto';
 +
@@ -384,7 +389,7 @@ index 0000000..bc292ed
 +    return !!(item.BackdropImageTags?.length || item.ParentBackdropImageTags?.length);
 +}
 +
-+/** The home background: a tiny backdrop, stretched (soft without a blur filter). */
++/** The home background: the slide's backdrop, tiny and stretched (soft without a blur filter). */
 +function setBackground(item: BaseItemDto | undefined) {
 +    const apiClient = item && (ServerConnections.getApiClient(item.ServerId ?? '') ?? ServerConnections.currentApiClient());
 +    const owner = item && (item.BackdropImageTags?.length ? item.Id : (item.ParentBackdropItemId ?? item.SeriesId));
@@ -536,6 +541,7 @@ index 0000000..bc292ed
 +        appendDetails(text, item);
 +        updateButtons(b, item, title);
 +    }
++    setBackground(item);
 +
 +    const dots = b.root.querySelector('.homeSpotlight-dots');
 +    if (dots) {
@@ -634,7 +640,6 @@ index 0000000..bc292ed
 +        listenToRemote(b);
 +        homeTab.insertBefore(root, homeTab.firstChild);
 +        banner = b;
-+        setBackground(items[0]);
 +        renderSlide(banner);
 +        schedule(banner);
 +        syncVisibility();
