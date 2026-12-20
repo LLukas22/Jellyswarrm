@@ -1,0 +1,1956 @@
+diff --git a/src/assets/spotlight/spotlight-loader.js b/src/assets/spotlight/spotlight-loader.js
+new file mode 100644
+index 0000000..b55ee9b
+--- /dev/null
++++ b/src/assets/spotlight/spotlight-loader.js
+@@ -0,0 +1,478 @@
++/* eslint-disable */
++// Abyss Spotlight 1.2.3 by Aum Gupta (MIT, see src/themes/abyss/LICENSE.abyss), from
++// https://github.com/AumGupta/abyss-jellyfin/tree/bd6362a08a4a67c07cee1c2de91764549fc12d28/scripts/spotlight
++// JellyProxy-NG changes (search "JellyProxy-NG"): the remote-control moves into and out
++// of the banner look for cards, tabs and buttons too (Jellyfin 12 cards have no
++// "focusable" class, so the remote could not leave the banner), distances are measured
++// to the facing edge, moving up out of the banner goes to the active header tab and
++// moving down from the header enters the banner.
++"use strict";
++
++(function () {
++  var STYLE_ID = "abyss-spotlight-frame-style";
++  var FRAME_CLASS = "featurediframe";
++
++  var spotlightUrl = "ui/spotlight.html";
++  try {
++    var cs = document.currentScript;
++    if (cs && cs.src) {
++      spotlightUrl = new URL("spotlight.html", cs.src).href;
++    }
++  } catch (e) {
++    // Fall back to the relative default above.
++  }
++
++  var lifecycleObserver = null;
++  var lifecycleCleanup = function () { };
++  var currentIndexPage = null;
++  var currentHomeTab = null;
++  var currentFavoritesTab = null;
++  var currentIframe = null;
++  var backdropOverlay = null;
++  var backdropLayerA = null;
++  var backdropLayerB = null;
++  var activeBackdropLayer = null;
++
++  function safe(fn) {
++    // Runs fn and swallows/reports any error so one failure never kills the loader.
++    try {
++      fn();
++    } catch (err) {
++      try {
++        console.warn("[abyss-spotlight]", err);
++      } catch (e2) {
++        // console unavailable, nothing more we can do
++      }
++    }
++  }
++
++  var BACKDROP_SELECTOR = ".backdropContainer .backdropImage";
++  var BACKDROP_MARK_ATTR = "data-abyss-spotlight-backdrop";
++
++  function applySpotlightBackdrop(url) {
++    if (!url) { clearSpotlightBackdrop(); return; }
++    safe(function () {
++      var els = document.querySelectorAll(BACKDROP_SELECTOR);
++      for (var i = 0; i < els.length; i++) {
++        els[i].setAttribute(BACKDROP_MARK_ATTR, "true");
++        els[i].style.backgroundImage = 'url("' + url + '")';
++      }
++    });
++  }
++
++  function clearSpotlightBackdrop() {
++    safe(function () {
++      var els = document.querySelectorAll(BACKDROP_SELECTOR + "[" + BACKDROP_MARK_ATTR + "]");
++      for (var i = 0; i < els.length; i++) {
++        els[i].style.backgroundImage = "";
++        els[i].removeAttribute(BACKDROP_MARK_ATTR);
++      }
++    });
++  }
++
++  function clearSpotlightLifecycle() {
++    safe(lifecycleCleanup);
++    lifecycleCleanup = function () { };
++    lifecycleObserver = null;
++    currentIndexPage = null;
++    currentHomeTab = null;
++    currentFavoritesTab = null;
++    currentIframe = null;
++    currentSync = null;
++    spotlightFocused = false;
++    document.documentElement.classList.remove("abyss-spotlight-visible");
++    clearSpotlightBackdrop();
++  }
++
++  function installFrameStyle() {
++    if (document.getElementById(STYLE_ID)) return;
++    var style = document.createElement("style");
++    style.id = STYLE_ID;
++    style.textContent =
++      "#indexPage.abyss-spotlight-active { padding: 0 !important; }" +
++      "#homeTab.abyss-spotlight-active { padding: 0 !important; margin: 0 !important; }" +
++      "." + FRAME_CLASS + " { width:100%;display:block;border:0;margin:0;padding:0;height:70vh;height:70svh;min-height:420px;max-height:680px; }" +
++      "." + FRAME_CLASS + ":focus { outline: none; }" +
++      "@media (min-width:1400px) { ." + FRAME_CLASS + " { height:72vh;max-height:760px; } }" +
++      "@media (min-width:1920px) { ." + FRAME_CLASS + " { height:68vh;max-height:860px; } }" +
++      "@media (max-width:1024px) and (orientation:portrait) and (hover:none) and (pointer:coarse) { ." + FRAME_CLASS + " { height:90vh;height:90svh;min-height:320px;max-height:720px; } }" +
++      "@media (max-width:1024px) and (orientation:landscape) and (hover:none) and (pointer:coarse) { ." + FRAME_CLASS + " { height:100vh;height:100svh;min-height:280px;max-height:420px; } }" +
++      "@media (max-width:600px) and (orientation:portrait) and (hover:none) and (pointer:coarse) { ." + FRAME_CLASS + " { height:90vh;height:90svh;min-height:260px;max-height:720px; } }" +
++      "@media (max-width:900px) and (orientation:landscape) and (max-height:500px) and (hover:none) and (pointer:coarse) { ." + FRAME_CLASS + " { height:100vh;height:100svh;min-height:200px; } }";
++    document.head.appendChild(style);
++  }
++
++  function installBackdropOverlay() {
++    if (backdropOverlay) return;
++    var container = document.querySelector(".backdropContainer");
++    if (!container || !container.parentNode) return;
++
++    backdropOverlay = document.createElement("div");
++    backdropOverlay.id = "abyss-spotlight-backdrop";
++    backdropLayerA = document.createElement("div");
++    backdropLayerB = document.createElement("div");
++    backdropLayerA.className = "abyss-spotlight-backdrop-layer";
++    backdropLayerB.className = "abyss-spotlight-backdrop-layer";
++    backdropOverlay.appendChild(backdropLayerA);
++    backdropOverlay.appendChild(backdropLayerB);
++
++    container.parentNode.insertBefore(backdropOverlay, container.nextSibling);
++
++    var style = document.createElement("style");
++    style.id = "abyss-spotlight-backdrop-style";
++    style.textContent =
++      "#abyss-spotlight-backdrop{position:fixed;inset:0;pointer-events:none;opacity:0;transition:opacity .6s ease;}" +
++      "html.abyss-spotlight-visible #abyss-spotlight-backdrop{opacity:1;}" +
++      ".abyss-spotlight-backdrop-layer{position:absolute;inset:0;background-size:cover;background-position:center;opacity:0;" +
++      "transition:opacity .9s ease;filter:blur(var(--abyss-backdrop-blur,23px)) saturate(120%) contrast(120%) brightness(25%);}" +
++      ".abyss-spotlight-backdrop-layer.is-active{opacity:1;}";
++    document.head.appendChild(style);
++  }
++
++  function setSpotlightBackdrop(url) {
++    if (!url || !backdropOverlay) return;
++    safe(function () {
++      var incoming = activeBackdropLayer === backdropLayerA ? backdropLayerB : backdropLayerA;
++      var outgoing = activeBackdropLayer;
++
++      var img = new Image();
++      img.onload = function () {
++        safe(function () {
++          incoming.style.backgroundImage = 'url("' + url + '")';
++          requestAnimationFrame(function () {
++            incoming.classList.add("is-active");
++            if (outgoing && outgoing !== incoming) {
++              setTimeout(function () {
++                outgoing.classList.remove("is-active");
++              }, 50);
++            }
++          });
++          activeBackdropLayer = incoming;
++        });
++      };
++      img.src = url;
++    });
++  }
++
++  function postToFrame(iframe, action) {
++    if (!iframe || !iframe.contentWindow) return;
++    var targetOrigin = "*";
++    try {
++      if (window.location && window.location.origin && window.location.origin !== "null") {
++        targetOrigin = window.location.origin;
++      }
++    } catch (e) {
++      // keep "*" fallback
++    }
++    safe(function () {
++      iframe.contentWindow.postMessage({ type: "abyss-spotlight", action: action }, targetOrigin);
++    });
++  }
++
++
++  var spotlightFocused = false;
++
++  // JellyProxy-NG: what the remote can move to around the banner
++  var FOCUSABLE_SELECTOR = ".focusable, .card, .emby-tab-button, .headerButton, button.emby-button, .itemAction";
++
++  function focusablePool() {
++    return Array.prototype.slice.call(document.querySelectorAll(FOCUSABLE_SELECTOR)).filter(function (el) {
++      if (el.disabled || el.closest(".hide")) return false;
++      var style = window.getComputedStyle(el);
++      return style.display !== "none" && style.visibility !== "hidden";
++    });
++  }
++
++  function isEditableElement(el) {
++    var tag = el && el.tagName;
++    return tag === "INPUT" || tag === "TEXTAREA" || (el && el.isContentEditable);
++  }
++
++  function nearestFocusable(originRect, direction, pool) {
++    var originX = originRect.left + originRect.width / 2;
++    var originY = direction === "up" ? originRect.top : originRect.bottom;
++
++    var candidates = pool.filter(function (el) {
++      if (!el.isConnected) return false;
++      var r = el.getBoundingClientRect();
++      if (r.width === 0 || r.height === 0) return false;
++      return direction === "down" ? r.top >= originRect.bottom - 4 : r.bottom <= originRect.top + 4;
++    });
++
++    if (!candidates.length) return null;
++
++    // JellyProxy-NG: measure to the edge that faces the origin (bottom when moving up)
++    var edge = function (r) { return direction === "up" ? r.bottom : r.top; };
++    candidates.sort(function (a, b) {
++      var ra = a.getBoundingClientRect();
++      var rb = b.getBoundingClientRect();
++      var da = Math.hypot(ra.left + ra.width / 2 - originX, edge(ra) - originY);
++      var db = Math.hypot(rb.left + rb.width / 2 - originX, edge(rb) - originY);
++      return da - db;
++    });
++
++    return candidates[0];
++  }
++
++  function enterSpotlight(iframe) {
++    spotlightFocused = true;
++    safe(function () { iframe.focus(); });
++    postToFrame(iframe, "tv-focus");
++  }
++
++  document.addEventListener("keydown", function (event) {
++    if (spotlightFocused) return; // events go straight to the iframe's own document while it holds focus
++    if (!currentIframe || !currentIframe.isConnected) return;
++    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
++
++    var active = document.activeElement;
++    if (!active || active === document.body || isEditableElement(active)) return;
++
++    var direction = event.key === "ArrowDown" ? "down" : "up";
++
++    // JellyProxy-NG: down from the header (tabs, buttons), which sits over the banner, enters it
++    if (direction === "down" && active.closest && active.closest(".skinHeader") &&
++        document.documentElement.classList.contains("abyss-spotlight-visible")) {
++      event.preventDefault();
++      event.stopPropagation();
++      enterSpotlight(currentIframe);
++      return;
++    }
++
++    var pool = focusablePool().filter(function (el) { return el !== currentIframe; }).concat([currentIframe]);
++    var nearest = nearestFocusable(active.getBoundingClientRect(), direction, pool);
++
++    if (nearest === currentIframe) {
++      event.preventDefault();
++      event.stopPropagation();
++      enterSpotlight(currentIframe);
++    }
++  }, true); // capture phase... runs before Jellyfin's own keydown handling
++
++  function focusNearestOutside(iframe, direction) {
++    try {
++      var rect = iframe.getBoundingClientRect();
++      var pool = focusablePool().filter(function (el) { return el !== iframe; });
++      var nearest = nearestFocusable(rect, direction, pool);
++      // JellyProxy-NG: nothing above the banner (it starts under the header): go to the active tab
++      if (!nearest && direction === "up") {
++        nearest = document.querySelector(".headerTabs .emby-tab-button-active") || document.querySelector(".headerButton");
++      }
++      if (!nearest) return false;
++      nearest.focus();
++      return true;
++    } catch (e) {
++      return false;
++    }
++  }
++
++  window.addEventListener("message", function (event) {
++    if (!currentIframe || event.source !== currentIframe.contentWindow) return;
++    if (!event.data || event.data.type !== "abyss-spotlight") return;
++    if (event.data.action === "leave") {
++      spotlightFocused = false;
++      safe(function () {
++        focusNearestOutside(currentIframe, event.data.direction || "down");
++      });
++      return;
++    }
++    if (event.data.action === "backdrop-sync") {
++      if (document.documentElement.classList.contains("abyss-spotlight-visible")) {
++        setSpotlightBackdrop(event.data.url);
++      }
++      return;
++    }
++  });
++
++  function isRouteVisible(indexPage, homeTab) {
++    if (!indexPage || !indexPage.isConnected || !homeTab || !homeTab.isConnected) return false;
++    if (document.hidden) return false;
++    if (indexPage.classList.contains("hide") || indexPage.hidden) return false;
++    var style = window.getComputedStyle(homeTab);
++    if (style.display === "none" || style.visibility === "hidden") return false;
++    return homeTab.offsetParent !== null || homeTab.getClientRects().length > 0;
++  }
++
++  function connectLifecycle(indexPage, homeTab, favoritesTab, iframe) {
++    safe(lifecycleCleanup);
++    var lastAction = "";
++
++    var sync = function () {
++      safe(function () {
++        if (!iframe || !iframe.isConnected) {
++          clearSpotlightLifecycle();
++          return;
++        }
++        var favoritesActive = !!(favoritesTab && favoritesTab.classList && favoritesTab.classList.contains("is-active"));
++        var active = isRouteVisible(indexPage, homeTab) && !favoritesActive;
++        var action = active ? "resume" : "pause";
++        document.documentElement.classList.toggle("abyss-spotlight-visible", active);
++        iframe.style.display = active ? "block" : "none";
++        if (action !== lastAction) {
++          postToFrame(iframe, action);
++          lastAction = action;
++          if (action === "pause") clearSpotlightBackdrop();
++        }
++      });
++    };
++
++    if (typeof MutationObserver === "function") {
++      safe(function () {
++        lifecycleObserver = new MutationObserver(sync);
++        lifecycleObserver.observe(indexPage, { attributes: true, attributeFilter: ["class", "hidden"] });
++        lifecycleObserver.observe(homeTab, { attributes: true, attributeFilter: ["class", "style"] });
++        if (favoritesTab) lifecycleObserver.observe(favoritesTab, { attributes: true, attributeFilter: ["class"] });
++        var ancestor = indexPage.parentElement;
++        while (ancestor) {
++          lifecycleObserver.observe(ancestor, { attributes: true, attributeFilter: ["class", "hidden", "style"] });
++          if (ancestor === document.body) break;
++          ancestor = ancestor.parentElement;
++        }
++      });
++    }
++
++    var handleLoad = function () {
++      lastAction = "";
++      sync();
++    };
++    iframe.addEventListener("load", handleLoad);
++    document.addEventListener("visibilitychange", sync);
++
++    lifecycleCleanup = function () {
++      if (lifecycleObserver) safe(function () { lifecycleObserver.disconnect(); });
++      iframe.removeEventListener("load", handleLoad);
++      document.removeEventListener("visibilitychange", sync);
++    };
++
++    sync();
++
++    return sync;
++  }
++
++  var currentSync = null;
++
++  function findVisibleById(id) {
++    var candidates = document.querySelectorAll('[id="' + id + '"]');
++    for (var i = 0; i < candidates.length; i++) {
++      var el = candidates[i];
++      if (
++        el.isConnected &&
++        !el.classList.contains("hide") &&
++        !el.hidden
++      ) {
++        return el;
++      }
++    }
++    return candidates.length ? candidates[candidates.length - 1] : null;
++  }
++
++  function installSpotlight() {
++    var installed = false;
++    safe(function () {
++      var indexPage = findVisibleById("indexPage");
++      if (!indexPage) {
++        clearSpotlightLifecycle();
++        return;
++      }
++      var homeTab = indexPage.querySelector("#homeTab");
++      if (!homeTab) {
++        clearSpotlightLifecycle();
++        return;
++      }
++      var favoritesTab = indexPage.querySelector("#favoritesTab");
++
++      installFrameStyle();
++      installBackdropOverlay();
++
++      var iframe = homeTab.querySelector ? homeTab.querySelector("." + FRAME_CLASS) : null;
++      if (!iframe) {
++        iframe = document.createElement("iframe");
++        iframe.className = FRAME_CLASS + " focusable";
++        iframe.setAttribute("tabindex", "0");
++        iframe.src = spotlightUrl;
++        iframe.title = "Abyss Spotlight";
++        iframe.addEventListener("blur", function () { spotlightFocused = false; });
++        var sections = homeTab.querySelector ? homeTab.querySelector(".sections") : null;
++        homeTab.insertBefore(iframe, sections || homeTab.firstChild);
++      }
++
++      safe(function () {
++        if (indexPage.classList) indexPage.classList.add("abyss-spotlight-active");
++        if (homeTab.classList) homeTab.classList.add("abyss-spotlight-active");
++      });
++
++      if (
++        indexPage !== currentIndexPage ||
++        homeTab !== currentHomeTab ||
++        favoritesTab !== currentFavoritesTab ||
++        iframe !== currentIframe
++      ) {
++        currentIndexPage = indexPage;
++        currentHomeTab = homeTab;
++        currentFavoritesTab = favoritesTab;
++        currentIframe = iframe;
++        currentSync = connectLifecycle(indexPage, homeTab, favoritesTab, iframe);
++      }
++      installed = true;
++    });
++    return installed;
++  }
++
++  function boot() {
++    var installScheduled = false;
++
++    var scheduleInstall = function () {
++      var alreadyGood =
++        currentIndexPage && currentIndexPage.isConnected &&
++        currentIndexPage === findVisibleById("indexPage") &&
++        currentHomeTab && currentHomeTab.isConnected &&
++        currentIframe && currentIframe.isConnected &&
++        (!currentFavoritesTab || currentFavoritesTab.isConnected);
++      if (alreadyGood) return;
++      if (installScheduled) return;
++      installScheduled = true;
++
++      var run = function () {
++        installScheduled = false;
++        installSpotlight();
++      };
++
++      if (typeof requestAnimationFrame === "function") {
++        requestAnimationFrame(run);
++      } else {
++        setTimeout(run, 16);
++      }
++    };
++
++    if (typeof MutationObserver === "function" && document.body) {
++      safe(function () {
++        var observer = new MutationObserver(function () {
++          scheduleInstall();
++        });
++        observer.observe(document.body, { childList: true, subtree: true });
++      });
++    }
++
++    // Safety-net poll: re-verifies element connectivity and forces a fresh
++    // visibility sync every 2s, so stale SPA navigation state self-corrects
++    // without needing a hard refresh.
++    setInterval(function () {
++      scheduleInstall();
++      if (currentSync) safe(currentSync);
++    }, 2000);
++
++    installSpotlight();
++  }
++
++  function start() {
++    safe(function () {
++      if (document.readyState === "loading") {
++        document.addEventListener("DOMContentLoaded", boot, { once: true });
++      } else {
++        boot();
++      }
++    });
++  }
++
++  start();
++})();
+\ No newline at end of file
+diff --git a/src/assets/spotlight/spotlight.css b/src/assets/spotlight/spotlight.css
+new file mode 100644
+index 0000000..c6f7628
+--- /dev/null
++++ b/src/assets/spotlight/spotlight.css
+@@ -0,0 +1,673 @@
++/* Abyss Spotlight 1.2.3 by Aum Gupta (MIT, see src/themes/abyss/LICENSE.abyss), unchanged from
++   https://github.com/AumGupta/abyss-jellyfin/tree/bd6362a08a4a67c07cee1c2de91764549fc12d28/scripts/spotlight */
++* {
++	margin: 0;
++	padding: 0;
++	box-sizing: border-box;
++}
++
++:root {
++	/* --ease: ease-out; */
++	--ease: cubic-bezier(0.16, 1, 0.3, 1);
++}
++
++body {
++	font-family: "Google Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
++	background: transparent;
++	overflow: hidden;
++	width: 100vw;
++	height: 100vh;
++	color: #fff;
++	-webkit-font-smoothing: antialiased;
++	touch-action: pan-y;
++}
++
++#backdrop {
++	position: absolute;
++	inset: 0;
++	z-index: 1;
++	opacity: 0;
++	transition: opacity 1.2s var(--ease);
++	-webkit-mask-image:
++		linear-gradient(to bottom, black 40%, transparent 100%),
++		linear-gradient(to right, transparent 0%, black 25%, black 70%, transparent 100%),
++		linear-gradient(to bottom, transparent 0%, black 8%);
++	-webkit-mask-composite: source-in;
++	mask-image:
++		linear-gradient(to bottom, black 40%, transparent 100%),
++		linear-gradient(to right, transparent 0%, black 25%, black 70%, transparent 100%),
++		linear-gradient(to bottom, transparent 0%, black 8%);
++	mask-composite: intersect;
++}
++
++#backdrop img {
++	width: 100%;
++	height: 100%;
++	object-fit: cover;
++	object-position: center 20%;
++	display: block;
++	transform: scale(1);
++}
++
++#backdrop.loaded {
++	opacity: 1;
++}
++
++#backdrop::after {
++	content: '';
++	position: absolute;
++	inset: 0;
++	background: linear-gradient(to bottom, rgba(0, 0, 0, 0.3) 0%, transparent 15%);
++}
++
++#content {
++	position: absolute;
++	inset: 0;
++	z-index: 2;
++	display: flex;
++	flex-direction: column;
++	justify-content: flex-end;
++	padding: 25vh 4.3vw 6.5vh;
++	opacity: 0;
++	transform: translateY(0);
++	transition: opacity 0.7s var(--ease), transform 0.5s var(--ease);
++}
++
++#content.visible {
++	opacity: 1;
++}
++
++#logo {
++	max-width: 55vw;
++	max-height: 120px;
++	object-fit: contain;
++	object-position: left bottom;
++	margin-bottom: 36px;
++	filter: drop-shadow(0 2px 12px rgba(0, 0, 0, 0.7));
++	animation: logoSlide 0.7s var(--ease) both;
++	animation-delay: 0.3s;
++}
++
++@keyframes logoSlide {
++	from {
++		opacity: 0;
++		transform: translateY(12px);
++	}
++
++	to {
++		opacity: 1;
++		transform: translateY(0);
++	}
++}
++
++#title {
++	font-size: clamp(2rem, 4vw, 3.5rem);
++	font-weight: 700;
++	letter-spacing: -0.03em;
++	line-height: 1;
++	margin-bottom: 16px;
++	text-shadow: 0 2px 16px rgba(0, 0, 0, 0.8);
++	display: none;
++	animation: logoSlide 1s var(--ease) both;
++	animation-delay: 0.3s;
++}
++
++#episode-label {
++	font-size: x-large;
++	font-weight: 700;
++	color: rgba(255, 255, 255, 0.9);
++	margin-bottom: 12px;
++	letter-spacing: 0.02em;
++	animation: fadeUp 0.8s var(--ease) both;
++	animation-delay: 0.4s;
++}
++
++#meta {
++	display: flex;
++	align-items: center;
++	margin-bottom: 12px;
++	animation: fadeUp 0.8s var(--ease) both;
++	animation-delay: 0.5s;
++	flex-wrap: wrap;
++}
++
++@keyframes fadeUp {
++	from {
++		opacity: 0;
++		transform: translateY(8px);
++	}
++
++	to {
++		opacity: 1;
++		transform: translateY(0);
++	}
++}
++
++.meta-pill {
++	display: inline-flex;
++	align-items: center;
++	margin-right: 6px;
++	background: rgba(40, 40, 40, 0.75);
++	backdrop-filter: blur(8px);
++	-webkit-backdrop-filter: blur(8px);
++	border: 1px solid rgba(255, 255, 255, 0.15);
++	border-radius: 8px;
++	padding: 4px 12px;
++	font-size: 0.78rem;
++	font-weight: 600;
++	color: rgba(255, 255, 255, 0.85);
++	white-space: nowrap;
++}
++
++@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
++	.meta-pill {
++		background: rgba(30, 30, 30, 0.92);
++	}
++}
++
++.meta-pill svg {
++	flex-shrink: 0;
++	opacity: 0.8;
++}
++
++#progress-wrap {
++	width: min(380px, 40vw);
++	height: 3px;
++	background: rgba(255, 255, 255, 0.2);
++	border-radius: 2px;
++	margin-bottom: 14px;
++	margin-top: 8px;
++	overflow: hidden;
++	animation: fadeUp 0.8s var(--ease) both;
++	animation-delay: 0.1s;
++}
++
++#progress-bar {
++	height: 100%;
++	background: rgba(255, 255, 255, 0.85);
++	border-radius: 2px;
++	transition: width 0.6s var(--ease);
++}
++
++#plot {
++	font-size: medium;
++	font-weight: 500;
++	color: rgba(255, 255, 255, 0.65);
++	line-height: 1.4;
++	max-width: min(520px, 48vw);
++	margin-bottom: 22px;
++	display: -webkit-box;
++	-webkit-line-clamp: 3;
++	-webkit-box-orient: vertical;
++	overflow: hidden;
++	animation: fadeUp 0.8s var(--ease) both;
++	animation-delay: 0.65s;
++}
++
++#buttons {
++	display: flex;
++	position: relative;
++	z-index: 4;
++	animation: fadeUp 0.8s var(--ease) both;
++	animation-delay: 0.75s;
++}
++
++.btn {
++	display: inline-flex;
++	align-items: center;
++	gap: 7px;
++	font-family: "Google Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
++	font-size: 0.85rem;
++	font-weight: 600;
++	padding: 9px 22px;
++	border-radius: 50px;
++	border: none;
++	cursor: pointer;
++	text-decoration: none;
++	transition: background-color 0.5s var(--ease), color 0.5s var(--ease),
++		transform 0.5s var(--ease), box-shadow 0.5s var(--ease);
++	white-space: nowrap;
++}
++
++.btn-play {
++	font-size: large;
++	border-radius: 12px !important;
++	background: rgba(255, 255, 255, 0.95);
++	color: #111;
++	margin-right: 12px;
++}
++
++.btn-play:hover {
++	background: #fff;
++	transform: scale(1.03);
++	box-shadow: 0 0 20px rgba(255, 255, 255, 0.25);
++}
++
++.btn-info {
++	background: rgba(255, 255, 255, 0.12);
++	backdrop-filter: blur(8px);
++	-webkit-backdrop-filter: blur(8px);
++	border: 1px solid rgba(255, 255, 255, 0.2) !important;
++	color: rgba(255, 255, 255, 0.9);
++	padding: 8px;
++}
++
++@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
++	.btn-info {
++		background: rgba(50, 50, 50, 0.85);
++	}
++}
++
++.btn-info:hover {
++	background: rgba(255, 255, 255, 1);
++	color: rgba(0, 0, 0, 0.9);
++	transform: scale(1.05);
++}
++
++.btn svg {
++	width: 24px;
++	height: 24px;
++	fill: currentColor;
++	flex-shrink: 0;
++}
++
++#carousel-dots {
++	position: absolute;
++	bottom: 7px;
++	left: 50%;
++	transform: translateX(-50%);
++	z-index: 10;
++	display: flex;
++	align-items: center;
++	justify-content: center;
++	padding: 8px 5px;
++	border-radius: 50px;
++	background: rgba(42, 42, 42, 0.42);
++	box-shadow: 0 4px 30px rgba(0, 0, 0, 0.1);
++	border: 0.5px solid rgba(87, 87, 87, 0.1);
++	backdrop-filter: blur(15px);
++	-webkit-backdrop-filter: blur(15px);
++}
++
++@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
++	#carousel-dots {
++		background: rgba(30, 30, 30, 0.75);
++	}
++}
++
++.dot {
++	border: none;
++	background: rgba(255, 255, 255, 0.9);
++	border-radius: 50%;
++	cursor: pointer;
++	padding: 0;
++	margin: 0 5px;
++	appearance: none;
++	-webkit-appearance: none;
++	-webkit-tap-highlight-color: transparent;
++	transition:
++		width 0.35s var(--ease),
++		height 0.35s var(--ease),
++		opacity 0.35s var(--ease),
++		transform 0.35s var(--ease),
++		box-shadow 0.35s var(--ease);
++	flex-shrink: 0;
++}
++
++.dot-active {
++	width: 20px;
++	height: 7px;
++	border-radius: 4px;
++	opacity: 1;
++}
++
++.dot-near {
++	width: 7px;
++	height: 7px;
++	opacity: 0.65;
++}
++
++.dot-far {
++	width: 6px;
++	height: 6px;
++	margin: 0 5.5px;
++	opacity: 0.35;
++}
++
++
++.dot-hidden {
++	width: 5px;
++	height: 5px;
++	margin: 0 6px;
++	opacity: 0.15;
++}
++
++.dot:focus-visible {
++	outline: 2px solid rgba(255, 255, 255, 0.8);
++	outline-offset: 1px;
++}
++
++
++#update-toast {
++	position: absolute;
++	bottom: 20px;
++	right: 20px;
++	z-index: 20;
++	display: none;
++	opacity: 0;
++	transform: translateY(8px);
++	transition: opacity 0.4s var(--ease), transform 0.4s var(--ease);
++	pointer-events: none;
++}
++
++#update-toast.visible {
++	opacity: 1;
++	transform: translateY(0);
++	pointer-events: auto;
++}
++
++#update-toast-inner {
++	display: flex;
++	flex-direction: column;
++	gap: 10px;
++	background: rgba(18, 18, 18, 0.82);
++	backdrop-filter: blur(14px);
++	-webkit-backdrop-filter: blur(14px);
++	border: 1px solid rgba(255, 255, 255, 0.12);
++	border-radius: 12px;
++	padding: 12px;
++	max-width: 300px;
++}
++
++#update-toast-top {
++	display: flex;
++	align-items: flex-start;
++	gap: 8px;
++}
++
++#update-icon {
++	flex-shrink: 0;
++	color: rgba(255, 255, 255, 0.55);
++	margin-top: 1px;
++}
++
++#update-text {
++	font-size: 0.75rem;
++	font-weight: 500;
++	color: rgba(255, 255, 255, 0.75);
++	line-height: 1.4;
++	flex: 1;
++}
++
++#update-toast-actions {
++	display: flex;
++	align-items: center;
++	gap: 16px;
++}
++
++#update-link {
++	font-size: 0.75rem;
++	font-weight: 600;
++	color: rgba(255, 255, 255, 0.9);
++	text-decoration: none;
++	white-space: nowrap;
++	flex-shrink: 0;
++	border-bottom: 1px solid rgba(255, 255, 255, 0.3);
++	transition: color 0.2s ease, border-color 0.2s ease;
++}
++
++#update-link:hover {
++	color: #fff;
++	border-color: rgba(255, 255, 255, 0.7);
++}
++
++#update-mute {
++	font-family: inherit;
++	font-size: 0.75rem;
++	font-weight: 600;
++	color: rgba(255, 255, 255, 0.55);
++	background: transparent;
++	border: none;
++	appearance: none;
++	-webkit-appearance: none;
++	-webkit-tap-highlight-color: transparent;
++	cursor: pointer;
++	white-space: nowrap;
++	flex-shrink: 0;
++	padding: 0;
++	text-decoration: underline;
++	text-underline-offset: 2px;
++	transition: color 0.2s ease;
++}
++
++#update-mute:hover {
++	color: rgba(255, 255, 255, 0.85);
++}
++
++#update-dismiss {
++	flex-shrink: 0;
++	width: 22px;
++	height: 22px;
++	background: rgba(255, 255, 255, 0.07);
++	border: none;
++	border-radius: 6px;
++	cursor: pointer;
++	display: flex;
++	align-items: center;
++	justify-content: center;
++	color: rgba(255, 255, 255, 0.45);
++	transition: background 0.2s ease, color 0.2s ease;
++}
++
++#update-dismiss:hover {
++	background: rgba(255, 255, 255, 0.14);
++	color: rgba(255, 255, 255, 0.85);
++}
++
++
++#empty {
++	position: absolute;
++	inset: 0;
++	display: flex;
++	align-items: center;
++	justify-content: center;
++	font-size: 0.85rem;
++	color: rgba(255, 255, 255, 0.3);
++	z-index: 3;
++}
++
++#clickzone {
++	position: absolute;
++	top: 0;
++	right: 0;
++	width: 55%;
++	height: 100%;
++	z-index: 3;
++	cursor: pointer;
++	border: 0;
++	padding: 0;
++	margin: 0;
++	background: transparent;
++	appearance: none;
++	-webkit-appearance: none;
++	-webkit-tap-highlight-color: transparent;
++}
++
++#clickzone:focus-visible {
++	outline: 2px solid rgba(255, 255, 255, 0.8);
++	outline-offset: -4px;
++}
++
++
++.tv-mode #content {
++	padding: 20vh 5.5vw 8vh;
++}
++
++.tv-mode #logo {
++	max-width: 60vw;
++	max-height: 170px;
++	margin-bottom: 44px;
++}
++
++.tv-mode #title {
++	font-size: clamp(2.6rem, 5vw, 4.6rem);
++}
++
++.tv-mode #episode-label {
++	font-size: 1.7rem;
++	margin-bottom: 16px;
++}
++
++.tv-mode .meta-pill {
++	font-size: 1.05rem;
++	padding: 6px 16px;
++	border-radius: 10px;
++}
++
++.tv-mode #progress-wrap {
++	width: min(480px, 40vw);
++	height: 4px;
++}
++
++.tv-mode #plot {
++	font-size: 1.3rem;
++	max-width: min(700px, 55vw);
++	margin-bottom: 30px;
++}
++
++.tv-mode .btn {
++	font-size: 1.1rem;
++	padding: 14px 30px;
++}
++
++.tv-mode .btn-play {
++	font-size: 1.3rem;
++	margin-right: 18px;
++}
++
++.tv-mode .btn-info {
++	padding: 14px;
++}
++
++.tv-mode .btn svg {
++	width: 30px;
++	height: 30px;
++}
++
++.tv-mode #carousel-dots {
++	bottom: 14px;
++	padding: 12px 8px;
++}
++
++.tv-mode .dot-active {
++	width: 28px;
++	height: 9px;
++}
++
++.tv-mode .dot-near {
++	width: 9px;
++	height: 9px;
++}
++
++.tv-mode .dot-far {
++	width: 8px;
++	height: 8px;
++}
++
++.btn.tv-focused,
++.dot.tv-focused {
++	outline: none;
++	box-shadow: 0 0 0 4px #fff, 0 0 18px 4px rgba(255, 255, 255, 0.55);
++	transform: scale(1.08);
++}
++
++.btn-play.tv-focused,
++.btn-info.tv-focused {
++	background: #fff !important;
++	color: #111 !important;
++}
++
++@media (prefers-reduced-motion: reduce) {
++
++	*,
++	*::before,
++	*::after {
++		animation-duration: 0.01ms !important;
++		animation-iteration-count: 1 !important;
++		transition-duration: 0.01ms !important;
++	}
++
++	#backdrop img {
++		transform: none !important;
++	}
++}
++
++@media (max-width: 600px) and (orientation: portrait) {
++	#episode-label {
++		font-size: large;
++		font-weight: bold;
++	}
++
++	#carousel-dots {
++		bottom: 0px;
++	}
++
++	#update-toast {
++		bottom: 12px;
++		right: 12px;
++		max-width: calc(100vw - 24px);
++	}
++
++	#plot {
++		max-width: 90vw;
++		margin-bottom: 12px;
++	}
++
++	#logo {
++		max-width: 100vw;
++		max-height: 150px;
++		margin-bottom: 2px;
++	}
++}
++
++@media (max-width: 1024px) and (orientation: landscape) and (max-height: 500px) {
++	#episode-label {
++		font-size: large;
++		font-weight: bold;
++	}
++
++	#carousel-dots {
++		bottom: 0px;
++	}
++
++	#update-toast {
++		bottom: 8px;
++		right: 12px;
++	}
++
++	#plot {
++		max-width: 90vw;
++		margin-bottom: 12px;
++	}
++
++	#logo {
++		max-width: 35vw;
++		max-height: 120px;
++		margin-bottom: 2px;
++	}
++}
++
++@media (prefers-reduced-motion: reduce) {
++
++	*,
++	*::before,
++	*::after {
++		animation-duration: 0.01ms !important;
++		animation-iteration-count: 1 !important;
++		transition-duration: 0.01ms !important;
++	}
++
++	#backdrop img {
++		transform: none !important;
++	}
++}
+\ No newline at end of file
+diff --git a/src/assets/spotlight/spotlight.html b/src/assets/spotlight/spotlight.html
+new file mode 100644
+index 0000000..1ef62b3
+--- /dev/null
++++ b/src/assets/spotlight/spotlight.html
+@@ -0,0 +1,749 @@
++<!DOCTYPE html>
++<!--
++  Abyss Spotlight 1.2.3 by Aum Gupta (MIT, see src/themes/abyss/LICENSE.abyss), from
++  https://github.com/AumGupta/abyss-jellyfin/tree/bd6362a08a4a67c07cee1c2de91764549fc12d28/scripts/spotlight
++  JellyProxy-NG changes (search "JellyProxy-NG"): server and login from the host web
++  client's ApiClient, TV layout detected on <html>, Italian labels, no update check
++  against GitHub (and no update toast). Loaded by spotlight-loader.js from src/index.html.
++-->
++<html lang="en">
++
++<head>
++	<meta charset="UTF-8" />
++	<meta name="viewport" content="width=device-width, initial-scale=1.0" />
++	<title>Abyss Spotlight</title>
++	<link rel="preconnect" href="https://fonts.googleapis.com" />
++	<link
++		href="https://fonts.googleapis.com/css2?family=Google+Sans:ital,opsz,wght@0,17..18,400..700;1,17..18,400..700&display=swap"
++		rel="stylesheet" />
++	<link rel="stylesheet" href="spotlight.css" />
++</head>
++
++<body>
++	<div id="backdrop"><img id="backdrop-img" alt="" /></div>
++	<div id="content">
++		<img id="logo" alt="" />
++		<div id="title"></div>
++		<div id="episode-label"></div>
++		<div id="meta"></div>
++		<div id="progress-wrap" style="display:none">
++			<div id="progress-bar"></div>
++		</div>
++		<div id="plot"></div>
++		<div id="buttons"></div>
++	</div>
++	<div id="carousel-dots"></div>
++	<button id="clickzone" type="button" aria-label="View item details"></button>
++	<div id="empty" style="display:none"></div>
++
++	<script>
++
++		(() => {
++			const $ = id => document.getElementById(id);
++			const AUTO_INTERVAL = 5000;
++			const REFRESH_INTERVAL = 60000;
++			const FIELDS = 'Overview,RunTimeTicks,UserData,OfficialRating,CommunityRating,SeriesName,SeriesId,ParentIndexNumber,IndexNumber,PlaybackPositionTicks';
++			const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
++			const imageCache = new Map();
++			let items = [];
++			let currentIndex = 0;
++			let autoTimer = null;
++			let preloadTimer = null;
++			let renderController = null;
++			let preloadController = null;
++			let refreshController = null;
++			let refreshPromise = null;
++			let zoomAnimation = null;
++			let renderSequence = 0;
++			let lastRefresh = 0;
++			let paused = true;
++			let disposed = false;
++
++			const SVG_PLAY = `<svg xmlns="http://www.w3.org/2000/svg" height="24px" viewBox="0 -960 960 960" width="24px" fill="#e3e3e3"><path d="M320-273v-414q0-17 12-28.5t28-11.5q5 0 10.5 1.5T381-721l326 207q9 6 13.5 15t4.5 19q0 10-4.5 19T707-446L381-239q-5 3-10.5 4.5T360-233q-16 0-28-11.5T320-273Z"/></svg>`;
++			const SVG_INFO = `<svg xmlns="http://www.w3.org/2000/svg" height="24px" viewBox="0 -960 960 960" width="24px" fill="#e3e3e3"><path d="M423.5-703.5Q400-727 400-760t23.5-56.5Q447-840 480-840t56.5 23.5Q560-793 560-760t-23.5 56.5Q513-680 480-680t-56.5-23.5Zm14 566Q420-155 420-180v-360q0-25 17.5-42.5T480-600q25 0 42.5 17.5T540-540v360q0 25-17.5 42.5T480-120q-25 0-42.5-17.5Z"/></svg>`;
++			const SVG_RATING = `<svg xmlns="http://www.w3.org/2000/svg" height="20px" viewBox="0 -960 960 960" width="20px" fill="#e3e3e3"><path d="M168-144q-29 0-50.5-21.5T96-216v-528q0-29.7 21.5-50.85Q139-816 168-816h624q29 0 50.5 21.15T864-744v528q0 29-21.5 50.5T792-144H168Zm337.5-154.35Q516-308.7 516-324v-168q0-15.3-10.29-25.65Q495.42-528 480.21-528t-25.71 10.35Q444-507.3 444-492v168q0 15.3 10.29 25.65Q464.58-288 479.79-288t25.71-10.35ZM480-600q14 0 25-11t11-25.5q0-14.5-11-25T479.5-672q-14.5 0-25 10.35T444-636q0 14 10.35 25T480-600ZM168-228h72v-72h-72v72Zm552 0h72v-72h-72v72ZM168-372h72v-72h-72v72Zm552 0h72v-72h-72v72ZM168-516h72v-72h-72v72Zm552 0h72v-72h-72v72ZM168-660h72v-72h-72v72Zm552 0h72v-72h-72v72Z"/></svg>`;
++			const SVG_CLOCK = `<svg xmlns="http://www.w3.org/2000/svg" height="20px" viewBox="0 -960 960 960" width="20px" fill="#e3e3e3"><path d="M516-510v-174q0-15.3-10.29-25.65Q495.42-720 480.21-720t-25.71 10.35Q444-699.3 444-684v189q0 8 3 14.5t8 11.5l133.85 133.85Q600-324 614.5-324.5 629-325 640-336t11-25.5q0-14.5-11.34-25.75L516-510ZM480-96q-79.38 0-149.19-30T208.5-208.5Q156-261 126-330.96t-30-149.5Q96-560 126-630q30-70 82.5-122t122.46-82q69.96-30 149.5-30t149.55 30.24q70 30.24 121.79 82.08 51.78 51.84 81.99 121.92Q864-559.68 864-480q0 79.38-30 149.19T752-208.5Q700-156 629.87-126T480-96Z"/></svg>`;
++			const SVG_STAR = `<svg xmlns="http://www.w3.org/2000/svg" height="20px" viewBox="0 -960 960 960" width="20px" fill="#e3e3e3"><path d="m480-285-164 98q-11 6-21.5 5t-18.5-7q-8-6-12-16.5t-1-21.5l43-183-145-123q-9-8-11-18.5t1-20.5q3-10 11-16.5t20-7.5l190-17 75-174q5-11 14-16.5t19-5.5q10 0 19 5.5t14 16.5l75 175 190 16q12 1 20 8t11 17q3 10 .5 20T798-533L654-410l43 183q3 11-1 21.5T684-189q-8 6-18.5 7t-21.5-5l-164-98Z"/></svg>`;
++
++			function isTvLayout() {
++				try {
++					// JellyProxy-NG: Jellyfin 12 puts the layout class on <html>, not <body>
++					const topDoc = window.top.document;
++					return topDoc.documentElement.classList.contains('layout-tv') || topDoc.body.classList.contains('layout-tv');
++				} catch {
++					return false;
++				}
++			}
++
++			const tvMode = isTvLayout();
++			if (tvMode) document.body.classList.add('tv-mode');
++
++			let tvActive = false;
++			let tvFocusables = [];
++			let tvFocusIndex = 0;
++
++			function collectTvFocusables() {
++				tvFocusables = Array.prototype.slice.call(
++					document.querySelectorAll('#buttons .btn, #carousel-dots .dot')
++				);
++			}
++
++			function setTvFocus(index) {
++				if (!tvFocusables.length) return;
++				tvFocusIndex = (index + tvFocusables.length) % tvFocusables.length;
++				tvFocusables.forEach(el => el.classList.remove('tv-focused'));
++				const el = tvFocusables[tvFocusIndex];
++				el.classList.add('tv-focused');
++				try { el.focus({ preventScroll: true }); } catch { el.focus(); }
++			}
++
++			function refreshTvFocus() {
++				if (!tvMode || !tvActive) return;
++				collectTvFocusables();
++				setTvFocus(tvFocusIndex);
++			}
++
++			function leaveWidget(direction) {
++				tvFocusables.forEach(el => el.classList.remove('tv-focused'));
++				tvActive = false;
++				startAuto();
++				try {
++					window.parent.postMessage({ type: 'abyss-spotlight', action: 'leave', direction }, window.location.origin);
++				} catch { /* cross-origin parent, nothing abyss can do :) */ }
++			}
++
++			function enterTvFocus() {
++				if (!tvMode || disposed || paused || tvActive) return;
++				tvActive = true;
++				stopAuto();
++				collectTvFocusables();
++				setTvFocus(0);
++			}
++
++			window.addEventListener('focus', enterTvFocus);
++			document.addEventListener('focusin', enterTvFocus);
++
++			const BACK_KEYCODES = new Set([461, 10009]); // webOS Back, Tizen Back
++
++			document.addEventListener('keydown', event => {
++				if (!tvMode || paused || disposed) return;
++				switch (event.key) {
++					case 'ArrowRight':
++						event.preventDefault();
++						setTvFocus(tvFocusIndex + 1);
++						break;
++					case 'ArrowLeft':
++						event.preventDefault();
++						setTvFocus(tvFocusIndex - 1);
++						break;
++					case 'Enter':
++					case ' ':
++						event.preventDefault();
++						tvFocusables[tvFocusIndex]?.click();
++						break;
++					case 'ArrowDown':
++						event.preventDefault();
++						leaveWidget('down');
++						break;
++					case 'ArrowUp':
++						event.preventDefault();
++						leaveWidget('up');
++						break;
++					case 'Backspace':
++					case 'Escape':
++					case 'GoBack':
++						event.preventDefault();
++						leaveWidget('down');
++						break;
++					default:
++						if (BACK_KEYCODES.has(event.keyCode)) {
++							event.preventDefault();
++							leaveWidget('down');
++						}
++				}
++			});
++
++			function normalizeAddress(value) {
++				if (!value) return '';
++				try {
++					const url = new URL(value, window.location.origin);
++					return `${url.origin}${url.pathname.replace(/\/+$/, '')}`;
++				} catch { return ''; }
++			}
++
++			function getBaseUrl() {
++				try {
++					const loc = window.top.location;
++					const match = loc.pathname.match(/^(.*?)\/web\b/);
++					return normalizeAddress(`${loc.protocol}//${loc.host}${match ? match[1] : ''}`);
++				} catch {
++					try {
++						const credentials = JSON.parse(localStorage.getItem('jellyfin_credentials'));
++						const server = credentials?.Servers?.find(entry => entry.AccessToken && entry.UserId);
++						return normalizeAddress(server?.ManualAddress || server?.LocalAddress || server?.RemoteAddress);
++					} catch { return ''; }
++				}
++			}
++
++			function getAuth(baseUrl) {
++				try {
++					const credentials = JSON.parse(localStorage.getItem('jellyfin_credentials'));
++					const servers = credentials?.Servers || [];
++					const matchesBase = server => [server.ManualAddress, server.LocalAddress, server.RemoteAddress]
++						.some(address => normalizeAddress(address) === baseUrl);
++					const server = servers.find(entry => entry.AccessToken && entry.UserId && matchesBase(entry))
++						|| servers.find(entry => entry.AccessToken && entry.UserId);
++					return { token: server?.AccessToken, userId: server?.UserId };
++				} catch { return {}; }
++			}
++
++			function authHeaders(token) {
++				return { 'Authorization': `MediaBrowser Client="Jellyfin Web", Device="Abyss Spotlight", DeviceId="abyss-spotlight", Version="1.0", Token="${token}"` };
++			}
++
++			function formatRuntime(ticks) {
++				if (!ticks) return null;
++				const mins = Math.floor(ticks / 600000000);
++				if (mins < 60) return `${mins}m`;
++				const hours = Math.floor(mins / 60);
++				const remainder = mins % 60;
++				return remainder > 0 ? `${hours}h ${remainder}m` : `${hours}h`;
++			}
++
++			function metaPillWithIcon(iconSvg, text) {
++				const pill = document.createElement('span');
++				const label = document.createElement('span');
++				pill.className = 'meta-pill';
++				pill.innerHTML = iconSvg;
++				label.textContent = String(text);
++				pill.appendChild(label);
++				return pill;
++			}
++
++			// JellyProxy-NG: Italian labels when the web client is in Italian
++			const ITALIAN = (() => { try { return /^it\b/i.test(window.top.document.documentElement.lang); } catch { return false; } })();
++			const tr = (en, it) => (ITALIAN ? it : en);
++
++			function navigateTo(route) {
++				try { window.top.location.hash = route; }
++				catch { window.location.hash = route; }
++			}
++
++			function imageDimensions(type) {
++				const dpr = Math.min(window.devicePixelRatio || 1, 2);
++				if (type === 'Logo') {
++					return { width: Math.min(960, Math.ceil(window.innerWidth * 0.55 * dpr)), height: Math.min(360, Math.ceil(120 * dpr)) };
++				}
++				return { width: Math.min(2560, Math.ceil(window.innerWidth * dpr)), height: Math.min(1440, Math.ceil(window.innerHeight * dpr)) };
++			}
++
++			function imageUrl(itemId, type, index = null) {
++				const { width, height } = imageDimensions(type);
++				const suffix = index == null ? '' : `/${index}`;
++				return `${base}/Items/${itemId}/Images/${type}${suffix}?quality=88&maxWidth=${width}&maxHeight=${height}`;
++			}
++
++			async function fetchImage(url, signal) {
++				if (imageCache.has(url)) return imageCache.get(url);
++				try {
++					const response = await fetch(url, { headers, signal });
++					if (!response.ok) return null;
++					const objectUrl = URL.createObjectURL(await response.blob());
++					imageCache.set(url, objectUrl);
++					return objectUrl;
++				} catch (error) {
++					if (error.name === 'AbortError') throw error;
++					return null;
++				}
++			}
++
++			function clearImageCache() {
++				for (const objectUrl of imageCache.values()) URL.revokeObjectURL(objectUrl);
++				imageCache.clear();
++			}
++
++			function wait(ms, signal) {
++				if (ms === 0) return Promise.resolve();
++				return new Promise((resolve, reject) => {
++					const timer = setTimeout(resolve, ms);
++					signal.addEventListener('abort', () => {
++						clearTimeout(timer);
++						reject(new DOMException('Aborted', 'AbortError'));
++					}, { once: true });
++				});
++			}
++
++			function startZoom(image) {
++				zoomAnimation?.cancel();
++				zoomAnimation = null;
++				image.style.transform = 'scale(1) translate(0, 0)';
++				if (paused || reducedMotion.matches) return;
++				const angle = Math.random() * Math.PI * 2;
++				const panX = Math.cos(angle) * 1.5;
++				const panY = Math.sin(angle) * 1.5;
++				zoomAnimation = image.animate([
++					{ transform: 'scale(1) translate(0, 0)' },
++					{ transform: `scale(1.08) translate(${panX}%, ${panY}%)` }
++				], { duration: 9000, easing: 'linear', fill: 'forwards' });
++			}
++
++			function semverGt(a, b) {
++				const current = a.split('.').map(Number);
++				const installed = b.split('.').map(Number);
++				for (let i = 0; i < 3; i++) {
++					if ((current[i] || 0) > (installed[i] || 0)) return true;
++					if ((current[i] || 0) < (installed[i] || 0)) return false;
++				}
++				return false;
++			}
++
++			// JellyProxy-NG: server and login of the web client that hosts this frame
++			// (its ApiClient), so it works wherever the client is served from.
++			const hostApi = (() => { try { return window.top.ApiClient || null; } catch { return null; } })();
++			const base = hostApi?.serverAddress?.() ? normalizeAddress(hostApi.serverAddress()) : getBaseUrl();
++			const { token, userId } = hostApi?.accessToken?.()
++				? { token: hostApi.accessToken(), userId: hostApi.getCurrentUserId() }
++				: getAuth(base);
++			$('empty').textContent = tr('Nothing to show', 'Niente da mostrare');
++			if (!base || !token || !userId) { $('empty').style.display = 'flex'; return; }
++			const headers = authHeaders(token);
++
++			async function fetchJson(url, signal) {
++				const response = await fetch(url, { headers, signal });
++				return response.ok ? response.json() : {};
++			}
++
++			async function fetchItems(signal) {
++				const MIN_ITEMS = 5;
++				const MAX_ITEMS = 7;
++
++				const [resumeResult, nextUpResult] = await Promise.allSettled([
++					fetchJson(`${base}/Users/${userId}/Items/Resume?Limit=3&Recursive=true&IncludeItemTypes=Movie,Episode&Fields=${FIELDS}`, signal),
++					fetchJson(`${base}/Shows/NextUp?Limit=5&UserId=${userId}&Fields=${FIELDS}`, signal)
++				]);
++				if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
++				const resumeItems = resumeResult.status === 'fulfilled' ? resumeResult.value.Items || [] : [];
++				const nextUpItems = nextUpResult.status === 'fulfilled' ? nextUpResult.value.Items || [] : [];
++				const combined = [
++					...resumeItems.map(item => ({ ...item, _source: 'resume' })),
++					...nextUpItems.map(item => ({ ...item, _source: 'nextup' }))
++				];
++				const picked = new Map(combined.map(item => [item.Id, item]));
++
++				// Tier 2: top up with recently added movies if below the target minimum.
++				if (picked.size < MIN_ITEMS) {
++					try {
++						const recentMovies = await fetchJson(`${base}/Users/${userId}/Items?Limit=${MAX_ITEMS}&Recursive=true&SortBy=DateCreated&SortOrder=Descending&IncludeItemTypes=Movie&Fields=${FIELDS}`, signal);
++						for (const item of recentMovies.Items || []) {
++							if (picked.size >= MAX_ITEMS) break;
++							if (!picked.has(item.Id)) picked.set(item.Id, { ...item, _source: 'recent-movie' });
++						}
++					} catch (error) {
++						if (error.name === 'AbortError') throw error;
++					}
++				}
++
++				// Tier 3: still below the minimum -> top up with recently added shows.
++				if (picked.size < MIN_ITEMS) {
++					try {
++						const recentShows = await fetchJson(`${base}/Users/${userId}/Items?Limit=${MAX_ITEMS}&Recursive=true&SortBy=DateCreated&SortOrder=Descending&IncludeItemTypes=Series&Fields=${FIELDS}`, signal);
++						for (const item of recentShows.Items || []) {
++							if (picked.size >= MAX_ITEMS) break;
++							if (!picked.has(item.Id)) picked.set(item.Id, { ...item, _source: 'recent-show' });
++						}
++					} catch (error) {
++						if (error.name === 'AbortError') throw error;
++					}
++				}
++
++				return [...picked.values()].slice(0, MAX_ITEMS);
++			}
++
++			function stopAuto() {
++				if (autoTimer) clearTimeout(autoTimer);
++				autoTimer = null;
++			}
++
++			function startAuto() {
++				stopAuto();
++				if (paused || disposed || items.length <= 1 || reducedMotion.matches) return;
++				if (tvMode && tvActive) return; // don't yank focus while the user is navigating the widget
++				autoTimer = setTimeout(async () => {
++					currentIndex = (currentIndex + 1) % items.length;
++					await renderItem(currentIndex);
++					startAuto();
++				}, AUTO_INTERVAL);
++			}
++
++			function updateDots() {
++				const dots = [...$('carousel-dots').querySelectorAll('.dot')];
++				dots.forEach((dot, index) => {
++					const distance = Math.abs(index - currentIndex);
++					dot.className = 'dot ' + (distance === 0 ? 'dot-active' : distance === 1 ? 'dot-near' : distance === 2 ? 'dot-far' : 'dot-hidden');
++					dot.setAttribute('aria-current', distance === 0 ? 'true' : 'false');
++				});
++			}
++
++			async function selectItem(index) {
++				if (paused || disposed || items.length < 2) return;
++				stopAuto();
++				currentIndex = (index + items.length) % items.length;
++				await renderItem(currentIndex);
++				startAuto();
++			}
++
++			function buildDots() {
++				try {
++					const container = $('carousel-dots');
++					while (container.firstChild) container.removeChild(container.firstChild);
++					container.style.display = items.length > 1 ? 'flex' : 'none';
++					items.forEach((_, index) => {
++						const dot = document.createElement('button');
++						dot.type = 'button';
++						dot.className = 'dot';
++						dot.setAttribute('aria-label', `Show item ${index + 1}`);
++						dot.addEventListener('click', event => {
++							event.stopPropagation();
++							selectItem(index);
++						});
++						container.appendChild(dot);
++					});
++					updateDots();
++					refreshTvFocus();
++				} catch (error) {
++					console.error('[Abyss Spotlight] buildDots failed:', error);
++				}
++			}
++
++			function itemImageUrls(item) {
++				const isEpisode = item.Type === 'Episode';
++				const artworkId = isEpisode ? item.SeriesId || item.Id : item.Id;
++				return {
++					primary: isEpisode ? imageUrl(item.Id, 'Primary') : null,
++					backdrop: imageUrl(artworkId, 'Backdrop', 0),
++					logo: imageUrl(artworkId, 'Logo')
++				};
++			}
++
++			async function fetchArtwork(item, signal) {
++				const urls = itemImageUrls(item);
++				const logoPromise = fetchImage(urls.logo, signal);
++				const preferBackdrop = localStorage.getItem('abyss-prefer-backdrop') === 'true';
++				let backdrop;
++				let primaryBackdrop;
++				if (preferBackdrop) {
++					backdrop = await fetchImage(urls.backdrop, signal);
++					primaryBackdrop = false;
++					if (!backdrop && urls.primary) {
++						backdrop = await fetchImage(urls.primary, signal);
++						primaryBackdrop = true;
++					}
++				} else {
++					backdrop = urls.primary ? await fetchImage(urls.primary, signal) : null;
++					primaryBackdrop = Boolean(backdrop);
++					if (!backdrop) {
++						backdrop = await fetchImage(urls.backdrop, signal);
++						primaryBackdrop = false;
++					}
++				}
++				return { backdrop, logo: await logoPromise, primaryBackdrop };
++			}
++
++			function queuePreload() {
++				if (preloadTimer) clearTimeout(preloadTimer);
++				preloadController?.abort();
++				if (paused || items.length <= 1) return;
++				preloadController = new AbortController();
++				const next = items[(currentIndex + 1) % items.length];
++				preloadTimer = setTimeout(() => {
++					fetchArtwork(next, preloadController.signal).catch(() => { });
++				}, 250);
++			}
++
++			function setButtonContent(button, icon, label = '') {
++				button.innerHTML = icon;
++				if (label) {
++					const text = document.createElement('span');
++					text.textContent = label;
++					button.appendChild(text);
++				}
++			}
++
++			function triggerPlayback(item, route) {
++				try {
++					const parentDoc = window.top.document;
++					const actionButton = parentDoc.querySelector(
++						`[data-id="${item.Id}"][data-action="resume"],` +
++						`[data-id="${item.Id}"] [data-action="resume"],` +
++						`[data-id="${item.Id}"][data-action="play"],` +
++						`[data-id="${item.Id}"] [data-action="play"]`
++					);
++					if (actionButton) { actionButton.click(); return; }
++					const card = parentDoc.querySelector(`[data-id="${item.Id}"]`);
++					if (card) { card.click(); return; }
++				} catch (error) {
++					console.warn('[Abyss Spotlight] Could not trigger playback:', error);
++				}
++				navigateTo(route);
++			}
++
++			function updateContent(item, artwork) {
++				const isEpisode = item.Type === 'Episode';
++				const detailId = isEpisode ? item.SeriesId || item.Id : item.Id;
++				const detailRoute = `/details?id=${detailId}`;
++				const playRoute = `/video?id=${item.Id}`;
++				const title = isEpisode ? item.SeriesName || item.Name : item.Name;
++				const backdropImage = $('backdrop-img');
++				const logo = $('logo');
++				const titleElement = $('title');
++
++				if (artwork.backdrop) {
++					backdropImage.src = artwork.backdrop;
++					backdropImage.style.objectPosition = artwork.primaryBackdrop ? 'center center' : 'center 20%';
++					$('backdrop').classList.add('loaded');
++					startZoom(backdropImage);
++				} else {
++					zoomAnimation?.cancel();
++					zoomAnimation = null;
++					backdropImage.removeAttribute('src');
++					backdropImage.style.transform = '';
++					$('backdrop').classList.add('loaded');
++				}
++
++				try {
++					const syncUrl = artwork.backdrop
++						? (artwork.primaryBackdrop ? itemImageUrls(item).primary : itemImageUrls(item).backdrop)
++						: null;
++					if (syncUrl) {
++						window.parent.postMessage({ type: 'abyss-spotlight', action: 'backdrop-sync', url: syncUrl }, window.location.origin);
++					}
++				} catch { /* parent sync is optional */ }
++				let episodePrefix = '';
++
++				try {
++					if (artwork.logo) {
++						logo.src = artwork.logo;
++						logo.style.display = 'block';
++						titleElement.style.display = 'none';
++					} else {
++						logo.removeAttribute('src');
++						logo.style.display = 'none';
++						titleElement.style.display = 'block';
++						titleElement.textContent = title;
++					}
++				} catch (error) {
++					console.error('[Abyss Spotlight] logo/title section failed:', error);
++				}
++
++				try {
++					if (isEpisode) {
++						const parts = [];
++						if (item.ParentIndexNumber != null && item.IndexNumber != null) {
++							episodePrefix = `S${item.ParentIndexNumber} E${item.IndexNumber}`;
++							parts.push(episodePrefix);
++						}
++						if (item.Name) parts.push(item.Name);
++						$('episode-label').textContent = parts.join('  \u2013  ');
++						$('episode-label').style.display = 'block';
++					} else {
++						$('episode-label').textContent = '';
++						$('episode-label').style.display = 'none';
++					}
++				} catch (error) {
++					console.error('[Abyss Spotlight] episode label section failed:', error);
++				}
++
++				try {
++					const isResume = item._source === 'resume';
++					const playLabel = isResume ? (isEpisode ? `${tr('Continue', 'Continua')} ${episodePrefix}` : tr('Resume', 'Riprendi')) : (isEpisode ? `${tr('Play', 'Riproduci')} ${episodePrefix}`.trim() : tr('Play', 'Riproduci'));
++					const playButton = document.createElement('button');
++					playButton.type = 'button';
++					playButton.className = 'btn btn-play';
++					setButtonContent(playButton, SVG_PLAY, playLabel);
++					playButton.addEventListener('click', () => triggerPlayback(item, playRoute));
++
++					const infoButton = document.createElement('a');
++					infoButton.className = 'btn btn-info';
++					infoButton.href = `#${detailRoute}`;
++					infoButton.setAttribute('aria-label', `${tr('View details for', 'Dettagli di')} ${title}`);
++					setButtonContent(infoButton, SVG_INFO);
++					infoButton.addEventListener('click', event => { event.preventDefault(); navigateTo(detailRoute); });
++					const buttonsContainer = $('buttons');
++					while (buttonsContainer.firstChild) buttonsContainer.removeChild(buttonsContainer.firstChild);
++					buttonsContainer.appendChild(playButton);
++					buttonsContainer.appendChild(infoButton);
++				} catch (error) {
++					console.error('[Abyss Spotlight] buttons section failed:', error);
++				}
++
++				try {
++					const meta = $('meta');
++					while (meta.firstChild) meta.removeChild(meta.firstChild);
++					if (item.OfficialRating) meta.appendChild(metaPillWithIcon(SVG_RATING, item.OfficialRating));
++					const runtime = formatRuntime(item.RunTimeTicks);
++					if (runtime) meta.appendChild(metaPillWithIcon(SVG_CLOCK, runtime));
++					const rating = Number(item.CommunityRating);
++					if (Number.isFinite(rating) && rating > 0) meta.appendChild(metaPillWithIcon(SVG_STAR, rating.toFixed(1)));
++				} catch (error) {
++					console.error('[Abyss Spotlight] meta pills section failed:', error);
++				}
++
++				try {
++					const isResume = item._source === 'resume';
++					const userData = item.UserData || {};
++					const played = Number(userData.PlayedPercentage);
++					$('progress-wrap').style.display = played > 0 && isResume ? 'block' : 'none';
++					$('progress-bar').style.width = `${Math.min(Math.max(played || 0, 0), 100)}%`;
++				} catch (error) {
++					console.error('[Abyss Spotlight] progress bar section failed:', error);
++				}
++
++				try {
++					$('plot').textContent = item.Overview || '';
++				} catch (error) {
++					console.error('[Abyss Spotlight] plot section failed:', error);
++				}
++
++				try {
++					$('clickzone').setAttribute('aria-label', `${tr('View details for', 'Dettagli di')} ${title}`);
++					$('clickzone').onclick = () => {
++						if (Date.now() - lastSwipeAt < 400) return;
++						navigateTo(detailRoute);
++					};
++				} catch (error) {
++					console.error('[Abyss Spotlight] clickzone section failed:', error);
++				}
++			}
++
++			async function renderItem(index) {
++				const item = items[index];
++				if (!item || paused || disposed) return false;
++				renderController?.abort();
++				renderController = new AbortController();
++				const { signal } = renderController;
++				const sequence = ++renderSequence;
++				updateDots();
++				try {
++					const artwork = await fetchArtwork(item, signal);
++					if (signal.aborted || sequence !== renderSequence) return false;
++					$('content').classList.remove('visible');
++					$('backdrop').classList.remove('loaded');
++					await wait(reducedMotion.matches ? 0 : 260, signal);
++					if (signal.aborted || sequence !== renderSequence) return false;
++					try {
++						updateContent(item, artwork);
++					} catch (error) {
++						console.error('[Abyss Spotlight] updateContent error:', error);
++					}
++					$('content').classList.add('visible');
++					refreshTvFocus();
++					queuePreload();
++					return true;
++				} catch (error) {
++					if (error.name !== 'AbortError') console.error('[Abyss Spotlight] render error:', error);
++					return false;
++				}
++			}
++
++			async function refreshItems() {
++				if (refreshPromise) return refreshPromise;
++				refreshController?.abort();
++				refreshController = new AbortController();
++				refreshPromise = (async () => {
++					const currentId = items[currentIndex]?.Id;
++					const nextItems = await fetchItems(refreshController.signal);
++					if (paused || disposed) return;
++					items = nextItems;
++					lastRefresh = Date.now();
++					currentIndex = Math.max(0, items.findIndex(item => item.Id === currentId));
++					$('empty').style.display = items.length ? 'none' : 'flex';
++					buildDots();
++					if (items.length) await renderItem(currentIndex);
++				})();
++				try { await refreshPromise; }
++				catch (error) { if (error.name !== 'AbortError') console.error('[Abyss Spotlight] refresh error:', error); }
++				finally { refreshPromise = null; }
++			}
++
++			function pause() {
++				if (paused || disposed) return;
++				paused = true;
++				stopAuto();
++				if (preloadTimer) clearTimeout(preloadTimer);
++				preloadTimer = null;
++				renderController?.abort();
++				preloadController?.abort();
++				refreshController?.abort();
++				zoomAnimation?.cancel();
++				zoomAnimation = null;
++				if (tvMode && tvActive) leaveWidget('down');
++			}
++
++			async function resume() {
++				if (disposed) return;
++				const wasPaused = paused;
++				paused = false;
++				if (!items.length || Date.now() - lastRefresh > REFRESH_INTERVAL) await refreshItems();
++				else if (wasPaused) await renderItem(currentIndex);
++				startAuto();
++			}
++
++			function dispose() {
++				if (disposed) return;
++				disposed = true;
++				paused = true;
++				stopAuto();
++				if (preloadTimer) clearTimeout(preloadTimer);
++				renderController?.abort();
++				preloadController?.abort();
++				refreshController?.abort();
++				zoomAnimation?.cancel();
++				clearImageCache();
++			}
++
++			let touchStartX = 0;
++			let touchStartY = 0;
++			let touchTargetIsInteractive = false;
++			let lastSwipeAt = 0;
++			document.addEventListener('touchstart', event => {
++				const touch = event.changedTouches[0];
++				touchStartX = touch.screenX;
++				touchStartY = touch.screenY;
++				touchTargetIsInteractive = Boolean(event.target.closest('button:not(#clickzone), a, input, select, textarea'));
++			}, { passive: true });
++			document.addEventListener('touchend', event => {
++				if (touchTargetIsInteractive || paused || items.length < 2) return;
++				const touch = event.changedTouches[0];
++				const deltaX = touch.screenX - touchStartX;
++				const deltaY = touch.screenY - touchStartY;
++				if (Math.abs(deltaX) < 50 || Math.abs(deltaX) <= Math.abs(deltaY)) return;
++				lastSwipeAt = Date.now();
++				selectItem(currentIndex + (deltaX < 0 ? 1 : -1));
++			}, { passive: true });
++
++			window.addEventListener('message', event => {
++				if (event.source !== window.parent || event.origin !== window.location.origin || event.data?.type !== 'abyss-spotlight') return;
++				const { action } = event.data;
++				if (action === 'pause') pause();
++				if (action === 'resume') resume();
++				if (action === 'tv-focus') enterTvFocus();
++			});
++			document.addEventListener('visibilitychange', () => { document.hidden ? pause() : resume(); });
++			window.addEventListener('pagehide', dispose, { once: true });
++			reducedMotion.addEventListener?.('change', () => {
++				if (reducedMotion.matches) {
++					zoomAnimation?.cancel();
++					zoomAnimation = null;
++					stopAuto();
++				} else if (!paused) {
++					startZoom($('backdrop-img'));
++					startAuto();
++				}
++			});
++
++			if (!document.hidden) resume();
++		})();
++	</script>
++</body>
++
++</html>
+\ No newline at end of file
+diff --git a/src/index.jsx b/src/index.jsx
+index 73d7183..13a2bcf 100644
+--- a/src/index.jsx
++++ b/src/index.jsx
+@@ -42,6 +42,8 @@ import './scripts/mouseManager';
+ import './scripts/screensavermanager';
+ // JellyProxy-NG: quality badges on posters
+ import './scripts/qualityBadges';
++// JellyProxy-NG: Abyss Spotlight banner on the home tab
++import './scripts/abyssSpotlight';
+ 
+ // Import site styles
+ import './styles/site.scss';
+diff --git a/src/scripts/abyssSpotlight.ts b/src/scripts/abyssSpotlight.ts
+new file mode 100644
+index 0000000..48fec82
+--- /dev/null
++++ b/src/scripts/abyssSpotlight.ts
+@@ -0,0 +1,16 @@
++/**
++ * JellyProxy-NG: loads the Abyss Spotlight banner of the home tab. Its files are
++ * in src/assets/spotlight and are copied to the build as they are; the loader is
++ * added as a plain script (a <script> in index.html would be bundled by webpack).
++ */
++function load() {
++    const script = document.createElement('script');
++    script.src = 'assets/spotlight/spotlight-loader.js';
++    script.dataset.abyssSpotlight = '';
++    document.body.appendChild(script);
++}
++
++if (typeof document !== 'undefined') {
++    if (document.body) load();
++    else document.addEventListener('DOMContentLoaded', load, { once: true });
++}

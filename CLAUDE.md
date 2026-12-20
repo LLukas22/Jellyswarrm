@@ -238,6 +238,24 @@ Know these before touching the areas; each has tests under `src/http_tests/` or 
   glass is kept on TVs too. The default is set in `config.json` ("TV cinema" stays selectable). To update Abyss, replace
   `abyss.css` with the new upstream file, redo the one substitution and look at it in the four layouts (TV, phone,
   landscape phone, desktop) before regenerating the patch.
+- **Quality badges** (2.4.0, `patches/jellyfin-web/0004-quality-badges.patch`): `src/scripts/qualityBadges.ts` (imported by
+  `src/index.jsx`) watches the page (MutationObserver) for `.card[data-id][data-type]` of playable videos (Movie, Episode,
+  Video, MusicVideo), asks `GET /Items?Ids=…&Fields=MediaStreams` once per batch of 50 (legacy `apiClient.getItems`), keeps
+  the result in memory and adds the badges to the card's `.cardScalable`; on `#/details` it adds a larger row above
+  `.trackSelections`. It does not change any card builder or query, so it works for legacy and React cards. Which badges:
+  `qualityBadgeRules.ts` (pure, unit-tested by `qualityBadgeRules.test.ts` with vitest: `npx vitest --watch=false
+  --config vite.config.ts src/scripts/qualityBadgeRules.test.ts` in `ui/`); icons: `qualityBadgeIcons.ts`, **Material
+  Icons only, no Dolby/DTS logos** (trademarks, the maintainer's choice); style: `qualityBadges.scss` (same height and side
+  padding for every badge; on narrow phone posters only resolution + HDR, one row).
+- **Abyss Spotlight banner** (2.4.0, `patches/jellyfin-web/0005-abyss-spotlight.patch`): `src/assets/spotlight/`
+  (copied to the build as is; terser minifies the loader) holds Spotlight 1.2.3 from abyss-jellyfin (MIT) and
+  `src/scripts/abyssSpotlight.ts` adds the loader as a plain `<script>` (a tag in `index.html` would be bundled by
+  html-loader and break with `require`). The loader puts an iframe (`spotlight.html`) at the top of the home tab; the frame
+  calls the API with the host client's `window.ApiClient` (server, token, user). Fork changes are marked "JellyProxy-NG":
+  TV layout read from `<html>` (Jellyfin 12), Italian labels, no update check against GitHub; in the loader the remote
+  moves use cards/tabs/buttons (12.x cards have no `.focusable`), measure to the facing edge, Up out of the banner goes to
+  the active tab and Down from the header enters the banner (without these the remote got stuck in the banner). The
+  installer's `home-html.chunk.js` (forces every theme to "dark") is **not** used.
 - **LAN discovery** (`discovery.rs`): answers Jellyfin's UDP 7359 broadcast; configurable (`autodiscovery`) and
   never fatal if the port is busy.
 
