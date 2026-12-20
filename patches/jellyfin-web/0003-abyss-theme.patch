@@ -3144,10 +3144,10 @@ index 0000000..fccd6f0
 +export default theme;
 diff --git a/src/themes/abyss/theme.scss b/src/themes/abyss/theme.scss
 new file mode 100644
-index 0000000..52fcabc
+index 0000000..0a5b0ac
 --- /dev/null
 +++ b/src/themes/abyss/theme.scss
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,113 @@
 +/*
 + * "Abyss" (JellyProxy-NG), the default theme: the Abyss theme for Jellyfin
 + * (abyss.css, vendored unchanged apart from the theme id) on top of "Dark".
@@ -3173,10 +3173,9 @@ index 0000000..52fcabc
 +}
 +
 +/*
-+ * TV (remote control). abyss.css marks the focused card with a ring but most
-+ * other controls only change slightly on focus, which cannot be seen from the
-+ * sofa. Here everything that can take focus turns white with dark text, as the
-+ * focused card does, so the position is always clear.
++ * TV (remote control). Most controls only change slightly on focus in abyss.css,
++ * which cannot be seen from the sofa. Here everything that can take focus turns
++ * white with dark text, so the position is always clear.
 + */
 +$tv-focus-bg: rgb(var(--abyss-accent));
 +$tv-focus-ink: #121212;
@@ -3208,21 +3207,37 @@ index 0000000..52fcabc
 +    color: $tv-focus-ink !important;
 +}
 +
-+/* The active tab is already a white pill: the focused one also gets a ring */
-+.layout-tv .headerTabs .emby-tab-button:focus {
-+    outline: 0.15em solid $tv-focus-bg !important;
-+    outline-offset: 0.15em;
++/*
++ * Apple TV-like focus (maintainer's choice, 2.5.2): no rings anywhere.
++ * - Buttons and tabs: glass at rest, white with dark text when focused (rules above),
++ *   slightly larger. So the play / resume button and the active tab, white in
++ *   abyss.css, are glass on TVs until they take the focus.
++ * - Cards: no outline; the focused card grows (abyss.css: scale 1.1 on
++ *   .show-animation) and lifts with a soft shadow. Shadow and transform do not
++ *   change the layout, so the webOS row scroll is not disturbed (see abyss.css).
++ */
++.layout-tv .headerTabs .emby-tab-button-active:not(:focus) {
++    background: rgba(255, 255, 255, 0.18) !important;
++    color: #fff !important;
 +}
 +
-+/* The play / resume button is already white: on focus it grows and gets a ring */
++.layout-tv #itemDetailPage .mainDetailButtons .btnPlay:not(:focus),
++.layout-tv #itemDetailPage .mainDetailButtons .btnResume:not(:focus) {
++    background: rgba(255, 255, 255, 0.16) !important;
++    color: #fff !important;
++    border: 1px solid rgba(255, 255, 255, 0.2) !important;
++}
++
++.layout-tv .headerButton:focus,
++.layout-tv .headerTabs .emby-tab-button:focus,
 +.layout-tv .mainDetailButtons .detailButton:focus {
 +    transform: scale(1.08);
 +}
 +
-+.layout-tv .mainDetailButtons .btnPlay:focus,
-+.layout-tv .mainDetailButtons .btnResume:focus {
-+    outline: 0.2em solid $tv-focus-bg !important;
-+    outline-offset: 0.2em;
++.layout-tv .card:focus .cardBox.visualCardBox,
++.layout-tv .card:focus .cardBox:not(.visualCardBox) .cardScalable {
++    outline: none !important;
++    box-shadow: 0 0.8em 1.8em rgba(0, 0, 0, 0.7), 0 0 0 1px rgba(255, 255, 255, 0.14) !important;
 +}
 +
 +/* abyss.css writes "Play" / "Resume" next to the play icon in English; in Italian
@@ -3237,9 +3252,7 @@ index 0000000..52fcabc
 +
 +/* Lists (episodes of a season, tracks, settings) and text fields */
 +.layout-tv .listItem:focus {
-+    background: rgba(var(--abyss-accent), 0.18) !important;
-+    outline: 0.15em solid $tv-focus-bg;
-+    outline-offset: -0.15em;
++    background: rgba(var(--abyss-accent), 0.22) !important;
 +}
 +
 +.layout-tv .emby-input:focus,
