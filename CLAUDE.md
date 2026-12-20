@@ -246,30 +246,23 @@ Know these before touching the areas; each has tests under `src/http_tests/` or 
   `qualityBadgeRules.ts` (pure, unit-tested by `qualityBadgeRules.test.ts` with vitest: `npx vitest --watch=false
   --config vite.config.ts src/scripts/qualityBadgeRules.test.ts` in `ui/`); style: `qualityBadges.scss`, **text pills
   like Spotlight's meta pills** (grey glass, thin border, semibold; one row; sizes per layout, TV about 13 px against
-  Spotlight's 17 px). Since 2.4.1: no icons (2.4.0 had Material icons, unreadable on the TV) and **never Dolby/DTS logos**
+  Spotlight's 17 px; margins, no flex gap). Since 2.4.1: no icons (2.4.0 had Material icons, unreadable on the TV) and **never Dolby/DTS logos**
   (trademarks, the maintainer's choice); on narrow phone posters only resolution + HDR.
-- **Abyss Spotlight banner** (2.4.0, `patches/jellyfin-web/0005-abyss-spotlight.patch`): `src/assets/spotlight/`
-  (copied to the build as is; terser minifies the loader) holds Spotlight 1.2.3 from abyss-jellyfin (MIT) and
-  `src/scripts/abyssSpotlight.ts` adds the loader as a plain `<script>` (a tag in `index.html` would be bundled by
-  html-loader and break with `require`). The loader puts an iframe (`spotlight.html`) at the top of the home tab; the frame
-  calls the API with the host client's `window.ApiClient` (server, token, user). Fork changes are marked "JellyProxy-NG":
-  TV layout read from `<html>` (Jellyfin 12), Italian labels (language read at each use: the client sets `<html lang>`
-  after the frame starts, so 2.4.0 showed "Play" in English), no update check against GitHub; in the loader the remote
-  moves use cards/tabs/buttons (12.x cards have no `.focusable`), measure to the facing edge, Up out of the banner goes to
-  the active tab and Down from the header enters the banner (without these the remote got stuck in the banner). The
-  installer's `home-html.chunk.js` (forces every theme to "dark") is **not** used.
-  2.4.1, after the maintainer tried 2.4.0 on the LG webOS TV: (1) **remote keys**: on webOS the keys stayed with the host
-  page while the banner was selected, so the remote only scrolled; now, in the TV layout, while the banner is selected
-  (or is the page's focused element) the loader's capture listener takes arrows / Enter / Back (also by keyCode) and
-  posts them to the frame (`action: "key"`), which runs the same `handleTvKey` as its own keydown; (2) **playback**:
-  `abyssSpotlight.ts` exposes `window.jellyproxySpotlight.play` (the client's `playbackManager`, resuming at the saved
-  position) and the frame's Play uses it (clicking a card does not play in the TV layout); (3) **static home
-  background**: while the banner shows (`html.abyss-spotlight-visible`), `abyssSpotlight.scss` hides `.backdropContainer`
-  and paints a dark, softly lit gradient, the loader ignores the frame's `backdrop-sync`, and the frame has no slow
-  zoom in the TV layout (changing, blurred full-screen backdrops were too heavy for the TV). How it was checked without
-  the TV: a dev Jellyfin (`docker compose --file dev/docker-compose.yml up jellyfin-movies` + its `-init`, user
-  `test`/`test`) with the patched client served locally, and keydown events dispatched to the host document to emulate
-  webOS (selection moves in the banner, the page does not scroll, Enter on Play starts the video, on Info opens the item).
+- **Spotlight banner of the home tab** (2.5.0, `patches/jellyfin-web/0005-home-spotlight.patch`): `src/scripts/homeSpotlight.ts`
+  (imported by `src/index.jsx`) and `homeSpotlight.scss`. **Built into the page, no iframe**: a `<section class="homeSpotlight">`
+  inserted at the top of `#indexPage #homeTab` with the Abyss Spotlight look (backdrop, logo or title, meta pills,
+  progress, overview, Play / Info buttons, dots) for Continue Watching first, then the latest movies and series (items with
+  a backdrop, at most 8). Play and Info are plain `<button>`s, so **Jellyfin's own TV navigation** moves to them like any
+  other control; entering the banner from elsewhere lands on Play (`focusin`), Right on Info stays in the banner. Play:
+  `playbackManager.play` (resumes at the saved position); Info: `appRouter.showItem` (the series for an episode). The
+  carousel turns every 9 s, not while the banner holds the focus or is off screen. While it shows,
+  `html.homeSpotlight-visible` gives the home a **static background**: the first item's backdrop fetched 64 px wide and
+  stretched (soft like a blur, no filter), darkened; `.backdropContainer` hidden. CSS avoids `inset`, `clamp()` and flex
+  `gap`, the TS avoids `append`/`replaceWith`/`replaceChildren` (older TV browsers). History: 2.4.0/2.4.1 loaded the
+  Abyss Spotlight add-on (MIT) in an iframe; on the LG webOS TV the remote could not move through it (2.4.1's key
+  forwarding did not fix it), so 2.5.0 replaced it. Checked against a dev Jellyfin (`docker compose --file
+  dev/docker-compose.yml up -d jellyfin-movies` + `run --rm jellyfin-movies-init`, user `test`/`test`) with the patched
+  client served locally: arrow keys in the TV layout, Enter on Play starts the video, on Info opens the item.
 - **LAN discovery** (`discovery.rs`): answers Jellyfin's UDP 7359 broadcast; configurable (`autodiscovery`) and
   never fatal if the port is busy.
 

@@ -1,0 +1,622 @@
+diff --git a/src/index.jsx b/src/index.jsx
+index 73d7183..7080154 100644
+--- a/src/index.jsx
++++ b/src/index.jsx
+@@ -42,6 +42,8 @@ import './scripts/mouseManager';
+ import './scripts/screensavermanager';
+ // JellyProxy-NG: quality badges on posters
+ import './scripts/qualityBadges';
++// JellyProxy-NG: Spotlight banner at the top of the home tab
++import './scripts/homeSpotlight';
+ 
+ // Import site styles
+ import './styles/site.scss';
+diff --git a/src/scripts/homeSpotlight.scss b/src/scripts/homeSpotlight.scss
+new file mode 100644
+index 0000000..ceb2f3a
+--- /dev/null
++++ b/src/scripts/homeSpotlight.scss
+@@ -0,0 +1,267 @@
++// JellyProxy-NG: the Spotlight banner of the home tab (homeSpotlight.ts), with the look
++// of the Abyss Spotlight add-on, and the home's static background while it shows.
++// Written for older TV browsers too: no inset, clamp() or flex gap (margins instead);
++// mask-image (autoprefixed) for the fade at the bottom.
++
++// ---------- static home background ----------
++html.homeSpotlight-visible {
++    .backdropContainer {
++        display: none !important;
++    }
++
++    // A 64 px backdrop stretched to the screen (set by homeSpotlight.ts): soft like a
++    // blur, but drawn once and without a filter. Darkened so the rows stay readable;
++    // the gradient alone when there is no image.
++    .backgroundContainer,
++    .backgroundContainer.withBackdrop {
++        background:
++            linear-gradient(180deg, rgba(12, 13, 15, 0.55) 0%, rgba(12, 13, 15, 0.82) 45%, rgba(12, 13, 15, 0.94) 100%),
++            var(--homeSpotlight-background, none) center / cover no-repeat,
++            linear-gradient(180deg, #16171a 0%, #0c0d0f 100%) !important;
++    }
++
++    // the banner starts under the (transparent) header
++    #indexPage.homePage {
++        padding-top: 0 !important;
++    }
++}
++
++// ---------- banner ----------
++.homeSpotlight {
++    position: relative;
++    height: 64vh;
++    min-height: 22em;
++    max-height: 48em;
++    margin-bottom: 1.2em;
++    overflow: hidden;
++    color: #fff;
++}
++
++.homeSpotlight-backdrop {
++    position: absolute;
++    top: 0;
++    right: 0;
++    bottom: 0;
++    left: 0;
++    width: 100%;
++    height: 100%;
++    object-fit: cover;
++    object-position: center 20%;
++    opacity: 0;
++    transition: opacity 0.6s ease;
++    mask-image: linear-gradient(180deg, #000 55%, transparent 100%);
++
++    &.is-loaded {
++        opacity: 1;
++    }
++}
++
++.homeSpotlight-shade {
++    position: absolute;
++    mask-image: linear-gradient(180deg, #000 55%, transparent 100%);
++    top: 0;
++    right: 0;
++    bottom: 0;
++    left: 0;
++    background:
++        linear-gradient(90deg, rgba(12, 13, 15, 0.85) 0%, rgba(12, 13, 15, 0.5) 38%, rgba(12, 13, 15, 0) 70%),
++        linear-gradient(180deg, rgba(12, 13, 15, 0.55) 0%, rgba(12, 13, 15, 0) 22%);
++}
++
++.homeSpotlight-content {
++    position: absolute;
++    left: 4.4%; // as the rows' padded-left
++    bottom: 11%;
++    max-width: min(46%, 42em);
++    display: flex;
++    flex-direction: column;
++    align-items: flex-start;
++}
++
++.homeSpotlight .homeSpotlight-content > * {
++    margin: 0;
++}
++
++.homeSpotlight .homeSpotlight-content > * + * {
++    margin-top: 0.75em;
++}
++
++.homeSpotlight-logo {
++    display: block;
++    max-width: min(28em, 100%);
++    max-height: 8.5em;
++    object-fit: contain;
++    object-position: left bottom;
++}
++
++.homeSpotlight-title {
++    font-size: 2.6em;
++    font-weight: 700;
++    line-height: 1.1;
++}
++
++.homeSpotlight-episode {
++    font-size: 1.05em;
++    font-weight: 600;
++    color: rgba(255, 255, 255, 0.85);
++}
++
++.homeSpotlight-meta {
++    display: flex;
++    flex-wrap: wrap;
++}
++
++// the same pills as the quality badges (qualityBadges.scss)
++.homeSpotlight-pill {
++    margin-right: 0.4em;
++    padding: 0.3em 0.75em;
++    border-radius: 0.55em;
++    background: rgba(40, 40, 40, 0.75);
++    border: 1px solid rgba(255, 255, 255, 0.15);
++    color: rgba(255, 255, 255, 0.85);
++    font-size: 0.8em;
++    font-weight: 600;
++    white-space: nowrap;
++}
++
++.homeSpotlight-progress {
++    width: min(24em, 100%);
++    height: 0.2em;
++    border-radius: 0.2em;
++    background: rgba(255, 255, 255, 0.2);
++    overflow: hidden;
++}
++
++.homeSpotlight-progressBar {
++    height: 100%;
++    background: #fff;
++}
++
++.homeSpotlight-overview {
++    display: -webkit-box;
++    overflow: hidden;
++    -webkit-box-orient: vertical;
++    -webkit-line-clamp: 3;
++    color: rgba(255, 255, 255, 0.8);
++    font-size: 0.95em;
++    line-height: 1.45;
++}
++
++.homeSpotlight-buttons {
++    display: flex;
++    align-items: center;
++    padding-top: 0.3em;
++}
++
++.homeSpotlight-play,
++.homeSpotlight-info {
++    display: inline-flex;
++    align-items: center;
++    justify-content: center;
++    border: 0;
++    cursor: pointer;
++    font: inherit;
++    transition: transform 0.15s ease, background-color 0.15s ease, color 0.15s ease, outline-color 0.15s ease;
++}
++
++.homeSpotlight-play {
++    padding: 0.65em 1.5em 0.65em 1.1em;
++    border-radius: 0.6em;
++    background: #f5f5f7;
++    color: #121212;
++    font-weight: 700;
++}
++
++.homeSpotlight-play .material-icons {
++    margin-right: 0.3em;
++}
++
++.homeSpotlight-info {
++    width: 2.8em;
++    height: 2.8em;
++    padding: 0;
++    border-radius: 50%;
++    background: rgba(40, 40, 40, 0.75);
++    border: 1px solid rgba(255, 255, 255, 0.2);
++    color: #fff;
++}
++
++.homeSpotlight-play:hover,
++.homeSpotlight-info:hover {
++    transform: scale(1.04);
++}
++
++// remote control: a clear ring on the focused button (Jellyfin removes the outline of
++// focused buttons, hence !important)
++.homeSpotlight-play:focus,
++.homeSpotlight-info:focus {
++    outline: 0.2em solid #f5f5f7 !important;
++    outline-offset: 0.22em !important;
++    transform: scale(1.06);
++}
++
++.homeSpotlight-info:focus {
++    background: #f5f5f7 !important;
++    color: #121212 !important;
++}
++
++.homeSpotlight .homeSpotlight-buttons > .homeSpotlight-info {
++    margin: 0 0 0 0.9em;
++}
++
++.homeSpotlight-dots {
++    position: absolute;
++    left: 50%;
++    bottom: 1.2em;
++    display: flex;
++    transform: translateX(-50%);
++}
++
++.homeSpotlight-dot {
++    margin: 0 0.175em;
++    width: 0.4em;
++    height: 0.4em;
++    border-radius: 0.2em;
++    background: rgba(255, 255, 255, 0.35);
++    transition: width 0.3s ease;
++
++    &.is-active {
++        width: 1.4em;
++        background: #fff;
++    }
++}
++
++// ---------- layouts ----------
++.layout-tv .homeSpotlight {
++    height: 66vh;
++}
++
++// read from the sofa: a bit larger
++.layout-tv .homeSpotlight-content {
++    font-size: 1.15em;
++}
++
++.layout-mobile .homeSpotlight {
++    height: min(78vh, 40em);
++}
++
++.layout-mobile .homeSpotlight-content {
++    left: 5%;
++    right: 5%;
++    bottom: 3.5em;
++    max-width: none;
++}
++
++.layout-mobile .homeSpotlight-shade {
++    background:
++        linear-gradient(0deg, rgba(12, 13, 15, 0.6) 0%, rgba(12, 13, 15, 0.45) 40%, rgba(12, 13, 15, 0) 75%),
++        linear-gradient(180deg, rgba(12, 13, 15, 0.55) 0%, rgba(12, 13, 15, 0) 22%);
++}
++
++.layout-mobile .homeSpotlight-logo {
++    max-height: 6em;
++}
++
++.layout-mobile .homeSpotlight-overview {
++    -webkit-line-clamp: 2;
++}
+diff --git a/src/scripts/homeSpotlight.ts b/src/scripts/homeSpotlight.ts
+new file mode 100644
+index 0000000..cf748a9
+--- /dev/null
++++ b/src/scripts/homeSpotlight.ts
+@@ -0,0 +1,330 @@
++/**
++ * JellyProxy-NG: a "Spotlight" banner at the top of the home tab (Continue Watching
++ * first, then the latest movies and series), with the look of the Abyss Spotlight
++ * add-on but built into the page: plain buttons that Jellyfin's own TV navigation
++ * reaches like any other control. (2.4.x loaded the add-on in an iframe; the LG webOS
++ * remote could not move through it.)
++ *
++ * - The carousel turns every few seconds and stops while the banner holds the focus,
++ *   so the buttons do not change under the remote.
++ * - Play goes through the client's playback manager (resuming where the user stopped),
++ *   Info opens the item.
++ * - While the banner shows, html.homeSpotlight-visible gives the home a static background
++ *   (homeSpotlight.scss): the backdrop of the first banner item, fetched 64 px wide and
++ *   stretched to the screen, so it looks blurred without a blur filter, darkened. It does
++ *   not change with the carousel: changing, blurred backdrops were too heavy for the TV.
++ */
++import type { BaseItemDto } from '@jellyfin/sdk/lib/generated-client/models/base-item-dto';
++
++import { playbackManager } from 'components/playback/playbackmanager';
++import { appRouter } from 'components/router/appRouter';
++import globalize from 'lib/globalize';
++import ServerConnections from 'lib/jellyfin-apiclient/ServerConnections';
++
++import './homeSpotlight.scss';
++
++const MAX_ITEMS = 8;
++const ROTATE_MS = 9000;
++const VISIBLE_CLASS = 'homeSpotlight-visible';
++const FIELDS = 'Overview,RunTimeTicks,OfficialRating,CommunityRating,SeriesName,SeriesId,ParentIndexNumber,IndexNumber,ImageTags,BackdropImageTags,ParentBackdropImageTags,ParentLogoImageTag,ParentLogoItemId';
++
++interface Banner {
++    root: HTMLElement
++    items: BaseItemDto[]
++    index: number
++    timer?: number
++}
++
++let banner: Banner | undefined;
++let installing = false;
++
++function translate(key: string, fallback: string) {
++    const text = globalize.translate(key);
++    return text && text !== key ? text : fallback;
++}
++
++function formatRuntime(ticks?: number | null) {
++    if (!ticks) return undefined;
++    const minutes = Math.floor(ticks / 600000000);
++    if (minutes < 60) return `${minutes}m`;
++    const rest = minutes % 60;
++    return rest ? `${Math.floor(minutes / 60)}h ${rest}m` : `${Math.floor(minutes / 60)}h`;
++}
++
++async function fetchItems(): Promise<BaseItemDto[]> {
++    const apiClient = ServerConnections.currentApiClient();
++    const userId = apiClient?.getCurrentUserId();
++    if (!apiClient || !userId) return [];
++    const get = (path: string, params: Record<string, unknown>) =>
++        apiClient.getJSON(apiClient.getUrl(path, { Fields: FIELDS, EnableTotalRecordCount: false, ...params }))
++            .then((r: { Items?: BaseItemDto[] }) => r?.Items ?? [])
++            .catch(() => [] as BaseItemDto[]);
++    const [ resume, movies, series ] = await Promise.all([
++        get(`Users/${userId}/Items/Resume`, { Limit: 3, Recursive: true, IncludeItemTypes: 'Movie,Episode', MediaTypes: 'Video' }),
++        get(`Users/${userId}/Items`, { Limit: MAX_ITEMS, Recursive: true, SortBy: 'DateCreated', SortOrder: 'Descending', IncludeItemTypes: 'Movie' }),
++        get(`Users/${userId}/Items`, { Limit: 4, Recursive: true, SortBy: 'DateCreated', SortOrder: 'Descending', IncludeItemTypes: 'Series' })
++    ]);
++    const seen = new Set<string>();
++    const items: BaseItemDto[] = [];
++    for (const item of [ ...resume, ...movies, ...series ]) {
++        // Resume first, then the latest movies and series interleaved by date
++        if (!item.Id || seen.has(item.Id) || !hasBackdrop(item)) continue;
++        seen.add(item.Id);
++        items.push(item);
++        if (items.length >= MAX_ITEMS) break;
++    }
++    return items;
++}
++
++function hasBackdrop(item: BaseItemDto) {
++    return !!(item.BackdropImageTags?.length || item.ParentBackdropImageTags?.length);
++}
++
++/** The home background: a tiny backdrop, stretched (soft without a blur filter). */
++function setBackground(item: BaseItemDto | undefined) {
++    const apiClient = item && (ServerConnections.getApiClient(item.ServerId ?? '') ?? ServerConnections.currentApiClient());
++    const owner = item && (item.BackdropImageTags?.length ? item.Id : (item.ParentBackdropItemId ?? item.SeriesId));
++    const style = document.documentElement.style;
++    if (!apiClient || !owner) {
++        style.removeProperty('--homeSpotlight-background');
++        return;
++    }
++    const url = apiClient.getScaledImageUrl(owner, { type: 'Backdrop', maxWidth: 64, quality: 70 });
++    style.setProperty('--homeSpotlight-background', `url("${url}")`);
++}
++
++function imageUrls(item: BaseItemDto) {
++    const apiClient = ServerConnections.getApiClient(item.ServerId ?? '') ?? ServerConnections.currentApiClient();
++    if (!apiClient) return {};
++    const width = Math.min(1920, Math.ceil(window.innerWidth * Math.min(window.devicePixelRatio || 1, 1.5)));
++    const backdropOwner = item.BackdropImageTags?.length ? item.Id : (item.ParentBackdropItemId ?? item.SeriesId);
++    const backdrop = backdropOwner ?
++        apiClient.getScaledImageUrl(backdropOwner, { type: 'Backdrop', maxWidth: width, quality: 80 }) :
++        undefined;
++    let logo: string | undefined;
++    if (item.ImageTags?.Logo) {
++        logo = apiClient.getScaledImageUrl(item.Id ?? '', { type: 'Logo', maxWidth: 800, tag: item.ImageTags.Logo });
++    } else if (item.ParentLogoItemId && item.ParentLogoImageTag) {
++        logo = apiClient.getScaledImageUrl(item.ParentLogoItemId, { type: 'Logo', maxWidth: 800, tag: item.ParentLogoImageTag });
++    }
++    return { backdrop, logo };
++}
++
++function el<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, text?: string) {
++    const node = document.createElement(tag);
++    node.className = className;
++    if (text) node.textContent = text;
++    return node;
++}
++
++function isResume(item: BaseItemDto) {
++    return (item.UserData?.PlaybackPositionTicks ?? 0) > 0;
++}
++
++function clear(node: Element) {
++    while (node.firstChild) node.removeChild(node.firstChild);
++}
++
++function appendTitle(content: Element, item: BaseItemDto, logo: string | undefined) {
++    const isEpisode = item.Type === 'Episode';
++    const title = isEpisode ? (item.SeriesName ?? item.Name ?? '') : (item.Name ?? '');
++    if (logo) {
++        const logoImage = el('img', 'homeSpotlight-logo');
++        logoImage.alt = title;
++        logoImage.src = logo;
++        logoImage.onerror = () => logoImage.parentNode?.replaceChild(el('h2', 'homeSpotlight-title', title), logoImage);
++        content.appendChild(logoImage);
++    } else {
++        content.appendChild(el('h2', 'homeSpotlight-title', title));
++    }
++    if (isEpisode) {
++        const number = item.ParentIndexNumber != null && item.IndexNumber != null ?
++            `S${item.ParentIndexNumber}:E${item.IndexNumber}` : '';
++        content.appendChild(el('div', 'homeSpotlight-episode', [ number, item.Name ].filter(Boolean).join(' – ')));
++    }
++    return title;
++}
++
++function appendDetails(content: Element, item: BaseItemDto) {
++    const meta = el('div', 'homeSpotlight-meta');
++    const pills = [
++        item.OfficialRating,
++        formatRuntime(item.RunTimeTicks),
++        item.CommunityRating ? `★ ${item.CommunityRating.toFixed(1)}` : undefined
++    ];
++    for (const text of pills) if (text) meta.appendChild(el('span', 'homeSpotlight-pill', text));
++    content.appendChild(meta);
++
++    const played = item.UserData?.PlayedPercentage ?? 0;
++    if (isResume(item) && played > 0) {
++        const progress = el('div', 'homeSpotlight-progress');
++        const bar = el('div', 'homeSpotlight-progressBar');
++        bar.style.width = `${Math.min(100, played)}%`;
++        progress.appendChild(bar);
++        content.appendChild(progress);
++    }
++    if (item.Overview) content.appendChild(el('p', 'homeSpotlight-overview', item.Overview));
++}
++
++function play(item: BaseItemDto) {
++    playbackManager.play({
++        ids: [ item.Id ],
++        serverId: item.ServerId,
++        startPositionTicks: isResume(item) ? item.UserData?.PlaybackPositionTicks ?? 0 : 0
++    }).catch((err: unknown) => console.warn('[HomeSpotlight] playback failed', err));
++}
++
++function showDetails(item: BaseItemDto) {
++    const target = item.Type === 'Episode' && item.SeriesId ?
++        { Id: item.SeriesId, ServerId: item.ServerId, Type: 'Series' } :
++        item;
++    Promise.resolve(appRouter.showItem(target)).catch((err: unknown) => console.warn('[HomeSpotlight] navigation failed', err));
++}
++
++function appendButtons(content: Element, item: BaseItemDto, title: string) {
++    const buttons = el('div', 'homeSpotlight-buttons');
++    const playButton = el('button', 'homeSpotlight-play emby-button');
++    playButton.type = 'button';
++    playButton.innerHTML = '<span class="material-icons play_arrow" aria-hidden="true"></span>';
++    playButton.appendChild(el('span', '', isResume(item) ? translate('ButtonResume', 'Resume') : translate('Play', 'Play')));
++    playButton.addEventListener('click', () => play(item));
++
++    const infoButton = el('button', 'homeSpotlight-info emby-button');
++    infoButton.type = 'button';
++    infoButton.title = translate('ButtonInfo', 'Info');
++    infoButton.setAttribute('aria-label', `${translate('ButtonInfo', 'Info')}: ${title}`);
++    infoButton.innerHTML = '<span class="material-icons info_outline" aria-hidden="true"></span>';
++    infoButton.addEventListener('click', () => showDetails(item));
++
++    buttons.appendChild(playButton);
++    buttons.appendChild(infoButton);
++    content.appendChild(buttons);
++}
++
++function renderSlide(b: Banner) {
++    const item = b.items[b.index];
++    if (!item) return;
++    const { backdrop, logo } = imageUrls(item);
++
++    const image = b.root.querySelector<HTMLImageElement>('.homeSpotlight-backdrop');
++    if (image && backdrop) {
++        image.classList.remove('is-loaded');
++        image.onload = () => image.classList.add('is-loaded');
++        image.src = backdrop;
++    }
++
++    const content = b.root.querySelector('.homeSpotlight-content');
++    if (content) {
++        clear(content);
++        const title = appendTitle(content, item, logo);
++        appendDetails(content, item);
++        appendButtons(content, item, title);
++    }
++
++    const dots = b.root.querySelector('.homeSpotlight-dots');
++    if (dots) {
++        clear(dots);
++        for (let i = 0; i < b.items.length; i++) {
++            dots.appendChild(el('span', i === b.index ? 'homeSpotlight-dot is-active' : 'homeSpotlight-dot'));
++        }
++    }
++}
++
++function hasFocus(b: Banner) {
++    return b.root.contains(document.activeElement);
++}
++
++function isShown(b: Banner) {
++    if (!b.root.isConnected || document.hidden) return false;
++    const page = b.root.closest('#indexPage');
++    const tab = b.root.closest('#homeTab');
++    return !!page && !page.classList.contains('hide') && !!tab && tab.classList.contains('is-active') && b.root.getClientRects().length > 0;
++}
++
++function schedule(b: Banner) {
++    window.clearTimeout(b.timer);
++    b.timer = window.setTimeout(() => {
++        if (b !== banner) return;
++        // Stay on the slide while the banner has the focus (the buttons must not change
++        // under the remote) or while it is not on screen.
++        if (!hasFocus(b) && isShown(b) && b.items.length > 1) {
++            b.index = (b.index + 1) % b.items.length;
++            renderSlide(b);
++        }
++        schedule(b);
++    }, ROTATE_MS);
++}
++
++function syncVisibility() {
++    document.documentElement.classList.toggle(VISIBLE_CLASS, !!banner && isShown(banner));
++}
++
++async function install(homeTab: Element) {
++    installing = true;
++    try {
++        const items = await fetchItems();
++        if (!items.length || !homeTab.isConnected || homeTab.querySelector(':scope > .homeSpotlight')) return;
++        const root = el('section', 'homeSpotlight');
++        root.setAttribute('aria-label', 'Spotlight');
++        const backdropImage = el('img', 'homeSpotlight-backdrop');
++        backdropImage.alt = '';
++        root.appendChild(backdropImage);
++        root.appendChild(el('div', 'homeSpotlight-shade'));
++        root.appendChild(el('div', 'homeSpotlight-content'));
++        root.appendChild(el('div', 'homeSpotlight-dots'));
++        // Remote control: entering the banner from elsewhere lands on Play; Right on Info
++        // (the last button) stays in the banner instead of jumping to a card below.
++        root.addEventListener('focusin', (event: FocusEvent) => {
++            const from = event.relatedTarget as Node | null;
++            const target = event.target as HTMLElement;
++            if (target.classList.contains('homeSpotlight-info') && (!from || !root.contains(from))) {
++                root.querySelector<HTMLElement>('.homeSpotlight-play')?.focus();
++            }
++        });
++        root.addEventListener('keydown', (event: KeyboardEvent) => {
++            const target = event.target as HTMLElement;
++            // keyCode: older TV browsers may not fill event.key
++            // eslint-disable-next-line @typescript-eslint/no-deprecated
++            if (target.classList.contains('homeSpotlight-info') && (event.key === 'ArrowRight' || event.keyCode === 39)) {
++                event.preventDefault();
++                event.stopPropagation();
++            }
++        });
++        homeTab.insertBefore(root, homeTab.firstChild);
++        if (banner) window.clearTimeout(banner.timer);
++        banner = { root, items, index: 0 };
++        setBackground(items[0]);
++        renderSlide(banner);
++        schedule(banner);
++        syncVisibility();
++    } finally {
++        installing = false;
++    }
++}
++
++let checkTimer: number | undefined;
++function check() {
++    checkTimer = undefined;
++    const homeTab = document.querySelector('#indexPage:not(.hide) #homeTab');
++    if (homeTab && !homeTab.querySelector(':scope > .homeSpotlight') && !installing) void install(homeTab);
++    syncVisibility();
++}
++
++function scheduleCheck() {
++    if (checkTimer === undefined) checkTimer = window.setTimeout(check, 150);
++}
++
++function start() {
++    // childList: the home being (re)built; attributes "class": tab / page switches
++    new MutationObserver(scheduleCheck).observe(document.body, {
++        childList: true, subtree: true, attributes: true, attributeFilter: [ 'class' ]
++    });
++    window.addEventListener('hashchange', scheduleCheck);
++    document.addEventListener('visibilitychange', scheduleCheck);
++    scheduleCheck();
++}
++
++if (typeof document !== 'undefined' && typeof MutationObserver === 'function') {
++    if (document.body) start();
++    else document.addEventListener('DOMContentLoaded', start, { once: true });
++}
