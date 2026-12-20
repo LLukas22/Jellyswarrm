@@ -81,7 +81,7 @@ Upgrading to per-login credentials signs players out once. Existing named API ke
 
 After registering a server, link it to each user who should have access. Signed-in players can use the new mapping without signing in again. The bundled web client refreshes Home when it receives the change over WebSocket. Other clients can request their library list again. The server must be healthy before Jellyswarrm connects.
 
-If Jellyfin rejects a saved password, automatic sign-in for that mapping pauses across players, keys and restarts. Update the mapping credentials to resume. Signing in with the username and password also resumes it if the mapped server was offline, slow or failing at that moment. Temporary sign-in failures have a ten-minute retry delay per login. Editing the mapping clears that delay.
+If Jellyfin rejects a saved password, automatic sign-in for that mapping pauses across players, keys and restarts. Update the mapping credentials to resume. Temporary sign-in failures have a ten-minute retry delay per login. Editing the mapping clears that delay.
 
 ---
 

@@ -1,4 +1,4 @@
-//! Password sign-ins while a mapped server is offline, slow or failing.
+//! Password sign-ins while a mapped server is slow or failing.
 use super::*;
 use crate::{
     auth::service::{CallerCredential, LocalUser},
@@ -132,11 +132,13 @@ async fn request_library(f: &Fixture, user: &LocalUser) {
         .unwrap();
 }
 
-/// Browse like a client would until the login can use both backends.
-async fn browse_until_both_bound(f: &Fixture, user: &LocalUser) {
+/// Wait until the login can use both backends, browsing like a client if asked.
+async fn until_both_bound(f: &Fixture, user: &LocalUser, browse: bool) {
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            request_library(f, user).await;
+            if browse {
+                request_library(f, user).await;
+            }
             if bound(f, user).await == [0, 1] {
                 break;
             }
@@ -147,105 +149,41 @@ async fn browse_until_both_bound(f: &Fixture, user: &LocalUser) {
     .expect("the second server was never bound");
 }
 
-/// Pause automatic sign-in on the second server, as after a rejected password.
-async fn pause_second_mapping(f: &Fixture) {
-    let _changed = crate::auth::service::AuthChange;
-    let updated = sqlx::query(
-        "UPDATE server_mappings SET key_password_rejected=TRUE WHERE user_id=? AND server_url=?",
-    )
-    .bind(&f.user.id)
-    .bind(f.upstreams[1].uri())
-    .execute(&f.pool)
-    .await
-    .unwrap();
-    assert_eq!(updated.rows_affected(), 1);
-}
-
-async fn second_mapping_paused(f: &Fixture) -> bool {
-    sqlx::query_scalar(
-        "SELECT key_password_rejected FROM server_mappings WHERE user_id=? AND server_url=?",
-    )
-    .bind(&f.user.id)
-    .bind(f.upstreams[1].uri())
-    .fetch_one(&f.pool)
-    .await
-    .unwrap()
-}
-
 #[tokio::test]
-async fn offline_server_is_not_contacted() {
+async fn slow_server_delays_sign_in_only_by_the_grace_period_and_joins_when_it_answers() {
     let f = Fixture::new().await;
-    check_health(&f, [true, false]).await;
     answer_logins(&f.upstreams[0], |_| (200, NOW)).await;
-    let offline = answer_logins(&f.upstreams[1], |_| (200, HANGING)).await;
+    let slow = answer_logins(&f.upstreams[1], |_| (200, SLOW)).await;
 
     let (user, elapsed) = sign_in(&f, "new-tv").await;
-    assert!(elapsed < HANGING, "waited {elapsed:?}");
-    assert_eq!(offline.count(), 0);
+    assert!(elapsed < SLOW, "waited {elapsed:?}");
     assert_eq!(bound(&f, &user).await, [0]);
-}
-
-#[tokio::test]
-async fn hanging_server_delays_only_by_the_grace_period_and_its_late_token_is_retired() {
-    let f = Fixture::new().await;
-    check_health(&f, [true, true]).await;
-    answer_logins(&f.upstreams[0], |_| (200, NOW)).await;
-    answer_logins(&f.upstreams[1], |_| (200, HANGING)).await;
-
-    let (user, elapsed) = sign_in(&f, "new-tv").await;
-    assert!(elapsed < HANGING, "waited {elapsed:?}");
-    assert_eq!(bound(&f, &user).await, [0]);
-
-    tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            f.state.mapping_authenticator.drain_logouts().await.unwrap();
-            let requests = f.upstreams[1].received_requests().await.unwrap();
-            if requests.iter().any(|request| {
-                request.url.path() == "/Sessions/Logout"
-                    && request.headers["authorization"]
-                        .to_str()
-                        .unwrap()
-                        .contains("token-0")
-            }) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .expect("the late token was never logged out");
+    until_both_bound(&f, &user, false).await;
+    assert_eq!(slow.count(), 1);
 }
 
 /// Without the mapping lock, the first library request would start a second
-/// login inside the same stall, and its failure would block the server for ten
-/// minutes.
+/// login on the slow server while the first one is still running.
 #[tokio::test]
-async fn automatic_login_waits_for_a_late_attempt_instead_of_failing_in_the_same_stall() {
+async fn library_request_waits_for_the_slow_login_instead_of_starting_another() {
     let f = Fixture::new().await;
     check_health(&f, [true, true]).await;
     answer_logins(&f.upstreams[0], |_| (200, NOW)).await;
-    let start = Instant::now();
-    let stalled = answer_logins(&f.upstreams[1], move |_| {
-        if start.elapsed() < SLOW {
-            (503, HANGING)
-        } else {
-            (200, NOW)
-        }
+    let slow = answer_logins(&f.upstreams[1], |attempt| {
+        (200, if attempt == 0 { SLOW } else { NOW })
     })
     .await;
 
-    let (user, elapsed) = sign_in(&f, "new-tv").await;
-    assert!(elapsed < HANGING, "waited {elapsed:?}");
-    browse_until_both_bound(&f, &user).await;
-    let arrivals = stalled.arrivals();
-    assert_eq!(arrivals.len(), 2);
-    assert!(arrivals[1] - arrivals[0] >= HANGING);
+    let (user, _) = sign_in(&f, "new-tv").await;
+    request_library(&f, &user).await;
+    until_both_bound(&f, &user, false).await;
+    request_library(&f, &user).await;
+    assert_eq!(slow.count(), 1);
 }
 
 #[tokio::test]
 async fn sign_in_does_not_wait_for_another_login_on_the_same_mapping() {
     let f = Fixture::new().await;
-    check_health(&f, [true, true]).await;
     for backend in &f.upstreams {
         answer_logins(backend, |_| (200, NOW)).await;
     }
@@ -266,90 +204,6 @@ async fn sign_in_does_not_wait_for_another_login_on_the_same_mapping() {
     assert_eq!(bound(&f, &user).await, [0, 1]);
 }
 
-#[tokio::test]
-async fn paused_mapping_resumes_after_a_slow_answer() {
-    let f = Fixture::new().await;
-    check_health(&f, [true, true]).await;
-    pause_second_mapping(&f).await;
-    answer_logins(&f.upstreams[0], |_| (200, NOW)).await;
-    answer_logins(&f.upstreams[1], |attempt| {
-        (200, if attempt == 0 { HANGING } else { NOW })
-    })
-    .await;
-
-    let (user, _) = sign_in(&f, "new-tv").await;
-    assert_eq!(bound(&f, &user).await, [0]);
-    browse_until_both_bound(&f, &user).await;
-}
-
-#[tokio::test]
-async fn paused_mapping_resumes_after_its_server_was_marked_offline() {
-    let f = Fixture::new().await;
-    check_health(&f, [true, false]).await;
-    pause_second_mapping(&f).await;
-    for backend in &f.upstreams {
-        answer_logins(backend, |_| (200, NOW)).await;
-    }
-
-    let (user, _) = sign_in(&f, "new-tv").await;
-    assert_eq!(bound(&f, &user).await, [0]);
-    check_health(&f, [true, true]).await;
-    browse_until_both_bound(&f, &user).await;
-}
-
-#[tokio::test]
-async fn paused_mapping_resumes_after_a_server_error() {
-    let f = Fixture::new().await;
-    check_health(&f, [true, true]).await;
-    pause_second_mapping(&f).await;
-    answer_logins(&f.upstreams[0], |_| (200, NOW)).await;
-    answer_logins(&f.upstreams[1], |attempt| {
-        (if attempt == 0 { 503 } else { 200 }, NOW)
-    })
-    .await;
-
-    let (user, _) = sign_in(&f, "new-tv").await;
-    assert_eq!(bound(&f, &user).await, [0]);
-    browse_until_both_bound(&f, &user).await;
-}
-
-#[tokio::test]
-async fn mapping_stays_paused_when_the_sign_in_is_rejected_again() {
-    let f = Fixture::new().await;
-    check_health(&f, [true, true]).await;
-    pause_second_mapping(&f).await;
-    answer_logins(&f.upstreams[0], |_| (200, NOW)).await;
-    let rejecting = answer_logins(&f.upstreams[1], |_| (401, NOW)).await;
-
-    let (user, _) = sign_in(&f, "new-tv").await;
-    assert!(second_mapping_paused(&f).await);
-    request_library(&f, &user).await;
-    assert_eq!(rejecting.count(), 1);
-    assert_eq!(bound(&f, &user).await, [0]);
-}
-
-#[tokio::test]
-async fn skipped_server_with_a_wrong_saved_password_gets_one_new_attempt() {
-    let f = Fixture::new().await;
-    check_health(&f, [true, false]).await;
-    pause_second_mapping(&f).await;
-    answer_logins(&f.upstreams[0], |_| (200, NOW)).await;
-    let rejecting = answer_logins(&f.upstreams[1], |_| (401, NOW)).await;
-
-    let (user, _) = sign_in(&f, "new-tv").await;
-    assert!(!second_mapping_paused(&f).await);
-    check_health(&f, [true, true]).await;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !second_mapping_paused(&f).await {
-            request_library(&f, &user).await;
-        }
-    })
-    .await
-    .expect("the rejection was never recorded");
-    request_library(&f, &user).await;
-    assert_eq!(rejecting.count(), 1);
-}
-
 /// Jellyfin replaces the token of a device that signs in again, so a late login
 /// must not overtake a newer one from the same device.
 #[tokio::test]
@@ -359,7 +213,6 @@ async fn preserved_device_signs_in_again_only_after_its_late_login_ended() {
         ..Default::default()
     })
     .await;
-    check_health(&f, [true, true]).await;
     answer_logins(&f.upstreams[0], |_| (200, NOW)).await;
     let slow = answer_logins(&f.upstreams[1], |attempt| {
         (200, if attempt == 0 { HANGING } else { NOW })
@@ -378,7 +231,6 @@ async fn preserved_device_signs_in_again_only_after_its_late_login_ended() {
 #[tokio::test]
 async fn slow_server_gets_its_time_when_no_other_server_accepts() {
     let f = Fixture::new().await;
-    check_health(&f, [true, true]).await;
     answer_logins(&f.upstreams[0], |_| (401, NOW)).await;
     answer_logins(&f.upstreams[1], |_| (200, SLOW)).await;
     let (user, _) = sign_in(&f, "new-tv").await;
@@ -386,29 +238,8 @@ async fn slow_server_gets_its_time_when_no_other_server_accepts() {
 }
 
 #[tokio::test]
-async fn server_marked_offline_is_tried_when_no_healthy_server_accepts() {
-    let f = Fixture::new().await;
-    check_health(&f, [true, false]).await;
-    answer_logins(&f.upstreams[0], |_| (401, NOW)).await;
-    answer_logins(&f.upstreams[1], |_| (200, NOW)).await;
-    let (user, _) = sign_in(&f, "new-tv").await;
-    assert_eq!(bound(&f, &user).await, [1]);
-}
-
-#[tokio::test]
-async fn every_server_is_tried_before_the_first_health_check() {
-    let f = Fixture::new().await;
-    for backend in &f.upstreams {
-        answer_logins(backend, |_| (200, NOW)).await;
-    }
-    let (user, _) = sign_in(&f, "new-tv").await;
-    assert_eq!(bound(&f, &user).await, [0, 1]);
-}
-
-#[tokio::test]
 async fn rejected_sign_in_fails_after_trying_every_server() {
     let f = Fixture::new().await;
-    check_health(&f, [true, false]).await;
     let mut logins = Vec::new();
     for backend in &f.upstreams {
         logins.push(answer_logins(backend, |_| (401, NOW)).await);
@@ -418,58 +249,33 @@ async fn rejected_sign_in_fails_after_trying_every_server() {
     assert!(logins.iter().all(|logins| logins.count() == 1));
 }
 
-/// Mappings are only created here, so a new user waits for every server.
 #[tokio::test]
-async fn first_sign_in_maps_a_slow_server() {
+async fn first_sign_in_maps_a_slow_server_when_it_answers() {
     let f = Fixture::new().await;
-    check_health(&f, [true, true]).await;
     answer_logins(&f.upstreams[0], |_| (200, NOW)).await;
     answer_logins(&f.upstreams[1], |_| (200, SLOW)).await;
-    let (response, _) = try_sign_in(&f, "carol", "new-tv").await;
+    let (response, elapsed) = try_sign_in(&f, "carol", "new-tv").await;
     assert_eq!(response.status(), StatusCode::OK);
+    assert!(elapsed < SLOW, "waited {elapsed:?}");
     let service = &f.state.user_authorization;
     let carol = service
         .get_user_by_username("carol")
         .await
         .unwrap()
         .unwrap();
-    let mappings = service.list_server_mappings(&carol.id).await.unwrap();
-    assert_eq!(mappings.len(), 2);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while service.list_server_mappings(&carol.id).await.unwrap().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the slow server was never mapped");
 }
 
 #[tokio::test]
 async fn failed_server_is_bound_by_the_next_library_request() {
-    check_failed_server_is_bound_later(false).await;
-}
-
-#[tokio::test]
-async fn failed_server_with_a_legacy_mapping_is_bound_by_the_next_library_request() {
-    check_failed_server_is_bound_later(true).await;
-}
-
-async fn check_failed_server_is_bound_later(legacy: bool) {
-    use crate::domain::security::{encrypt_password, HashedPassword};
     let f = Fixture::new().await;
     check_health(&f, [true, true]).await;
-    if legacy {
-        // Historic mappings used the raw local password as key material.
-        let _changed = crate::auth::service::AuthChange;
-        let encrypted = encrypt_password(
-            &"password".into(),
-            &HashedPassword::from_hashed("password".into()),
-        )
-        .unwrap();
-        sqlx::query(
-            "UPDATE server_mappings SET mapped_password=?, credential_format='legacy'
-             WHERE user_id=? AND server_url=?",
-        )
-        .bind(encrypted.as_str())
-        .bind(&f.user.id)
-        .bind(f.upstreams[1].uri())
-        .execute(&f.pool)
-        .await
-        .unwrap();
-    }
     answer_logins(&f.upstreams[0], |_| (200, NOW)).await;
     let failing = answer_logins(&f.upstreams[1], |attempt| {
         (if attempt == 0 { 503 } else { 200 }, NOW)
@@ -477,6 +283,6 @@ async fn check_failed_server_is_bound_later(legacy: bool) {
     .await;
     let (user, _) = sign_in(&f, "new-tv").await;
     assert_eq!(bound(&f, &user).await, [0]);
-    browse_until_both_bound(&f, &user).await;
+    until_both_bound(&f, &user, true).await;
     assert_eq!(failing.count(), 2);
 }

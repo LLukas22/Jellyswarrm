@@ -498,19 +498,9 @@ impl MappingAuthenticator {
             mapping: Some(mapping),
             login,
         };
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-        if self
-            .authorization
-            .insert_backend(&mut tx, user, login_id, &device.device_id, &backend)
-            .await?
-        {
-            tx.commit().await?;
-            drop(_changed);
-            let _ = self
-                .authorization
-                .library_changes
-                .send((user.id.to_string(), Some(login_id)));
-        }
+        self.authorization
+            .attach_backend(user, login_id, &device.device_id, &backend)
+            .await?;
         Ok(())
     }
 

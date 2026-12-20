@@ -6,7 +6,10 @@ use crate::{
         servers::{ServerAdministration, ServerCredentials},
         statistics::StatisticsAdministration,
     },
-    auth::{federation::FederatedUserService, quick_connect::QuickConnectStorage},
+    auth::{
+        federation::FederatedUserService, mapping_authentication::MappingAuthenticator,
+        quick_connect::QuickConnectStorage,
+    },
     http::state::{AdapterPaths, AppState, ManagementState, SettingsState},
 };
 
@@ -30,7 +33,7 @@ impl AdapterFixture {
     pub(crate) async fn new(pool: sqlx::SqlitePool, config: AppConfig) -> Self {
         Self::from_media(MediaFixture::new(pool, config)).await
     }
-    pub(crate) async fn from_media(media: MediaFixture) -> Self {
+    pub(crate) async fn from_media(mut media: MediaFixture) -> Self {
         let config = media.config.read().await;
         let paths = AdapterPaths::new(&config.startup_config());
         let credentials = config.admin_credentials();
@@ -44,8 +47,13 @@ impl AdapterFixture {
             media.media_storage.clone(),
             media.url_selection.clone(),
         );
-        // Like production, everything shares one set of mapping locks and failures.
-        let mapping_authenticator = media.mapping_authenticator.clone();
+        let mapping_authenticator = MappingAuthenticator::new(
+            media.user_authorization.clone(),
+            client.clone(),
+            credentials.password(),
+        );
+        // Like production, everything shares one set of mapping locks.
+        media.services.mapping_authenticator = mapping_authenticator.clone();
         let sessions = application::client_sessions::SessionOperations::new(
             media.user_authorization.clone(),
             media.client_sessions.clone(),
