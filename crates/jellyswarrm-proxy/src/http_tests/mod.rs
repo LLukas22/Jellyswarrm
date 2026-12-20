@@ -50,6 +50,7 @@ mod pipeline;
 mod preferences;
 mod resources;
 mod sessions;
+mod sign_in;
 pub(crate) mod support;
 mod unauthenticated;
 
