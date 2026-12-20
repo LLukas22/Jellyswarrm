@@ -41,7 +41,8 @@ JellyProxy-NG is a reverse proxy that lets you combine multiple Jellyfin servers
 ### ✅ Working
 
 * **Unified Library Access** – Browse media from multiple Jellyfin servers in one place.
-* **"TV cinema" theme** – The bundled web client gets a TV-friendly default theme (full-screen backdrops, large play button, rounded cards, matching player and menus) and starts with backdrops, theme songs and theme videos on. Outside the TV layout it looks like "Dark".
+* **"Abyss" theme** – The bundled web client uses [Abyss](https://github.com/AumGupta/abyss-jellyfin) (MIT) as its default theme, on phones, desktops and TVs, with clear remote-control focus in the TV layout. Fonts are loaded from Google Fonts and jsDelivr, as upstream.
+* **"TV cinema" theme** – A TV-focused theme (full-screen backdrops, large play button, rounded cards, matching player and menus), selectable in the display settings; it was the default up to 2.2.0. The client starts with backdrops, theme songs and theme videos on.
 * **Always Proxied Playback** – Media is always relayed through JellyProxy-NG, so clients never need to reach your Jellyfin servers (a per-server "redirect" mode existed up to 2.0.0 and was removed). Transcoding always happens on the server that owns the media.
 * **User Mapping** – Link accounts across servers for a consistent user experience.
 * **API Compatibility** – Appears as a normal Jellyfin server, so existing apps and tools still work.
