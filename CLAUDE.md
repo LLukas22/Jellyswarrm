@@ -305,7 +305,9 @@ Know these before touching the areas; each has tests under `src/http_tests/` or 
     Live TV sections are hidden there. The TV layout opens it as a new page; the desktop app reuses the home page, so
     `serverGroups.ts` re-renders a home whose `data-server` does not match (after the tile click, `hashchange`, `popstate`).
     On a reused page no new view is shown, so `appRouter.show()` never settles and **every later navigation waits behind
-    it** (rc2 froze the phone app after Back): the tile click settles it with `appRouter.onViewShow()`.
+    it** (rc2 froze the phone app after Back): the tile click settles it with `appRouter.onViewShow()`. A server's home is
+    **not a start page** (2.8.1, `appRouter.canGoBack`): `/home` is in `START_PAGE_PATHS`, so 2.8.0 asked to exit the app
+    on Back there instead of returning to the main home.
   - With fewer than two servers (or merged libraries) the home is unchanged. Not yet by server: the desktop app bar and
     the navigation drawer (they still show "Film [Texd86]").
 - **Dashboard theme kept on the device** (2.7.1, `patches/jellyfin-web/0006-dashboard-theme.patch`): Jellyfin saves the

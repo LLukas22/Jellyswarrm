@@ -626,6 +626,24 @@ index 0000000..e1b9f2a
 +    window.addEventListener('hashchange', () => refreshAfterNavigation());
 +    window.addEventListener('popstate', () => refreshAfterNavigation());
 +}
+diff --git a/src/components/router/appRouter.js b/src/components/router/appRouter.js
+index aa0f20b..d0103c2 100644
+--- a/src/components/router/appRouter.js
++++ b/src/components/router/appRouter.js
+@@ -122,9 +122,13 @@ class AppRouter {
+     }
+ 
+     canGoBack(path = history.location.pathname) {
++        // JellyProxy-NG: a server's home (#/home?server=…) is not a start page: Back returns
++        // to the main home instead of asking to exit the app
++        const isServerHome = path === '/home' && new URLSearchParams(history.location.search).has('server');
+         if (
+             !document.querySelector('.dialogContainer')
+             && START_PAGE_PATHS.includes(path)
++            && !isServerHome
+         ) {
+             return false;
+         }
 diff --git a/src/scripts/homeSpotlight.ts b/src/scripts/homeSpotlight.ts
 index 6633008..78d3908 100644
 --- a/src/scripts/homeSpotlight.ts
