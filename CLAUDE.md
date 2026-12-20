@@ -282,6 +282,15 @@ Know these before touching the areas; each has tests under `src/http_tests/` or 
     through it, so 2.5.0 replaced it. Checked against a dev Jellyfin (`docker compose --file dev/docker-compose.yml up -d
     jellyfin-movies` + `run --rm jellyfin-movies-init`, user `test`/`test`) with the patched client served locally;
     open Settings > Display from the settings menu (the modern page needs `?userId=`).
+- **Dashboard theme kept on the device** (2.7.1, `patches/jellyfin-web/0006-dashboard-theme.patch`): Jellyfin saves the
+  dashboard theme (`dashboardTheme`) in the server's display preferences, which the proxy shares with the **servers'
+  own web clients (the server panels)**. Through the proxy users are not administrators, so the dashboard theme field is
+  hidden but every Save wrote the default theme there (`tvcinema` since 2.2.0, `abyss` since 2.3.0); the panels then
+  asked for a theme they do not have and showed their dashboard and plugin pages **without any style** (white buttons,
+  transparent dialogs). Now `userSettings.dashboardTheme()` is stored locally (like `appTheme`), `setUserInfo` removes a
+  fork theme id (`abyss`, `tvcinema`) found in the server's `CustomPrefs.dashboardTheme`, and the dashboard defaults to
+  "Dark" (`useUserTheme`, both settings pages). Rule: **never save a fork-only value in the server's display
+  preferences** (the stock clients read them).
 - **LAN discovery** (`discovery.rs`): answers Jellyfin's UDP 7359 broadcast; configurable (`autodiscovery`) and
   never fatal if the port is busy.
 
