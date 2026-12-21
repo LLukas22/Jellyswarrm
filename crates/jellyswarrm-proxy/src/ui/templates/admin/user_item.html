@@ -29,23 +29,72 @@
     {% if !uwm.mappings.is_empty() %}
     <section>
         <h4 style="margin-bottom:.5rem;">Server mappings</h4>
-        {% for (mapping, server, scount) in uwm.mappings %}
-        <div class="mapping-card">
-            <div>
-                <strong title="{{ server.url }}">{{ server.name }}</strong>
-                <div><small>{{ server.url }}</small></div>
-                <div><small>Mapped user: {{ mapping.auth.username() }}</small></div>
-                <div><small>Authentication: {{ mapping.auth.label() }}</small></div>
-                <div><small>Sessions: {{ scount }}</small></div>
+        {% for mv in uwm.mappings %}
+        <div class="mapping-card" style="flex-direction:column; align-items:stretch; gap:0.5rem;">
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:1rem;">
+                <div>
+                    <strong title="{{ mv.server.url }}">{{ mv.server.name }}</strong>
+                    <div><small>{{ mv.server.url }}</small></div>
+                    <div><small>Mapped user: {{ mv.mapping.auth.username() }}</small></div>
+                    <div><small>Authentication: {{ mv.mapping.auth.label() }}</small></div>
+                    <div><small>Sessions: {{ mv.session_count }}</small></div>
+                </div>
+                <button
+                    class="outline"
+                    hx-delete="/{{ ui_route }}/users/{{ uwm.user.id }}/mappings/{{ mv.mapping.id }}"
+                    hx-target="#user-{{ uwm.user.id }}"
+                    hx-swap="outerHTML settle:300ms"
+                    hx-confirm="Delete mapping '{{ mv.server.name }}' for user '{{ uwm.user.original_username }}'?"
+                    style="margin-bottom:0;"
+                >Remove</button>
             </div>
-            <button
-                class="outline"
-                hx-delete="/{{ ui_route }}/users/{{ uwm.user.id }}/mappings/{{ mapping.id }}"
-                hx-target="#user-{{ uwm.user.id }}"
-                hx-swap="outerHTML settle:300ms"
-                hx-confirm="Delete mapping '{{ server.name }}' for user '{{ uwm.user.original_username }}'?"
-                style="margin-bottom:0;"
-            >Remove</button>
+            {% if !mv.libraries.is_empty() %}
+            <details>
+                <summary>
+                    <small>
+                        Library access:
+                        {% if mv.allow_all_libraries %}
+                        All libraries ({{ mv.total_libraries }})
+                        {% else %}
+                        {{ mv.allowed_count }} of {{ mv.total_libraries }} allowed
+                        {% endif %}
+                    </small>
+                </summary>
+                <form
+                    hx-post="/{{ ui_route }}/users/{{ uwm.user.id }}/servers/{{ mv.server.id }}/libraries"
+                    hx-target="#user-{{ uwm.user.id }}"
+                    hx-swap="outerHTML settle:300ms"
+                    hx-disabled-elt="this"
+                    style="margin-top:0.5rem;"
+                >
+                    <label style="display:inline-flex; align-items:center; gap:0.4rem; margin-bottom:0.4rem;">
+                        <input
+                            type="checkbox"
+                            name="allow_all_libraries"
+                            value="true"
+                            {% if mv.allow_all_libraries %}checked{% endif %}
+                            onchange="this.form.querySelectorAll('input[name=library_id]').forEach(cb => cb.disabled = this.checked);"
+                        >
+                        <small><strong>Allow all libraries on {{ mv.server.name }}</strong></small>
+                    </label>
+                    <div style="display:grid; gap:0.25rem; margin-bottom:0.5rem;">
+                        {% for lib in mv.libraries %}
+                        <label style="display:inline-flex; align-items:center; gap:0.4rem; margin:0;">
+                            <input
+                                type="checkbox"
+                                name="library_id"
+                                value="{{ lib.library_id }}"
+                                {% if lib.allowed %}checked{% endif %}
+                                {% if mv.allow_all_libraries %}disabled{% endif %}
+                            >
+                            <small>{{ lib.name }} <span style="opacity:0.7;">({{ lib.collection_type }})</span></small>
+                        </label>
+                        {% endfor %}
+                    </div>
+                    <button type="submit" class="outline" style="padding:0.25rem 0.75rem; font-size:0.85rem; margin-bottom:0;">Save library access</button>
+                </form>
+            </details>
+            {% endif %}
         </div>
         {% endfor %}
     </section>

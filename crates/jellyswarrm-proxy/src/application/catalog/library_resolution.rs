@@ -151,7 +151,15 @@ pub(super) async fn resolve_plan(
     }
 
     let endpoint = query.endpoint();
-    let targets = unique_targets(available_sessions(preprocessed)?).collect::<Vec<_>>();
+    let sessions = available_sessions(preprocessed)?;
+    let (targets, restricted_empty) = if parent.is_none() && !endpoint.is_library_root() {
+        scoped_targets(state, preprocessed, endpoint, sessions).await?
+    } else {
+        (unique_targets(sessions).collect::<Vec<_>>(), false)
+    };
+    if restricted_empty && targets.is_empty() {
+        return Ok(CatalogPlan::EmptyVirtual);
+    }
 
     let kind = match endpoint {
         endpoint if endpoint.is_library_root() => None,
@@ -220,6 +228,73 @@ pub(super) async fn resolve_plan(
     }
 
     Ok(CatalogPlan::Interleaved(targets))
+}
+
+async fn scoped_targets(
+    state: &MediaServices,
+    preprocessed: &OperationRequest,
+    endpoint: CatalogEndpoint,
+    sessions: &[(AuthorizationSession, Server)],
+) -> Result<(Vec<CatalogFetchTarget>, bool), ApplicationError> {
+    let base = unique_targets(sessions).collect::<Vec<_>>();
+    let Some(scope) = preprocessed.context.access_scope() else {
+        return Ok((base, false));
+    };
+    let policies = state
+        .virtual_library_service
+        .list_user_library_policies(scope.user_id())
+        .await
+        .map_err(ApplicationError::Storage)?;
+
+    let supports_parent = matches!(
+        endpoint,
+        CatalogEndpoint::Items
+            | CatalogEndpoint::Latest
+            | CatalogEndpoint::Resume
+            | CatalogEndpoint::NextUp
+            | CatalogEndpoint::Suggestions
+    );
+
+    let mut targets = Vec::with_capacity(base.len());
+    let mut had_restricted = false;
+    for target in base {
+        let Some(policy) = policies.get(&target.server.id) else {
+            targets.push(target);
+            continue;
+        };
+        if policy.allow_all_libraries {
+            targets.push(target);
+            continue;
+        }
+        had_restricted = true;
+        if policy.allowed_library_ids.is_empty() {
+            continue;
+        }
+        if !supports_parent {
+            targets.push(target);
+            continue;
+        }
+        let mut allowed_ids: Vec<&String> = policy.allowed_library_ids.iter().collect();
+        allowed_ids.sort();
+        for lib_id in allowed_ids {
+            let mapping = state
+                .media_storage
+                .get_or_create_media_mapping(&lib_id.as_str().into(), &target.server)
+                .await
+                .map_err(ApplicationError::Storage)?;
+            targets.push(CatalogFetchTarget {
+                session: target.session.clone(),
+                server: target.server.clone(),
+                parent: Some(ResolvedCatalogParent {
+                    requested: "".into(),
+                    member: mapping.virtual_media_id,
+                    backend: mapping.original_media_id,
+                }),
+            });
+        }
+    }
+
+    Ok((targets, had_restricted))
 }
 
 /// Keep session order stable for both index identity and backend fetches.
@@ -355,18 +430,37 @@ async fn owner_plan(
     let Some(scope) = request.context.access_scope() else {
         return Ok(CatalogPlan::SingleServer);
     };
-    if !state.catalog_snapshots.caching_enabled()
-        || !scope.allows(mapping.server_id)
-        || !(query.endpoint() == CatalogEndpoint::Items || query.is_search_directory())
-        || !state
+    let is_library = state
+        .virtual_library_service
+        .is_viewer_library(
+            scope.user_id(),
+            mapping.server_id,
+            mapping.original_media_id.as_str(),
+        )
+        .await
+        .map_err(ApplicationError::Storage)?
+        || state
             .virtual_library_service
-            .is_viewer_library(
+            .is_known_library(mapping.server_id, mapping.original_media_id.as_str())
+            .await
+            .map_err(ApplicationError::Storage)?;
+    if is_library
+        && !state
+            .virtual_library_service
+            .is_library_allowed_for_user(
                 scope.user_id(),
                 mapping.server_id,
                 mapping.original_media_id.as_str(),
             )
             .await
             .map_err(ApplicationError::Storage)?
+    {
+        return Ok(CatalogPlan::EmptyVirtual);
+    }
+    if !state.catalog_snapshots.caching_enabled()
+        || !scope.allows(mapping.server_id)
+        || !(query.endpoint() == CatalogEndpoint::Items || query.is_search_directory())
+        || !is_library
     {
         return Ok(CatalogPlan::SingleServer);
     }

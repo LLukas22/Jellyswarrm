@@ -807,3 +807,149 @@ async fn upgrading_automatic_routes_respects_complete_and_missing_inventories() 
         .unwrap();
     assert_eq!(restored, 3);
 }
+
+#[tokio::test]
+async fn per_user_per_server_library_access_scales_across_three_servers() {
+    let f = Fixture::new(&[(1, 100), (2, 50), (3, 10)]).await;
+    sqlx::query("INSERT INTO users(id, virtual_key, original_username, original_password_hash) VALUES ('dave', 'vk', 'dave', 'h')")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+    f.service
+        .track_discovered_libraries(&[
+            DiscoveredLibrary {
+                server_id: ServerId::new(1),
+                original_library_id: "anime-s1".into(),
+                name: "Anime".into(),
+                collection_type: "mixed".into(),
+            },
+            DiscoveredLibrary {
+                server_id: ServerId::new(1),
+                original_library_id: "music-s1".into(),
+                name: "Music".into(),
+                collection_type: "music".into(),
+            },
+            DiscoveredLibrary {
+                server_id: ServerId::new(2),
+                original_library_id: "anime-s2".into(),
+                name: "Anime".into(),
+                collection_type: "mixed".into(),
+            },
+            DiscoveredLibrary {
+                server_id: ServerId::new(2),
+                original_library_id: "music-s2".into(),
+                name: "Music".into(),
+                collection_type: "music".into(),
+            },
+            DiscoveredLibrary {
+                server_id: ServerId::new(3),
+                original_library_id: "movies-s3".into(),
+                name: "Movies".into(),
+                collection_type: "movies".into(),
+            },
+        ])
+        .await
+        .unwrap();
+
+    let anime_group = f.service.create_group("Anime").await.unwrap();
+    f.service
+        .add_member(
+            &anime_group.virtual_id,
+            ServerId::new(1),
+            "anime-s1",
+            "Anime",
+            "mixed",
+        )
+        .await
+        .unwrap();
+    f.service
+        .add_member(
+            &anime_group.virtual_id,
+            ServerId::new(2),
+            "anime-s2",
+            "Anime",
+            "mixed",
+        )
+        .await
+        .unwrap();
+
+    assert!(f
+        .service
+        .is_library_allowed_for_user("dave", ServerId::new(1), "anime-s1")
+        .await
+        .unwrap());
+    assert!(f
+        .service
+        .is_library_allowed_for_user("dave", ServerId::new(2), "music-s2")
+        .await
+        .unwrap());
+
+    f.service
+        .set_user_server_library_policy("dave", ServerId::new(1), false, &["music-s1".into()])
+        .await
+        .unwrap();
+    f.service
+        .set_user_server_library_policy("dave", ServerId::new(2), false, &["anime-s2".into()])
+        .await
+        .unwrap();
+
+    assert!(!f
+        .service
+        .is_library_allowed_for_user("dave", ServerId::new(1), "anime-s1")
+        .await
+        .unwrap());
+    assert!(f
+        .service
+        .is_library_allowed_for_user("dave", ServerId::new(1), "music-s1")
+        .await
+        .unwrap());
+    assert!(f
+        .service
+        .is_library_allowed_for_user("dave", ServerId::new(2), "anime-s2")
+        .await
+        .unwrap());
+    assert!(!f
+        .service
+        .is_library_allowed_for_user("dave", ServerId::new(2), "music-s2")
+        .await
+        .unwrap());
+    assert!(f
+        .service
+        .is_library_allowed_for_user("dave", ServerId::new(3), "movies-s3")
+        .await
+        .unwrap());
+
+    let viewer = scope("dave", &[1, 2, 3]);
+    let resolved = f
+        .service
+        .resolve(&anime_group.virtual_id, Some(&viewer))
+        .await
+        .unwrap();
+    match resolved {
+        VirtualLibraryResolution::Resolved(res) => {
+            assert_eq!(res.members.len(), 1);
+            assert_eq!(res.members[0].server.id, ServerId::new(2));
+            assert_eq!(
+                res.members[0].mapping.original_media_id.as_str(),
+                "anime-s2"
+            );
+        }
+        other => panic!("expected resolved Anime group, got {other:?}"),
+    }
+
+    assert_eq!(
+        f.service
+            .allowed_library_ids_for_user_server("dave", ServerId::new(1))
+            .await
+            .unwrap(),
+        Some(vec!["music-s1".to_string()])
+    );
+    assert_eq!(
+        f.service
+            .allowed_library_ids_for_user_server("dave", ServerId::new(3))
+            .await
+            .unwrap(),
+        None
+    );
+}

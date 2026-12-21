@@ -18,6 +18,7 @@ use crate::{
     domain::ids::ServerId,
     domain::security::Password,
     http::state::ManagementState,
+    libraries::service::normalize_library_id,
     servers::storage::Server,
 };
 
@@ -29,10 +30,27 @@ pub(crate) struct UsersPageTemplate {
     pub(crate) ui_route: String,
 }
 
+pub(crate) struct LibraryAccessOptionView {
+    pub(crate) library_id: String,
+    pub(crate) name: String,
+    pub(crate) collection_type: String,
+    pub(crate) allowed: bool,
+}
+
+pub(crate) struct ServerMappingView {
+    pub(crate) mapping: ServerMapping,
+    pub(crate) server: Server,
+    pub(crate) session_count: i64,
+    pub(crate) allow_all_libraries: bool,
+    pub(crate) allowed_count: usize,
+    pub(crate) total_libraries: usize,
+    pub(crate) libraries: Vec<LibraryAccessOptionView>,
+}
+
 pub(crate) struct UserWithMappings {
     pub(crate) user: LocalUser,
-    pub(crate) mappings: Vec<(ServerMapping, Server, i64)>, // per mapping session count
-    pub(crate) available_servers: Vec<Server>,              // servers not yet mapped
+    pub(crate) mappings: Vec<ServerMappingView>,
+    pub(crate) available_servers: Vec<Server>, // servers not yet mapped
     can_choose_account: bool,
     pub(crate) total_sessions: i64,
     pub(crate) show_on_login_screen: Option<bool>,
@@ -107,11 +125,22 @@ pub(crate) async fn create_user_with_mappings(
         }
     }
 
+    let policies = state
+        .virtual_library_service
+        .list_user_library_policies(&user.id)
+        .await
+        .unwrap_or_default();
+    let discovered_libraries = state
+        .virtual_library_service
+        .list_discovered_libraries()
+        .await
+        .unwrap_or_default();
+
     let mappings_fetch = state
         .user_authorization
         .list_server_mappings(&user.id)
         .await;
-    let mut mappings_vec: Vec<(ServerMapping, Server, i64)> = Vec::new();
+    let mut mappings_vec: Vec<ServerMappingView> = Vec::new();
     let mut mapped_server_ids: Vec<ServerId> = Vec::new();
     match mappings_fetch {
         Ok(mappings) => {
@@ -121,7 +150,37 @@ pub(crate) async fn create_user_with_mappings(
                         .get(server.url.as_str())
                         .cloned()
                         .unwrap_or(0);
-                    mappings_vec.push((mapping, server.clone(), count));
+                    let policy = policies.get(&server.id).cloned().unwrap_or_default();
+                    let server_libs: Vec<LibraryAccessOptionView> = discovered_libraries
+                        .iter()
+                        .filter(|lib| lib.server_id == server.id)
+                        .map(|lib| {
+                            let norm_id = normalize_library_id(&lib.original_library_id);
+                            let allowed = policy.allow_all_libraries
+                                || policy.allowed_library_ids.contains(&norm_id);
+                            LibraryAccessOptionView {
+                                library_id: norm_id,
+                                name: lib.name.clone(),
+                                collection_type: if lib.collection_type.trim().is_empty() {
+                                    "mixed".to_string()
+                                } else {
+                                    lib.collection_type.clone()
+                                },
+                                allowed,
+                            }
+                        })
+                        .collect();
+                    let total_libraries = server_libs.len();
+                    let allowed_count = server_libs.iter().filter(|l| l.allowed).count();
+                    mappings_vec.push(ServerMappingView {
+                        mapping,
+                        server: server.clone(),
+                        session_count: count,
+                        allow_all_libraries: policy.allow_all_libraries,
+                        allowed_count,
+                        total_libraries,
+                        libraries: server_libs,
+                    });
                     mapped_server_ids.push(server.id);
                 }
             }
@@ -135,7 +194,7 @@ pub(crate) async fn create_user_with_mappings(
         .filter(|srv| !mapped_server_ids.contains(&srv.id))
         .cloned()
         .collect();
-    let user_total_sessions: i64 = mappings_vec.iter().map(|(_, _, c)| *c).sum();
+    let user_total_sessions: i64 = mappings_vec.iter().map(|m| m.session_count).sum();
     let show_on_login_screen = state
         .user_authorization
         .is_shown_on_login_screen(&user.id)
@@ -625,6 +684,45 @@ pub(crate) async fn delete_sessions(
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Html("<div class=\"alert alert-error\">Failed to delete usersessions</div>"),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// Update per-user per-server library access allowlist.
+pub(crate) async fn update_user_server_libraries(
+    State(state): State<ManagementState>,
+    Path((user_id, server_id)): Path<(String, ServerId)>,
+    body: String,
+) -> Response {
+    let mut allow_all = false;
+    let mut allowed_ids = Vec::new();
+    for (k, v) in url::form_urlencoded::parse(body.as_bytes()) {
+        if k == "allow_all_libraries" && (v == "true" || v == "1" || v == "on") {
+            allow_all = true;
+        } else if k == "library_id" {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                allowed_ids.push(trimmed.to_string());
+            }
+        }
+    }
+
+    match state
+        .virtual_library_service
+        .set_user_server_library_policy(&user_id, server_id, allow_all, &allowed_ids)
+        .await
+    {
+        Ok(()) => get_user_item(&state, &user_id).await.into_response(),
+        Err(e) => {
+            error!(
+                error = &e as &dyn std::error::Error,
+                "Failed to update user library policy"
+            );
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Html("<div class=\"alert alert-error\">Failed to update library access</div>"),
             )
                 .into_response()
         }
