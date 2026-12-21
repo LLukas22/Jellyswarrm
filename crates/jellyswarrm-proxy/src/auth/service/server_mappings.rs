@@ -1,5 +1,6 @@
 //! Maintain backend account mappings and migrate or decrypt stored credentials.
 use super::*;
+use crate::auth::credentials::is_argon2_hash;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum MappingCredentialError {
@@ -25,6 +26,32 @@ impl UserAuthorizationService {
         .bind(server_id.as_i64())
         .fetch_all(&self.pool)
         .await
+    }
+
+    /// Upgrade legacy `server_mappings` encrypted with the old plaintext admin
+    /// password before that admin password is hashed to Argon2id.
+    pub(crate) async fn upgrade_legacy_admin_mappings(
+        &self,
+        legacy_admin_password: &Password,
+    ) -> Result<usize, sqlx::Error> {
+        if self.mapping_key.is_none() || is_argon2_hash(legacy_admin_password.as_str()) {
+            return Ok(0);
+        }
+        let legacy = sqlx::query_as::<_, ServerMapping>(
+            "SELECT * FROM server_mappings WHERE credential_format = 'legacy'",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut upgraded = 0usize;
+        for mapping in legacy {
+            let after = self
+                .upgrade_legacy_mapping(mapping, None, Some(legacy_admin_password))
+                .await?;
+            if after.credential_format == CredentialFormat::SessionV1 {
+                upgraded += 1;
+            }
+        }
+        Ok(upgraded)
     }
 
     pub(super) fn mapping_credentials_changed(

@@ -6,7 +6,7 @@ pub(crate) mod progress;
 use crate::{
     application::library_views::LibraryViews,
     auth::UserAuthorizationService,
-    domain::security::{decrypt_password, HashedPassword},
+    domain::security::MappingEncryptionKey,
     servers::{Server, ServerStorageService},
     statistics::{
         inventory::{self, Scan},
@@ -53,7 +53,7 @@ pub(crate) struct StatisticsAdministration {
     users: Arc<UserAuthorizationService>,
     views: LibraryViews,
     statistics: Arc<StatisticsService>,
-    admin_key: HashedPassword,
+    admin_key: MappingEncryptionKey,
     transport: reqwest::Client,
     page_timeout: Duration,
     progress: ScanProgress,
@@ -65,7 +65,7 @@ impl StatisticsAdministration {
         users: Arc<UserAuthorizationService>,
         views: LibraryViews,
         statistics: Arc<StatisticsService>,
-        admin_key: HashedPassword,
+        admin_key: MappingEncryptionKey,
         transport: reqwest::Client,
         page_timeout: Duration,
     ) -> Self {
@@ -170,7 +170,7 @@ impl StatisticsAdministration {
         else {
             return Ok(None);
         };
-        let Ok(password) = decrypt_password(&admin.password, &self.admin_key) else {
+        let Ok(password) = self.admin_key.decrypt(&admin.password) else {
             return Ok(None);
         };
         let client = self.client(server)?;

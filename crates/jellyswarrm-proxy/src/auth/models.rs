@@ -109,7 +109,7 @@ pub(crate) struct ServerMapping {
     pub(crate) updated_at: chrono::DateTime<chrono::Utc>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum CredentialFormat {
     Legacy,
     SessionV1,
