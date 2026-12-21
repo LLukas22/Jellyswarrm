@@ -316,8 +316,15 @@ Know these before touching the areas; each has tests under `src/http_tests/` or 
     it** (rc2 froze the phone app after Back): the tile click settles it with `appRouter.onViewShow()`. A server's home is
     **not a start page** (2.8.1, `appRouter.canGoBack`): `/home` is in `START_PAGE_PATHS`, so 2.8.0 asked to exit the app
     on Back there instead of returning to the main home.
-  - With fewer than two servers (or merged libraries) the home is unchanged. Not yet by server: the desktop app bar and
-    the navigation drawer (they still show "Film [Texd86]").
+  - With fewer than two servers (or merged libraries) the home is unchanged.
+  - **App bar and drawers by server** (2.10.0, `patches/jellyfin-web/0011-server-nav.patch`): the same rule
+    (`serverNavGroups`, unit-tested; empty when there is nothing to separate, so the menus stay Jellyfin's). The modern
+    desktop bar shows one button per server instead of one per library (`AppToolbar/userViews/ServerNav.tsx`): a menu with
+    the server's home and its libraries, names without the suffix; the button is highlighted on its server's home and
+    libraries. The drawers (modern `MainDrawerContent.tsx`, legacy `scripts/libraryMenu.js`, used on TVs and phones) list
+    the libraries under a header per server, each with a "Home" link to the server's home. Every entry opens the server
+    home through `serverGroups.openServerHome` (settles the router, see above); the legacy link is a plain `<a>` with
+    `emby-button` classes, because `emby-linkbutton` navigates on its own and Back then needed two presses.
 - **Smoother TVs** (2.9.0, `patches/jellyfin-web/0008-tv-performance.patch`, any theme):
   - **Rows move as one GPU layer on LG TVs.** `lib/scroller/index.js` forced the browser's own smooth scroll on webOS
     (`browser.web0s`, for the Magic Remote wheel): it repaints the whole row on every frame and stuttered. In the TV layout

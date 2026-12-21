@@ -1,0 +1,406 @@
+diff --git a/src/apps/modern/components/AppToolbar/userViews/ServerNav.tsx b/src/apps/modern/components/AppToolbar/userViews/ServerNav.tsx
+new file mode 100644
+index 0000000..85871c6
+--- /dev/null
++++ b/src/apps/modern/components/AppToolbar/userViews/ServerNav.tsx
+@@ -0,0 +1,126 @@
++/**
++ * JellyProxy-NG: the app bar by server. With merge_libraries off the proxy names each
++ * library "<name> [<server>]"; instead of one button per library ("Film [Texd86]",
++ * "Film [Morlupo]", …) the bar shows one button per server, opening a menu with that
++ * server's home and its libraries (names without the suffix).
++ */
++import type { BaseItemDto } from '@jellyfin/sdk/lib/generated-client/models/base-item-dto';
++import ArrowDropDown from '@mui/icons-material/ArrowDropDown';
++import Dns from '@mui/icons-material/Dns';
++import Home from '@mui/icons-material/Home';
++import Button from '@mui/material/Button/Button';
++import Divider from '@mui/material/Divider';
++import ListItemIcon from '@mui/material/ListItemIcon/ListItemIcon';
++import ListItemText from '@mui/material/ListItemText/ListItemText';
++import Menu from '@mui/material/Menu/Menu';
++import MenuItem from '@mui/material/MenuItem/MenuItem';
++import React, { type FC, useCallback, useState } from 'react';
++import { Link, useLocation, useSearchParams } from 'react-router-dom';
++
++import LibraryIcon from 'apps/modern/components/LibraryIcon';
++import { openServerHome, type ServerGroup } from 'components/homesections/sections/serverGroups';
++import { appRouter } from 'components/router/appRouter';
++import globalize from 'lib/globalize';
++
++interface ServerNavProps {
++    groups: ServerGroup[]
++    /** Id of the library on screen, if any */
++    selectedId?: string
++}
++
++const libraryUrl = (view: BaseItemDto) => appRouter.getRouteUrl(view, { context: view.CollectionType }).substring(1);
++
++const ServerNav: FC<ServerNavProps> = ({ groups, selectedId }) => {
++    const location = useLocation();
++    const [ searchParams ] = useSearchParams();
++    const serverHome = location.pathname === '/home' ? (searchParams.get('server') ?? undefined) : undefined;
++
++    const [ anchorEl, setAnchorEl ] = useState<HTMLElement | null>(null);
++    const [ openServer, setOpenServer ] = useState<string>();
++
++    const onButtonClick = useCallback((event: React.MouseEvent<HTMLElement>) => {
++        setAnchorEl(event.currentTarget);
++        setOpenServer(event.currentTarget.dataset.server);
++    }, []);
++
++    const onMenuClose = useCallback(() => {
++        setAnchorEl(null);
++        setOpenServer(undefined);
++    }, []);
++
++    const onHomeClick = useCallback(() => {
++        const server = openServer;
++        onMenuClose();
++        if (server) openServerHome(server);
++    }, [ onMenuClose, openServer ]);
++
++    const openGroup = groups.find(group => group.server === openServer);
++
++    return (
++        <>
++            {groups.flatMap(group => {
++                // libraries without a server suffix keep their own buttons
++                if (!group.server) {
++                    return group.views.map(view => (
++                        <Button
++                            key={view.Id}
++                            variant='text'
++                            color={view.Id === selectedId ? 'primary' : 'inherit'}
++                            startIcon={<LibraryIcon item={view} />}
++                            component={Link}
++                            to={libraryUrl(view)}
++                        >
++                            {view.Name}
++                        </Button>
++                    ));
++                }
++
++                const isCurrent = serverHome === group.server || group.views.some(view => view.Id === selectedId);
++                return [
++                    <Button
++                        key={group.server}
++                        variant='text'
++                        color={isCurrent ? 'primary' : 'inherit'}
++                        startIcon={<Dns />}
++                        endIcon={<ArrowDropDown />}
++                        aria-haspopup='true'
++                        data-server={group.server}
++                        onClick={onButtonClick}
++                    >
++                        {group.server}
++                    </Button>
++                ];
++            })}
++
++            <Menu
++                anchorEl={anchorEl}
++                open={Boolean(anchorEl && openGroup)}
++                onClose={onMenuClose}
++            >
++                <MenuItem onClick={onHomeClick} selected={!!openGroup && serverHome === openGroup.server}>
++                    <ListItemIcon>
++                        <Home />
++                    </ListItemIcon>
++                    <ListItemText>{globalize.translate('Home')}</ListItemText>
++                </MenuItem>
++                <Divider />
++                {openGroup?.views.map(view => (
++                    <MenuItem
++                        key={view.Id}
++                        component={Link}
++                        to={libraryUrl(view)}
++                        onClick={onMenuClose}
++                        selected={view.Id === selectedId}
++                    >
++                        <ListItemIcon>
++                            <LibraryIcon item={view} />
++                        </ListItemIcon>
++                        <ListItemText>{view.Name}</ListItemText>
++                    </MenuItem>
++                ))}
++            </Menu>
++        </>
++    );
++};
++
++export default ServerNav;
+diff --git a/src/apps/modern/components/AppToolbar/userViews/UserViewNav.tsx b/src/apps/modern/components/AppToolbar/userViews/UserViewNav.tsx
+index 448f934..605765c 100644
+--- a/src/apps/modern/components/AppToolbar/userViews/UserViewNav.tsx
++++ b/src/apps/modern/components/AppToolbar/userViews/UserViewNav.tsx
+@@ -14,6 +14,7 @@ import LibraryIcon from 'apps/modern/components/LibraryIcon';
+ import { MetaView } from 'apps/modern/constants/metaView';
+ import { useAncestors } from 'apps/modern/features/libraries/hooks/api/useAncestors';
+ import { isDetailsPath, isLibraryPath } from 'apps/modern/features/libraries/utils/path';
++import { serverNavGroups } from 'components/homesections/sections/serverGroupRules';
+ import { appRouter } from 'components/router/appRouter';
+ import { useUserViews } from 'hooks/api/useUserViews';
+ import { useApi } from 'hooks/useApi';
+@@ -21,6 +22,7 @@ import useCurrentTab from 'hooks/useCurrentTab';
+ import { useWebConfig } from 'hooks/useWebConfig';
+ import globalize from 'lib/globalize';
+ 
++import ServerNav from './ServerNav';
+ import UserViewsMenu from './UserViewsMenu';
+ 
+ const MAX_USER_VIEWS_MD = 3;
+@@ -77,10 +79,13 @@ const UserViewNav = () => {
+         isPending
+     } = useUserViews({ userId: user?.Id });
+ 
++    // JellyProxy-NG: libraries of several servers get one button per server (ServerNav)
++    const serverGroups = useMemo(() => serverNavGroups(userViews?.Items || []), [ userViews ]);
++
+     const navItems = useMemo(() => [
+         ...(menuLinks || []),
+-        ...(userViews?.Items || [])
+-    ], [ menuLinks, userViews ]);
++        ...(serverGroups.length ? [] : (userViews?.Items || []))
++    ], [ menuLinks, serverGroups, userViews ]);
+ 
+     const {
+         data: ancestors
+@@ -165,6 +170,10 @@ const UserViewNav = () => {
+                 );
+             })}
+ 
++            {serverGroups.length > 0 && (
++                <ServerNav groups={serverGroups} selectedId={currentUserView?.Id} />
++            )}
++
+             {overflowNavItems && overflowNavItems.length > 0 && (
+                 <>
+                     <Button
+diff --git a/src/apps/modern/components/drawers/MainDrawerContent.tsx b/src/apps/modern/components/drawers/MainDrawerContent.tsx
+index 3c4f1a0..a3d070e 100644
+--- a/src/apps/modern/components/drawers/MainDrawerContent.tsx
++++ b/src/apps/modern/components/drawers/MainDrawerContent.tsx
+@@ -1,3 +1,4 @@
++import Dns from '@mui/icons-material/Dns';
+ import Favorite from '@mui/icons-material/Favorite';
+ import Home from '@mui/icons-material/Home';
+ import Divider from '@mui/material/Divider';
+@@ -8,9 +9,10 @@ import ListItemButton from '@mui/material/ListItemButton';
+ import ListItemIcon from '@mui/material/ListItemIcon';
+ import ListItemText from '@mui/material/ListItemText';
+ import ListSubheader from '@mui/material/ListSubheader';
+-import React from 'react';
++import React, { useCallback } from 'react';
+ import { useLocation } from 'react-router-dom';
+ 
++import { openServerHome, serverNavGroups } from 'components/homesections/sections/serverGroups';
+ import ListItemLink from 'components/ListItemLink';
+ import { appRouter } from 'components/router/appRouter';
+ import { useUserViews } from 'hooks/api/useUserViews';
+@@ -27,6 +29,12 @@ const MainDrawerContent = () => {
+     const { data: userViewsData } = useUserViews({ userId: user?.Id });
+     const userViews = userViewsData?.Items || [];
+     const webConfig = useWebConfig();
++    // JellyProxy-NG: libraries of several servers are listed under their server
++    const serverGroups = serverNavGroups(userViews);
++    const serverHome = location.pathname === '/home' ? new URLSearchParams(location.search).get('server') : null;
++    const onServerHomeClick = useCallback((event: React.MouseEvent<HTMLElement>) => {
++        openServerHome(event.currentTarget.dataset.server ?? '');
++    }, []);
+ 
+     const isHomeSelected = location.pathname === '/home' && (!location.search || location.search === '?tab=0');
+ 
+@@ -82,8 +90,49 @@ const MainDrawerContent = () => {
+                 </>
+             )}
+ 
++            {/* LIBRARY LINKS BY SERVER */}
++            {serverGroups.map(group => (
++                <React.Fragment key={group.server ?? ''}>
++                    <Divider />
++                    <List
++                        subheader={
++                            <ListSubheader component='div'>
++                                {group.server ?? globalize.translate('HeaderLibraries')}
++                            </ListSubheader>
++                        }
++                    >
++                        {group.server && (
++                            <ListItem disablePadding>
++                                <ListItemButton
++                                    selected={serverHome === group.server}
++                                    data-server={group.server}
++                                    onClick={onServerHomeClick}
++                                >
++                                    <ListItemIcon>
++                                        <Dns />
++                                    </ListItemIcon>
++                                    <ListItemText primary={globalize.translate('Home')} />
++                                </ListItemButton>
++                            </ListItem>
++                        )}
++                        {group.views.map(view => (
++                            <ListItem key={view.Id} disablePadding>
++                                <ListItemLink
++                                    to={appRouter.getRouteUrl(view, { context: view.CollectionType }).substring(1)}
++                                >
++                                    <ListItemIcon>
++                                        <LibraryIcon item={view} />
++                                    </ListItemIcon>
++                                    <ListItemText primary={view.Name} />
++                                </ListItemLink>
++                            </ListItem>
++                        ))}
++                    </List>
++                </React.Fragment>
++            ))}
++
+             {/* LIBRARY LINKS */}
+-            {userViews.length > 0 && (
++            {serverGroups.length === 0 && userViews.length > 0 && (
+                 <>
+                     <Divider />
+                     <List
+diff --git a/src/components/homesections/sections/serverGroupRules.ts b/src/components/homesections/sections/serverGroupRules.ts
+index 02524e6..7b33a8e 100644
+--- a/src/components/homesections/sections/serverGroupRules.ts
++++ b/src/components/homesections/sections/serverGroupRules.ts
+@@ -54,3 +54,15 @@ export function getServerFilter(): string | undefined {
+ export function viewsOfServer(views: BaseItemDto[], server: string): BaseItemDto[] {
+     return views.filter(view => splitServerName(view.Name).server === server).map(withoutServer);
+ }
++
++/**
++ * The libraries for the app bar and the drawers, by server, names without the suffix.
++ * Empty when there is nothing to separate (fewer than two servers, merged libraries):
++ * the menus then list the libraries as Jellyfin does. Libraries without a server suffix
++ * keep a group of their own (server undefined).
++ */
++export function serverNavGroups(views: BaseItemDto[]): ServerGroup[] {
++    const groups = groupByServer(views);
++    if (!groups.some(group => group.server)) return [];
++    return groups.map(group => ({ server: group.server, views: group.views.map(withoutServer) }));
++}
+diff --git a/src/components/homesections/sections/serverGroups.test.ts b/src/components/homesections/sections/serverGroups.test.ts
+index ccfa657..66d1788 100644
+--- a/src/components/homesections/sections/serverGroups.test.ts
++++ b/src/components/homesections/sections/serverGroups.test.ts
+@@ -1,6 +1,6 @@
+ import { describe, expect, it } from 'vitest';
+ 
+-import { getServerFilter, groupByServer, splitServerName, viewsOfServer, withoutServer } from './serverGroupRules';
++import { getServerFilter, groupByServer, serverNavGroups, splitServerName, viewsOfServer, withoutServer } from './serverGroupRules';
+ 
+ describe('Server groups', () => {
+     it('reads the server from the proxy suffix', () => {
+@@ -27,6 +27,23 @@ describe('Server groups', () => {
+         expect(groupByServer([ { Name: 'Film [Texd86]' }, { Name: 'Serie TV [Texd86]' } ])[0].server).toBeUndefined();
+     });
+ 
++    it('gives the menus the libraries by server, names without the suffix', () => {
++        const groups = serverNavGroups([
++            { Id: '1', Name: 'Film [Texd86]' },
++            { Id: '2', Name: 'Live TV' },
++            { Id: '3', Name: 'Film [Morlupo]' },
++            { Id: '4', Name: 'Serie TV [Texd86]' }
++        ]);
++        expect(groups.map(g => g.server)).toEqual([ 'Texd86', undefined, 'Morlupo' ]);
++        expect(groups[0].views.map(v => v.Name)).toEqual([ 'Film', 'Serie TV' ]);
++        expect(groups[0].views.map(v => v.Id)).toEqual([ '1', '4' ]);
++    });
++
++    it('leaves the menus as they are when there is nothing to separate', () => {
++        expect(serverNavGroups([ { Name: 'Film' }, { Name: 'Serie TV' } ])).toEqual([]);
++        expect(serverNavGroups([ { Name: 'Film [Texd86]' }, { Name: 'Serie TV [Texd86]' } ])).toEqual([]);
++    });
++
+     it('reads the server of a server home from the address', () => {
+         window.location.hash = '#/home?server=Morlupo';
+         expect(getServerFilter()).toBe('Morlupo');
+diff --git a/src/components/homesections/sections/serverGroups.ts b/src/components/homesections/sections/serverGroups.ts
+index e1b9f2a..4b03d15 100644
+--- a/src/components/homesections/sections/serverGroups.ts
++++ b/src/components/homesections/sections/serverGroups.ts
+@@ -56,13 +56,16 @@ export function loadServerTiles(elem: HTMLElement, groups: ServerGroup[]) {
+     html += '</div></div>';
+     elem.innerHTML = html;
+     elem.querySelectorAll<HTMLElement>('.serverTile').forEach(tile => {
+-        tile.addEventListener('click', () => {
+-            void appRouter.show(`/home?server=${encodeURIComponent(tile.dataset.server ?? '')}`);
+-            refreshAfterNavigation(true);
+-        });
++        tile.addEventListener('click', () => openServerHome(tile.dataset.server ?? ''));
+     });
+ }
+ 
++/** Opens a server's home (#/home?server=…): the tiles, the app bar and the drawers. */
++export function openServerHome(server: string) {
++    void appRouter.show(`/home?server=${encodeURIComponent(server)}`);
++    refreshAfterNavigation(true);
++}
++
+ /** Title of a server home. */
+ export function serverHomeTitleHtml(server: string) {
+     return `<h1 class="serverHomeTitle padded-left"><span class="material-icons dns" aria-hidden="true"></span>${escapeHtml(server)}</h1>`;
+diff --git a/src/scripts/libraryMenu.js b/src/scripts/libraryMenu.js
+index 7b818d4..26b0753 100644
+--- a/src/scripts/libraryMenu.js
++++ b/src/scripts/libraryMenu.js
+@@ -25,6 +25,7 @@ import Dashboard, { pageClassOn } from '../utils/dashboard';
+ import Events from '../utils/events.ts';
+ import { getParameterByName } from '../utils/url.ts';
+ import datetime from '../scripts/datetime';
++import { openServerHome, serverNavGroups } from '../components/homesections/sections/serverGroups';
+ 
+ import '../elements/emby-button/paper-icon-button-light';
+ 
+@@ -468,8 +469,7 @@ function updateLibraryMenu(user) {
+     if (libraryMenuOptions) {
+         getUserViews(apiClient, userId).then(function (result) {
+             const items = result;
+-            let html = `<h3 class="sidebarHeader">${globalize.translate('HeaderMedia')}</h3>`;
+-            html += items.map(function (i) {
++            const libraryLink = function (i) {
+                 const icon = i.icon || imageHelper.getLibraryIcon(i.CollectionType);
+                 const itemId = i.Id;
+ 
+@@ -477,10 +477,36 @@ function updateLibraryMenu(user) {
+                                     <span class="material-icons navMenuOptionIcon ${icon}" aria-hidden="true"></span>
+                                     <span class="sectionName navMenuOptionText">${escapeHtml(i.Name)}</span>
+                                   </a>`;
+-            }).join('');
++            };
++            // JellyProxy-NG: libraries of several servers are listed under their server,
++            // each with a link to the server's home
++            const serverGroups = serverNavGroups(items);
++            let html = '';
++            if (serverGroups.length) {
++                html = serverGroups.map(function (group) {
++                    if (!group.server) {
++                        return `<h3 class="sidebarHeader">${globalize.translate('HeaderMedia')}</h3>` + group.views.map(libraryLink).join('');
++                    }
++                    const server = escapeHtml(group.server);
++                    return `<h3 class="sidebarHeader">${server}</h3>`
++                        // a plain link: emby-linkbutton would navigate as well (two history entries)
++                        + `<a class="emby-button${layoutManager.tv ? ' show-focus' : ''} navMenuOption lnkServerHome" data-server="${server}" href="#/home?server=${encodeURIComponent(group.server)}">`
++                        + '<span class="material-icons navMenuOptionIcon dns" aria-hidden="true"></span>'
++                        + `<span class="navMenuOptionText">${globalize.translate('Home')}</span></a>`
++                        + group.views.map(libraryLink).join('');
++                }).join('');
++            } else {
++                html = `<h3 class="sidebarHeader">${globalize.translate('HeaderMedia')}</h3>` + items.map(libraryLink).join('');
++            }
+             libraryMenuOptions.innerHTML = html;
++            for (const link of libraryMenuOptions.querySelectorAll('.lnkServerHome')) {
++                link.addEventListener('click', function (e) {
++                    e.preventDefault();
++                    openServerHome(this.getAttribute('data-server') || '');
++                });
++            }
+             const elem = libraryMenuOptions;
+-            const sidebarLinks = elem.querySelectorAll('.navMenuOption');
++            const sidebarLinks = elem.querySelectorAll('.navMenuOption:not(.lnkServerHome)');
+ 
+             for (const sidebarLink of sidebarLinks) {
+                 sidebarLink.removeEventListener('click', onSidebarLinkClick);
