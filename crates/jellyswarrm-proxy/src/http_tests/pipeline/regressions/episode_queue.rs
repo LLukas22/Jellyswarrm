@@ -396,7 +396,11 @@ async fn embedded_web_players_start_continue_watching_episodes() {
         item["Id"].as_str().unwrap(),
         item["SeriesId"].as_str().unwrap(),
     );
-    for client in ["Jellyfin Web", "Jellyfin Android", "Jellyfin Media Player"] {
+    for client in [
+        "Jellyfin Web",
+        "Jellyfin for Android",
+        "Jellyfin Media Player",
+    ] {
         let mut authorization = Authorization::parse(&auth(&f.user, "tv")).unwrap();
         authorization.client = client.into();
         for (session, server) in f
