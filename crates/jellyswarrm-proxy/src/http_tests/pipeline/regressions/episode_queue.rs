@@ -345,3 +345,88 @@ async fn web_episode_browsing_is_not_mistaken_for_a_playback_queue() {
             .query_pairs()
             .any(|(key, _)| key.eq_ignore_ascii_case("StartItemId"))));
 }
+
+/// Continue Watching and the show's episode list publish merged episodes under
+/// different IDs. Apps that embed the web client must still get the queue
+/// starting at the episode that was picked.
+#[tokio::test]
+async fn embedded_web_players_start_continue_watching_episodes() {
+    let f = Fixture::new().await;
+    healthy(&f).await;
+    f.state.config.write().await.deduplicate_media = true;
+    for (i, server) in f.upstreams.iter().enumerate() {
+        let series = format!("show-{i}");
+        let season = format!("season-{i}");
+        let mut items = vec![
+            json!({"Id":series,"Type":"Series","Name":"Show","ProviderIds":{"Tmdb":"123"}}),
+            json!({"Id":season,"Type":"Season","SeriesId":series,"IndexNumber":1,"Name":"Season 1"}),
+        ];
+        for n in 1..=3 {
+            items.push(json!({"Id":format!("ep-{i}-{n}"),"Type":"Episode","Name":format!("Episode {n}"),
+                "IndexNumber":n,"ParentIndexNumber":1,"SeriesId":series,"SeasonId":season,"MediaType":"Video",
+                "MediaSources":[{"Id":format!("ep-{i}-{n}"),"Type":"Default"}],
+                "UserData":{"PlaybackPositionTicks":if n == 2 { 50 } else { 0 },"PlayCount":0,
+                    "Played":false,"IsFavorite":false,"Key":"key","ItemId":format!("ep-{i}-{n}"),
+                    "LastPlayedDate":"2026-01-05T00:00:00Z"}}));
+        }
+        let list = |items: Vec<Value>| {
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"TotalRecordCount":items.len(),"StartIndex":0,"Items":items}))
+        };
+        let episodes = items[2..].to_vec();
+        let resume = vec![items[3].clone()];
+        Mock::given(path("/Items"))
+            .respond_with(list(items))
+            .mount(server)
+            .await;
+        Mock::given(path("/UserItems/Resume"))
+            .respond_with(list(resume))
+            .mount(server)
+            .await;
+        Mock::given(path(format!("/Shows/{series}/Episodes")))
+            .respond_with(list(episodes))
+            .mount(server)
+            .await;
+    }
+    catalog(&f, "/Items?Recursive=true").await;
+    let resume = catalog(&f, "/UserItems/Resume?Limit=12&MediaTypes=Video").await;
+    let item = &resume["Items"][0];
+    assert_eq!(item["Name"], "Episode 2");
+    let (id, series) = (
+        item["Id"].as_str().unwrap(),
+        item["SeriesId"].as_str().unwrap(),
+    );
+    for client in ["Jellyfin Web", "Jellyfin Android", "Jellyfin Media Player"] {
+        let mut authorization = Authorization::parse(&auth(&f.user, "tv")).unwrap();
+        authorization.client = client.into();
+        for (session, server) in f
+            .state
+            .user_authorization
+            .get_user_sessions(&f.user.id)
+            .await
+            .unwrap()
+        {
+            f.state
+                .user_authorization
+                .bind_fixture_login(
+                    &f.user.id,
+                    &server,
+                    &authorization,
+                    session.jellyfin_token,
+                    session.original_user_id,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let response = reqwest::Client::new()
+            .get(format!("{}{}", f.url, queue_url(series, id)))
+            .header("Authorization", authorization.to_header_value())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let queue: Value = response.json().await.unwrap();
+        assert_eq!(queue["Items"][0]["Name"], "Episode 2", "{client}: {queue}");
+    }
+}
