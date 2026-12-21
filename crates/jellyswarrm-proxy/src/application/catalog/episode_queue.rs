@@ -25,7 +25,11 @@ const QUEUE_LIMIT: usize = 100;
 
 /// Apps that play through the stock web client and send its exact queue
 /// request. The Android and desktop apps embed it under their own names.
-const WEB_PLAYERS: [&str; 3] = ["Jellyfin Web", "Jellyfin Android", "Jellyfin Media Player"];
+const WEB_PLAYERS: [&str; 3] = [
+    "Jellyfin Web",
+    "Jellyfin for Android",
+    "Jellyfin Media Player",
+];
 
 pub(super) struct WebEpisodeQueue {
     anchor: String,
