@@ -45,12 +45,14 @@ migration, not a side effect of a text change.
 | Event | What runs |
 |---|---|
 | Commit on a branch | Nothing. |
-| Pull request to `main` | `ci.yml`: the checks below. **No image is built.** |
+| Pull request to `main` | `ci.yml`: the checks below. **No image is built** (only a test image with the label `beta`, below). |
 | Push (merge) to `main` | `release.yml`: **no tests** (they ran on the PR); builds and publishes the image as `edge` and `sha-<commit>`. |
 | Push to `main` with a version in `Cargo.toml` that has **no tag yet** | The same, plus a **release**: the image is also published as `X.Y.Z`, `X.Y`, `X`, `latest`; then the tag `vX.Y.Z` and the GitHub Release are created on that commit (last step, so a tag only exists if all images do). |
+| Label **`beta`** on a PR (and every later push while it stays) | `beta.yml`: a **test image** of the PR head, `linux/amd64` only, in the **private** package `ghcr.io/kibit86/jellyproxy-ng-beta` as `<version>-pr<N>.<short sha>`; its name is commented on the PR. No tests, no git tag, nothing in the public package. |
 
 Two workflows with one job each way: `.github/workflows/ci.yml` (PR only: `checks`, `dependencies`, `integration`) and
-`.github/workflows/release.yml` (push to `main` only: `version`, `build-and-push`, `create-manifest`). Because the merge
+`.github/workflows/release.yml` (push to `main` only: `version`, `build-and-push`, `create-manifest`), plus
+`.github/workflows/beta.yml` (PRs labeled `beta` only: the test image above). Because the merge
 does not re-run the tests, **`main` is protected**: only a PR with green, up-to-date checks `Checks (fmt, clippy, tests)`,
 `Dependency advisories and licenses` and `Docker integration test` can be merged; never push to `main` to get around it
 (a Dockerfile problem is found at merge time and publishes nothing). Safeguards in `release.yml` (job `version`): the version must be exactly `X.Y.Z`; a version **lower** than the
