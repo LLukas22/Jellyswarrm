@@ -1,0 +1,195 @@
+diff --git a/src/apps/legacy/controllers/itemDetails/index.js b/src/apps/legacy/controllers/itemDetails/index.js
+index 89ca5d7..1f53910 100755
+--- a/src/apps/legacy/controllers/itemDetails/index.js
++++ b/src/apps/legacy/controllers/itemDetails/index.js
+@@ -2067,10 +2067,14 @@ export default function (view, params) {
+                 itemContextMenu.show(getContextMenuOptions(selectedItem, user, button))
+                     .then(function (result) {
+                         if (result.deleted) {
+-                            const parentId = selectedItem.SeasonId || selectedItem.SeriesId || selectedItem.ParentId;
++                            // JellyProxy-NG: a movie's ParentId is its folder on disk ("movies"),
++                            // not the library: back to where the item was opened from
++                            const parentId = selectedItem.SeasonId || selectedItem.SeriesId;
+ 
+                             if (parentId) {
+                                 appRouter.showItem(parentId, item.ServerId);
++                            } else if (appRouter.canGoBack()) {
++                                appRouter.back();
+                             } else {
+                                 appRouter.goHome();
+                             }
+diff --git a/src/apps/modern/features/details/components/buttons/MoreCommandsButton.tsx b/src/apps/modern/features/details/components/buttons/MoreCommandsButton.tsx
+index 1ced801..de44dcf 100644
+--- a/src/apps/modern/features/details/components/buttons/MoreCommandsButton.tsx
++++ b/src/apps/modern/features/details/components/buttons/MoreCommandsButton.tsx
+@@ -113,7 +113,8 @@ const MoreCommandsButton: FC<MoreCommandsButtonProps> = ({
+         itemType,
+         itemId: selectedItemId || itemId || ''
+     });
+-    const parentId = item?.SeasonId || item?.SeriesId || item?.ParentId;
++    // JellyProxy-NG: a movie's ParentId is its folder on disk, not the library (back instead)
++    const parentId = item?.SeasonId || item?.SeriesId;
+     const [ hasCommands, setHasCommands ] = useState(false);
+ 
+     const playlistItem = useMemo(() => {
+@@ -188,6 +189,8 @@ const MoreCommandsButton: FC<MoreCommandsButtonProps> = ({
+                             });
+                         } else if (parentId) {
+                             appRouter.showItem(parentId, item?.ServerId);
++                        } else if (appRouter.canGoBack()) {
++                            await appRouter.back();
+                         } else {
+                             await appRouter.goHome();
+                         }
+diff --git a/src/components/homesections/homesections.js b/src/components/homesections/homesections.js
+index 6352266..46c00b8 100644
+--- a/src/components/homesections/homesections.js
++++ b/src/components/homesections/homesections.js
+@@ -13,6 +13,7 @@ import { loadLiveTV } from './sections/liveTv';
+ import { loadNextUp } from './sections/nextUp';
+ import { loadRecentlyAdded } from './sections/recentlyAdded';
+ import { loadResume } from './sections/resume';
++import { isStale } from '../../scripts/libraryRefresh';
+ import { getServerFilter, groupByServer, loadServerTiles, serverHomeTitleHtml, viewsOfServer } from './sections/serverGroups';
+ 
+ import 'elements/emby-button/paper-icon-button-light';
+@@ -71,6 +72,7 @@ export function loadSections(elem, apiClient, user, userSettings) {
+             if (server && !serverGroups.some(group => group.server === server)) server = undefined;
+             const userViews = server ? viewsOfServer(allViews, server) : allViews;
+             elem.dataset.server = getServerFilter() ?? '';
++            elem.dataset.renderedAt = String(Date.now());
+             const homeOptions = {
+                 serverGroups: multiServer && !server ? serverGroups : undefined,
+                 parentIds: server ? userViews.map(view => view.Id) : undefined
+@@ -142,6 +144,13 @@ export function resume(elem, options) {
+     const elems = elem.querySelectorAll('.itemsContainer');
+     const promises = [];
+ 
++    // JellyProxy-NG: without the servers' notifications (not forwarded by the proxy), a
++    // home shown again after a while reloads its lists
++    if (isStale(Number(elem.dataset.renderedAt) || undefined)) {
++        options = { ...options, refresh: true };
++        elem.dataset.renderedAt = String(Date.now());
++    }
++
+     Array.prototype.forEach.call(elems, section => {
+         if (section.resume) {
+             promises.push(section.resume(options));
+diff --git a/src/scripts/deleteHelper.js b/src/scripts/deleteHelper.js
+index b2d515a..4b59c58 100644
+--- a/src/scripts/deleteHelper.js
++++ b/src/scripts/deleteHelper.js
+@@ -6,6 +6,7 @@ import confirm from 'components/confirm/confirm';
+ import { appRouter } from 'components/router/appRouter';
+ import globalize from 'lib/globalize';
+ import { ServerConnections } from 'lib/jellyfin-apiclient';
++import { refreshLibraryViews } from 'scripts/libraryRefresh';
+ 
+ function alertText(options) {
+     return alert(options);
+@@ -50,15 +51,21 @@ function getDeletionConfirmContent(item) {
+ 
+ export function deleteItem(options) {
+     const item = options.item;
+-    const parentId = item.SeasonId || item.SeriesId || item.ParentId;
++    // JellyProxy-NG: only a season or a series. A movie's ParentId is the folder on disk
++    // ("movies"), not the library: Back to where the item was opened from instead.
++    const parentId = item.SeasonId || item.SeriesId;
+ 
+     const apiClient = ServerConnections.getApiClient(item.ServerId);
+ 
+     return confirm(getDeletionConfirmContent(item)).then(function () {
+         return apiClient.deleteItem(item.Id).then(function () {
++            // JellyProxy-NG: the proxy does not forward the servers' "LibraryChanged"
++            refreshLibraryViews();
+             if (options.navigate) {
+                 if (parentId) {
+                     appRouter.showItem(parentId, item.ServerId);
++                } else if (appRouter.canGoBack()) {
++                    appRouter.back();
+                 } else {
+                     appRouter.goHome();
+                 }
+diff --git a/src/scripts/homeSpotlight.ts b/src/scripts/homeSpotlight.ts
+index 9f58d33..a8d8cec 100644
+--- a/src/scripts/homeSpotlight.ts
++++ b/src/scripts/homeSpotlight.ts
+@@ -28,6 +28,7 @@ import { appRouter } from 'components/router/appRouter';
+ import { getServerFilter, viewsOfServer } from 'components/homesections/sections/serverGroups';
+ import globalize from 'lib/globalize';
+ import ServerConnections from 'lib/jellyfin-apiclient/ServerConnections';
++import { LIBRARY_CHANGED_EVENT } from 'scripts/libraryRefresh';
+ import { currentSettings } from 'scripts/settings/userSettings';
+ import Events from 'utils/events';
+ 
+@@ -473,6 +474,11 @@ function start() {
+         if (AURORA_SETTING_KEYS.includes(name)) scheduleCheck();
+     });
+     window.addEventListener('hashchange', scheduleCheck);
++    // a delete from this client: the banner is built again without the item
++    window.addEventListener(LIBRARY_CHANGED_EVENT, () => {
++        document.querySelectorAll<HTMLElement>('.homeSpotlight').forEach(remove);
++        scheduleCheck();
++    });
+     document.addEventListener('visibilitychange', scheduleCheck);
+     scheduleCheck();
+ }
+diff --git a/src/scripts/libraryRefresh.test.ts b/src/scripts/libraryRefresh.test.ts
+new file mode 100644
+index 0000000..3ebeb9a
+--- /dev/null
++++ b/src/scripts/libraryRefresh.test.ts
+@@ -0,0 +1,12 @@
++import { describe, expect, it } from 'vitest';
++
++import { STALE_MS, isStale } from './libraryRefresh';
++
++describe('Library refresh', () => {
++    it('reloads a home shown again after a while', () => {
++        const now = 1_000_000;
++        expect(isStale(undefined, now)).toBe(true);
++        expect(isStale(now - 1000, now)).toBe(false);
++        expect(isStale(now - STALE_MS - 1, now)).toBe(true);
++    });
++});
+diff --git a/src/scripts/libraryRefresh.ts b/src/scripts/libraryRefresh.ts
+new file mode 100644
+index 0000000..e4e65f6
+--- /dev/null
++++ b/src/scripts/libraryRefresh.ts
+@@ -0,0 +1,35 @@
++/**
++ * JellyProxy-NG: lists that follow the library without the servers' notifications.
++ *
++ * Jellyfin's lists refresh when the server sends "LibraryChanged" over the WebSocket. The
++ * proxy has its own WebSocket (SyncPlay, remote control) and does not forward the
++ * servers' library events, and the client keeps its lists in a query cache saved on the
++ * device: after a delete the home still showed the item (an empty page when opened) until
++ * the app was restarted.
++ * - refreshLibraryViews(): after a change made from this client (a delete): drop the cached
++ *   queries and refresh every list on the open pages (hidden ones when shown again) and
++ *   the Spotlight banner.
++ * - isStale(): the home refreshes its lists when shown again after STALE_MS, for changes
++ *   made elsewhere (other clients, Radarr / Sonarr, a library scan).
++ */
++import { queryClient } from 'utils/query/queryClient';
++
++export const LIBRARY_CHANGED_EVENT = 'jellyproxy:librarychanged';
++export const STALE_MS = 2 * 60 * 1000;
++
++interface RefreshableContainer extends Element {
++    notifyRefreshNeeded?: (isInForeground?: boolean) => void
++}
++
++export function refreshLibraryViews() {
++    void queryClient.invalidateQueries();
++    document.querySelectorAll<RefreshableContainer>('.itemsContainer').forEach(container => {
++        // a paused (hidden) container only marks itself and refreshes when shown again
++        container.notifyRefreshNeeded?.(true);
++    });
++    window.dispatchEvent(new CustomEvent(LIBRARY_CHANGED_EVENT));
++}
++
++export function isStale(renderedAt: number | undefined, now = Date.now()) {
++    return !renderedAt || now - renderedAt > STALE_MS;
++}

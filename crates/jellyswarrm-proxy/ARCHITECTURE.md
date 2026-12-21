@@ -22,6 +22,7 @@ each tier so you can find all of them by name:
 | Forwarding (every route without a dedicated workflow) | `http/forwarding.rs` | `application/forwarding.rs` | (none) |
 | Quick Connect | `http/quick_connect.rs` | `application/quick_connect.rs` | `auth/quick_connect/` |
 | Client sessions, remote control | `http/client_sessions/` | `application/client_sessions/` | `client_sessions/` |
+| Backend library notifications (`LibraryChanged` forwarded to clients) | `http/client_sessions/websocket.rs` | `application/library_events.rs` | `client_sessions/` (delivery) |
 | SyncPlay | `http/syncplay.rs` | `application/syncplay.rs` | `syncplay/` |
 | Playback | `http/client_routes/` | `application/playback/` | `playback.rs` |
 | Catalog and item details | `http/client_routes/` | `application/catalog/`, `application/details/` | `media/` |

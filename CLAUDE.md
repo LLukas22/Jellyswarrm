@@ -293,6 +293,12 @@ Know these before touching the areas; each has tests under `src/http_tests/` or 
     through it, so 2.5.0 replaced it. Checked against a dev Jellyfin (`docker compose --file dev/docker-compose.yml up -d
     jellyfin-movies` + `run --rm jellyfin-movies-init`, user `test`/`test`) with the patched client served locally;
     open Settings > Display from the settings menu (the modern page needs `?userId=`).
+- **Aurora's settings with no saved theme** (2.9.0, `patches/jellyfin-web/0010-aurora-settings-default.patch`): Aurora is
+  the default, so most devices never save a theme. The legacy Settings > Display page (TVs) decided the Aurora block's
+  visibility before `fillThemes` (asynchronous) had selected the default, so the block stayed hidden until Aurora was
+  picked again; it now decides after the list is filled. The modern page fell back to "Dark" when the default theme was
+  not loaded yet (hidden block, and a Save switched the theme); it now reads the configured default
+  (`webSettings.getThemes`). Checked with no saved theme in the TV and desktop layouts.
 - **Home by server, as Plex does** (2.8.0, `patches/jellyfin-web/0007-server-groups.patch`, any theme): with the proxy's
   `merge_libraries = false` each library is named "<name> [<server>]". `components/homesections/sections/serverGroupRules.ts`
   (pure, unit-tested by `serverGroups.test.ts`) reads that suffix; `serverGroups.ts` + `.scss` render:
@@ -310,6 +316,53 @@ Know these before touching the areas; each has tests under `src/http_tests/` or 
     on Back there instead of returning to the main home.
   - With fewer than two servers (or merged libraries) the home is unchanged. Not yet by server: the desktop app bar and
     the navigation drawer (they still show "Film [Texd86]").
+- **Smoother TVs** (2.9.0, `patches/jellyfin-web/0008-tv-performance.patch`, any theme):
+  - **Rows move as one GPU layer on LG TVs.** `lib/scroller/index.js` forced the browser's own smooth scroll on webOS
+    (`browser.web0s`, for the Magic Remote wheel): it repaints the whole row on every frame and stuttered. In the TV layout
+    the animated (transform) scroll is used, as on the other TVs; the wheel is bounded at both ends there (the TV layout
+    bounds `slideTo` only at the start, for the centered focus, so the wheel "ran off the screen"). The page scrolls
+    smoothly between rows on webOS too (`appSettings.enableSmoothScroll` default; Settings can turn it off).
+    Chrome on a Mac shows 60 fps either way, also with the CPU slowed 6x: the gain can only be measured on the TV.
+  - **Images ahead of the remote** (`scripts/tvPrefetch.ts`, rules in `tvPrefetchRules.ts`, unit-tested): when the
+    focus rests on a card (250 ms), the next 8 / previous 3 posters of a row, or the rest of the grid row and the next
+    two rows, are fetched, at most 4 at a time, and shown through Jellyfin's own loader; after 600 ms on a card its
+    backdrop is fetched at the exact address of `components/backdrop/backdrop.js` (same options, same order), so the
+    title page opens with it (checked: the page then asks nothing from the network). In rows on TVs the images are no
+    longer emptied when they leave the screen (`imageLoader.keepLoaded`); grids still release theirs.
+  - **Lighter**: TV posters at quality 85 instead of 96 (`cardbuilder/utils/url.ts`, about half the bytes); no glass
+    (`backdrop-filter`) inside cards on TVs (`tvPerformance.scss`: badges, indicators, progress bars); the Spotlight
+    banner's images carry their tag (cached a year) and the next slide's images are fetched in advance.
+- **Lists follow the library without the servers' notifications** (2.9.0, `patches/jellyfin-web/0009-library-refresh.patch`):
+  Jellyfin's lists refresh on the server's WebSocket `LibraryChanged`; **the proxy does not forward the servers' library
+  events** (its WebSocket is its own, for SyncPlay and remote control) and the client keeps lists in a query cache saved
+  on the device, so after a delete the home still showed the item (an empty page when opened) until the app restarted.
+  `scripts/libraryRefresh.ts`: after a delete (`deleteHelper.deleteItem`) the cached queries are dropped, every
+  `.itemsContainer` refreshes (hidden pages when shown again) and the Spotlight banner is rebuilt
+  (`jellyproxy:librarychanged`); a home shown again after 2 minutes reloads its lists (`homesections.resume`), for
+  changes made elsewhere. After deleting a movie the client goes **back** instead of to its `ParentId`, which is the
+  folder on disk ("movies"), not the library (title page legacy + modern, `deleteHelper`); episodes still go to the
+  season / series. Checked with a faked server (DELETE answered 204, the item dropped from later lists): back to the
+  home, rows refetched, item gone. Since 2.9.0 the proxy also forwards the servers' `LibraryChanged` (below), so
+  changes made elsewhere reach open clients too; the 2-minute reload stays as a fallback.
+- **Backend library notifications forwarded** (2.9.0, `application/library_events.rs`, tests in
+  `application/library_events/tests.rs`): while a user has a client WebSocket open (`/socket`, `watch` returns a guard),
+  the proxy keeps one WebSocket to each backend the user has a session on and sends the user's connected client
+  sessions the backend's `LibraryChanged` with virtual ids: items and folders through their media mappings (added /
+  updated items get one; a removed item never mapped was never shown and is dropped), a backend library also as the
+  virtual libraries containing it (`VirtualLibraryService::virtual_libraries_containing`: configured groups, automatic
+  merged libraries); a change with no item ids is not sent. `UserDataChanged` (played, position, favorite changed on
+  another device) is forwarded the same way: `UserId` becomes the proxy user's, each `ItemId` its virtual id (lookup
+  only; unmapped items dropped). Checked against real Jellyfin: a movie marked played from another device reaches the
+  proxy client in under a second. Backend sockets close 60 s after the user's last client
+  socket. **Authentication is untouched**: no login, nothing stored; the socket uses an existing session's token with
+  the device that token was issued to (`backend_device_id(server, original_username, session device)`, as at login and
+  in session recovery) in the `Authorization` header (no token in the URL). Checked against real Jellyfin 12.4: the
+  backend's devices and sessions of the user are identical before and with the relay open, the proxy's requests keep
+  working; with the session row's own device id (the client's) Jellyfin listed the socket as an extra session.
+  A refused token only ends that attempt (retry 2 s → 60 s with whatever token the session then holds); repairing
+  sessions stays with the request path. Enabled only by startup (`SessionOperations::with_library_events`): the HTTP
+  test fixture has no relay, so tests that count backend requests are unaffected. Jellyfin batches library changes
+  and sends them about 30 s later.
 - **Dashboard theme kept on the device** (2.7.1, `patches/jellyfin-web/0006-dashboard-theme.patch`): Jellyfin saves the
   dashboard theme (`dashboardTheme`) in the server's display preferences, which the proxy shares with the **servers'
   own web clients (the server panels)**. Through the proxy users are not administrators, so the dashboard theme field is

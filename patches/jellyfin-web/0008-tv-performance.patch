@@ -1,0 +1,418 @@
+diff --git a/src/components/cardbuilder/utils/url.ts b/src/components/cardbuilder/utils/url.ts
+index 819b023..a29640c 100644
+--- a/src/components/cardbuilder/utils/url.ts
++++ b/src/components/cardbuilder/utils/url.ts
+@@ -7,6 +7,7 @@ import { CardOptions } from 'types/cardOptions';
+ 
+ import { getDesiredAspect } from './builder';
+ import { CardShape } from './shape';
++import layoutManager from 'components/layoutManager';
+ 
+ interface CardImageUrlParams {
+     api?: Api;
+@@ -164,7 +165,9 @@ export function getCardImageUrl({
+                 // Dimensions must be rounded or the API will reject the request
+                 fillHeight: height ? Math.ceil(height * dpr) : undefined,
+                 fillWidth: width ? Math.ceil(width * dpr) : undefined,
+-                quality: 96,
++                // JellyProxy-NG: on TVs 85 (about half the bytes of 96, no visible difference at
++                // TV viewing distance; matters for the servers behind the WireGuard tunnel)
++                quality: layoutManager.tv ? 85 : 96,
+                 tag: imgTag
+             }
+         );
+diff --git a/src/components/images/imageLoader.js b/src/components/images/imageLoader.js
+index c41b0d5..21a2ed5 100644
+--- a/src/components/images/imageLoader.js
++++ b/src/components/images/imageLoader.js
+@@ -1,4 +1,5 @@
+ import Worker from './blurhash.worker.ts'; // eslint-disable-line import/default
++import layoutManager from 'components/layoutManager';
+ import * as lazyLoader from '../lazyLoader/lazyLoaderIntersectionObserver';
+ import * as userSettings from '../../scripts/settings/userSettings';
+ import './style.scss';
+@@ -86,11 +87,20 @@ export function fillImage(entry) {
+         if (source) {
+             fillImageElement(target, source);
+         }
+-    } else if (!source) {
++    } else if (!source && !keepLoaded(target)) {
+         emptyImageElement(target);
+     }
+ }
+ 
++/**
++ * JellyProxy-NG: on TVs the images of the horizontal rows stay loaded when they leave the
++ * screen (Jellyfin empties them and fades them in again on the way back). Large grids
++ * still release theirs.
++ */
++function keepLoaded(target) {
++    return layoutManager.tv && !!target?.closest?.('.scrollSlider');
++}
++
+ function onAnimationEnd(event) {
+     const elem = event.target;
+     requestAnimationFrame(() => {
+diff --git a/src/index.jsx b/src/index.jsx
+index 7080154..5d3f873 100644
+--- a/src/index.jsx
++++ b/src/index.jsx
+@@ -44,6 +44,9 @@ import './scripts/screensavermanager';
+ import './scripts/qualityBadges';
+ // JellyProxy-NG: Spotlight banner at the top of the home tab
+ import './scripts/homeSpotlight';
++// JellyProxy-NG: lighter painting and images ahead of the remote on TVs
++import './scripts/tvPrefetch';
++import './scripts/tvPerformance.scss';
+ 
+ // Import site styles
+ import './styles/site.scss';
+diff --git a/src/lib/scroller/index.js b/src/lib/scroller/index.js
+index 874947a..4bae5fc 100644
+--- a/src/lib/scroller/index.js
++++ b/src/lib/scroller/index.js
+@@ -116,7 +116,10 @@ const scrollerFactory = function (frame, options) {
+     }
+ 
+     // Need this for the magic wheel. With the animated scroll the magic wheel will run off of the screen
+-    if (browser.web0s) {
++    // JellyProxy-NG: not in the TV layout. There the browser's smooth scroll repaints the whole
++    // row on every frame and stutters on LG TVs; the animated (transform) scroll moves the row
++    // as one GPU layer, as on the other TVs. The wheel is kept within the row (scrollHandler).
++    if (browser.web0s && !layoutManager.tv) {
+         options.enableNativeScroll = true;
+     }
+ 
+@@ -606,7 +609,13 @@ const scrollerFactory = function (frame, options) {
+             ) {
+                 event.preventDefault();
+             }
+-            self.slideBy(o.scrollBy * delta);
++            if (layoutManager.tv) {
++                // JellyProxy-NG: the TV layout does not bound slideTo at the end (centered focus):
++                // keep the Magic Remote wheel inside the row
++                self.slideTo(within(pos.dest + o.scrollBy * delta, pos.start, pos.end));
++            } else {
++                self.slideBy(o.scrollBy * delta);
++            }
+         } else {
+             if (isSmoothScrollSupported) {
+                 delta *= 12;
+diff --git a/src/scripts/homeSpotlight.ts b/src/scripts/homeSpotlight.ts
+index 78d3908..9f58d33 100644
+--- a/src/scripts/homeSpotlight.ts
++++ b/src/scripts/homeSpotlight.ts
+@@ -116,6 +116,14 @@ function hasBackdrop(item: BaseItemDto) {
+     return !!(item.BackdropImageTags?.length || item.ParentBackdropImageTags?.length);
+ }
+ 
++/**
++ * The tag of the backdrop: with it the server answers "cache for a year" (immutable), so the
++ * TV keeps the banner images instead of asking again at each turn.
++ */
++function backdropTag(item: BaseItemDto) {
++    return item.BackdropImageTags?.length ? item.BackdropImageTags[0] : item.ParentBackdropImageTags?.[0];
++}
++
+ /** The home background: the slide's backdrop, small and stretched (soft without a blur filter). */
+ function setBackground(item: BaseItemDto | undefined) {
+     const apiClient = item && (ServerConnections.getApiClient(item.ServerId ?? '') ?? ServerConnections.currentApiClient());
+@@ -128,17 +136,22 @@ function setBackground(item: BaseItemDto | undefined) {
+     // Blurred by the server (Jellyfin's "blur" image option, cached there): the TV only
+     // stretches a soft 480 px image. Stretching a tiny image left squares on the TV (a
+     // 64 px JPEG in 2.6.0, still visible with a 96 px PNG in 2.7.0).
+-    const url = apiClient.getScaledImageUrl(owner, { type: 'Backdrop', maxWidth: 480, quality: 80, blur: 40 });
++    const url = backgroundUrl(apiClient, owner, item);
++
+     style.setProperty('--homeSpotlight-background', `url("${url}")`);
+ }
+ 
++function backgroundUrl(apiClient: { getScaledImageUrl: (id: string, options: object) => string }, owner: string, item: BaseItemDto) {
++    return apiClient.getScaledImageUrl(owner, { type: 'Backdrop', maxWidth: 480, quality: 80, blur: 40, tag: backdropTag(item) });
++}
++
+ function imageUrls(item: BaseItemDto) {
+     const apiClient = ServerConnections.getApiClient(item.ServerId ?? '') ?? ServerConnections.currentApiClient();
+     if (!apiClient) return {};
+     const width = Math.min(1920, Math.ceil(window.innerWidth * Math.min(window.devicePixelRatio || 1, 1.5)));
+     const backdropOwner = item.BackdropImageTags?.length ? item.Id : (item.ParentBackdropItemId ?? item.SeriesId);
+     const backdrop = backdropOwner ?
+-        apiClient.getScaledImageUrl(backdropOwner, { type: 'Backdrop', maxWidth: width, quality: 80 }) :
++        apiClient.getScaledImageUrl(backdropOwner, { type: 'Backdrop', maxWidth: width, quality: 80, tag: backdropTag(item) }) :
+         undefined;
+     let logo: string | undefined;
+     if (item.ImageTags?.Logo) {
+@@ -146,7 +159,21 @@ function imageUrls(item: BaseItemDto) {
+     } else if (item.ParentLogoItemId && item.ParentLogoImageTag) {
+         logo = apiClient.getScaledImageUrl(item.ParentLogoItemId, { type: 'Logo', maxWidth: 800, tag: item.ParentLogoImageTag });
+     }
+-    return { backdrop, logo };
++    const background = backdropOwner ? backgroundUrl(apiClient, backdropOwner, item) : undefined;
++    return { backdrop, logo, background };
++}
++
++/** JellyProxy-NG: the next slide's images are fetched while this one is on screen. */
++const preloaded = new Set<string>();
++function preloadSlide(item: BaseItemDto | undefined) {
++    if (!item) return;
++    const { backdrop, logo, background } = imageUrls(item);
++    for (const url of [ backdrop, logo, background ]) {
++        if (!url || preloaded.has(url)) continue;
++        preloaded.add(url);
++        const img = new Image();
++        img.src = url;
++    }
+ }
+ 
+ function el<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, text?: string) {
+@@ -292,6 +319,7 @@ function renderSlide(b: Banner, direction = 0) {
+     }
+ 
+     if (b.settings.spotlightBackground) setBackground(item);
++    if (b.items.length > 1) preloadSlide(b.items[(b.index + 1) % b.items.length]);
+ 
+     const dots = b.root.querySelector('.homeSpotlight-dots');
+     if (dots) {
+diff --git a/src/scripts/settings/appSettings.js b/src/scripts/settings/appSettings.js
+index d4d5673..8639b9d 100644
+--- a/src/scripts/settings/appSettings.js
++++ b/src/scripts/settings/appSettings.js
+@@ -42,7 +42,8 @@ class AppSettings {
+             return this.set('enableSmoothScroll', val.toString());
+         }
+ 
+-        return toBoolean(this.get('enableSmoothScroll'), !!browser.tizen);
++        // JellyProxy-NG: on by default on LG TVs too: without it the page jumps from row to row
++        return toBoolean(this.get('enableSmoothScroll'), !!(browser.tizen || browser.web0s));
+     }
+ 
+     enableSystemExternalPlayers(val) {
+diff --git a/src/scripts/tvPerformance.scss b/src/scripts/tvPerformance.scss
+new file mode 100644
+index 0000000..6ffe7e2
+--- /dev/null
++++ b/src/scripts/tvPerformance.scss
+@@ -0,0 +1,17 @@
++// JellyProxy-NG: lighter painting on TVs (any theme). Glass (backdrop-filter) blurs what is
++// behind it again on every frame while a row moves: inside the cards (quality badges,
++// played / count indicators, progress bars, overlay buttons) it is replaced by a solid
++// dark tint. Fixed things (header, menus, player bar) keep their glass. The -webkit-
++// prefix for older TV browsers is added by the build (autoprefixer).
++.layout-tv .card .qualityBadge,
++.layout-tv .card .indicator,
++.layout-tv .card .countIndicator,
++.layout-tv .card .playedIndicator,
++.layout-tv .card .itemProgressBar,
++.layout-tv .card .cardOverlayButtonIcon {
++    backdrop-filter: none !important;
++}
++
++.layout-tv .card .qualityBadge {
++    background: rgba(28, 28, 30, 0.88);
++}
+diff --git a/src/scripts/tvPrefetch.ts b/src/scripts/tvPrefetch.ts
+new file mode 100644
+index 0000000..f8df7b3
+--- /dev/null
++++ b/src/scripts/tvPrefetch.ts
+@@ -0,0 +1,137 @@
++/**
++ * JellyProxy-NG: images ahead of the remote on TVs (any theme).
++ *
++ * Jellyfin asks for a poster only when it is about to enter the screen; in the horizontal
++ * rows that is while the row is moving, so posters arrive late (blurred placeholders, then
++ * a fade). Here, when the focus rests on a card:
++ * - the posters next to it are fetched in blocks: the next 8 and the previous 3 in a row,
++ *   the next two rows in a grid; at most 4 downloads at a time (the servers behind the
++ *   WireGuard tunnel share a thin line);
++ * - after 600 ms on the same card, its backdrop is fetched at the exact address the title
++ *   page will use, so the page opens with it.
++ * The browser keeps them: image addresses carry the image tag and the server answers
++ * "cache for a year" (immutable).
++ */
++import type { BaseItemDto } from '@jellyfin/sdk/lib/generated-client/models/base-item-dto';
++
++import { lazyImage } from 'components/images/imageLoader';
++import layoutManager from 'components/layoutManager';
++import ServerConnections from 'lib/jellyfin-apiclient/ServerConnections';
++import * as userSettings from 'scripts/settings/userSettings';
++import dom from 'utils/dom';
++
++import { cardsAhead } from './tvPrefetchRules';
++
++const MAX_PARALLEL = 4;
++const FOCUS_SETTLE_MS = 250;
++const BACKDROP_DWELL_MS = 600;
++
++interface Job {
++    elem: HTMLElement
++    url: string
++}
++
++const queue: Job[] = [];
++const queued = new WeakSet<HTMLElement>();
++let active = 0;
++
++function pump() {
++    while (active < MAX_PARALLEL && queue.length) {
++        const job = queue.shift();
++        if (!job || !job.elem.isConnected || job.elem.getAttribute('data-src') !== job.url) continue;
++        active++;
++        const img = new Image();
++        const done = () => {
++            active--;
++            // in the browser cache now: Jellyfin's own loader shows it at once
++            if (job.elem.isConnected && job.elem.getAttribute('data-src') === job.url) lazyImage(job.elem, job.url);
++            pump();
++        };
++        img.onload = done;
++        img.onerror = done;
++        img.src = job.url;
++    }
++}
++
++function enqueue(cards: Element[]) {
++    for (const card of cards) {
++        const elem = card.querySelector<HTMLElement>('.lazy[data-src]');
++        const url = elem?.getAttribute('data-src');
++        if (!elem || !url || queued.has(elem)) continue;
++        queued.add(elem);
++        queue.push({ elem, url });
++    }
++    pump();
++}
++
++function prefetchAround(card: HTMLElement) {
++    const container = card.closest('.itemsContainer');
++    if (!container) return;
++    const cards = Array.from(container.querySelectorAll<HTMLElement>(':scope > .card'));
++    const index = cards.indexOf(card);
++    if (index < 0) return;
++    enqueue(cardsAhead(cards, index, !!card.closest('.scrollSlider')));
++}
++
++/* Backdrop of the title page (components/backdrop/backdrop.js builds the same address) */
++const backdropsDone = new Set<string>();
++
++function backdropUrl(item: BaseItemDto) {
++    const apiClient = ServerConnections.getApiClient(item.ServerId ?? '') ?? ServerConnections.currentApiClient();
++    if (!apiClient) return undefined;
++    // same options, same order as backdrop.js getItemImageUrls
++    if (item.BackdropImageTags?.length) {
++        // BackdropItemId: set by some callers of backdrop.js, not by the items API
++        const owner = (item as BaseItemDto & { BackdropItemId?: string }).BackdropItemId || item.Id || '';
++        return apiClient.getScaledImageUrl(owner, Object.assign({}, {
++            type: 'Backdrop', tag: item.BackdropImageTags[0], maxWidth: dom.getScreenWidth(), index: 0
++        }));
++    }
++    if (item.ParentBackdropItemId && item.ParentBackdropImageTags?.length) {
++        return apiClient.getScaledImageUrl(item.ParentBackdropItemId, Object.assign({}, {
++            type: 'Backdrop', tag: item.ParentBackdropImageTags[0], maxWidth: dom.getScreenWidth(), index: 0
++        }));
++    }
++    return undefined;
++}
++
++async function prefetchBackdrop(card: HTMLElement) {
++    const id = card.getAttribute('data-id');
++    const serverId = card.getAttribute('data-serverid');
++    if (!id || backdropsDone.has(id) || !userSettings.enableBackdrops()) return;
++    backdropsDone.add(id);
++    const apiClient = (serverId && ServerConnections.getApiClient(serverId)) || ServerConnections.currentApiClient();
++    const userId = apiClient?.getCurrentUserId();
++    if (!apiClient || !userId) return;
++    try {
++        const result = await apiClient.getItems(userId, { Ids: id, EnableImageTypes: 'Backdrop', EnableUserData: false, Fields: '' });
++        const item = result?.Items?.[0];
++        const url = item && backdropUrl(item);
++        if (url) {
++            const img = new Image();
++            img.src = url;
++        }
++    } catch {
++        // a missed prefetch only means the page loads it itself
++    }
++}
++
++let settleTimer: number | undefined;
++let dwellTimer: number | undefined;
++
++function onFocus(event: FocusEvent) {
++    if (!layoutManager.tv) return;
++    const card = (event.target as Element | null)?.closest?.<HTMLElement>('.card[data-id]');
++    window.clearTimeout(settleTimer);
++    window.clearTimeout(dwellTimer);
++    if (!card) return;
++    // only once the remote rests: holding a key moves through many cards
++    settleTimer = window.setTimeout(() => prefetchAround(card), FOCUS_SETTLE_MS);
++    dwellTimer = window.setTimeout(() => {
++        if (document.activeElement && card.contains(document.activeElement)) void prefetchBackdrop(card);
++    }, BACKDROP_DWELL_MS);
++}
++
++if (typeof document !== 'undefined') {
++    document.addEventListener('focusin', onFocus, true);
++}
+diff --git a/src/scripts/tvPrefetchRules.test.ts b/src/scripts/tvPrefetchRules.test.ts
+new file mode 100644
+index 0000000..0d00d9c
+--- /dev/null
++++ b/src/scripts/tvPrefetchRules.test.ts
+@@ -0,0 +1,19 @@
++import { describe, expect, it } from 'vitest';
++
++import { cardsAhead } from './tvPrefetchRules';
++
++const cards = (count: number, perRow = count) => Array.from({ length: count }, (_, i) => ({ i, offsetTop: Math.floor(i / perRow) * 100 }));
++
++describe('TV prefetch', () => {
++    it('takes the next 8 and the previous 3 cards in a row', () => {
++        expect(cardsAhead(cards(30), 10, true).map(c => c.i)).toEqual([ 11, 12, 13, 14, 15, 16, 17, 18, 7, 8, 9 ]);
++        expect(cardsAhead(cards(5), 0, true).map(c => c.i)).toEqual([ 1, 2, 3, 4 ]);
++    });
++
++    it('takes the rest of the grid row and the next two rows', () => {
++        // 6 per row, focus on the 3rd card: the 3 after it in its row, then two rows of 6
++        expect(cardsAhead(cards(40, 6), 2, false).map(c => c.i)).toEqual(Array.from({ length: 15 }, (_, k) => k + 3));
++        // near the end of the grid: what is left
++        expect(cardsAhead(cards(14, 6), 13, false)).toEqual([]);
++    });
++});
+diff --git a/src/scripts/tvPrefetchRules.ts b/src/scripts/tvPrefetchRules.ts
+new file mode 100644
+index 0000000..969f983
+--- /dev/null
++++ b/src/scripts/tvPrefetchRules.ts
+@@ -0,0 +1,32 @@
++/**
++ * JellyProxy-NG: which posters tvPrefetch.ts fetches ahead of the remote (pure,
++ * unit-tested by tvPrefetchRules.test.ts).
++ */
++export const ROW_AHEAD = 8;
++export const ROW_BEHIND = 3;
++export const GRID_ROWS_AHEAD = 2;
++
++interface Positioned {
++    offsetTop: number
++}
++
++/** Cards of the same grid row as the first one (same top). */
++function columns(cards: Positioned[]) {
++    const top = cards[0]?.offsetTop;
++    let count = 0;
++    while (count < cards.length && cards[count].offsetTop === top) count++;
++    return Math.max(1, count);
++}
++
++export function cardsAhead<T extends Positioned>(cards: T[], index: number, isRow: boolean): T[] {
++    if (isRow) {
++        return [
++            ...cards.slice(index + 1, index + 1 + ROW_AHEAD),
++            ...cards.slice(Math.max(0, index - ROW_BEHIND), index)
++        ];
++    }
++    // grid: the rest of the focused card's row and the next rows
++    const perRow = columns(cards);
++    const end = (Math.floor(index / perRow) + 1 + GRID_ROWS_AHEAD) * perRow;
++    return cards.slice(index + 1, end);
++}
