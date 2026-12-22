@@ -287,6 +287,7 @@ async fn get_interleaved_root_uncached(
     policy: CatalogRequestPolicy,
 ) -> Result<snapshots::SnapshotResponse, ApplicationError> {
     let skipped_targets = library_resolution::unavailable_source_count(&preprocessed, &targets);
+    let preprocessed_endpoint = preprocessed.catalog_query().endpoint();
     let original_request = preprocessed.original_request;
     let FetchedCatalog {
         server_items,
@@ -302,18 +303,27 @@ async fn get_interleaved_root_uncached(
     )
     .await?;
     let server_count = server_items.len();
-    let name_policy = if state.config.read().await.include_server_name_in_media {
-        crate::media::presentation::ItemNamePolicy::IncludeServerName
+    let server_items = server_items
+        .into_iter()
+        .map(|items| items.server_items)
+        .collect();
+    // Next Up is a feed like Resume: with deduplication on, Resume names only
+    // items both servers return, so Next Up must not name every episode.
+    let items = if preprocessed_endpoint == query::CatalogEndpoint::NextUp
+        && state.deduplicate_media_enabled().await
+    {
+        FederatedItems::from_servers_labeling_duplicates(server_items)
+    } else if state.config.read().await.include_server_name_in_media {
+        FederatedItems::from_servers(
+            server_items,
+            crate::media::presentation::ItemNamePolicy::IncludeServerName,
+        )
     } else {
-        crate::media::presentation::ItemNamePolicy::Preserve
+        FederatedItems::from_servers(
+            server_items,
+            crate::media::presentation::ItemNamePolicy::Preserve,
+        )
     };
-    let items = FederatedItems::from_servers(
-        server_items
-            .into_iter()
-            .map(|items| items.server_items)
-            .collect(),
-        name_policy,
-    );
 
     debug!("Combined items from {server_count} servers");
 

@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::str::FromStr;
 
 use crate::{
-    media::grouping::{label_duplicates, TaggedMediaItem},
+    media::grouping::{label_cross_server_duplicates, label_duplicates, TaggedMediaItem},
     media::presentation::{CatalogItem, ItemNamePolicy},
     protocol::models::{
         enums::{ItemSortBy, SortOrder},
@@ -147,6 +147,17 @@ impl FederatedItems {
                 })
                 .collect(),
         ))
+    }
+
+    /// Interleaves like [`Self::from_servers`], but names only the items that
+    /// more than one server returned, as the deduplicated feeds do.
+    pub(super) fn from_servers_labeling_duplicates(servers: Vec<ServerItems>) -> Self {
+        Self::from_merged_items(interleave_catalog(label_cross_server_duplicates(
+            servers
+                .into_iter()
+                .map(|source| (source.response.into_items(), source.server))
+                .collect(),
+        )))
     }
 
     pub(super) fn merge_interleaved(mut self, server_items: Vec<Vec<CatalogItem>>) -> Self {

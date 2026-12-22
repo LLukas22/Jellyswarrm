@@ -101,7 +101,7 @@ From Disk**):
 - **Server ID** – read-only.
 - **Public Address** – The external address reported to Jellyfin clients and announced by LAN discovery.
 - **Server Name** – The display name shown to users when they log in.
-- **Add Server Names to Media** – When enabled, the server name is appended to media titles: `Title [Server Name]`.
+- **Add Server Names to Media** – When enabled, the server name is appended to media titles: `Title [Server Name]`. With media deduplication on, Continue Watching, Latest and Next Up name only items that more than one server has.
 - **Auto Create Users On Login** – see **Users** above.
 - **Merge Duplicate Movies & Shows Across Servers** – one item for the same title on several servers, with the copies as versions.
 - **Answer Network Discovery (UDP 7359)** – let Jellyfin apps on the LAN find the proxy. Applies without a restart. Only one

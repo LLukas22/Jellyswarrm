@@ -547,3 +547,75 @@ async fn automatic_library_keeps_its_id_and_surviving_member_during_an_outage() 
     healthy(&f).await;
     assert_eq!(catalog(&f, "/UserViews").await["Items"][0]["Id"], id);
 }
+
+#[tokio::test]
+async fn next_up_names_only_episodes_both_servers_return_when_deduplicating() {
+    let f = Fixture::new().await;
+    healthy(&f).await;
+    let servers = f.state.server_storage.list_servers().await.unwrap();
+    let name_of = |upstream: &wiremock::MockServer| {
+        servers
+            .iter()
+            .find(|server| server.url.as_str().trim_end_matches('/') == upstream.uri())
+            .unwrap()
+            .name
+            .clone()
+    };
+    let episode = |id: &str, series: &str, key: &str| {
+        json!({"Id": id, "Type": "Episode", "Name": format!("{series} pilot"),
+               "SeriesName": series, "ParentIndexNumber": 1, "IndexNumber": 1,
+               "UserData": {"Played": false, "PlaybackPositionTicks": 0, "PlayCount": 0,
+                            "IsFavorite": false, "Key": key, "ItemId": id}})
+    };
+    // Only the first server has "Unique"; both have "Shared".
+    let feeds = [
+        vec![
+            episode("00000000000000000000000000000001", "Unique", "unique-s1e1"),
+            episode("00000000000000000000000000000002", "Shared", "shared-s1e1"),
+        ],
+        vec![episode(
+            "00000000000000000000000000000003",
+            "Shared",
+            "shared-s1e1",
+        )],
+    ];
+    for (upstream, items) in f.upstreams.iter().zip(feeds) {
+        Mock::given(path("/Shows/NextUp"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"Items": items, "TotalRecordCount": items.len(), "StartIndex": 0}),
+            ))
+            .mount(upstream)
+            .await;
+    }
+    let names = |body: &Value| {
+        body["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| {
+                (
+                    item["SeriesName"].as_str().unwrap().to_string(),
+                    item["Name"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let (first, second) = (name_of(&f.upstreams[0]), name_of(&f.upstreams[1]));
+
+    f.state.config.write().await.deduplicate_media = true;
+    let mut labeled = names(&catalog(&f, "/Shows/NextUp").await);
+    labeled.sort();
+    let mut expected = vec![
+        ("Shared".to_string(), format!("Shared pilot [{first}]")),
+        ("Shared".to_string(), format!("Shared pilot [{second}]")),
+        ("Unique".to_string(), "Unique pilot".to_string()),
+    ];
+    expected.sort();
+    assert_eq!(labeled, expected);
+
+    // Without deduplication the setting still names every item.
+    f.state.config.write().await.deduplicate_media = false;
+    assert!(names(&catalog(&f, "/Shows/NextUp?Limit=10").await)
+        .iter()
+        .all(|(series, name)| series.ends_with(']') && name.ends_with(']')));
+}

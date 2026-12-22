@@ -2,7 +2,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::{
-    domain::ids::VirtualItemId,
+    domain::ids::{ServerId, VirtualItemId},
     media::identity::{MediaAlias, MediaKind, StableMediaGroup},
     media::presentation::{CatalogItem, ItemPresentation},
     protocol::models::{enums::BaseItemKind, MediaItem},
@@ -270,6 +270,43 @@ pub(crate) fn label_duplicates(items: Vec<TaggedMediaItem>) -> Vec<CatalogItem> 
     }
 
     groups.into_iter().flat_map(label_duplicate_group).collect()
+}
+
+/// Labels, in each server's own order, only the items another server also
+/// returned. Feeds whose order is the upstream's (Next Up) cannot be regrouped.
+pub(crate) fn label_cross_server_duplicates(
+    servers: Vec<(Vec<MediaItem>, Server)>,
+) -> Vec<Vec<CatalogItem>> {
+    let mut owners: HashMap<String, HashSet<ServerId>> = HashMap::new();
+    for (items, server) in &servers {
+        for item in items {
+            owners
+                .entry(duplicate_key(item))
+                .or_default()
+                .insert(server.id);
+        }
+    }
+    servers
+        .into_iter()
+        .map(|(items, server)| {
+            items
+                .into_iter()
+                .map(|item| {
+                    let shared = owners
+                        .get(&duplicate_key(&item))
+                        .is_some_and(|servers| servers.len() > 1);
+                    CatalogItem {
+                        item,
+                        presentation: if shared {
+                            ItemPresentation::Duplicate(server.name.clone())
+                        } else {
+                            ItemPresentation::Original
+                        },
+                    }
+                })
+                .collect()
+        })
+        .collect()
 }
 
 fn label_duplicate_group(group: Vec<TaggedMediaItem>) -> Vec<CatalogItem> {

@@ -48,7 +48,7 @@ and `RUST_LOG` (log level, for example `jellyswarrm_proxy=debug`).
 | `server_name` | `JellyProxy-NG` | – | Display name of the proxy server. |
 | `host` | `0.0.0.0` | `JELLYSWARRM_HOST` | Host address the server binds to. |
 | `port` | `3000` | `JELLYSWARRM_PORT` | Port number of the proxy server. |
-| `include_server_name_in_media` | `true` | – | Append the server name to media titles in responses. |
+| `include_server_name_in_media` | `true` | – | Append the server name to media titles in responses. With `deduplicate_media`, the Resume, Latest and Next Up feeds name only items that more than one server returns. |
 | `username` | `admin` | `JELLYSWARRM_USERNAME` | Name of the proxy administrator, **created at first start** if none exists. |
 | `password` | `jellyswarrm` | `JELLYSWARRM_PASSWORD` | Password of that administrator at creation (⚠️ change it). Afterwards the database owns the password: change it from **Profile**. |
 | `session_key` | *Generated 64-byte key* | – | Base64-encoded key from which mapping credentials and sessions are encrypted. Losing or changing it makes them unreadable. |
