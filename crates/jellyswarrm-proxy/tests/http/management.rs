@@ -106,7 +106,7 @@ async fn quick_connect_links_a_backend_account_exactly_once() {
     let mapping = f
         .state
         .user_authorization
-        .get_server_mapping(&f.other.id, server)
+        .get_server_mapping(&f.other.id, server.id)
         .await
         .unwrap()
         .unwrap();

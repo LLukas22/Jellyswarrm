@@ -2,7 +2,10 @@
 use std::collections::{HashMap, HashSet};
 
 use super::disjoint::DisjointSets;
-use crate::{servers::compare_routes, servers::storage::Server};
+use crate::{
+    protocol::body::fields,
+    servers::{compare_routes, Server},
+};
 use jellyswarrm_catalog::{CatalogItem, ItemPresentation};
 use jellyswarrm_media::{
     BaseItemKind, MediaAlias, MediaItem, MediaKind, StableMediaGroup, VirtualItemId,
@@ -126,21 +129,8 @@ impl<T> MediaDedupPlan<T> {
         let mut groups: Vec<CatalogGroup<T>> = Vec::new();
         let mut stable_indexes = HashMap::new();
         for group in self.groups {
-            let stable_group = group
-                .members
-                .iter()
-                .map(|member| stable_groups.get(&id(member)))
-                .collect::<Option<Vec<_>>>()
-                .and_then(|groups| {
-                    let first = groups.first().copied()?;
-                    (group.has_media_aliases
-                        && first.published
-                        && !first.ambiguous
-                        && groups.iter().all(|group| *group == first))
-                    .then_some(first)
-                });
             // The persisted alias bridge may be absent from this response.
-            if let Some(stable_group) = stable_group {
+            if let Some(stable_group) = group.stable(stable_groups, &id) {
                 let index = *stable_indexes
                     .entry(&stable_group.virtual_media_id)
                     .or_insert(groups.len());
@@ -157,6 +147,18 @@ impl<T> MediaDedupPlan<T> {
 }
 
 impl<T> CatalogGroup<T> {
+    /// The persisted group all members belong to, if it may be shown.
+    fn stable<'a>(
+        &self,
+        stable_groups: &'a HashMap<VirtualItemId, StableMediaGroup>,
+        id: impl Fn(&T) -> VirtualItemId,
+    ) -> Option<&'a StableMediaGroup> {
+        let mut groups = self.members.iter().map(|m| stable_groups.get(&id(m)));
+        let first = groups.next()??;
+        let shown = self.has_media_aliases && first.published && !first.ambiguous;
+        (shown && groups.all(|group| group == Some(first))).then_some(first)
+    }
+
     pub(crate) fn try_load<E>(
         self,
         load: impl FnMut(T) -> Result<TaggedMediaItem, E>,
@@ -178,51 +180,29 @@ impl CatalogGroup<TaggedMediaItem> {
         stable_groups: &HashMap<VirtualItemId, StableMediaGroup>,
         retain_titles: bool,
     ) -> Vec<CatalogItem> {
-        let group = self;
-        if !group.has_media_aliases {
-            return label_duplicate_group(group.members);
-        }
-        let distinct_servers = group
-            .members
-            .iter()
-            .map(|member| member.server.id)
-            .collect::<HashSet<_>>();
-        let is_unambiguous_group = distinct_servers.len() == group.members.len()
-            || group
+        let stable_group = self.stable(stable_groups, |member| member.item.id.as_str().into());
+        let servers: HashSet<_> = self.members.iter().map(|m| m.server.id).collect();
+        let is_unambiguous = servers.len() == self.members.len()
+            || self
                 .members
                 .iter()
                 .all(|member| member.item.item_type == BaseItemKind::Episode);
-
-        let stable_group = group
-            .members
-            .iter()
-            .map(|member| stable_groups.get(&VirtualItemId::from(member.item.id.as_str())))
-            .collect::<Option<Vec<_>>>()
-            .and_then(|groups| {
-                let first = groups.first().copied()?;
-                groups.iter().all(|group| *group == first).then_some(first)
-            });
-        match (is_unambiguous_group, stable_group) {
-            (true, Some(stable_group)) if stable_group.published && !stable_group.ambiguous => {
-                let presentation = if retain_titles && group.members.len() > 1 {
-                    ItemPresentation::Merged(
-                        group
-                            .members
-                            .iter()
-                            .flat_map(|m| m.item.name.iter().chain(&m.item.original_title))
-                            .cloned()
-                            .collect(),
-                    )
-                } else {
-                    ItemPresentation::Original
-                };
-                vec![CatalogItem {
-                    item: merge_media_group(group.members, stable_group.virtual_media_id.as_str()),
-                    presentation,
-                }]
-            }
-            _ => label_duplicate_group(group.members),
-        }
+        let Some(stable_group) = stable_group.filter(|_| is_unambiguous) else {
+            return label_duplicate_group(self.members);
+        };
+        let presentation = if retain_titles && self.members.len() > 1 {
+            let titles = self
+                .members
+                .iter()
+                .flat_map(|m| m.item.name.iter().chain(&m.item.original_title));
+            ItemPresentation::Merged(titles.cloned().collect())
+        } else {
+            ItemPresentation::Original
+        };
+        vec![CatalogItem {
+            item: merge_media_group(self.members, stable_group.virtual_media_id.as_str()),
+            presentation,
+        }]
     }
 }
 
@@ -323,35 +303,22 @@ pub(crate) fn duplicate_key(item: &MediaItem) -> String {
     }
 
     let name = normalized_name(item);
-    let year = item
-        .production_year
-        .map(i64::from)
-        .or_else(|| {
-            item.extra
-                .get("ProductionYear")
-                .or_else(|| item.extra.get("productionYear"))
-                .and_then(serde_json::Value::as_i64)
-        })
-        .unwrap_or_default();
+    let year = item.production_year.unwrap_or_default();
     format!("content:title:{name}:{year}:{:?}", item.item_type)
 }
 
 fn episode_duplicate_key(item: &MediaItem) -> String {
-    if let Some(user_key) = item.user_data.as_ref().and_then(|data| {
-        let key = data.key.as_deref()?.trim();
-        if key.is_empty() || key.chars().all(|character| character == '0') {
-            None
-        } else {
-            Some(key.to_string())
-        }
-    }) {
-        return format!("episode:userkey:{user_key}");
+    let user_key = item.user_data.as_ref().and_then(|data| data.key.as_deref());
+    let user_key = user_key.map(str::trim);
+    // Placeholders are empty or all zeros.
+    if let Some(key) = user_key.filter(|key| key.chars().any(|character| character != '0')) {
+        return format!("episode:userkey:{key}");
     }
 
-    if let Some(provider_key) = provider_identity(item) {
-        let season = episode_number(item, "ParentIndexNumber");
-        let episode = episode_number(item, "IndexNumber");
-        return format!("episode:provider:{provider_key}:s{season}:e{episode}");
+    let number = |field| item.number(field).unwrap_or(0) as i32;
+    let (season, episode) = (number("ParentIndexNumber"), number("IndexNumber"));
+    if let Some(provider) = provider_identity(item) {
+        return format!("episode:provider:{provider}:s{season}:e{episode}");
     }
 
     let series = item
@@ -360,38 +327,17 @@ fn episode_duplicate_key(item: &MediaItem) -> String {
         .map(normalize_title)
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| normalized_name(item));
-    let season = episode_number(item, "ParentIndexNumber");
-    let episode = episode_number(item, "IndexNumber");
     format!("episode:fallback:{series}:s{season}:e{episode}")
 }
 
-fn episode_number(item: &MediaItem, field: &str) -> i32 {
-    item.extra
-        .get(field)
-        .or_else(|| {
-            item.extra.get(match field {
-                "ParentIndexNumber" => "parentIndexNumber",
-                _ => "indexNumber",
-            })
-        })
-        .and_then(|value| value.as_i64())
-        .unwrap_or(0) as i32
-}
-
 fn provider_identity(item: &MediaItem) -> Option<String> {
-    let provider_ids = item.provider_ids.as_ref()?.as_object()?;
-    for preferred in ["Tmdb", "Imdb", "Tvdb"] {
-        for (key, value) in provider_ids {
-            if key.eq_ignore_ascii_case(preferred) {
-                if let Some(id) = value.as_str() {
-                    if !id.is_empty() {
-                        return Some(format!("{}:{id}", preferred.to_ascii_lowercase()));
-                    }
-                }
-            }
-        }
-    }
-    None
+    let ids = item.provider_ids.as_ref()?;
+    ["Tmdb", "Imdb", "Tvdb"].into_iter().find_map(|provider| {
+        let id = fields(ids, provider)
+            .filter_map(|id| id.as_str())
+            .find(|id| !id.is_empty())?;
+        Some(format!("{}:{id}", provider.to_ascii_lowercase()))
+    })
 }
 
 fn normalized_name(item: &MediaItem) -> String {
@@ -405,28 +351,21 @@ fn normalized_name(item: &MediaItem) -> String {
 }
 
 fn normalize_title(value: &str) -> String {
-    let value = value.trim();
-
-    value
-        .to_ascii_lowercase()
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() {
-                character
-            } else {
-                ' '
-            }
-        })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    let value = value.to_ascii_lowercase();
+    let words = value.split(|character: char| !character.is_ascii_alphanumeric());
+    let words: Vec<_> = words.filter(|word| !word.is_empty()).collect();
+    words.join(" ")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::collections::BTreeSet;
+
+    use jellyswarrm_media::{MediaKind, MediaProvider, ServerId};
+
+    use crate::{config::MediaStreamingMode, servers::url::ServerUrl};
+
+    use super::*;
 
     fn label_duplicates(items: Vec<TaggedMediaItem>) -> Vec<CatalogItem> {
         let items = items.into_iter().map(|tagged| {
@@ -435,9 +374,6 @@ mod tests {
         });
         MediaDedupPlan::group(items.collect::<Vec<_>>().into_iter()).collapse(&HashMap::new())
     }
-
-    use crate::{config::MediaStreamingMode, servers::url::ServerUrl};
-    use jellyswarrm_media::{MediaKind, MediaProvider, ServerId};
 
     fn tagged(server_id: i64, priority: i32, name: &str, provider: &str) -> TaggedMediaItem {
         let item: MediaItem = serde_json::from_value(serde_json::json!({
@@ -461,8 +397,6 @@ mod tests {
             url: ServerUrl::parse("http://example:8096").unwrap(),
             priority,
             media_streaming_mode: MediaStreamingMode::Redirect,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
         }
     }
 

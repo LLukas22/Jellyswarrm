@@ -78,19 +78,14 @@ async fn fixture() -> (Fixture, Vec<String>, Vec<String>) {
     let mut secondary_sources = Vec::new();
     for item in &items {
         catalog(&f, &format!("/Items/{item}")).await;
-        let member = f
-            .state
-            .media_storage
-            .get_media_version_members_by_virtual_id(&item.as_str().into())
-            .await
-            .unwrap()
-            .into_iter()
-            .find(|member| {
-                member.server.url.as_str().trim_end_matches('/') == f.upstreams[1].uri()
-            });
+        let id = item.as_str().into();
+        let copies = f.state.media_storage.copies(&id).await.unwrap();
+        let member = copies.iter().find(|member| {
+            member.server.url.as_str().trim_end_matches('/') == f.upstreams[1].uri()
+        });
         secondary_sources.push(
             member
-                .map(|member| member.mapping.virtual_media_id.into_string())
+                .map(|member| member.mapping.virtual_media_id.as_str().to_owned())
                 .unwrap_or_default(),
         );
     }
@@ -177,7 +172,7 @@ async fn episode_server_preference_is_isolated_by_device_and_viewer() {
     let sessions = f
         .state
         .user_authorization
-        .get_user_sessions(&f.user.id)
+        .sessions(&f.user.id, None)
         .await
         .unwrap();
     for (session, server) in sessions
@@ -186,7 +181,7 @@ async fn episode_server_preference_is_isolated_by_device_and_viewer() {
     {
         f.state
             .user_authorization
-            .add_server_mapping(&f.other.id, &server, "bob", &"password".into(), None)
+            .add_server_mapping(&f.other.id, &server, "bob", &"password".into())
             .await
             .unwrap();
         f.state
@@ -286,15 +281,16 @@ async fn failed_or_preview_negotiation_does_not_change_episode_server_preference
     let first_source = f
         .state
         .media_storage
-        .get_media_version_members_by_virtual_id(&items[1].as_str().into())
+        .copies(&items[1].as_str().into())
         .await
         .unwrap()
-        .into_iter()
+        .iter()
         .find(|member| member.server.url.as_str().trim_end_matches('/') == f.upstreams[0].uri())
         .unwrap()
         .mapping
         .virtual_media_id
-        .into_string();
+        .as_str()
+        .to_owned();
     let response = f
         .request(
             reqwest::Method::POST,

@@ -24,18 +24,12 @@ impl Link {
                 .or(item.parent_id.as_deref()),
             _ => None,
         }?;
-        let number = item
-            .extra
-            .get("IndexNumber")
-            .and_then(|v| v.as_i64())
-            .and_then(|n| {
-                let season = if item.item_type == Episode {
-                    item.extra.get("ParentIndexNumber")?.as_i64()?
-                } else {
-                    item.item_number("ParentIndexNumber")
-                };
-                Some((season, n))
-            });
+        let season = item.number("ParentIndexNumber");
+        let season = match item.item_type {
+            Episode => season,
+            _ => season.or(Some(i64::MAX)),
+        };
+        let number = season.zip(item.number("IndexNumber"));
         let played_at = item
             .user_data
             .as_ref()

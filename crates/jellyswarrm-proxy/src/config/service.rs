@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use tokio::sync::RwLock;
 
-use super::AppConfig;
+use super::{AppConfig, SessionKey};
 
 /// Settings supported by the administrative edit operation. Listener, routing,
 /// transport and encryption settings are intentionally not part of this input.
@@ -124,7 +124,7 @@ impl ConfigurationService {
 
     async fn reload_with(
         &self,
-        load: impl FnOnce(&[u8]) -> anyhow::Result<AppConfig> + Send + 'static,
+        load: impl FnOnce(&SessionKey) -> anyhow::Result<AppConfig> + Send + 'static,
     ) -> Result<(), ConfigurationError> {
         let writer = self.writers.clone().lock_owned().await;
         let previous = self.current.read().await.clone();
@@ -138,9 +138,7 @@ impl ConfigurationService {
             if previous.startup_config() != next.startup_config() {
                 return Err(ConfigurationError::StartupChanged);
             }
-            current
-                .blocking_write()
-                .publish_runtime_settings(next.runtime_settings());
+            *current.blocking_write() = next;
             Ok(())
         })
         .await
@@ -372,7 +370,7 @@ mod tests {
         service
             .reload_with(move |key| {
                 let mut next = initial.clone();
-                assert_eq!(key, initial.session_key);
+                assert_eq!(*key, initial.session_key);
                 next.server_name = "Reloaded".into();
                 Ok(next)
             })

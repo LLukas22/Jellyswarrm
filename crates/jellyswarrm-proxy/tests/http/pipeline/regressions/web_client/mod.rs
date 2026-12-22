@@ -28,13 +28,14 @@ async fn web_fixture() -> (Fixture, String, String) {
             }).mount(upstream).await;
     }
     catalog(&f, &format!("/Items/{aggregate}")).await;
-    let (_, server) = f
+    let server = f
         .state
         .media_storage
-        .get_media_mapping_with_server(&f.items[1].as_str().into())
+        .item(&f.items[1].as_str().into())
         .await
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .server;
     let source = f
         .state
         .media_storage
@@ -128,10 +129,11 @@ async fn web_track_fallback_pins_native_or_default_source_among_versions() {
         let mapping = f
             .state
             .media_storage
-            .get_media_mapping_by_virtual(&id.into())
+            .item(&id.into())
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .mapping;
         assert_eq!(mapping.original_media_id.as_str(), expected);
     }
 }

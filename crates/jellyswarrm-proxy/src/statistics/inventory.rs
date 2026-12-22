@@ -216,8 +216,9 @@ pub(super) fn unpack<T: DeserializeOwned>(bytes: &[u8]) -> std::io::Result<Vec<T
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use serde_json::json;
+
+    use super::*;
 
     fn indexed(kind: &str, id: &str) -> IndexedItem {
         let item = json!({"Id": id, "Name": id, "Type": kind, "ProviderIds": {"Tmdb": id}});

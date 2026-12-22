@@ -63,6 +63,7 @@ impl PendingConnects {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[tokio::test]
     async fn expired_approvals_cannot_be_read_or_redeemed() {
         let pending = PendingConnects::with_ttl(Duration::ZERO);

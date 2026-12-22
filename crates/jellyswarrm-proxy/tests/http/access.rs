@@ -7,16 +7,17 @@ use wiremock::{
 
 /// Give the second viewer an account on the first server only.
 async fn map_other_viewer(f: &Fixture) {
-    let (_, allowed) = f
+    let allowed = f
         .state
         .media_storage
-        .get_media_mapping_with_server(&f.items[0].as_str().into())
+        .item(&f.items[0].as_str().into())
         .await
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .server;
     f.state
         .user_authorization
-        .add_server_mapping(&f.other.id, &allowed, "bob", &"password".into(), None)
+        .add_server_mapping(&f.other.id, &allowed, "bob", &"password".into())
         .await
         .unwrap();
     f.state
@@ -656,9 +657,7 @@ async fn offline_owners_are_refused_without_asking_another_server() {
     for request in item_selections(offline, online) {
         let response = send(&f, &f.user, &request).await;
         let status = response.status();
-        if request.2.is_null() {
-            assert_eq!(status, StatusCode::FORBIDDEN, "{request:?}");
-        } else if request.2["Ids"].is_array() {
+        if request.2["Ids"].is_array() {
             // One ID per server is a tie, and either server may be picked. The
             // online one then rejects the mixed batch with 400.
             assert!(

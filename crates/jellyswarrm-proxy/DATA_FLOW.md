@@ -28,23 +28,23 @@ flowchart TD
 
 ## 1. Build the index
 
-After the first health check, the [preload worker](src/application/catalog/preload.rs)
+After the first health check, the [preload worker](src/index/preload.rs)
 prepares the catalog for each mapped viewer. A client can browse before the
-worker finishes. Both paths use the same [catalog read](src/application/catalog/read.rs)
-and can share a [build](src/application/catalog/build.rs) already in progress.
+worker finishes. Both paths use the same [catalog read](src/index/read.rs)
+and can share a [build](src/index/build.rs) already in progress.
 
 1. **Establish access.** The worker reuses active backend sessions or signs in
    with saved mappings. It can prepare a catalog before the viewer logs in.
    Each backend account determines which folders and items that viewer can see.
 2. **Discover libraries.** The proxy reads the viewer's folders and resolves
-   [library groups](src/application/catalog/library_root.rs). A compatible
+   [library groups](src/index/library_root.rs). A compatible
    manual assignment takes precedence over automatic grouping. A library
    with one source keeps that owner.
 3. **Scan the contents.** The proxy pages through recursive item listings
    and separate directories for people, artists, album artists, genres,
    studios and years. It also prepares library-specific listings, including
    seasons and episodes for TV and albums and tracks for music.
-4. **Publish the result.** The proxy [translates and reconciles identities](src/application/catalog/media_reconciliation.rs)
+4. **Publish the result.** The proxy [translates and reconciles identities](src/index/media_reconciliation.rs)
    before indexing. When several copies become one visible title, the proxy
    keeps the member IDs needed to select a particular copy later.
 
@@ -64,14 +64,14 @@ the caller's token to delivery URLs when it serves the response.
 
 ## 2. Answer a read
 
-At [login](src/application/accounts.rs), the client receives a proxy token.
-On later requests the proxy [resolves the token or API key](src/application/request/collect/mod.rs)
+At [login](src/handlers/accounts.rs), the client receives a proxy token.
+On later requests the proxy [resolves the token or API key](src/request/caller.rs)
 to a viewer and their available backend accounts. A client-visible item ID
 alone never grants access.
 
 For a catalog read, the proxy checks whether a cached listing covers the
 requested library, item types, fields, filters and grouping rules. It can reuse a saved page for an
-identical request or [derive a new result](src/application/catalog/read/index.rs)
+identical request or [derive a new result](src/index/read/index.rs)
 from a broader inventory. Filtering, grouping and sorting happen before
 pagination. Only the requested page needs to be rendered.
 
@@ -82,7 +82,7 @@ pagination. Only the requested page needs to be rendered.
 | `/Shows/{id}/Seasons`, `/Shows/{id}/Episodes`, album tracks | Follow the [indexed parent links](../jellyswarrm-catalog/src/search/relations.rs) and order children by season, episode, disc or track. |
 | `/Items/Latest`, `/Shows/Upcoming` | Latest uses creation dates and can group by show or album. Upcoming uses episode premiere dates starting at midnight UTC yesterday. |
 | `/UserItems/{id}/UserData`, `/UserItems/Resume`, `/Shows/NextUp` | Use current viewer progress. Rewatching, ambiguous episode history and requests to exclude active sessions need Jellyfin. |
-| `/Search/Hints` and named directory lookups | Combine enabled directories and media before paging. A [named lookup](src/application/catalog/read/index.rs) needs one exact match before server labels are added. |
+| `/Search/Hints` and named directory lookups | Combine enabled directories and media before paging. A [named lookup](src/index/read/index.rs) needs one exact match before server labels are added. |
 | `/Items/Filters`, `/Items/Filters2` | Derive options from covered rows. Filters2 needs translated genre IDs and stream languages. The default preload omits streams, so this often needs a backend response. |
 
 ### When the index cannot answer
@@ -107,16 +107,16 @@ source of data. A missing index entry alone cannot establish that a library is e
 - **Item details and ancestors** always come from the owner. Jellyfin
   returns its full DTO for `/Items/{id}` whatever `Fields` asks for, and
   translates physical folders into library roots that a listing never contains.
-  The [detail workflow](src/application/details/mod.rs) reconciles versions.
+  The [detail module](src/details/mod.rs) reconciles versions.
 - **Backend-defined results** such as recommendations, playlist order,
   collection membership and grouping options come from Jellyfin. The
-  [forwarding workflow](src/application/forwarding.rs) can reuse eligible
+  [forwarder](src/handlers/forward.rs) can reuse eligible
   responses for up to 30 seconds. Filter and detail documents have a
   separate cache of up to five minutes. Access and translation still run.
 - **Other forwarded requests** normally go to one authorized server.
-  The [request builder](src/application/request/builder.rs) replaces virtual
-  IDs and proxy credentials with the selected server's IDs and credentials.
-  The proxy translates the response back for the client.
+  The [translator](src/translation/mod.rs) replaces virtual
+  IDs and proxy credentials with the selected server's IDs and credentials,
+  and translates the response back for the client.
 
 ## 3. Play media and save changes
 
@@ -126,14 +126,14 @@ the catalog. The next requests have different destinations.
 | Action | Destination and effect |
 |---|---|
 | Open Continue Watching | The index supplies the title and progress when current. The proxy remembers which copy supplied that progress. |
-| Start or resume playback | GET or POST `/Items/{id}/PlaybackInfo` goes to the [selected server](src/application/playback/negotiation/mod.rs). An explicit source wins, then a matching resume position, then episode continuity where applicable. The proxy records the returned source and session IDs. |
-| Fetch the stream | [Delivery](src/application/playback/resources.rs) follows the selected source and session. Redirect mode sends progressive playback and downloads to Jellyfin with a 307. [HLS](src/upstream/hls.rs) serves playlists with direct segment URLs and no media relay fallback. Proxy mode streams the bytes through Jellyswarrm. |
+| Start or resume playback | GET or POST `/Items/{id}/PlaybackInfo` goes to the [selected server](src/handlers/playback/negotiation.rs). An explicit source wins, then a matching resume position, then episode continuity where applicable. The proxy records the returned source and session IDs. |
+| Fetch the stream | [Delivery](src/handlers/playback/resources.rs) follows the selected source and session. Redirect mode sends progressive playback and downloads to Jellyfin with a 307. [HLS](src/upstream/hls.rs) serves playlists with direct segment URLs and no media relay fallback. Proxy mode streams the bytes through Jellyswarrm. |
 | Report progress or stop | `/Sessions/Playing`, `/Sessions/Playing/Progress` and `/Sessions/Playing/Stopped` go to the server playing the copy. A successful report advances the viewer's progress revision. |
 | Mark the merged film watched or unwatched | The proxy applies the change to every authorized copy. A request targeting an individual member changes only that copy. |
 
 Remote control stays inside Jellyswarrm. For example, `POST /Sessions/{id}/Playing`
-asks another connected client to play an item. The [session workflow](src/application/client_sessions/mod.rs)
-checks access, device capabilities and SyncPlay rules, then queues a
+asks another connected client to play an item. The [session handlers](src/handlers/sessions/operations.rs)
+check access, device capabilities and SyncPlay rules, then queue a
 WebSocket message. The receiving client starts its own playback request.
 
 ## 4. Keep the index current
@@ -141,9 +141,9 @@ WebSocket message. The receiving client starts its own playback request.
 | What changed | What happens next |
 |---|---|
 | Progress, favorite or rating | The viewer's user-data revision advances. A browse page can refresh just its user data. Reads whose membership or order depends on progress need current data. |
-| Library contents or server connection | [Backend events and change checks](src/application/catalog/changes/mod.rs) mark affected listings due for verification. The proxy can reuse unchanged sources and rescan changed ones. |
+| Library contents or server connection | [Backend events and change checks](src/index/changes/mod.rs) mark affected listings due for verification. The proxy can reuse unchanged sources and rescan changed ones. |
 | Account mapping or server availability | The worker revisits the viewer's sources. An inventory built for a different set of accounts cannot satisfy the new request. |
-| Restart | Eligible [disk snapshots](src/application/catalog/disk_cache.rs) can serve their saved listings while the worker rebuilds the in-memory indexes. |
+| Restart | Eligible [disk snapshots](src/index/disk_cache.rs) can serve their saved listings while the worker rebuilds the in-memory indexes. |
 
 A saved listing can still answer its original query while it refreshes,
 up to its maximum age. A home feed can likewise read an index that is due
@@ -157,18 +157,18 @@ automatic preloading.
 
 ## Trace a request
 
-Start with the [route table](src/http/client_routes/mod.rs). Modern and
-legacy listing routes share `catalog_read`. The `/Items/Counts` handler and the
-[HTTP catch-all](src/http/forwarding.rs) name their operation, and
-[`read.rs`](src/application/catalog/read.rs) tries the index before the
-operation's own fallback. On a hit, the proxy returns JSON immediately.
-On a miss, a listing's [plan](src/application/catalog/read/plan.rs) names the
-snapshot that answers it and [`page.rs`](src/application/catalog/read/page.rs)
+Start with the [route table](src/router.rs). Modern and legacy listing routes
+share `library::listing`. The `/Items/Counts` handler and the
+[catch-all](src/handlers/forward.rs) name their operation, and
+[`read.rs`](src/index/read.rs) tries the index before the operation's own
+fallback. On a hit, the proxy returns JSON immediately.
+On a miss, a listing's [plan](src/index/read/plan.rs) names the
+snapshot that answers it and [`page.rs`](src/index/read/page.rs)
 serves the page, building the snapshot first when there is none.
 Conditional and ranged requests through the catch-all keep the backend's
 status and headers.
 
-The [index reads](src/application/catalog/read/index.rs) log
+The [index reads](src/index/read/index.rs) log
 `Served page from catalog index` for derived pages and `Indexed item lookup`
 for ID lookups at debug level.
 

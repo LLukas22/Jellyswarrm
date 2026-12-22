@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::persistence::epochs::EpochCache;
 use crate::{
-    media::storage::{MappedMember, MediaStorageService},
+    media::storage::{Copies, MappedMember, MediaStorageService},
     servers::storage::ServerStorageService,
 };
 use jellyswarrm_media::ServerId;
@@ -140,12 +140,12 @@ fn resolution(
     catalog_scope_key: String,
 ) -> VirtualLibraryResolution {
     if members.is_empty() {
-        VirtualLibraryResolution::Empty { name }
+        VirtualLibraryResolution::Empty
     } else {
         VirtualLibraryResolution::Resolved(ResolvedVirtualLibrary {
             name,
             mixed,
-            members,
+            members: members.into(),
             catalog_scope_key,
         })
     }

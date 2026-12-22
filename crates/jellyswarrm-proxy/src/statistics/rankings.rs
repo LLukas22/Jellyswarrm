@@ -167,8 +167,9 @@ pub(super) fn rank(copies: Vec<HostedTitle>) -> Vec<RankedTitle> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use serde_json::json;
+
+    use super::*;
 
     fn title(host: i64, kind: &str, name: &str, ids: Value, width: u32) -> HostedTitle {
         let item = serde_json::from_value(json!({

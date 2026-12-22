@@ -7,7 +7,7 @@ use axum::{
     http::{request::Parts, StatusCode},
 };
 use axum_login::{AuthUser, AuthnBackend, UserId as AuthUserId};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use tokio::task;
 use tracing::info;
 
@@ -20,13 +20,13 @@ mod routes;
 
 pub(crate) use routes::router;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum UserRole {
     Admin,
     User,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone)]
 pub(crate) struct UiUser {
     pub(crate) id: UserId,
     pub(crate) username: String,
@@ -120,7 +120,7 @@ impl Backend {
         UiUser {
             id: "admin".into(),
             username,
-            local_credential: LocalCredential::Password(self.credentials.password().into()),
+            local_credential: LocalCredential::Password((&self.credentials.password()).into()),
             role: UserRole::Admin,
         }
     }
@@ -186,20 +186,19 @@ pub(crate) type AuthSession = axum_login::AuthSession<Backend>;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use crate::domain::security::HashedPassword;
 
+    /// Sessions of earlier releases hold this hash and end if it changes.
     #[test]
-    fn existing_ui_sessions_keep_their_json_shape_and_authentication_hash() {
-        for (id, role) in [
-            ("admin", UserRole::Admin),
-            ("550e8400e29b41d4a716446655440000", UserRole::User),
-        ] {
-            let legacy = json!({"id": id, "username": "viewer",
-                "local_credential": {"Password": "existing-password-hash"}, "role": role});
-            let user: UiUser = serde_json::from_value(legacy.clone()).unwrap();
-            assert_eq!(user.id.as_str(), id);
-            assert_eq!(user.session_auth_hash(), b"existing-password-hash");
-            assert_eq!(serde_json::to_value(user).unwrap(), legacy);
-        }
+    fn existing_ui_sessions_keep_their_authentication_hash() {
+        let user = UiUser {
+            id: UserId::from("viewer"),
+            username: "viewer".into(),
+            local_credential: LocalCredential::Password(HashedPassword::from_hashed(
+                "existing-password-hash".into(),
+            )),
+            role: UserRole::User,
+        };
+        assert_eq!(user.session_auth_hash(), b"existing-password-hash");
     }
 }

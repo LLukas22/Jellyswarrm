@@ -1,9 +1,9 @@
 //! Show what every host holds, rank its titles and follow running scans.
-use crate::{
-    application::admin::statistics::progress::{HostProgress, HostStage},
-    statistics::{rankings::RankedTitle, HostReport, Statistics, KINDS},
-    ui::state::ManagementState,
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
 };
+
 use askama::Template;
 use axum::{
     extract::{Query, State},
@@ -11,7 +11,16 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use jellyswarrm_media::ServerId;
-use std::collections::{BTreeMap, HashMap};
+
+use crate::{
+    statistics::{rankings::RankedTitle, HostReport, Statistics, KINDS},
+    ui::{
+        admin::scan::{HostProgress, HostStage},
+        render,
+        state::ManagementState,
+        UiError, UiResult,
+    },
+};
 
 #[derive(Template)]
 #[template(path = "admin/statistics.html")]
@@ -247,24 +256,15 @@ impl Overview {
     }
 }
 
-pub(crate) async fn refresh(State(state): State<ManagementState>) -> Response {
-    if let Err(error) = state.statistics_administration.start_scan().await {
-        tracing::error!(
-            error = &error as &dyn std::error::Error,
-            "Could not start the statistics scan"
-        );
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Could not start the scan.",
-        )
-            .into_response();
-    }
+pub(crate) async fn refresh(State(state): State<ManagementState>) -> UiResult {
+    let started = state.statistics_administration.start_scan().await;
+    started.map_err(UiError::failed("Could not start the scan."))?;
     page(State(state)).await
 }
 
 pub(crate) async fn progress(State(state): State<ManagementState>) -> Response {
     match scan_view(&state) {
-        Some(scan) => crate::ui::render(ScanProgressPanel {
+        Some(scan) => render(ScanProgressPanel {
             ui_route: state.paths.ui_route(),
             scan,
         }),
@@ -279,42 +279,27 @@ fn scan_view(state: &ManagementState) -> Option<ScanView> {
     progress.map(ScanView::from)
 }
 
-pub(crate) async fn page(State(state): State<ManagementState>) -> Response {
-    // Read before the reports: a scan that ends in between still reloads the page.
-    let scan = scan_view(&state);
-    match state.statistics.current().await {
-        Ok(statistics) => {
-            let mut connected = 0;
-            for row in &statistics.hosts {
-                connected += usize::from(
-                    state
-                        .server_storage
-                        .server_status(ServerId::new(row.id))
-                        .await
-                        .is_healthy(),
-                );
-            }
-            crate::ui::render(Overview::new(
-                &statistics.hosts,
-                connected,
-                scan,
-                state.paths.ui_route(),
-            ))
-        }
-        Err(error) => unavailable(&error),
-    }
+async fn current(state: &ManagementState) -> Result<Arc<Statistics>, UiError> {
+    let statistics = state.statistics.current().await;
+    statistics.map_err(UiError::failed("Could not load library statistics."))
 }
 
-fn unavailable(error: &sqlx::Error) -> Response {
-    tracing::error!(
-        error = error as &dyn std::error::Error,
-        "Could not load library statistics"
-    );
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "Could not load library statistics.",
-    )
-        .into_response()
+pub(crate) async fn page(State(state): State<ManagementState>) -> UiResult {
+    // Read before the reports: a scan that ends in between still reloads the page.
+    let scan = scan_view(&state);
+    let statistics = current(&state).await?;
+    let mut connected = 0;
+    for row in &statistics.hosts {
+        let server = ServerId::new(row.id);
+        connected += usize::from(state.server_storage.is_online(server).await);
+    }
+    let ui_route = state.paths.ui_route();
+    Ok(render(Overview::new(
+        &statistics.hosts,
+        connected,
+        scan,
+        ui_route,
+    )))
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -333,14 +318,13 @@ struct TitlesPage<'a> {
     results: TitleResults<'a>,
 }
 
-pub(crate) async fn titles(State(state): State<ManagementState>) -> Response {
-    match state.statistics.current().await {
-        Ok(statistics) => crate::ui::render(TitlesPage {
-            ui_route: state.paths.ui_route(),
-            results: TitleResults::new(&statistics, &TitleQuery::default(), state.paths.ui_route()),
-        }),
-        Err(error) => unavailable(&error),
-    }
+pub(crate) async fn titles(State(state): State<ManagementState>) -> UiResult {
+    let ui_route = state.paths.ui_route();
+    let (statistics, query) = (current(&state).await?, TitleQuery::default());
+    Ok(render(TitlesPage {
+        results: TitleResults::new(&statistics, &query, ui_route.clone()),
+        ui_route,
+    }))
 }
 
 #[derive(Template)]
@@ -424,15 +408,10 @@ impl<'a> TitleResults<'a> {
 pub(crate) async fn results(
     State(state): State<ManagementState>,
     Query(query): Query<TitleQuery>,
-) -> Response {
-    match state.statistics.current().await {
-        Ok(statistics) => crate::ui::render(TitleResults::new(
-            &statistics,
-            &query,
-            state.paths.ui_route(),
-        )),
-        Err(error) => unavailable(&error),
-    }
+) -> UiResult {
+    let statistics = current(&state).await?;
+    let ui_route = state.paths.ui_route();
+    Ok(render(TitleResults::new(&statistics, &query, ui_route)))
 }
 
 #[cfg(test)]

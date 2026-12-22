@@ -1,7 +1,10 @@
 //! Parse and render Jellyfin authorization headers and their client/device metadata.
-use super::device::Device;
-use percent_encoding::percent_decode_str;
 use std::fmt;
+
+use jellyfin_api::ClientInfo;
+use percent_encoding::percent_decode_str;
+
+use crate::protocol::caller::Device;
 
 // See https://github.com/jellyfin/jellyfin/blob/master/Jellyfin.Server.Implementations/Security/AuthorizationContext.cs
 #[derive(Clone)]
@@ -16,6 +19,16 @@ pub(crate) struct Authorization {
 impl Authorization {
     pub(crate) fn device(&self) -> Device {
         Device {
+            client: self.client.clone(),
+            device: self.device.clone(),
+            device_id: self.device_id.clone(),
+            version: self.version.clone(),
+        }
+    }
+
+    /// Who a backend is told is calling.
+    pub(crate) fn client_info(&self) -> ClientInfo {
+        ClientInfo {
             client: self.client.clone(),
             device: self.device.clone(),
             device_id: self.device_id.clone(),
@@ -125,21 +138,6 @@ impl Authorization {
         }
         result
     }
-
-    /// Get a short string representation for logging
-    #[cfg(test)]
-    pub(crate) fn to_short_string(&self) -> String {
-        format!(
-            "{} on {} ({})",
-            self.client,
-            self.device,
-            if self.token.is_some() {
-                "token present"
-            } else {
-                "no token"
-            }
-        )
-    }
 }
 
 impl fmt::Debug for Authorization {
@@ -204,8 +202,9 @@ impl fmt::Display for Authorization {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::protocol::caller::JellyfinAuthorization;
+
+    use super::*;
 
     #[test]
     fn partial_headers_are_only_accepted_for_authenticated_requests() {
@@ -387,27 +386,6 @@ mod tests {
     }
 
     #[test]
-    fn test_to_short_string() {
-        let auth = Authorization {
-            client: "Jellyfin Web".to_string(),
-            device: "Firefox".to_string(),
-            device_id: "abc123".to_string(),
-            version: "10.10.7".to_string(),
-            token: Some("test_token".to_string()),
-        };
-
-        let short = auth.to_short_string();
-        assert_eq!(short, "Jellyfin Web on Firefox (token present)");
-
-        let auth_no_token = Authorization {
-            token: None,
-            ..auth
-        };
-        let short = auth_no_token.to_short_string();
-        assert_eq!(short, "Jellyfin Web on Firefox (no token)");
-    }
-
-    #[test]
     fn test_display_trait() {
         let auth = Authorization {
             client: "Test".to_string(),
@@ -423,34 +401,18 @@ mod tests {
     }
 
     #[test]
-    fn token_from_headers_supports_auth_and_token_headers() {
-        let mut headers = http::HeaderMap::new();
-        headers.insert(
-            "authorization",
-            http::HeaderValue::from_static(
-                "MediaBrowser Client=\"Jellyfin Web\", Device=\"Firefox\", DeviceId=\"abc\", Version=\"10.10.7\", Token=\"token-1\"",
-            ),
-        );
-        assert_eq!(
-            JellyfinAuthorization::token_from_headers(&headers).as_deref(),
-            Some("token-1")
-        );
-
-        let mut x_emby_token = http::HeaderMap::new();
-        x_emby_token.insert("x-emby-token", http::HeaderValue::from_static("token-2"));
-        assert_eq!(
-            JellyfinAuthorization::token_from_headers(&x_emby_token).as_deref(),
-            Some("token-2")
-        );
-
-        let mut media_browser_token = http::HeaderMap::new();
-        media_browser_token.insert(
-            "x-mediabrowser-token",
-            http::HeaderValue::from_static("token-3"),
-        );
-        assert_eq!(
-            JellyfinAuthorization::token_from_headers(&media_browser_token).as_deref(),
-            Some("token-3")
-        );
+    fn tokens_are_read_from_every_supported_header() {
+        let url = "http://proxy/Items".parse().unwrap();
+        let login = r#"MediaBrowser Client="Jellyfin Web", Device="Firefox", DeviceId="abc", Version="10.10.7", Token="token-1""#;
+        for (name, value, token) in [
+            ("authorization", login, "token-1"),
+            ("x-emby-token", "token-2", "token-2"),
+            ("x-mediabrowser-token", "token-3", "token-3"),
+        ] {
+            let mut headers = http::HeaderMap::new();
+            headers.insert(name, http::HeaderValue::from_static(value));
+            let auth = JellyfinAuthorization::from_headers_url(&headers, &url).unwrap();
+            assert_eq!(auth.token_ref(), Some(token));
+        }
     }
 }

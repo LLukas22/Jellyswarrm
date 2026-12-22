@@ -3,7 +3,7 @@
     <p>Group real Jellyfin libraries into the folders shown to users.</p>
 </header>
 
-{% include "admin/merge_libraries_control.html" %}
+{{ merge_control|safe }}
 
 <section class="library-group-create" aria-labelledby="create-group-heading">
     <div>

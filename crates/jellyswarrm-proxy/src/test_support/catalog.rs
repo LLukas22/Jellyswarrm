@@ -1,12 +1,12 @@
 //! Viewers with signed-in mock servers, shared by catalog, routing and HTTP tests.
-use super::MediaFixture;
-use crate::{
-    application::request::input::OperationRequest, auth::service::AuthorizationSession,
-    config::AppConfig, libraries::service::VirtualLibraryAccessScope, persistence::MIGRATOR,
-    protocol::device::Device, servers::storage::Server,
-};
 use serde_json::{json, Value};
 use wiremock::MockServer;
+
+use crate::{
+    auth::service::AuthorizationSession, config::AppConfig,
+    libraries::service::VirtualLibraryAccessScope, persistence::MIGRATOR, protocol::caller::Device,
+    request::ClientRequest, servers::storage::Server, test_support::MediaFixture,
+};
 
 pub(crate) async fn setup() -> (
     MediaFixture,
@@ -60,7 +60,7 @@ pub(crate) async fn setup_servers(
             .bind(format!("Server {index}"))
             .bind(upstream.uri())
             .fetch_one(&pool).await.unwrap();
-        let server = Server::from_row(row).unwrap();
+        let server = Server::from_row(&row).unwrap();
         sessions.push((
             AuthorizationSession {
                 user_id: "viewer".into(),
@@ -98,7 +98,7 @@ pub(crate) async fn fixture_member_parent_ids(
     ids
 }
 
-pub(crate) fn request(path: &str, sessions: &[(AuthorizationSession, Server)]) -> OperationRequest {
+pub(crate) fn request(path: &str, sessions: &[(AuthorizationSession, Server)]) -> ClientRequest {
     outage_request(path, sessions, sessions.len())
 }
 
@@ -106,12 +106,12 @@ pub(crate) fn outage_request(
     path: &str,
     sessions: &[(AuthorizationSession, Server)],
     usable: usize,
-) -> OperationRequest {
+) -> ClientRequest {
     let original_request = reqwest::Request::new(
         reqwest::Method::GET,
         url::Url::parse(&format!("http://localhost{path}")).unwrap(),
     );
-    let context = crate::application::request::context::RequestContext::new(
+    let context = crate::request::caller::RequestContext::new(
         &original_request,
         None,
         None,
@@ -121,11 +121,7 @@ pub(crate) fn outage_request(
             sessions.iter().map(|(_, server)| server.id),
         )),
     );
-    OperationRequest {
-        original_request,
-        context,
-        body_analysis: None,
-    }
+    ClientRequest::new(original_request, context)
 }
 
 pub(crate) fn library_items(count: usize) -> Vec<Value> {

@@ -1,229 +1,121 @@
-//! Resolve and cache release/version information displayed by the management UI.
+//! Whether a newer release of Jellyswarrm exists, as GitHub reports it.
+use std::{sync::LazyLock, time::Duration};
+
+use anyhow::Context;
 use askama::Template;
-use axum::{
-    extract::State,
-    http::StatusCode,
-    response::{Html, IntoResponse},
-};
-use std::{
-    cmp::Ordering,
-    sync::LazyLock,
-    time::{Duration, Instant},
-};
-use tracing::{error, warn};
+use axum::{extract::State, response::Response};
+use moka::future::Cache;
+use reqwest::header::{ACCEPT, USER_AGENT};
 
-use crate::ui::state::ManagementState;
+use crate::ui::{render, state::ManagementState};
 
-const RELEASE_STATUS_CACHE_TTL: Duration = Duration::from_secs(60 * 60 * 3);
-const JELLYSWARRM_LATEST_RELEASE_URL: &str =
-    "https://api.github.com/repos/LLukas22/Jellyswarrm/releases/latest";
+const LATEST_RELEASE: &str = "https://api.github.com/repos/LLukas22/Jellyswarrm/releases/latest";
 
-#[derive(Debug, Clone)]
-struct ReleaseStatusCacheEntry {
-    checked_at: Instant,
-    status: JellyswarrmReleaseStatus,
-}
+/// The last answer, also a failed one.
+static STATUS: LazyLock<Cache<(), ReleaseStatus>> = LazyLock::new(|| {
+    Cache::builder()
+        .time_to_live(Duration::from_secs(3 * 60 * 60))
+        .build()
+});
 
-static JELLYSWARRM_RELEASE_STATUS_CACHE: LazyLock<
-    tokio::sync::RwLock<Option<ReleaseStatusCacheEntry>>,
-> = LazyLock::new(|| tokio::sync::RwLock::new(None));
-
-#[derive(Debug, Clone)]
-struct JellyswarrmReleaseStatus {
+#[derive(Debug, Clone, Template)]
+#[template(path = "components/release_status.html")]
+struct ReleaseStatus {
     css_variant: &'static str,
     icon_class: &'static str,
     label: String,
     title: String,
 }
 
-impl JellyswarrmReleaseStatus {
-    fn latest(latest_tag: &str) -> Self {
-        Self {
-            css_variant: "latest",
-            icon_class: "fas fa-circle-check",
-            label: "Latest".to_string(),
-            title: format!("Running latest release ({latest_tag})"),
-        }
-    }
-
-    fn update_available(latest_tag: &str) -> Self {
-        Self {
-            css_variant: "update",
-            icon_class: "fas fa-circle-up",
-            label: format!("{latest_tag} available"),
-            title: format!("New release available: {latest_tag}"),
-        }
-    }
-
-    fn unknown(label: &str, title: &str) -> Self {
-        Self {
-            css_variant: "unknown",
-            icon_class: "fas fa-triangle-exclamation",
-            label: label.to_string(),
-            title: title.to_string(),
-        }
-    }
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct GithubRelease {
+#[derive(serde::Deserialize)]
+struct Release {
     tag_name: String,
 }
 
-#[derive(Template)]
-#[template(path = "components/release_status.html")]
-struct ReleaseStatusTemplate {
-    css_variant: &'static str,
-    icon_class: &'static str,
-    label: String,
-    title: String,
-}
-
-pub(crate) async fn jellyswarrm_release_status(
-    State(state): State<ManagementState>,
-) -> impl IntoResponse {
-    let status = get_jellyswarrm_release_status(&state.http_client).await;
-    let template = ReleaseStatusTemplate {
-        css_variant: status.css_variant,
-        icon_class: status.icon_class,
-        label: status.label,
-        title: status.title,
-    };
-
-    match template.render() {
-        Ok(html) => Html(html).into_response(),
-        Err(e) => {
-            error!("Failed to render release status template: {}", e);
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
-        }
-    }
-}
-
-async fn get_jellyswarrm_release_status(client: &reqwest::Client) -> JellyswarrmReleaseStatus {
-    {
-        let cache = JELLYSWARRM_RELEASE_STATUS_CACHE.read().await;
-        if let Some(entry) = cache.as_ref() {
-            if entry.checked_at.elapsed() < RELEASE_STATUS_CACHE_TTL {
-                return entry.status.clone();
-            }
-        }
-    }
-
-    let status = fetch_jellyswarrm_release_status(client).await;
-
-    let mut cache = JELLYSWARRM_RELEASE_STATUS_CACHE.write().await;
-    *cache = Some(ReleaseStatusCacheEntry {
-        checked_at: Instant::now(),
-        status: status.clone(),
+pub(crate) async fn jellyswarrm_release_status(State(state): State<ManagementState>) -> Response {
+    let status = STATUS.get_with((), async {
+        let latest = latest_release(&state.reqwest_client).await;
+        latest.map_or_else(
+            |error| {
+                tracing::warn!("Failed to check the latest Jellyswarrm release: {error:#}");
+                ReleaseStatus::unknown()
+            },
+            |tag| ReleaseStatus::of(env!("CARGO_PKG_VERSION"), &tag),
+        )
     });
-
-    status
+    render(status.await)
 }
 
-async fn fetch_jellyswarrm_release_status(client: &reqwest::Client) -> JellyswarrmReleaseStatus {
-    let current_version = normalize_version(env!("CARGO_PKG_VERSION"));
-    if current_version.is_empty() {
-        return JellyswarrmReleaseStatus::unknown(
-            "Version unknown",
-            "Current Jellyswarrm version is unknown",
-        );
-    }
-
-    let response = match client
-        .get(JELLYSWARRM_LATEST_RELEASE_URL)
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+async fn latest_release(client: &reqwest::Client) -> anyhow::Result<String> {
+    let response = client
+        .get(LATEST_RELEASE)
+        .header(ACCEPT, "application/vnd.github+json")
         .header(
-            reqwest::header::USER_AGENT,
-            format!("jellyswarrm-proxy/{}", env!("CARGO_PKG_VERSION")),
+            USER_AGENT,
+            concat!("jellyswarrm-proxy/", env!("CARGO_PKG_VERSION")),
         )
         .send()
-        .await
-    {
-        Ok(response) => response,
-        Err(e) => {
-            warn!("Failed to check latest Jellyswarrm release: {}", e);
-            return JellyswarrmReleaseStatus::unknown(
-                "Status unavailable",
-                "Unable to check latest release",
-            );
+        .await?
+        .error_for_status()?;
+    let release: Release = response.json().await.context("invalid answer")?;
+    Ok(release.tag_name.trim().to_owned())
+}
+
+impl ReleaseStatus {
+    fn of(current: &str, latest_tag: &str) -> Self {
+        match (version(current), version(latest_tag)) {
+            (Some(current), Some(latest)) if current < latest => Self {
+                css_variant: "update",
+                icon_class: "fas fa-circle-up",
+                label: format!("{latest_tag} available"),
+                title: format!("New release available: {latest_tag}"),
+            },
+            (Some(_), Some(_)) => Self {
+                css_variant: "latest",
+                icon_class: "fas fa-circle-check",
+                label: "Latest".into(),
+                title: format!("Running latest release ({latest_tag})"),
+            },
+            _ => Self::unknown(),
         }
-    };
-
-    if !response.status().is_success() {
-        warn!(
-            "Failed to check latest Jellyswarrm release: GitHub returned {}",
-            response.status()
-        );
-        return JellyswarrmReleaseStatus::unknown(
-            "Status unavailable",
-            "Unable to check latest release",
-        );
     }
 
-    let release: GithubRelease = match response.json().await {
-        Ok(release) => release,
-        Err(e) => {
-            warn!("Failed to parse latest Jellyswarrm release payload: {}", e);
-            return JellyswarrmReleaseStatus::unknown(
-                "Status unavailable",
-                "Unable to check latest release",
-            );
+    fn unknown() -> Self {
+        Self {
+            css_variant: "unknown",
+            icon_class: "fas fa-triangle-exclamation",
+            label: "Status unavailable".into(),
+            title: "Unable to check latest release".into(),
         }
-    };
-
-    let latest_tag = release.tag_name.trim().to_string();
-    if latest_tag.is_empty() {
-        return JellyswarrmReleaseStatus::unknown(
-            "Status unavailable",
-            "Latest release tag is missing",
-        );
-    }
-
-    let latest_version = normalize_version(&latest_tag);
-    if latest_version.is_empty() {
-        return JellyswarrmReleaseStatus::unknown(
-            "Status unavailable",
-            "Latest release version is invalid",
-        );
-    }
-
-    match compare_versions(&current_version, &latest_version) {
-        Ordering::Less => JellyswarrmReleaseStatus::update_available(&latest_tag),
-        Ordering::Equal | Ordering::Greater => JellyswarrmReleaseStatus::latest(&latest_tag),
     }
 }
 
-fn normalize_version(version: &str) -> String {
-    version
-        .trim()
+/// Major, minor and patch of a tag like `v1.2.3-rc.1`.
+fn version(tag: &str) -> Option<[u32; 3]> {
+    let numbers = tag
         .trim_start_matches(['v', 'V'])
         .split(['+', '-'])
-        .next()
-        .unwrap_or_default()
-        .to_string()
+        .next()?;
+    let mut parts = numbers.split('.').map(|part| part.parse().unwrap_or(0));
+    (!numbers.is_empty()).then(|| std::array::from_fn(|_| parts.next().unwrap_or(0)))
 }
 
-fn compare_versions(left: &str, right: &str) -> Ordering {
-    let left_parts = version_parts(left);
-    let right_parts = version_parts(right);
-    let max_len = left_parts.len().max(right_parts.len());
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    for index in 0..max_len {
-        let left_value = *left_parts.get(index).unwrap_or(&0);
-        let right_value = *right_parts.get(index).unwrap_or(&0);
-
-        match left_value.cmp(&right_value) {
-            Ordering::Equal => continue,
-            ordering => return ordering,
+    #[test]
+    fn versions_are_compared_by_number_and_unknown_ones_are_not_judged() {
+        for (current, latest, expected) in [
+            ("0.9.0", "v0.10.0", "update"),
+            ("1.2", "v1.2.0", "latest"),
+            ("1.2.1", "V1.2.0+build", "latest"),
+            ("1.2.0", "v1.2.0-rc.1", "latest"),
+            ("1.2.0", "", "unknown"),
+            ("1.2.0", "v", "unknown"),
+        ] {
+            let status = ReleaseStatus::of(current, latest);
+            assert_eq!(status.css_variant, expected, "{current} {latest}");
         }
     }
-
-    Ordering::Equal
-}
-
-fn version_parts(version: &str) -> Vec<u32> {
-    normalize_version(version)
-        .split('.')
-        .map(|part| part.parse::<u32>().unwrap_or(0))
-        .collect()
 }

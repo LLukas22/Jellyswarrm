@@ -107,11 +107,6 @@ where
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn invalidate(&self, key: &K) {
-        self.entries.invalidate(key);
-    }
-
     /// The cached value, or `load`'s, kept when no domain changed meanwhile.
     pub(crate) async fn get_or_load<E, F>(&self, key: K, load: F) -> Result<V, E>
     where

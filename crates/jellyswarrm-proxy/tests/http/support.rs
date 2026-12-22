@@ -1,17 +1,17 @@
 //! Real SQLite identity/session state, real production media routes, and two
 //! independently observable backends. Unmatched upstream requests return 404.
-use crate::{
-    auth::service::LocalUser,
-    config::{AppConfig, MediaStreamingMode},
-    persistence::MIGRATOR,
-    protocol::authorization::Authorization,
-    protocol::device::Device,
-    test_support::{adapters::AdapterFixture, MediaFixture},
-};
 use axum::http::StatusCode;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use tokio_tungstenite::connect_async;
+
+use crate::{
+    auth::service::LocalUser,
+    config::{AppConfig, MediaStreamingMode},
+    persistence::MIGRATOR,
+    protocol::{authorization::Authorization, caller::Device},
+    test_support::{adapters::AdapterFixture, MediaFixture},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Scenario {
@@ -132,7 +132,7 @@ impl Fixture {
                 .unwrap();
             state
                 .user_authorization
-                .add_server_mapping(&user.id, &server, "alice", &"password".into(), None)
+                .add_server_mapping(&user.id, &server, "alice", &"password".into())
                 .await
                 .unwrap();
             let authorization = Authorization {
@@ -174,8 +174,8 @@ impl Fixture {
         let session_store = tower_sessions_sqlx_store::SqliteStore::new(pool.clone());
         session_store.migrate().await.unwrap();
         let startup = state.config.read().await.startup_config();
-        let app = crate::http::router::build_router(
-            state.app.clone(),
+        let app = crate::router::build_router(
+            state.services.clone(),
             crate::ui::router(state.management.clone(), &startup, session_store),
             &startup,
             pool.clone(),
@@ -274,13 +274,14 @@ impl Fixture {
     }
 
     pub(super) async fn set_streaming_mode(&self, owner: usize, mode: MediaStreamingMode) {
-        let (_, server) = self
+        let server = self
             .state
             .media_storage
-            .get_media_mapping_with_server(&self.items[owner].as_str().into())
+            .item(&self.items[owner].as_str().into())
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .server;
         self.state
             .server_storage
             .update_server_media_streaming_mode(server.id, mode)
@@ -291,10 +292,11 @@ impl Fixture {
     pub(super) async fn original(&self, index: usize) -> String {
         self.state
             .media_storage
-            .get_media_mapping_by_virtual(&self.items[index].as_str().into())
+            .item(&self.items[index].as_str().into())
             .await
             .unwrap()
             .unwrap()
+            .mapping
             .original_media_id
             .into_string()
     }

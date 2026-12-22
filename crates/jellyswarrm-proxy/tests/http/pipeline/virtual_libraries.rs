@@ -215,80 +215,64 @@ async fn configured_members_of_different_types_present_one_mixed_library() {
 
 #[tokio::test]
 async fn server_deletion_resets_empty_group_type() {
-    for by_name in [false, true] {
-        let f = Fixture::new().await;
-        let group = f
-            .state
-            .virtual_library_service
-            .create_group("Reusable")
-            .await
-            .unwrap();
-        let servers = f.state.server_storage.list_servers().await.unwrap();
-        f.state
-            .virtual_library_service
-            .add_member(
-                &group.virtual_id,
-                servers[0].id,
-                LIBRARY,
-                "Movies",
-                "movies",
-            )
-            .await
-            .unwrap();
-        let before = f.state.virtual_library_service.index().await.unwrap();
-        assert_eq!(
-            before
-                .assignment(servers[0].id, LIBRARY)
-                .unwrap()
-                .virtual_id,
-            group.virtual_id
-        );
-        if by_name {
-            f.state
-                .server_storage
-                .delete_server_by_name(&servers[0].name)
-                .await
-                .unwrap();
-        } else {
-            f.state
-                .server_storage
-                .delete_server(servers[0].id)
-                .await
-                .unwrap();
-        }
-        assert!(f
-            .state
-            .virtual_library_service
-            .index()
-            .await
+    let f = Fixture::new().await;
+    let group = f
+        .state
+        .virtual_library_service
+        .create_group("Reusable")
+        .await
+        .unwrap();
+    let servers = f.state.server_storage.list_servers().await.unwrap();
+    f.state
+        .virtual_library_service
+        .add_member(
+            &group.virtual_id,
+            servers[0].id,
+            LIBRARY,
+            "Movies",
+            "movies",
+        )
+        .await
+        .unwrap();
+    let before = f.state.virtual_library_service.index().await.unwrap();
+    assert_eq!(
+        before
+            .assignment(servers[0].id, LIBRARY)
             .unwrap()
-            .groups
-            .iter()
-            .find(|(g, _)| g.virtual_id == group.virtual_id)
-            .unwrap()
-            .1
-            .is_empty());
-        assert!(f
-            .state
-            .virtual_library_service
-            .get_group(&group.virtual_id)
-            .await
-            .unwrap()
-            .unwrap()
-            .collection_type
-            .is_none());
-        f.state
-            .virtual_library_service
-            .add_member(
-                &group.virtual_id,
-                servers[1].id,
-                LIBRARY,
-                "Shows",
-                "tvshows",
-            )
-            .await
-            .unwrap();
-    }
+            .virtual_id,
+        group.virtual_id
+    );
+    f.state
+        .server_storage
+        .delete_server(servers[0].id)
+        .await
+        .unwrap();
+    assert!(f
+        .state
+        .virtual_library_service
+        .index()
+        .await
+        .unwrap()
+        .groups
+        .iter()
+        .find(|(g, _)| g.virtual_id == group.virtual_id)
+        .unwrap()
+        .1
+        .is_empty());
+    let index = f.state.virtual_library_service.index().await.unwrap();
+    let emptied = index.group(&group.virtual_id).unwrap();
+    assert!(emptied.collection_type.is_none());
+    f.state
+        .virtual_library_service
+        .add_member(
+            &group.virtual_id,
+            servers[1].id,
+            LIBRARY,
+            "Shows",
+            "tvshows",
+        )
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

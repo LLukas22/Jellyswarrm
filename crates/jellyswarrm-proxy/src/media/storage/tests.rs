@@ -381,7 +381,7 @@ async fn typed_inventory_removals_fence_old_scans_without_pruning_other_types() 
     let old_full = service.begin_media_reconciliation().await.unwrap();
     let movie_refresh = service.begin_media_reconciliation().await.unwrap();
     service
-        .reconcile_media_catalog_with_coverage(
+        .reconcile_inventory(
             scope,
             movie_refresh,
             &[snapshot(vec![], true)],
@@ -431,7 +431,7 @@ async fn typed_inventory_removals_fence_old_scans_without_pruning_other_types() 
         .await
         .unwrap();
     service
-        .reconcile_media_catalog_with_coverage(
+        .reconcile_inventory(
             scope,
             delayed,
             &[snapshot(vec![], true)],
@@ -482,14 +482,7 @@ async fn typed_inventory_migration_preserves_ids_and_backfills_existing_members(
         .await
         .unwrap();
     MIGRATOR.run(&pool).await.unwrap();
-    assert_eq!(
-        service
-            .get_media_version_members_by_virtual_id(id)
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(service.copies(id).await.unwrap().len(), 1);
     let (kind,): (String,) = sqlx::query_as("SELECT media_kind FROM movie_version_members")
         .fetch_one(&pool)
         .await
@@ -497,7 +490,7 @@ async fn typed_inventory_migration_preserves_ids_and_backfills_existing_members(
     assert_eq!(kind, "movie");
     let generation = service.begin_media_reconciliation().await.unwrap();
     service
-        .reconcile_media_catalog_with_coverage(
+        .reconcile_inventory(
             "configured:library:viewer",
             generation,
             &[MediaCatalogSnapshot {
@@ -511,11 +504,7 @@ async fn typed_inventory_migration_preserves_ids_and_backfills_existing_members(
         )
         .await
         .unwrap();
-    assert!(service
-        .get_media_version_members_by_virtual_id(id)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(service.copies(id).await.unwrap().is_empty());
     assert_no_foreign_key_violations(&pool).await;
 }
 
@@ -546,8 +535,6 @@ async fn create_test_server_with_url(pool: &SqlitePool, url: &str) -> Server {
         url: ServerUrl::parse(url).unwrap(),
         priority: 100,
         media_streaming_mode: MediaStreamingMode::Redirect,
-        created_at: now,
-        updated_at: now,
     }
 }
 
@@ -595,7 +582,8 @@ async fn playback_source_observations_preserve_siblings_and_respect_full_refresh
         source_virtual_id: source.virtual_media_id.clone(),
     };
     assert!(service
-        .replace_media_version_sources(
+        .store_media_version_sources(
+            VersionCoverage::Complete,
             group.id,
             initial,
             &[owner.id],
@@ -605,7 +593,13 @@ async fn playback_source_observations_preserve_siblings_and_respect_full_refresh
         .unwrap());
     let playback = service.begin_media_reconciliation().await.unwrap();
     assert!(service
-        .observe_media_version_sources(group.id, playback, &[owner.id], &[observation(&source_a)])
+        .store_media_version_sources(
+            VersionCoverage::Partial,
+            group.id,
+            playback,
+            &[owner.id],
+            &[observation(&source_a)]
+        )
         .await
         .unwrap());
     assert!(service
@@ -617,7 +611,13 @@ async fn playback_source_observations_preserve_siblings_and_respect_full_refresh
     let refresh = service.begin_media_reconciliation().await.unwrap();
     // A complete detail refresh still removes a deleted source.
     assert!(service
-        .replace_media_version_sources(group.id, refresh, &[owner.id], &[observation(&source_a)])
+        .store_media_version_sources(
+            VersionCoverage::Complete,
+            group.id,
+            refresh,
+            &[owner.id],
+            &[observation(&source_a)]
+        )
         .await
         .unwrap());
     assert!(service
@@ -627,7 +627,13 @@ async fn playback_source_observations_preserve_siblings_and_respect_full_refresh
         .is_none());
     // An older in-flight playback response must not resurrect it.
     assert!(!service
-        .observe_media_version_sources(group.id, stale, &[owner.id], &[observation(&source_b)])
+        .store_media_version_sources(
+            VersionCoverage::Partial,
+            group.id,
+            stale,
+            &[owner.id],
+            &[observation(&source_b)]
+        )
         .await
         .unwrap());
     assert!(service
@@ -637,7 +643,13 @@ async fn playback_source_observations_preserve_siblings_and_respect_full_refresh
         .is_none());
     let fresh = service.begin_media_reconciliation().await.unwrap();
     assert!(service
-        .observe_media_version_sources(group.id, fresh, &[owner.id], &[observation(&source_b)])
+        .store_media_version_sources(
+            VersionCoverage::Partial,
+            group.id,
+            fresh,
+            &[owner.id],
+            &[observation(&source_b)]
+        )
         .await
         .unwrap());
     for source in [&source_a, &source_b] {
@@ -693,7 +705,7 @@ async fn parent_navigation_accepts_filtered_subsets_but_rejects_incomparable_gro
         .await
         .unwrap();
     assert!(service
-        .get_media_parent_group_id(member, "viewer")
+        .get_media_parent_group_id(member, "viewer", None)
         .await
         .unwrap()
         .is_none());
@@ -704,7 +716,7 @@ async fn parent_navigation_accepts_filtered_subsets_but_rejects_incomparable_gro
         .unwrap();
     assert_eq!(
         service
-            .get_media_parent_group_id(member, "viewer")
+            .get_media_parent_group_id(member, "viewer", None)
             .await
             .unwrap()
             .as_ref()
@@ -712,7 +724,7 @@ async fn parent_navigation_accepts_filtered_subsets_but_rejects_incomparable_gro
         Some(groups[member].virtual_media_id.as_str())
     );
     assert!(service
-        .get_media_parent_group_id(member, "another-viewer")
+        .get_media_parent_group_id(member, "another-viewer", None)
         .await
         .unwrap()
         .is_none());
@@ -730,20 +742,20 @@ async fn test_media_storage_service() {
         .unwrap();
 
     assert_eq!(mapping.original_media_id.as_str(), "original-media-123");
-    assert_eq!(mapping.server_url, "http://localhost:8096");
+    assert_eq!(mapping.server_id, server.id);
 
     // Get mapping by virtual ID
-    let retrieved_mapping = service
-        .get_media_mapping_by_virtual(&mapping.virtual_media_id)
+    let item = service
+        .item(&mapping.virtual_media_id)
         .await
         .unwrap()
         .unwrap();
-
-    assert_eq!(retrieved_mapping.virtual_media_id, mapping.virtual_media_id);
+    assert_eq!(item.mapping.id, mapping.id);
     assert_eq!(
-        retrieved_mapping.original_media_id.as_str(),
+        item.mapping.original_media_id.as_str(),
         "original-media-123"
     );
+    assert_eq!(item.server.url.as_str(), "http://localhost:8096");
 }
 
 #[tokio::test]
@@ -768,67 +780,6 @@ async fn stored_virtual_ids_are_read_back_verbatim() {
         .unwrap()
         .unwrap();
     assert_eq!(mapping.virtual_media_id.as_str(), RAW);
-}
-
-#[tokio::test]
-async fn test_get_media_mapping_with_server() {
-    let (pool, service) = migrated_service().await;
-    let server = create_test_server(&pool).await;
-
-    // Create media mapping
-    let mapping = service
-        .get_or_create_media_mapping(&"original-media-123".into(), &server)
-        .await
-        .unwrap();
-
-    // Get mapping with server info
-    let (retrieved_mapping, server) = service
-        .get_media_mapping_with_server(&mapping.virtual_media_id)
-        .await
-        .unwrap()
-        .unwrap();
-
-    assert_eq!(retrieved_mapping.virtual_media_id, mapping.virtual_media_id);
-    assert_eq!(
-        retrieved_mapping.original_media_id.as_str(),
-        "original-media-123"
-    );
-    assert_eq!(server.name, "http://localhost:8096");
-    assert_eq!(server.url.as_str(), "http://localhost:8096");
-}
-
-#[tokio::test]
-async fn test_delete_operations() {
-    let (pool, service) = migrated_service().await;
-    let server = create_test_server(&pool).await;
-
-    // Create media mapping
-    let mapping = service
-        .get_or_create_media_mapping(&"media-123".into(), &server)
-        .await
-        .unwrap();
-
-    // Verify mapping exists
-    assert!(service
-        .get_media_mapping_by_virtual(&mapping.virtual_media_id)
-        .await
-        .unwrap()
-        .is_some());
-
-    // Delete mapping
-    let deleted = service
-        .delete_media_mapping(&mapping.virtual_media_id)
-        .await
-        .unwrap();
-
-    assert!(deleted);
-
-    // Verify mapping is gone
-    assert!(service
-        .get_media_mapping_by_virtual(&mapping.virtual_media_id)
-        .await
-        .unwrap()
-        .is_none());
 }
 
 #[tokio::test]
@@ -1096,7 +1047,8 @@ async fn detail_routes_require_equivalent_viewer_scopes() {
         }
         let generation = service.begin_media_reconciliation().await.unwrap();
         assert!(service
-            .replace_media_version_sources(
+            .store_media_version_sources(
+                VersionCoverage::Complete,
                 group.id,
                 generation,
                 &[owner.id],
@@ -1162,9 +1114,10 @@ async fn detail_routes_require_equivalent_viewer_scopes() {
             // A subset is not equivalent: do not combine scopes or choose
             // the larger group merely because it was encountered first.
             sqlx::query(
-                "DELETE FROM movie_catalog_sightings WHERE scope_id = ? AND media_mapping_id != ?",
+                "DELETE FROM movie_catalog_sightings WHERE media_mapping_id != ?2
+                 AND scope_id = (SELECT scope_id FROM movie_version_groups WHERE id = ?1)",
             )
-            .bind(group.scope_id)
+            .bind(group.id)
             .bind(owner.id)
             .execute(&pool)
             .await
@@ -1198,7 +1151,8 @@ async fn detail_routes_require_equivalent_viewer_scopes() {
                 .unwrap();
             let generation = service.begin_media_reconciliation().await.unwrap();
             assert!(service
-                .replace_media_version_sources(
+                .store_media_version_sources(
+                    VersionCoverage::Complete,
                     other_group.id,
                     generation,
                     &[other_owner.id],
@@ -1273,20 +1227,20 @@ async fn media_groups_have_stable_ids_and_exact_source_routes() {
     // not borrow an aggregate from another viewer's catalog.
     assert_eq!(
         service
-            .get_media_parent_group_id(&primary_mapping.virtual_media_id, "user")
+            .get_media_parent_group_id(&primary_mapping.virtual_media_id, "user", None)
             .await
             .unwrap(),
         Some(aggregate_id.clone())
     );
     assert_eq!(
         service
-            .get_media_parent_group_id(&sibling_mapping.virtual_media_id, "user")
+            .get_media_parent_group_id(&sibling_mapping.virtual_media_id, "user", None)
             .await
             .unwrap(),
         Some(aggregate_id.clone())
     );
     assert!(service
-        .get_media_parent_group_id(&primary_mapping.virtual_media_id, "other")
+        .get_media_parent_group_id(&primary_mapping.virtual_media_id, "other", None)
         .await
         .unwrap()
         .is_none());
@@ -1296,7 +1250,6 @@ async fn media_groups_have_stable_ids_and_exact_source_routes() {
         .await
         .unwrap()
         .unwrap();
-    assert!(group.published);
     assert_eq!(
         service
             .get_media_version_members(group.id)
@@ -1312,7 +1265,8 @@ async fn media_groups_have_stable_ids_and_exact_source_routes() {
         .unwrap();
     let source_generation = service.begin_media_reconciliation().await.unwrap();
     service
-        .replace_media_version_sources(
+        .store_media_version_sources(
+            VersionCoverage::Complete,
             group.id,
             source_generation,
             &[sibling_mapping.id],
@@ -1328,8 +1282,7 @@ async fn media_groups_have_stable_ids_and_exact_source_routes() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(route.source_mapping.id, source_mapping.id);
-    assert_eq!(route.member_mapping.id, sibling_mapping.id);
+    assert_eq!(route.id, sibling_mapping.id);
 
     let same_server_copy = service
         .get_or_create_media_mapping(&"media-copy".into(), &sibling)
@@ -1583,7 +1536,8 @@ async fn removing_provider_ids_deletes_recorded_sources_only_in_the_current_scop
             .unwrap();
         let generation = service.begin_media_reconciliation().await.unwrap();
         assert!(service
-            .replace_media_version_sources(
+            .store_media_version_sources(
+                VersionCoverage::Complete,
                 group.id,
                 generation,
                 &[mapping.id],
@@ -1610,17 +1564,18 @@ async fn removing_provider_ids_deletes_recorded_sources_only_in_the_current_scop
         .unwrap();
     assert!(!assignments.contains_key(&mapping.virtual_media_id));
     let (group_id,): (Option<i64>,) = sqlx::query_as(
-        "SELECT group_id FROM movie_version_members WHERE scope_id = ? AND media_mapping_id = ?",
+        "SELECT group_id FROM movie_version_members WHERE media_mapping_id = ?2
+         AND scope_id = (SELECT scope_id FROM movie_version_groups WHERE id = ?1)",
     )
-    .bind(groups[0].scope_id)
+    .bind(groups[0].id)
     .bind(mapping.id)
     .fetch_one(&pool)
     .await
     .unwrap();
     assert_eq!(group_id, None);
     let (source_count,): (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM movie_version_sources WHERE scope_id = ?")
-            .bind(groups[0].scope_id)
+        sqlx::query_as("SELECT COUNT(*) FROM movie_version_sources WHERE scope_id = (SELECT scope_id FROM movie_version_groups WHERE id = ?)")
+            .bind(groups[0].id)
             .fetch_one(&pool)
             .await
             .unwrap();
@@ -1688,7 +1643,8 @@ async fn rebuilding_one_scope_does_not_move_another_scopes_source_routes() {
             .unwrap();
         let source_generation = service.begin_media_reconciliation().await.unwrap();
         assert!(service
-            .replace_media_version_sources(
+            .store_media_version_sources(
+                VersionCoverage::Complete,
                 group.id,
                 source_generation,
                 &[sibling_mapping.id],

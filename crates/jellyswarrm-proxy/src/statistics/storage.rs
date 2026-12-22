@@ -211,10 +211,12 @@ async fn blocking<T: Send + 'static>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::{config::MediaStreamingMode, persistence::MIGRATOR, servers::ServerStorageService};
     use jellyswarrm_media::MediaItem;
     use serde_json::json;
+
+    use crate::{config::MediaStreamingMode, persistence::MIGRATOR, servers::ServerStorageService};
+
+    use super::*;
 
     async fn service(names: &[&str]) -> (StatisticsService, Vec<ServerId>) {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()

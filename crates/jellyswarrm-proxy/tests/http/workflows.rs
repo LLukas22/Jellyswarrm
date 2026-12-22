@@ -189,7 +189,7 @@ async fn map_other(f: &Fixture, server: usize) {
         .unwrap();
     f.state
         .user_authorization
-        .add_server_mapping(&f.other.id, &server, "bob", &"password".into(), None)
+        .add_server_mapping(&f.other.id, &server, "bob", &"password".into())
         .await
         .unwrap();
     f.state

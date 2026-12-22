@@ -23,13 +23,14 @@ async fn playback_fixture() -> (Fixture, String, Vec<String>) {
     catalog(&f, &format!("/Items/{aggregate}")).await;
     let mut sources = Vec::new();
     for (index, id) in f.items.iter().enumerate() {
-        let (_, server) = f
+        let server = f
             .state
             .media_storage
-            .get_media_mapping_with_server(&id.as_str().into())
+            .item(&id.as_str().into())
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .server;
         sources.push(
             f.state
                 .media_storage
@@ -48,7 +49,7 @@ async fn playback_fixture() -> (Fixture, String, Vec<String>) {
 }
 
 #[tokio::test]
-async fn offline_explicit_sources_keep_route_specific_errors_without_sibling_traffic() {
+async fn offline_explicit_sources_are_unavailable_without_sibling_traffic() {
     let (f, aggregate, sources) = playback_fixture().await;
     f.upstreams[1].reset().await;
     Mock::given(path("/System/Info/Public"))
@@ -63,8 +64,6 @@ async fn offline_explicit_sources_keep_route_specific_errors_without_sibling_tra
     )
     .await;
 
-    // Body selection is evaluated after the healthy aggregate representative
-    // is resolved. Query selection goes through the earlier URL routing gate.
     let body_selected = f
         .request(
             reqwest::Method::POST,
@@ -102,7 +101,11 @@ async fn offline_explicit_sources_keep_route_specific_errors_without_sibling_tra
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{endpoint}");
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{endpoint}"
+        );
     }
     for (upstream, count) in f.upstreams.iter().zip(counts) {
         assert_eq!(upstream.received_requests().await.unwrap().len(), count);
@@ -121,7 +124,7 @@ async fn ambiguous_implicit_delivery_preserves_deterministic_mapping_default() {
     let members = f
         .state
         .media_storage
-        .get_media_version_members_by_virtual_id(&aggregate.as_str().into())
+        .copies(&aggregate.as_str().into())
         .await
         .unwrap();
     let default = members
@@ -208,13 +211,14 @@ async fn anonymous_and_backend_token_delivery_do_not_borrow_proxy_credentials() 
         // Fixture::items are unrelated seed mappings, not the MOVIE mappings
         // discovered by movie_catalog. Select the actual catalog member on
         // this source's backend so the rewritten item matches the media mock.
-        let (_, server) = f
+        let server = f
             .state
             .media_storage
-            .get_media_mapping_with_server(&source.as_str().into())
+            .item(&source.as_str().into())
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .server;
         let item = f
             .state
             .media_storage
@@ -320,7 +324,7 @@ async fn raw_upstream_id_passthrough_uses_stream_default_but_not_hls_resource_fa
     assert!(f
         .state
         .media_storage
-        .get_media_mapping_by_virtual(&MOVIE.into())
+        .item(&MOVIE.into())
         .await
         .unwrap()
         .is_none());
@@ -664,13 +668,14 @@ async fn conflicting_stream_authorities_are_rejected_before_forwarding() {
 async fn cancellation_rejects_unknown_foreign_and_unavailable_sessions() {
     let (f, aggregate, sources) = playback_fixture().await;
     negotiate(&f, &aggregate, &sources[1]).await;
-    let (_, server) = f
+    let server = f
         .state
         .media_storage
-        .get_media_mapping_with_server(&sources[1].as_str().into())
+        .item(&sources[1].as_str().into())
         .await
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .server;
     f.state
         .playback_registry
         .add_session(crate::playback::PlaybackSession {

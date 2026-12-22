@@ -1,5 +1,4 @@
 //! Render user-facing media/version information and access-scoped library details.
-use crate::application::library_views::{Folder, MediaCard, ViewError, PAGE_SIZE};
 use askama::Template;
 use axum::{
     body::Body,
@@ -7,15 +6,16 @@ use axum::{
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::IntoResponse,
 };
+use jellyswarrm_media::ServerId;
 
 use crate::ui::{
     auth::AuthenticatedUser,
+    library_views::{Folder, MediaCard, ViewError, PAGE_SIZE},
     render,
     state::ManagementState,
-    user::{authenticate_user_on_server, require_server},
+    user::require_server,
     UiError, UiResult,
 };
-use jellyswarrm_media::ServerId;
 
 pub(crate) struct ServerSummary {
     pub(crate) id: ServerId,
@@ -134,7 +134,9 @@ pub(crate) async fn proxy_media_image(
     Path((server_id, item_id)): Path<(ServerId, String)>,
 ) -> UiResult {
     let server = require_server(&state, server_id).await?;
-    let authenticated = authenticate_user_on_server(&state, &user, &server)
+    let authenticated = state
+        .mapping_authenticator
+        .sign_in(&user.id, &server)
         .await
         .map_err(|_| ViewError::Access)?;
     let image = async {

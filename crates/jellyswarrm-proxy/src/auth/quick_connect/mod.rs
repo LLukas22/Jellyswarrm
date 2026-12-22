@@ -262,6 +262,7 @@ impl Drop for Redemption {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     fn initiate(storage: &QuickConnectStorage) -> QuickConnectSession {
         storage.initiate("device".into(), "TV".into(), "App".into(), "1".into())
     }

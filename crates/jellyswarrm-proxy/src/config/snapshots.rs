@@ -1,10 +1,13 @@
-//! Startup resource inputs versus the explicit set of dynamically publishable
-//! values. AppConfig remains the persisted/backwards-compatible file envelope.
-use super::{AppConfig, DebugUser, MediaStreamingMode, PreconfiguredServer, UrlSegment};
+//! Narrow views of the configuration: what startup builds from, and what a
+//! request may read. AppConfig remains the persisted/backwards-compatible file envelope.
+use super::{
+    AppConfig, DebugUser, MediaStreamingMode, PreconfiguredServer, SessionKey, UrlSegment,
+    CATALOG_CACHE_FRESH_SECS, CATALOG_CACHE_MAX_AGE_SECS,
+};
 use crate::domain::security::Password;
 
 /// Immutable, scoped administrator credentials, without configuration mutation.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct AdminCredentials {
     username: String,
     password: Password,
@@ -18,7 +21,6 @@ impl AdminCredentials {
     }
 }
 
-// Deliberately no Debug: session keys must never appear in diagnostics.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct StartupConfig {
     pub(crate) host: String,
@@ -26,15 +28,14 @@ pub(crate) struct StartupConfig {
     pub(crate) timeout: u64,
     pub(crate) ui_route: UrlSegment,
     pub(crate) url_prefix: Option<UrlSegment>,
-    pub(crate) session_key: Vec<u8>,
+    pub(crate) session_key: SessionKey,
     pub(crate) server_background_check_interval_secs: u64,
     pub(crate) catalog_cache: CatalogCacheSettings,
-    login_idle_expiry_days: u32,
+    pub(crate) login_idle_expiry_days: u32,
+    pub(crate) credentials: AdminCredentials,
+    pub(crate) preconfigured_servers: Vec<PreconfiguredServer>,
+    pub(crate) debug_user: Option<DebugUser>,
     preserve_upstream_device_ids: bool,
-    username: String,
-    password: Password,
-    preconfigured_servers: Vec<PreconfiguredServer>,
-    debug_user: Option<DebugUser>,
 }
 
 /// Catalog snapshot cache limits. The cache is built once at startup, so
@@ -51,17 +52,12 @@ pub(crate) struct CatalogCacheSettings {
 
 impl Default for CatalogCacheSettings {
     fn default() -> Self {
-        Self::from_config(
-            super::default_catalog_cache_size_mb(),
-            super::default_catalog_cache_fresh_secs(),
-            super::default_catalog_cache_max_age_secs(),
-            super::default_catalog_cache_disk_mb(),
-        )
+        Self::from(&AppConfig::default())
     }
 }
 
-impl CatalogCacheSettings {
-    fn from_config(size_mb: u64, fresh_secs: u64, max_age_secs: u64, disk_mb: u64) -> Self {
+impl From<&AppConfig> for CatalogCacheSettings {
+    fn from(config: &AppConfig) -> Self {
         // Deadlines are computed as `Instant::now() + duration`, which panics
         // on overflow. Fall back to the default for absurdly long periods.
         let duration = |seconds, fallback| {
@@ -71,19 +67,21 @@ impl CatalogCacheSettings {
                 fallback
             })
         };
-        let fresh_for = duration(fresh_secs, super::default_catalog_cache_fresh_secs());
+        let fresh_for = duration(config.catalog_cache_fresh_secs, CATALOG_CACHE_FRESH_SECS);
+        let max_age = duration(
+            config.catalog_cache_max_age_secs,
+            CATALOG_CACHE_MAX_AGE_SECS,
+        );
         Self {
-            max_bytes: size_mb.saturating_mul(1024 * 1024),
-            disk_bytes: disk_mb.saturating_mul(1024 * 1024),
+            max_bytes: config.catalog_cache_size_mb.saturating_mul(1024 * 1024),
+            disk_bytes: config.catalog_cache_disk_mb.saturating_mul(1024 * 1024),
             fresh_for,
-            max_age: duration(max_age_secs, super::default_catalog_cache_max_age_secs())
-                .max(fresh_for),
+            max_age: max_age.max(fresh_for),
         }
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct RuntimeSettings {
+pub(crate) struct RequestSettings {
     pub(crate) server_id: String,
     pub(crate) public_address: String,
     pub(crate) server_name: String,
@@ -93,6 +91,8 @@ pub(crate) struct RuntimeSettings {
     pub(crate) merge_libraries: bool,
     pub(crate) deduplicate_media: bool,
     pub(crate) prefer_best_version: bool,
+    pub(crate) timeout: u64,
+    pub(crate) url_prefix: Option<UrlSegment>,
 }
 
 /// Read-only capability for request workflows. No administrator password,
@@ -102,17 +102,6 @@ pub(crate) struct RuntimeSettings {
 #[derive(Clone)]
 pub(crate) struct SettingsView(std::sync::Arc<tokio::sync::RwLock<AppConfig>>);
 
-pub(crate) struct RequestSettings {
-    runtime: RuntimeSettings,
-    pub(crate) timeout: u64,
-    pub(crate) url_prefix: Option<UrlSegment>,
-}
-impl std::ops::Deref for RequestSettings {
-    type Target = RuntimeSettings;
-    fn deref(&self) -> &Self::Target {
-        &self.runtime
-    }
-}
 impl SettingsView {
     pub(crate) fn new(config: std::sync::Arc<tokio::sync::RwLock<AppConfig>>) -> Self {
         Self(config)
@@ -120,7 +109,15 @@ impl SettingsView {
     pub(crate) async fn read(&self) -> RequestSettings {
         let config = self.0.read().await;
         RequestSettings {
-            runtime: config.runtime_settings(),
+            server_id: config.server_id.clone(),
+            public_address: config.public_address.clone(),
+            server_name: config.server_name.clone(),
+            include_server_name_in_media: config.include_server_name_in_media,
+            media_streaming_mode: config.media_streaming_mode,
+            auto_create_users_on_login: config.auto_create_users_on_login,
+            merge_libraries: config.merge_libraries,
+            deduplicate_media: config.deduplicate_media,
+            prefer_best_version: config.prefer_best_version,
             timeout: config.timeout,
             url_prefix: config.url_prefix.clone(),
         }
@@ -128,12 +125,6 @@ impl SettingsView {
 }
 
 impl AppConfig {
-    pub(crate) fn admin_credentials(&self) -> AdminCredentials {
-        AdminCredentials {
-            username: self.username.clone(),
-            password: self.password.clone(),
-        }
-    }
     pub(crate) fn startup_config(&self) -> StartupConfig {
         StartupConfig {
             host: self.host.clone(),
@@ -143,49 +134,16 @@ impl AppConfig {
             url_prefix: self.url_prefix.clone(),
             session_key: self.session_key.clone(),
             server_background_check_interval_secs: self.server_background_check_interval_secs,
-            catalog_cache: self.catalog_cache_settings(),
-            username: self.username.clone(),
-            password: self.password.clone(),
+            catalog_cache: self.into(),
+            credentials: AdminCredentials {
+                username: self.username.clone(),
+                password: self.password.clone(),
+            },
             login_idle_expiry_days: self.login_idle_expiry_days,
             preserve_upstream_device_ids: self.preserve_upstream_device_ids,
             preconfigured_servers: self.preconfigured_servers.clone(),
             debug_user: self.debug_user.clone(),
         }
-    }
-
-    fn catalog_cache_settings(&self) -> CatalogCacheSettings {
-        CatalogCacheSettings::from_config(
-            self.catalog_cache_size_mb,
-            self.catalog_cache_fresh_secs,
-            self.catalog_cache_max_age_secs,
-            self.catalog_cache_disk_mb,
-        )
-    }
-
-    pub(crate) fn runtime_settings(&self) -> RuntimeSettings {
-        RuntimeSettings {
-            server_id: self.server_id.clone(),
-            public_address: self.public_address.clone(),
-            server_name: self.server_name.clone(),
-            include_server_name_in_media: self.include_server_name_in_media,
-            media_streaming_mode: self.media_streaming_mode,
-            auto_create_users_on_login: self.auto_create_users_on_login,
-            merge_libraries: self.merge_libraries,
-            deduplicate_media: self.deduplicate_media,
-            prefer_best_version: self.prefer_best_version,
-        }
-    }
-
-    pub(super) fn publish_runtime_settings(&mut self, settings: RuntimeSettings) {
-        self.server_id = settings.server_id;
-        self.public_address = settings.public_address;
-        self.server_name = settings.server_name;
-        self.include_server_name_in_media = settings.include_server_name_in_media;
-        self.media_streaming_mode = settings.media_streaming_mode;
-        self.auto_create_users_on_login = settings.auto_create_users_on_login;
-        self.merge_libraries = settings.merge_libraries;
-        self.deduplicate_media = settings.deduplicate_media;
-        self.prefer_best_version = settings.prefer_best_version;
     }
 }
 
@@ -196,7 +154,7 @@ mod tests {
     #[tokio::test]
     async fn scoped_credentials_are_immutable_and_settings_remain_secret_free() {
         let config = std::sync::Arc::new(tokio::sync::RwLock::new(AppConfig::default()));
-        let credentials = config.read().await.admin_credentials();
+        let credentials = config.read().await.startup_config().credentials;
         let original_password = credentials.password();
         let original_username = credentials.username().to_owned();
         let settings = SettingsView::new(config.clone());

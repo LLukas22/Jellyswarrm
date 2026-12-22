@@ -6,45 +6,15 @@ pub(crate) struct MediaMapping {
     pub(crate) virtual_media_id: VirtualItemId,
     pub(crate) original_media_id: BackendItemId,
     pub(crate) server_id: ServerId,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Canonical URL is asserted by storage tests")
-    )]
-    pub(crate) server_url: String,
-    #[expect(
-        dead_code,
-        reason = "Retain timestamp decoding and media mapping diagnostics"
-    )]
-    pub(crate) created_at: chrono::DateTime<chrono::Utc>,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct MediaVersionGroup {
     pub(crate) id: i64,
     pub(crate) virtual_media_id: VirtualItemId,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Reconciliation scope is asserted by storage tests"
-        )
-    )]
-    pub(crate) scope_id: i64,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Publication transitions are asserted by storage tests"
-        )
-    )]
-    pub(crate) published: bool,
-    #[expect(
-        dead_code,
-        reason = "Eligibility is filtered in SQL; retain ambiguity in group diagnostics"
-    )]
-    pub(crate) ambiguous: bool,
 }
 
+/// One backend's copy of an item.
 #[derive(Debug, Clone)]
 pub(crate) struct MappedMember {
     pub(crate) mapping: MediaMapping,
@@ -52,26 +22,6 @@ pub(crate) struct MappedMember {
 }
 
 impl MappedMember {
-    /// Callers restrict the candidate set to authorized routes first.
-    pub(crate) async fn preferred_healthy(
-        members: impl IntoIterator<Item = Self>,
-        servers: &crate::servers::ServerStorageService,
-    ) -> Option<Self> {
-        let mut best: Option<Self> = None;
-        for member in members {
-            if best
-                .as_ref()
-                .is_some_and(|current| current.compare_route(&member).is_gt())
-            {
-                continue;
-            }
-            if servers.server_status(member.server.id).await.is_healthy() {
-                best = Some(member);
-            }
-        }
-        best
-    }
-
     pub(crate) fn compare_route(&self, other: &Self) -> std::cmp::Ordering {
         crate::servers::compare_routes(
             &self.server,
@@ -88,14 +38,14 @@ pub(crate) struct MediaVersionSourceObservation {
     pub(crate) source_virtual_id: VirtualItemId,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct MediaVersionSourceRoute {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Source identity is asserted by routing tests")
-    )]
-    pub(crate) source_mapping: MediaMapping,
-    pub(crate) member_mapping: MediaMapping,
+/// Which versions of a copy a document lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VersionCoverage {
+    /// All of them: versions observed earlier are gone.
+    Complete,
+    /// Playback negotiation can be limited to one source, live stream or the
+    /// client's capabilities.
+    Partial,
 }
 
 #[derive(Debug, Clone)]
@@ -200,12 +150,43 @@ impl InventoryUpdate {
 impl<'r> sqlx::FromRow<'r, SqliteRow> for MediaMapping {
     fn from_row(row: &SqliteRow) -> Result<Self, sqlx::Error> {
         Ok(Self {
-            id: row.try_get("id")?,
+            id: row.try_get("media_id")?,
             virtual_media_id: VirtualItemId::from(row.try_get::<String, _>("virtual_media_id")?),
             original_media_id: row.try_get("original_media_id")?,
             server_id: ServerId::new(row.try_get("server_id")?),
-            server_url: row.try_get("server_url")?,
-            created_at: row.try_get("created_at")?,
         })
     }
 }
+
+impl<'r> sqlx::FromRow<'r, SqliteRow> for MappedMember {
+    fn from_row(row: &SqliteRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            mapping: MediaMapping::from_row(row)?,
+            server: Server::from_session_join_row(row)?,
+        })
+    }
+}
+
+impl<'r> sqlx::FromRow<'r, SqliteRow> for MediaVersionGroup {
+    fn from_row(row: &SqliteRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            id: row.try_get("id")?,
+            virtual_media_id: VirtualItemId::from(row.try_get::<String, _>("virtual_media_id")?),
+        })
+    }
+}
+
+/// `SELECT` the columns of a [`MappedMember`], given the rest of the query. It
+/// has to name `media_mappings m` and `servers s`.
+macro_rules! select_members {
+    ($from:literal) => {
+        concat!(
+            "SELECT m.id AS media_id, m.virtual_media_id, m.original_media_id,
+                s.id AS server_id, s.name AS server_name, s.url AS server_url_full, s.priority,
+                s.media_streaming_mode, s.created_at AS server_created_at,
+                s.updated_at AS server_updated_at ",
+            $from
+        )
+    };
+}
+pub(super) use select_members;

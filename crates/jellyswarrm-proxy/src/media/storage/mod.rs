@@ -21,7 +21,7 @@ mod models;
 pub(crate) use models::{
     InventorySourceEvidence, InventorySourceStatus, InventoryUpdate, MappedMember,
     MediaCatalogSnapshot, MediaMapping, MediaVersionGroup, MediaVersionSourceObservation,
-    MediaVersionSourceRoute, ReconciliationGeneration,
+    ReconciliationGeneration, VersionCoverage,
 };
 
 #[derive(Debug)]
@@ -32,6 +32,9 @@ struct ActiveMediaMember {
     group_id: Option<i64>,
     aliases: BTreeSet<MediaAlias>,
 }
+
+/// The backend items behind one virtual ID.
+pub(crate) type Copies = Arc<[MappedMember]>;
 
 #[derive(Debug, Clone)]
 pub(crate) struct MediaStorageService {
@@ -45,11 +48,10 @@ pub(crate) struct MediaStorageService {
     /// Read-through caches for lookups every routed request makes. Mapping
     /// rows never change, but deleting a server deletes its mappings and the
     /// joined server rows can change, so these follow the server registry.
-    by_virtual: EpochCache<String, Option<MediaMapping>>,
-    with_server: EpochCache<String, Option<(MediaMapping, Server)>>,
+    items: EpochCache<String, Copies>,
     version_groups: EpochCache<String, Option<MediaVersionGroup>>,
-    version_members: EpochCache<i64, Arc<[MappedMember]>>,
-    source_routes: EpochCache<(i64, String), Option<MediaVersionSourceRoute>>,
+    version_members: EpochCache<i64, Copies>,
+    source_routes: EpochCache<(i64, String), Option<MediaMapping>>,
     episode_series: EpochCache<(String, String), Option<String>>,
     detail_routes: EpochCache<(String, String), Option<(MediaVersionGroup, MediaMapping)>>,
 }
@@ -84,8 +86,7 @@ impl MediaStorageService {
                 .build(),
             media_version_reconciliation: Arc::new(tokio::sync::Mutex::new(())),
             generations: Arc::default(),
-            by_virtual: EpochCache::new(MAPPING_DOMAINS, 200_000, IDLE),
-            with_server: EpochCache::new(MAPPING_DOMAINS, 50_000, IDLE),
+            items: EpochCache::new(MAPPING_DOMAINS, 100_000, IDLE),
             version_groups: EpochCache::new(VERSION_DOMAINS, 100_000, IDLE),
             version_members: EpochCache::new(VERSION_DOMAINS, 50_000, IDLE),
             source_routes: EpochCache::new(VERSION_DOMAINS, 50_000, IDLE),

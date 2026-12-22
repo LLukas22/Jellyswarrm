@@ -1,26 +1,41 @@
 //! Own authorization-service configuration and compose focused user, API-key, mapping, and session operations.
+use jellyswarrm_media::ServerId;
 use sqlx::{Row, SqlitePool};
 use tracing::{debug, info};
 
-use crate::domain::security::{
-    decrypt_password, decrypt_password_with_key_material, encrypt_password, is_legacy_plaintext,
-    EncryptedPassword, HashedPassword, MappingEncryptionKey, Password,
+use crate::{
+    domain::security::{
+        generate_token, EncryptedPassword, EncryptionError, EncryptionKey, HashedPassword, Password,
+    },
+    persistence::epochs::EpochCache,
+    protocol::{
+        authorization::Authorization,
+        caller::{normalize_device, Device},
+    },
+    servers::storage::Server,
 };
-use crate::persistence::epochs::EpochCache;
-use crate::servers::storage::Server;
-use crate::{domain::security::generate_token, protocol::authorization::Authorization};
-use jellyswarrm_media::ServerId;
 
-pub(crate) use super::credentials::LocalCredential;
-pub(crate) use super::models::{
-    AuthorizationSession, CredentialFormat, LocalUser, MappingAuth, ServerMapping,
-    VirtualUserApiKey,
-};
-use crate::protocol::device::{normalize_device, Device};
+pub(crate) use crate::auth::credentials::LocalCredential;
+pub(crate) use crate::auth::models::AuthorizationSession;
+pub(crate) use crate::auth::models::CredentialFormat;
+pub(crate) use crate::auth::models::LocalUser;
+pub(crate) use crate::auth::models::MappingAuth;
+pub(crate) use crate::auth::models::ServerMapping;
+pub(crate) use crate::auth::models::VirtualUserApiKey;
+
+/// What a token stands for, with the login that holds its backend sessions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum CallerCredential {
     Login(i64),
     ApplicationKey(i64),
+}
+
+impl CallerCredential {
+    pub(crate) fn login_id(self) -> i64 {
+        match self {
+            Self::Login(id) | Self::ApplicationKey(id) => id,
+        }
+    }
 }
 
 /// Declared first in every function that writes users, logins, API keys,
@@ -45,8 +60,6 @@ const SESSION_DOMAINS: &[&crate::persistence::epochs::Epoch] = &[
 struct CachedCredential {
     user: LocalUser,
     credential: CallerCredential,
-    login_id: i64,
-    api_key: bool,
     /// When the login was last marked used, so a request marks it at most
     /// every ten minutes, as before.
     last_used_at: std::sync::Arc<std::sync::atomic::AtomicI64>,
@@ -59,16 +72,24 @@ struct CachedSessions {
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
-/// Mapping ID, server ID, saved password rejected, login already bound, last mapping edit.
-pub(crate) type SessionBinding = (i64, i64, bool, bool, chrono::DateTime<chrono::Utc>);
+/// One of a user's mappings, and whether a login is signed in with it.
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub(crate) struct SessionBinding {
+    pub(crate) mapping_id: i64,
+    #[sqlx(try_from = "i64")]
+    pub(crate) server_id: ServerId,
+    /// The backend refused the saved password.
+    pub(crate) rejected: bool,
+    pub(crate) bound: bool,
+    pub(crate) updated_at: chrono::DateTime<chrono::Utc>,
+}
 
 /// Lookups every authenticated request makes, until an auth write.
 #[derive(Clone, Debug)]
 struct AuthCaches {
     credentials: EpochCache<[u8; 32], Option<CachedCredential>>,
-    sessions: EpochCache<(String, Option<CallerCredential>), CachedSessions>,
+    sessions: EpochCache<(String, Option<i64>), CachedSessions>,
     mapped_servers: EpochCache<String, std::sync::Arc<[Server]>>,
-    read_only_keys: EpochCache<[u8; 32], bool>,
     bindings: EpochCache<(String, i64), std::sync::Arc<[SessionBinding]>>,
 }
 
@@ -79,7 +100,6 @@ impl Default for AuthCaches {
             credentials: EpochCache::new(AUTH_DOMAINS, 20_000, IDLE),
             sessions: EpochCache::new(SESSION_DOMAINS, 20_000, IDLE),
             mapped_servers: EpochCache::new(SESSION_DOMAINS, 10_000, IDLE),
-            read_only_keys: EpochCache::new(AUTH_DOMAINS, 20_000, IDLE),
             bindings: EpochCache::new(SESSION_DOMAINS, 10_000, IDLE),
         }
     }
@@ -94,42 +114,17 @@ pub(crate) struct UserAuthorizationService {
     caches: AuthCaches,
     preserved_devices: moka::future::Cache<String, std::sync::Arc<tokio::sync::Mutex<()>>>,
     preserve_upstream_device_ids: bool,
-    mapping_key: Option<MappingEncryptionKey>,
-    session_key: Option<MappingEncryptionKey>,
-    legacy_admin_key: Option<HashedPassword>,
-}
-
-#[cfg(test)]
-pub(crate) enum ServerReference<'a> {
-    Server(&'a Server),
-    Url(&'a str),
-}
-
-#[cfg(test)]
-impl<'a> From<&'a Server> for ServerReference<'a> {
-    fn from(server: &'a Server) -> Self {
-        Self::Server(server)
-    }
-}
-
-#[cfg(test)]
-impl<'a> From<&'a str> for ServerReference<'a> {
-    fn from(server_url: &'a str) -> Self {
-        Self::Url(server_url)
-    }
-}
-
-#[cfg(test)]
-impl<'a> From<&'a &'a str> for ServerReference<'a> {
-    fn from(server_url: &'a &'a str) -> Self {
-        Self::Url(server_url)
-    }
+    /// Encrypts the credentials in `server_mappings`.
+    mapping_key: EncryptionKey,
+    /// Encrypts the backend tokens of client logins.
+    session_key: EncryptionKey,
+    /// Old installations encrypted some mappings with it.
+    admin_password: Password,
 }
 
 mod api_keys;
-mod server_mappings;
-pub(crate) use server_mappings::MappingCredentialError;
 mod authorization_sessions;
+mod server_mappings;
 mod users;
 pub(crate) use users::LoginScreenError;
 
@@ -166,30 +161,24 @@ impl UserAuthorizationService {
         Some(lock.lock_owned().await)
     }
 
-    /// Production construction, shared with full HTTP fixtures: mapping and
-    /// session encryption are both keyed from the configured session secret.
+    /// Production construction, shared with full HTTP fixtures.
     pub(crate) async fn from_config(
         pool: SqlitePool,
         config: &crate::config::AppConfig,
     ) -> anyhow::Result<Self> {
-        let mapping_key = MappingEncryptionKey::from_session_key(&config.session_key)?;
         let mut authorization =
-            Self::with_mapping_key(pool, mapping_key, (&config.password).into());
+            Self::with_secret(pool, &config.session_key, config.password.clone())?;
         authorization.preserve_upstream_device_ids = config.preserve_upstream_device_ids;
-        authorization
-            .enable_session_encryption(&config.session_key)
-            .await?;
+        authorization.retire_plaintext_sessions().await?;
         Ok(authorization)
     }
 
-    /// Use the persisted session secret in production. `new` remains available
-    /// for legacy-format test fixtures that exercise old database rows.
-    pub(crate) fn with_mapping_key(
+    pub(crate) fn with_secret(
         pool: SqlitePool,
-        mapping_key: MappingEncryptionKey,
-        legacy_admin_key: HashedPassword,
-    ) -> Self {
-        Self {
+        secret: &[u8],
+        admin_password: Password,
+    ) -> Result<Self, EncryptionError> {
+        Ok(Self {
             pool,
             session_changes: tokio::sync::watch::channel(()).0,
             library_changes: tokio::sync::broadcast::channel(128).0,
@@ -198,21 +187,15 @@ impl UserAuthorizationService {
                 .time_to_idle(std::time::Duration::from_secs(3600))
                 .build(),
             preserve_upstream_device_ids: false,
-            mapping_key: Some(mapping_key),
-            session_key: None,
-            legacy_admin_key: Some(legacy_admin_key),
-        }
+            mapping_key: EncryptionKey::for_mappings(secret)?,
+            session_key: EncryptionKey::for_authorization_sessions(secret)?,
+            admin_password,
+        })
     }
 
     #[cfg(test)]
     pub(crate) fn new(pool: SqlitePool) -> Self {
-        let session_key = MappingEncryptionKey::for_authorization_sessions(&[7; 64]).unwrap();
-        Self {
-            mapping_key: None,
-            session_key: Some(session_key.clone()),
-            legacy_admin_key: None,
-            ..Self::with_mapping_key(pool, session_key, HashedPassword::from_password(""))
-        }
+        Self::with_secret(pool, &[7; 64], "admin".into()).unwrap()
     }
 }
 

@@ -5,6 +5,7 @@ mod episode_continuity;
 mod episode_queue;
 mod streaming_routing;
 mod web_client;
+use crate::media::storage::MappedMember;
 use wiremock::matchers::query_param;
 
 const MOVIE: &str = "11111111111111111111111111111111";
@@ -48,7 +49,7 @@ async fn regression_play_queue_lookup_preserves_requested_aggregate_ids() {
     let members = f
         .state
         .media_storage
-        .get_media_version_members_by_virtual_id(&aggregate.as_str().into())
+        .copies(&aggregate.as_str().into())
         .await
         .unwrap();
     let member = members[0].mapping.virtual_media_id.as_str();
@@ -85,13 +86,14 @@ async fn regression_filtered_playback_keeps_sibling_versions_playable() {
     }
     let detail = catalog(&f, &format!("/Items/{aggregate}")).await;
     assert_eq!(detail["MediaSources"].as_array().unwrap().len(), 3);
-    let (_, server) = f
+    let server = f
         .state
         .media_storage
-        .get_media_mapping_with_server(&f.items[0].as_str().into())
+        .item(&f.items[0].as_str().into())
         .await
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .server;
     let mut sources = Vec::new();
     for original in [SOURCE_A, SOURCE_B] {
         sources.push(
@@ -152,10 +154,10 @@ async fn regression_filtered_playback_keeps_sibling_versions_playable() {
 async fn regression_redirect_authenticates_at_the_backend() {
     let f = Fixture::new().await;
     healthy(&f).await;
-    let (mapping, server) = f
+    let MappedMember { mapping, server } = f
         .state
         .media_storage
-        .get_media_mapping_with_server(&f.items[0].as_str().into())
+        .item(&f.items[0].as_str().into())
         .await
         .unwrap()
         .unwrap();
@@ -215,10 +217,10 @@ async fn regression_redirect_mode_never_redirects_hls() {
     use std::io::Read;
     let f = Fixture::new().await;
     healthy(&f).await;
-    let (mapping, server) = f
+    let MappedMember { mapping, server } = f
         .state
         .media_storage
-        .get_media_mapping_with_server(&f.items[0].as_str().into())
+        .item(&f.items[0].as_str().into())
         .await
         .unwrap()
         .unwrap();
@@ -340,13 +342,14 @@ async fn regression_redirect_mode_never_redirects_hls() {
 async fn regression_playback_delivery_urls_reach_exact_subtitle_and_attachment() {
     let f = Fixture::new().await;
     healthy(&f).await;
-    let (mapping, _) = f
+    let mapping = f
         .state
         .media_storage
-        .get_media_mapping_with_server(&f.items[0].as_str().into())
+        .item(&f.items[0].as_str().into())
         .await
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .mapping;
     let subtitle = format!(
         "/Videos/{}/{SOURCE_A}/Subtitles/3/123456789/Stream.ass",
         mapping.original_media_id.as_str()
@@ -447,19 +450,17 @@ async fn regression_guide_sort_is_chronological_before_pagination() {
         programs.push(
             f.state
                 .media_storage
-                .get_media_mapping_with_server(&item.as_str().into())
+                .item(&item.as_str().into())
                 .await
                 .unwrap()
                 .unwrap(),
         );
     }
     programs.sort_by(|left, right| {
-        left.0
-            .virtual_media_id
-            .as_str()
-            .cmp(right.0.virtual_media_id.as_str())
+        let id = |item: &MappedMember| item.mapping.virtual_media_id.clone();
+        id(left).as_str().cmp(id(right).as_str())
     });
-    for (index, (mapping, server)) in programs.iter().enumerate() {
+    for (index, MappedMember { mapping, server }) in programs.iter().enumerate() {
         let upstream = f
             .upstreams
             .iter()

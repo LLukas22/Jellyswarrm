@@ -1,24 +1,37 @@
 //! Authenticate saved backend mappings and select credentials for new client sessions.
-use crate::{
-    auth::service::{LocalUser, MappingAuth, ServerMapping},
-    protocol::models::User,
-    servers::storage::Server,
-};
-use jellyfin_api::{ClientInfo, JellyfinClient};
 use std::sync::Arc;
+
+use jellyfin_api::{ClientInfo, JellyfinClient};
+
+use crate::{
+    auth::{
+        service::{
+            AuthChange, AuthorizationSession, CredentialFormat, LocalUser, MappingAuth,
+            ServerMapping, SessionBinding, UserAuthorizationService,
+        },
+        temporary_login::{backend_client, TemporaryLogin},
+    },
+    domain::security::{EncryptedPassword, EncryptionError, Password},
+    protocol::{
+        authorization::Authorization,
+        caller::Device,
+        models::{AuthenticateResponse, SessionInfo, User},
+    },
+    servers::{storage::Server, ServerStorageService},
+};
 
 #[derive(thiserror::Error)]
 pub(crate) enum MappingAuthenticationError {
+    #[error("No mapping found for user on this server")]
+    NotMapped,
     #[error("Mapping does not belong to this user and server")]
     WrongOwner,
-    #[error("Not a Quick Connect mapping")]
-    WrongKind,
     #[error("Backend account changed; reconnect with Quick Connect")]
     AccountChanged,
     #[error("Mapped server no longer exists")]
     MissingServer,
     #[error("Saved credential could not be decrypted")]
-    Credential(#[from] crate::auth::service::MappingCredentialError),
+    Credential(#[from] EncryptionError),
     #[error("Backend authentication failed")]
     Backend(#[from] jellyfin_api::error::Error),
     #[error("Mapping storage failed")]
@@ -26,17 +39,19 @@ pub(crate) enum MappingAuthenticationError {
 }
 crate::domain::debug_as_display!(MappingAuthenticationError);
 
+/// An accepted login that is not stored yet.
 pub(crate) struct MappingLogin {
-    pub(crate) response: crate::protocol::models::AuthenticateResponse,
+    pub(crate) response: AuthenticateResponse,
     pub(crate) guard: Option<UncommittedLogin>,
     pub(crate) username: String,
-    pub(crate) password: Option<crate::domain::security::Password>,
+    /// None for Quick Connect.
+    pub(crate) password: Option<Password>,
 }
 
 /// Own a newly issued password token until its binding commits. Cancellation
 /// of the request also retires it. Quick Connect tokens belong to the mapping.
 pub(crate) struct UncommittedLogin {
-    authorization: Arc<crate::auth::UserAuthorizationService>,
+    authorization: Arc<UserAuthorizationService>,
     pub(crate) retirement_id: i64,
 }
 impl Drop for UncommittedLogin {
@@ -64,128 +79,73 @@ pub(crate) struct BackendLogin {
     pub(crate) login: MappingLogin,
 }
 
-/// Independent authenticated identity over the shared transport. Each operation
-/// gets a fresh client: credentials are never shared by username or mutated in
-/// a process-global cache, and dropping this handle never revokes a durable
-/// Quick Connect credential. Logout is an explicit session-lifecycle action.
-pub(crate) struct AuthenticatedMapping {
-    pub(crate) client: Arc<JellyfinClient>,
-    pub(crate) user: jellyfin_api::models::User,
-    pub(crate) system_info: jellyfin_api::models::PublicSystemInfo,
-    credential_owner: CredentialOwner,
-}
-
-enum CredentialOwner {
-    TemporarySession,
-    SavedMapping,
-}
-
-impl AuthenticatedMapping {
-    /// Finish temporary work explicitly. Durable mapping credentials are not
-    /// owned by this operation and must never be revoked here.
-    pub(crate) async fn close(self) {
-        if matches!(self.credential_owner, CredentialOwner::TemporarySession) {
-            if let Err(error) = self.client.logout().await {
-                tracing::debug!(
-                    error = &error as &dyn std::error::Error,
-                    "Could not close temporary backend session"
-                );
-            }
-        }
-    }
-}
-
-/// Owned handles, built once at startup; clones share the same services.
+/// Signs in with saved backend mappings. Built once at startup; clones share
+/// the same services.
 #[derive(Clone)]
 pub(crate) struct MappingAuthenticator {
-    authorization: Arc<crate::auth::UserAuthorizationService>,
+    authorization: Arc<UserAuthorizationService>,
     mapping_locks: moka::future::Cache<i64, Arc<tokio::sync::Mutex<()>>>,
     failed_bindings: moka::future::Cache<(i64, i64, chrono::DateTime<chrono::Utc>), ()>,
     transport: reqwest::Client,
-    admin_password: crate::domain::security::Password,
 }
 
 impl MappingAuthenticator {
-    fn mapped_password(
-        &self,
-        user: &LocalUser,
-        mapping: &ServerMapping,
-        verified_password: Option<&crate::domain::security::Password>,
-    ) -> Result<crate::domain::security::Password, MappingAuthenticationError> {
-        Ok(self.authorization.decrypt_server_mapping_password(
-            mapping,
-            &user.local_credential.mapping_key(),
-            &(&self.admin_password).into(),
-            verified_password,
-            Some(&self.admin_password),
-        )?)
+    pub(crate) fn new(
+        authorization: Arc<UserAuthorizationService>,
+        transport: reqwest::Client,
+    ) -> Self {
+        Self {
+            authorization,
+            mapping_locks: moka::future::Cache::builder()
+                .time_to_idle(std::time::Duration::from_secs(3600))
+                .build(),
+            failed_bindings: moka::future::Cache::builder()
+                .time_to_live(std::time::Duration::from_secs(600))
+                .build(),
+            transport,
+        }
     }
 
     /// Validate ambiguous legacy credentials remotely before the local password
-    /// transaction. Temporary validation sessions are closed even if the later
-    /// mapping upgrade fails. Callers must first verify the local password.
+    /// transaction. Callers must first verify the local password.
     pub(crate) async fn prepare_password_change(
         &self,
-        user: &LocalUser,
-        servers: &crate::servers::ServerStorageService,
-        verified_password: &crate::domain::security::Password,
+        user_id: &str,
+        servers: &ServerStorageService,
+        verified_password: &Password,
     ) -> Result<(), MappingAuthenticationError> {
-        let mappings = self
-            .authorization
-            .upgrade_mappings_with_verified_password(
-                &user.id,
-                verified_password,
-                Some(&self.admin_password),
-            )
-            .await?;
-        for mapping in mappings {
-            if mapping.credential_format != crate::auth::service::CredentialFormat::Legacy {
-                continue;
+        let users = &self.authorization;
+        let mappings = users.list_upgraded_mappings(user_id, Some(verified_password));
+        for mapping in mappings.await? {
+            if mapping.credential_format == CredentialFormat::Legacy {
+                let server = servers.get_server_by_id(mapping.server_id).await?;
+                let server = server.ok_or(MappingAuthenticationError::MissingServer)?;
+                let login = self.authenticate(&server, &mapping, Some(verified_password));
+                login.await?.close().await;
             }
-            let server = servers
-                .get_server_by_id(mapping.server_id)
-                .await?
-                .ok_or(MappingAuthenticationError::MissingServer)?;
-            self.validate_owner(user, &server, &mapping)?;
-            let password = self.mapped_password(user, &mapping, Some(verified_password))?;
-            crate::auth::temporary_login::TemporaryLogin::open(
-                &self.transport,
-                &server,
-                "validation",
-                mapping.auth.username(),
-                &password,
-            )
-            .await?
-            .close()
-            .await;
-            self.authorization
-                .upgrade_validated_password_mapping(&mapping, &password)
-                .await?;
         }
         Ok(())
     }
+
+    /// Sign in with a name and password.
     pub(crate) async fn authenticate_password(
         &self,
         server: &Server,
         username: &str,
-        password: &crate::domain::security::Password,
+        password: &Password,
         client_info: ClientInfo,
     ) -> Result<MappingLogin, MappingAuthenticationError> {
-        let client = JellyfinClient::new_with_client(
-            server.url.as_str(),
-            client_info,
-            self.transport.clone(),
-        )?;
-        let response: crate::protocol::models::AuthenticateResponse = client
+        let url = server.url.as_str();
+        let client = JellyfinClient::new_with_client(url, client_info, self.transport.clone())?;
+        let response: AuthenticateResponse = client
             .authenticate_by_name_typed(username, password.as_str())
             .await?;
         // Jellyfin issues the token before SQLite can record it. Once this write
         // commits, retirement survives a process exit even before binding.
-        let retirement_id = match self
+        let reserved = self
             .authorization
-            .reserve_retirement(server.url.as_str(), &response.access_token)
-            .await
-        {
+            .reserve_retirement(url, &response.access_token);
+        let retirement_id = match reserved.await {
             Ok(id) => id,
             Err(error) => {
                 client.with_token(response.access_token).await;
@@ -205,23 +165,6 @@ impl MappingAuthenticator {
             password: Some(password.clone()),
         })
     }
-    pub(crate) fn new(
-        authorization: Arc<crate::auth::UserAuthorizationService>,
-        transport: reqwest::Client,
-        admin_password: crate::domain::security::Password,
-    ) -> Self {
-        Self {
-            authorization,
-            mapping_locks: moka::future::Cache::builder()
-                .time_to_idle(std::time::Duration::from_secs(3600))
-                .build(),
-            failed_bindings: moka::future::Cache::builder()
-                .time_to_live(std::time::Duration::from_secs(600))
-                .build(),
-            transport,
-            admin_password,
-        }
-    }
 
     /// The lock that serializes password attempts for one mapping.
     async fn mapping_lock(&self, mapping_id: i64) -> Arc<tokio::sync::Mutex<()>> {
@@ -238,10 +181,6 @@ impl MappingAuthenticator {
         mapping_id: i64,
     ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
         self.mapping_lock(mapping_id).await.try_lock_owned().ok()
-    }
-
-    pub(crate) async fn logout_login(&self, token: &str) -> Result<(), sqlx::Error> {
-        self.authorization.revoke_login(token).await
     }
 
     pub(crate) async fn logout_worker(&self) {
@@ -284,7 +223,7 @@ impl MappingAuthenticator {
         loop {
             // Claim the entry before network I/O. A lost acknowledgement or a
             // stopped worker leaves it eligible for another idempotent attempt.
-            let row: Option<(i64, String, String)> = sqlx::query_as(
+            let row: Option<(i64, String, EncryptedPassword)> = sqlx::query_as(
                 "UPDATE pending_upstream_logouts SET attempts=attempts+1,
                     next_attempt=unixepoch()+min(3600,60*(1 << min(attempts,6)))
                  WHERE id=(SELECT id FROM pending_upstream_logouts
@@ -296,23 +235,14 @@ impl MappingAuthenticator {
             let Some((id, url, encrypted)) = row else {
                 break;
             };
-            let token = match self.authorization.decrypt_session_token(encrypted) {
-                Ok(token) => token,
-                Err(_) => {
-                    tracing::warn!(logout_id = id, "Could not decrypt queued logout");
-                    continue;
-                }
+            let Ok(token) = self.authorization.decrypt_session_token(&encrypted) else {
+                tracing::warn!(logout_id = id, "Could not decrypt queued logout");
+                continue;
             };
-            let client = match JellyfinClient::new_with_client(
-                &url,
-                crate::config::CLIENT_INFO.clone(),
-                self.transport.clone(),
-            ) {
-                Ok(client) => client,
-                Err(_) => {
-                    tracing::warn!(logout_id = id, "Invalid queued logout URL");
-                    continue;
-                }
+            let device_id = crate::config::CLIENT_INFO.device_id.clone();
+            let Ok(client) = backend_client(&self.transport, &url, device_id) else {
+                tracing::warn!(logout_id = id, "Invalid queued logout URL");
+                continue;
             };
             client.with_token(token).await;
             match client.logout().await {
@@ -331,44 +261,34 @@ impl MappingAuthenticator {
         Ok(())
     }
 
-    pub(crate) async fn ensure_key_sessions(
-        &self,
-        user: &LocalUser,
-        login_id: i64,
-        servers: &crate::servers::ServerStorageService,
-    ) -> Result<(), sqlx::Error> {
-        self.ensure_sessions(user, login_id, servers, false).await
-    }
-
+    /// Sign a login in on mapped servers it has no session on. The caller waits
+    /// for the first one, and briefly for the rest if it reads `library_request`s.
     pub(crate) async fn ensure_sessions(
         &self,
         user: &LocalUser,
         login_id: i64,
-        servers: &crate::servers::ServerStorageService,
+        servers: &ServerStorageService,
         library_request: bool,
     ) -> Result<(), sqlx::Error> {
-        use jellyswarrm_media::ServerId;
         let bindings = self
             .authorization
             .session_bindings(&user.id, login_id)
             .await?;
         let mut usable = false;
         let mut missing = Vec::new();
-        for &(mapping_id, server_id, rejected, bound, updated_at) in bindings.iter() {
-            if servers
-                .server_status(ServerId::new(server_id))
-                .await
-                .is_healthy()
-            {
-                usable |= bound;
-                if !bound
-                    && !rejected
-                    && !self
-                        .failed_bindings
-                        .contains_key(&(login_id, mapping_id, updated_at))
-                {
-                    missing.push(mapping_id);
-                }
+        for binding in bindings.iter() {
+            let &SessionBinding {
+                mapping_id,
+                updated_at,
+                ..
+            } = binding;
+            if !servers.is_online(binding.server_id).await {
+                continue;
+            }
+            usable |= binding.bound;
+            let failed = (login_id, mapping_id, updated_at);
+            if !binding.bound && !binding.rejected && !self.failed_bindings.contains_key(&failed) {
+                missing.push(mapping_id);
             }
         }
 
@@ -422,7 +342,6 @@ impl MappingAuthenticator {
         login_id: i64,
         mapping_id: i64,
     ) -> Result<(), sqlx::Error> {
-        let _changed = crate::auth::service::AuthChange;
         use sqlx::{FromRow, Row};
         let pool = &self.authorization.pool;
         // Recheck under the mapping lock. Another login may have observed a rejection.
@@ -444,38 +363,24 @@ impl MappingAuthenticator {
         let mapping = ServerMapping::from_row(&row)?;
         let server = Server::from_session_join_row(&row)?;
         // Use the original login metadata, never headers from a later request.
-        let device = crate::protocol::authorization::Authorization {
+        let mut device = Authorization {
             client: row.try_get("client")?,
             device: row.try_get("device")?,
             device_id: row.try_get("device_id")?,
             version: row.try_get("version")?,
             token: None,
         };
-        let player = row.try_get::<Option<i64>, _>("api_key_id")?.is_none();
-        let _device_guard = if player {
-            self.authorization.lock_preserved_device(&device).await
-        } else {
-            None
-        };
-        if _device_guard.is_some()
-            && !self
-                .authorization
-                .login_exists(&user.id, Some(login_id))
-                .await?
-        {
-            return Ok(());
+        let users = &self.authorization;
+        let mut _device_guard = None;
+        // Only a player's device can also be signed in elsewhere.
+        if row.try_get::<Option<i64>, _>("api_key_id")?.is_none() {
+            _device_guard = users.lock_preserved_device(&device).await;
+            if _device_guard.is_some() && !users.login_exists(&user.id, Some(login_id)).await? {
+                return Ok(());
+            }
+            device = users.upstream_login_device(&device);
         }
-        let device = if player {
-            self.authorization.upstream_login_device(&device)
-        } else {
-            device
-        };
-        let info = ClientInfo {
-            device_id: device.device_id.clone(),
-            client: device.client,
-            device: device.device,
-            version: device.version,
-        };
+        let info = device.client_info();
         let Some(login) = self
             .automatic_login(user, &server, &mapping, info, login_id)
             .await?
@@ -527,7 +432,7 @@ impl MappingAuthenticator {
                     .execute(&self.authorization.pool)
                     .await?;
                     if updated.rows_affected() > 0 {
-                        drop(crate::auth::service::AuthChange);
+                        drop(AuthChange);
                         tracing::warn!(mapping_id, "Jellyfin rejected the saved password. Update the mapping to resume automatic sign-in");
                     }
                 }
@@ -547,13 +452,7 @@ impl MappingAuthenticator {
         user: &LocalUser,
         server: &Server,
         mapping: &ServerMapping,
-    ) -> Result<
-        Option<(
-            crate::auth::service::AuthorizationSession,
-            Option<UncommittedLogin>,
-        )>,
-        sqlx::Error,
-    > {
+    ) -> Result<Option<(AuthorizationSession, Option<UncommittedLogin>)>, sqlx::Error> {
         let lock = self.mapping_lock(mapping.id).await;
         let _guard = lock.lock().await;
         let current = sqlx::query_as::<_, ServerMapping>(
@@ -577,9 +476,9 @@ impl MappingAuthenticator {
         else {
             return Ok(None);
         };
-        let session = crate::auth::service::AuthorizationSession {
+        let session = AuthorizationSession {
             user_id: user.id.clone(),
-            device: crate::protocol::device::Device {
+            device: Device {
                 client: info.client,
                 device: info.device,
                 device_id: info.device_id,
@@ -592,57 +491,25 @@ impl MappingAuthenticator {
         Ok(Some((session, login.guard)))
     }
 
-    fn validate_owner(
+    /// A client with a mapping's Quick Connect token, once the backend confirms
+    /// that it still belongs to the same account.
+    async fn quick_connect(
         &self,
         user: &LocalUser,
         server: &Server,
         mapping: &ServerMapping,
-    ) -> Result<(), MappingAuthenticationError> {
-        if mapping.user_id != user.id || mapping.server_id != server.id {
-            return Err(MappingAuthenticationError::WrongOwner);
-        }
-        Ok(())
-    }
-
-    async fn validated_token(
-        &self,
-        user: &LocalUser,
-        server: &Server,
-        mapping: &ServerMapping,
-    ) -> Result<(String, User), MappingAuthenticationError> {
-        self.validate_owner(user, server, mapping)?;
-        let MappingAuth::QuickConnect {
-            backend_user_id, ..
-        } = &mapping.auth
-        else {
-            return Err(MappingAuthenticationError::WrongKind);
-        };
-        let token = self
-            .authorization
-            .decrypt_mapping_token(
-                mapping,
-                &user.local_credential.mapping_key(),
-                &(&self.admin_password).into(),
-            )
-            .map_err(MappingAuthenticationError::Credential)?;
-        let client = JellyfinClient::new_with_client(
-            server.url.as_str(),
-            ClientInfo {
-                device_id: mapping_device_id(server, &user.id),
-                ..crate::config::CLIENT_INFO.clone()
-            },
-            self.transport.clone(),
-        )
-        .map_err(MappingAuthenticationError::Backend)?;
+        backend_user_id: &str,
+    ) -> Result<(JellyfinClient, String, User), MappingAuthenticationError> {
+        let saved = self.authorization.decrypt_mapping(user, mapping, None)?;
+        let token = saved.secret.into_inner();
+        let device_id = mapping_device_id(server, &user.id);
+        let client = backend_client(&self.transport, server.url.as_str(), device_id)?;
         client.with_token(token.clone()).await;
-        let remote: User = client
-            .get_me_typed()
-            .await
-            .map_err(MappingAuthenticationError::Backend)?;
-        if remote.id != *backend_user_id {
+        let remote: User = client.get_me_typed().await?;
+        if remote.id != backend_user_id {
             return Err(MappingAuthenticationError::AccountChanged);
         }
-        Ok((token, remote))
+        Ok((client, token, remote))
     }
 
     /// The caller must have verified the local credential before supplying its
@@ -653,102 +520,97 @@ impl MappingAuthenticator {
         user: &LocalUser,
         server: &Server,
         mapping: &ServerMapping,
-        verified_password: Option<&crate::domain::security::Password>,
+        verified_password: Option<&Password>,
         client_info: ClientInfo,
     ) -> Result<MappingLogin, MappingAuthenticationError> {
-        self.validate_owner(user, server, mapping)?;
-        if matches!(mapping.auth, MappingAuth::QuickConnect { .. }) {
-            let (token, remote) = self.validated_token(user, server, mapping).await?;
-            return Ok(MappingLogin {
-                guard: None,
-                username: mapping.auth.username().to_owned(),
-                password: None,
-                response: crate::protocol::models::AuthenticateResponse {
-                    server_id: remote.server_id.clone(),
-                    session_info: crate::protocol::models::SessionInfo {
-                        user_id: remote.id.clone(),
-                        user_name: remote.name.clone(),
-                        server_id: remote.server_id.clone(),
-                        extra: Default::default(),
-                    },
-                    user: remote,
-                    access_token: token,
-                },
-            });
+        if mapping.user_id != user.id || mapping.server_id != server.id {
+            return Err(MappingAuthenticationError::WrongOwner);
         }
-        let password = self.mapped_password(user, mapping, verified_password)?;
-        self.authenticate_password(server, mapping.auth.username(), &password, client_info)
-            .await
-    }
-
-    pub(crate) async fn authenticate(
-        &self,
-        user: &LocalUser,
-        server: &Server,
-        mapping: &ServerMapping,
-    ) -> Result<AuthenticatedMapping, MappingAuthenticationError> {
-        self.validate_owner(user, server, mapping)?;
-        let client = Arc::new(
-            JellyfinClient::new_with_client(
-                server.url.as_str(),
-                ClientInfo {
-                    device_id: match mapping.auth {
-                        MappingAuth::Password { .. } => format!(
-                            "{}-{}",
-                            mapping_device_id(server, &user.id),
-                            uuid::Uuid::new_v4()
-                        ),
-                        MappingAuth::QuickConnect { .. } => mapping_device_id(server, &user.id),
-                    },
-                    ..crate::config::CLIENT_INFO.clone()
-                },
-                self.transport.clone(),
-            )
-            .map_err(MappingAuthenticationError::Backend)?,
-        );
-        let system_info = client
-            .get_public_system_info()
-            .await
-            .map_err(MappingAuthenticationError::Backend)?;
-        let remote_user = match &mapping.auth {
-            MappingAuth::QuickConnect { .. } => {
-                let (token, remote_user) = self.validated_token(user, server, mapping).await?;
-                client.with_token(token).await;
-                jellyfin_api::models::User {
-                    id: remote_user.id,
-                    name: remote_user.name,
-                    server_id: Some(remote_user.server_id),
-                    policy: None,
-                }
+        let backend_user_id = match &mapping.auth {
+            MappingAuth::Password { username, .. } => {
+                let users = &self.authorization;
+                let saved = users.decrypt_mapping(user, mapping, verified_password)?;
+                let login =
+                    self.authenticate_password(server, username, &saved.secret, client_info);
+                return login.await;
             }
-            MappingAuth::Password { .. } => {
-                let password = self.mapped_password(user, mapping, None)?;
-                let remote_user = client
-                    .authenticate_by_name(mapping.auth.username(), password.as_str())
-                    .await
-                    .map_err(MappingAuthenticationError::Backend)?;
-                if mapping.credential_format == crate::auth::service::CredentialFormat::Legacy {
-                    if let Err(error) = self
-                        .authorization
-                        .upgrade_validated_password_mapping(mapping, &password)
-                        .await
-                    {
-                        let _ = client.logout().await;
-                        return Err(MappingAuthenticationError::Storage(error));
-                    }
-                }
-                remote_user
-            }
+            MappingAuth::QuickConnect {
+                backend_user_id, ..
+            } => backend_user_id,
         };
-        Ok(AuthenticatedMapping {
-            client,
-            user: remote_user,
-            system_info,
-            credential_owner: match mapping.auth {
-                MappingAuth::Password { .. } => CredentialOwner::TemporarySession,
-                MappingAuth::QuickConnect { .. } => CredentialOwner::SavedMapping,
+        let login = self.quick_connect(user, server, mapping, backend_user_id);
+        let (_, access_token, user) = login.await?;
+        Ok(MappingLogin {
+            guard: None,
+            username: mapping.auth.username().to_owned(),
+            password: None,
+            response: AuthenticateResponse {
+                server_id: user.server_id.clone(),
+                session_info: SessionInfo {
+                    user_id: user.id.clone(),
+                    user_name: user.name.clone(),
+                    server_id: user.server_id.clone(),
+                    extra: Default::default(),
+                },
+                user,
+                access_token,
             },
         })
+    }
+
+    /// Sign in with the account `user_id` linked to `server`, for pages that
+    /// query it live. Close the login when done.
+    pub(crate) async fn sign_in(
+        &self,
+        user_id: &str,
+        server: &Server,
+    ) -> Result<TemporaryLogin, MappingAuthenticationError> {
+        let mapping = self.authorization.get_server_mapping(user_id, server.id);
+        let mapping = mapping.await?;
+        let mapping = mapping.ok_or(MappingAuthenticationError::NotMapped)?;
+        self.authenticate(server, &mapping, None).await
+    }
+
+    /// Like [`Self::sign_in`], with a mapping of `server` at hand.
+    pub(crate) async fn authenticate(
+        &self,
+        server: &Server,
+        mapping: &ServerMapping,
+        verified_password: Option<&Password>,
+    ) -> Result<TemporaryLogin, MappingAuthenticationError> {
+        let users = &self.authorization;
+        let user = users.get_user_by_id(&mapping.user_id).await?;
+        let user = user.filter(|_| mapping.server_id == server.id);
+        let user = user.ok_or(MappingAuthenticationError::WrongOwner)?;
+        let username = match &mapping.auth {
+            MappingAuth::Password { username, .. } => username,
+            MappingAuth::QuickConnect {
+                backend_user_id, ..
+            } => {
+                let login = self.quick_connect(&user, server, mapping, backend_user_id);
+                let (client, _, remote) = login.await?;
+                return Ok(TemporaryLogin {
+                    client,
+                    user: jellyfin_api::models::User {
+                        id: remote.id,
+                        name: remote.name,
+                        server_id: Some(remote.server_id),
+                        policy: None,
+                    },
+                    keeps_token: true,
+                });
+            }
+        };
+        let password = users
+            .decrypt_mapping(&user, mapping, verified_password)?
+            .secret;
+        let login = TemporaryLogin::open(&self.transport, server, "linked", username, &password);
+        let login = login.await?;
+        if let Err(error) = users.upgrade_validated_mapping(mapping, &password).await {
+            login.close().await;
+            return Err(error.into());
+        }
+        Ok(login)
     }
 }
 
@@ -758,15 +620,18 @@ pub(crate) fn mapping_device_id(server: &Server, user_id: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::{
-        auth::service::UserAuthorizationService, config::AppConfig, persistence::MIGRATOR,
-    };
-    use std::sync::Arc;
     use wiremock::{
         matchers::{header_regex, method, path},
         Mock, MockServer, ResponseTemplate,
     };
+
+    use crate::{
+        domain::security::EncryptionKey,
+        persistence::MIGRATOR,
+        test_support::{viewer, MediaFixture},
+    };
+
+    use super::*;
 
     #[tokio::test]
     async fn logout_backoff_needs_no_writer_and_still_retires_expired_entries() {
@@ -779,7 +644,6 @@ mod tests {
         let auth = MappingAuthenticator::new(
             Arc::new(UserAuthorizationService::new(pool.clone())),
             reqwest::Client::new(),
-            AppConfig::default().password,
         );
         sqlx::query("INSERT INTO servers(name,url) VALUES('Backend','http://example.test')")
             .execute(&pool)
@@ -815,47 +679,25 @@ mod tests {
 
     #[tokio::test]
     async fn client_login_accepts_verified_legacy_password_without_registering_a_session() {
-        use crate::{
-            auth::service::CredentialFormat,
-            domain::security::{encrypt_password, HashedPassword},
-        };
         use wiremock::matchers::body_json;
         let backend = MockServer::start().await;
-        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        MIGRATOR.run(&pool).await.unwrap();
-        let authorization = UserAuthorizationService::new(pool.clone());
+        let f = MediaFixture::in_memory().await;
+        let users = &f.user_authorization;
         let local_password = "local-password".into();
-        let user = authorization
-            .create_user("local", &local_password)
-            .await
-            .unwrap();
-        let server = Server::from_row(
-            sqlx::query(
-                "INSERT INTO servers (name, url, priority) VALUES ('Backend', ?, 100) RETURNING *",
-            )
-            .bind(backend.uri())
-            .fetch_one(&pool)
-            .await
-            .unwrap(),
-        )
-        .unwrap();
+        let user = users.create_user("local", &local_password).await.unwrap();
+        let server = f.add_server("Backend", &backend.uri(), 100).await;
         // Historic mappings could use raw local-password key material, rather
         // than the stored verifier. Only a verified login may supply that key.
+        let key = EncryptionKey::from_password("local-password");
         let mapping = ServerMapping {
             id: 1,
             user_id: user.id.clone(),
             server_id: server.id,
-            server_url: backend.uri(),
             auth: MappingAuth::Password {
                 username: "Remote".into(),
-                password: encrypt_password(
-                    &"remote-password".into(),
-                    &HashedPassword::from_hashed("local-password".into()),
-                )
-                .unwrap(),
+                password: key.encrypt(&"remote-password".into()).unwrap(),
             },
             credential_format: CredentialFormat::Legacy,
-            created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         };
         Mock::given(method("POST")).and(path("/Users/AuthenticateByName"))
@@ -865,223 +707,128 @@ mod tests {
                 "User":{"Id":"remote-id", "Name":"Remote", "ServerId":"backend", "Policy":{"IsAdministrator":false,"SyncPlayAccess":"None"}},
                 "AccessToken":"new-client-token", "ServerId":"backend", "SessionInfo":{"UserId":"remote-id","UserName":"Remote","ServerId":"backend"}
             }))).expect(1).mount(&backend).await;
-        let authenticator = MappingAuthenticator::new(
-            Arc::new(authorization.clone()),
-            reqwest::Client::new(),
-            "admin".into(),
-        );
+        let client = ClientInfo {
+            device_id: "client-device".into(),
+            ..ClientInfo::default()
+        };
+        let authenticator = &f.mapping_authenticator;
         let login = authenticator
-            .authenticate_login(
-                &user,
-                &server,
-                &mapping,
-                Some(&local_password),
-                ClientInfo {
-                    device_id: "client-device".into(),
-                    ..ClientInfo::default()
-                },
-            )
+            .authenticate_login(&user, &server, &mapping, Some(&local_password), client)
             .await
             .unwrap();
         assert_eq!(login.response.access_token, "new-client-token");
         assert_eq!(login.username, "Remote");
         assert_eq!(login.password.unwrap().as_str(), "remote-password");
-        assert!(authorization
+        assert!(users
             .list_server_mappings(&user.id)
             .await
             .unwrap()
             .is_empty());
         assert_eq!(backend.received_requests().await.unwrap().len(), 1);
-        backend.verify().await;
+
+        let client = ClientInfo::default();
+        assert!(matches!(
+            authenticator
+                .authenticate_login(&viewer(), &server, &mapping, None, client)
+                .await,
+            Err(MappingAuthenticationError::WrongOwner)
+        ));
+        assert_eq!(backend.received_requests().await.unwrap().len(), 1);
     }
 
     #[test]
     fn authentication_errors_keep_credential_causes_without_exposing_them() {
-        use std::error::Error;
-        let error = MappingAuthenticationError::Credential(
-            crate::auth::service::MappingCredentialError::Encryption(
-                crate::domain::security::EncryptionError::PasswordDecryptionFailed,
-            ),
-        );
-        let cause = error.source().unwrap();
-        assert!(cause
-            .downcast_ref::<crate::auth::service::MappingCredentialError>()
-            .is_some());
-        assert!(cause
-            .source()
+        let error = MappingAuthenticationError::from(EncryptionError::Decrypt);
+        assert!(std::error::Error::source(&error)
             .unwrap()
-            .downcast_ref::<crate::domain::security::EncryptionError>()
-            .is_some());
+            .is::<EncryptionError>());
         assert_eq!(error.to_string(), "Saved credential could not be decrypted");
     }
 
     #[tokio::test]
-    async fn validates_token_and_original_backend_account() {
+    async fn quick_connect_logins_check_the_account_and_never_end_its_token() {
         let upstream = MockServer::start().await;
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        MIGRATOR.run(&pool).await.unwrap();
-        let config = AppConfig::default();
-        let mapping_key =
-            crate::domain::security::MappingEncryptionKey::from_session_key(&config.session_key)
-                .unwrap();
-        let authorization = UserAuthorizationService::with_mapping_key(
-            pool.clone(),
-            mapping_key,
-            (&config.password).into(),
-        );
-        let authenticator = MappingAuthenticator::new(
-            Arc::new(authorization.clone()),
-            reqwest::Client::new(),
-            config.password,
-        );
-        let server = Server::from_row(
-            sqlx::query(
-                "INSERT INTO servers (name, url, priority) VALUES ('Backend', ?, 100) RETURNING *",
-            )
-            .bind(upstream.uri())
-            .fetch_one(&pool)
-            .await
-            .unwrap(),
-        )
-        .unwrap();
-        let local = authorization
+        let me = |id: &str| {
+            Mock::given(method("GET"))
+                .and(path("/Users/Me"))
+                .and(header_regex("authorization", "Token=\\\"saved-token\\\""))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "Id": id, "Name": "Remote", "ServerId": "upstream",
+                    "Policy": { "IsAdministrator": false, "SyncPlayAccess": "None" }
+                })))
+        };
+        let f = MediaFixture::in_memory().await;
+        let users = &f.user_authorization;
+        let server = f.add_server("Backend", &upstream.uri(), 100).await;
+        let local = users
             .create_user("local", &"password".into())
             .await
             .unwrap();
-        authorization
-            .add_quick_connect_mapping(
-                &local.id,
-                &server,
-                "Remote",
-                "backend-id",
-                "saved-token",
-                &local.local_credential.mapping_key(),
-            )
+        let sign_in = || f.mapping_authenticator.sign_in(&local.id, &server);
+        assert!(matches!(
+            sign_in().await,
+            Err(MappingAuthenticationError::NotMapped)
+        ));
+        users
+            .add_quick_connect_mapping(&local.id, &server, "Remote", "backend-id", "saved-token")
             .await
-            .unwrap();
-        let mapping = authorization
-            .get_server_mapping(&local.id, &server)
-            .await
-            .unwrap()
             .unwrap();
 
-        Mock::given(method("GET"))
-            .and(path("/Users/Me"))
-            .and(header_regex("authorization", "Token=\\\"saved-token\\\""))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "Id": "backend-id", "Name": "Remote", "ServerId": "upstream",
-                "Policy": { "IsAdministrator": false, "SyncPlayAccess": "None" }
-            })))
-            .mount(&upstream)
-            .await;
-        let (token, remote) = authenticator
-            .validated_token(&local, &server, &mapping)
-            .await
-            .unwrap();
-        assert_eq!(token, "saved-token");
-        assert_eq!(remote.id, "backend-id");
-
-        Mock::given(method("GET"))
-            .and(path("/System/Info/Public"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
-            .mount(&upstream)
-            .await;
-        let first = authenticator
-            .authenticate(&local, &server, &mapping)
-            .await
-            .unwrap();
-        let second = authenticator
-            .authenticate(&local, &server, &mapping)
-            .await
-            .unwrap();
-        assert!(!Arc::ptr_eq(&first.client, &second.client));
+        me("backend-id").mount(&upstream).await;
+        let first = sign_in().await.unwrap();
+        let second = sign_in().await.unwrap();
+        assert_eq!(first.user.id, "backend-id");
         first.client.with_token("changed-token".into()).await;
-        assert_eq!(
-            second.client.get_token().await.as_deref(),
-            Some("saved-token")
-        );
+        let token = second.client.get_token().await;
+        assert_eq!(token.as_deref(), Some("saved-token"));
         first.close().await;
         second.close().await;
-        assert!(upstream
-            .received_requests()
-            .await
-            .unwrap()
+        let requests = upstream.received_requests().await.unwrap();
+        assert!(requests
             .iter()
-            .all(|request| request.url.path() != "/Sessions/Logout"));
-        let mut wrong_owner = local.clone();
-        wrong_owner.id = "another-local-user".into();
-        let before = upstream.received_requests().await.unwrap().len();
-        assert!(authenticator
-            .authenticate(&wrong_owner, &server, &mapping)
-            .await
-            .is_err());
-        assert_eq!(upstream.received_requests().await.unwrap().len(), before);
+            .all(|request| request.url.path() == "/Users/Me"));
 
         upstream.reset().await;
-        Mock::given(method("GET"))
-            .and(path("/Users/Me"))
+        me("different-id").mount(&upstream).await;
+        assert!(matches!(
+            sign_in().await,
+            Err(MappingAuthenticationError::AccountChanged)
+        ));
+    }
+
+    #[tokio::test]
+    async fn password_logins_have_their_own_device_and_end_when_closed() {
+        let upstream = MockServer::start().await;
+        let f = MediaFixture::in_memory().await;
+        let users = &f.user_authorization;
+        let server = f.add_server("Backend", &upstream.uri(), 100).await;
+        let local = users
+            .create_user("local", &"password".into())
+            .await
+            .unwrap();
+        users
+            .add_server_mapping(&local.id, &server, "Remote", &"password".into())
+            .await
+            .unwrap();
+        Mock::given(path("/Users/AuthenticateByName"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "Id": "different-id", "Name": "Different", "ServerId": "upstream",
-                "Policy": { "IsAdministrator": false, "SyncPlayAccess": "None" }
+                "AccessToken":"temporary", "User":{"Id":"backend-id", "Name":"Remote"}
             })))
             .mount(&upstream)
             .await;
-        assert!(authenticator
-            .validated_token(&local, &server, &mapping)
-            .await
-            .is_err());
-
-        upstream.reset().await;
-        authorization
-            .add_server_mapping(
-                &local.id,
-                &server,
-                "Remote",
-                &"password".into(),
-                Some(&local.local_credential.mapping_key()),
-            )
-            .await
-            .unwrap();
-        let mapping = authorization
-            .get_server_mapping(&local.id, &server)
-            .await
-            .unwrap()
-            .unwrap();
-        Mock::given(method("GET"))
-            .and(path("/System/Info/Public"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
-            .mount(&upstream)
-            .await;
-        Mock::given(method("POST")).and(path("/Users/AuthenticateByName"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"AccessToken":"temporary", "User":{"Id":"backend-id", "Name":"Remote"}})))
-            .mount(&upstream).await;
-        Mock::given(method("POST"))
-            .and(path("/Sessions/Logout"))
+        Mock::given(path("/Sessions/Logout"))
             .respond_with(ResponseTemplate::new(204))
             .expect(2)
             .mount(&upstream)
             .await;
-        let first = authenticator
-            .authenticate(&local, &server, &mapping)
-            .await
-            .unwrap();
-        let second = authenticator
-            .authenticate(&local, &server, &mapping)
-            .await
-            .unwrap();
+        let sign_in = || f.mapping_authenticator.sign_in(&local.id, &server);
+        let first = sign_in().await.unwrap();
+        let second = sign_in().await.unwrap();
         let requests = upstream.received_requests().await.unwrap();
-        let logins: Vec<_> = requests
-            .iter()
-            .filter(|request| request.url.path() == "/Users/AuthenticateByName")
-            .collect();
-        assert_eq!(logins.len(), 2);
+        assert_eq!(requests.len(), 2);
         assert_ne!(
-            logins[0].headers["authorization"],
-            logins[1].headers["authorization"]
+            requests[0].headers["authorization"],
+            requests[1].headers["authorization"]
         );
         first.close().await;
         second.close().await;

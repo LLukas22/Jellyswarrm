@@ -40,11 +40,11 @@ pub(crate) async fn settings_page(State(state): State<ManagementState>) -> impl 
 }
 
 pub(crate) async fn settings_form(State(state): State<ManagementState>) -> impl IntoResponse {
-    let cfg = state.settings.read().await;
+    let cfg = state.config.read().await;
     let form = SettingsFormTemplate {
-        server_id: cfg.server_id.clone(),
-        public_address: cfg.public_address.clone(),
-        server_name: cfg.server_name.clone(),
+        server_id: cfg.server_id,
+        public_address: cfg.public_address,
+        server_name: cfg.server_name,
         include_server_name_in_media: cfg.include_server_name_in_media,
         auto_create_users_on_login: cfg.auto_create_users_on_login,
         deduplicate_media: cfg.deduplicate_media,

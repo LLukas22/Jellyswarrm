@@ -113,7 +113,7 @@ async fn bound(f: &Fixture, user: &LocalUser) -> Vec<usize> {
         .unwrap();
     assert!(matches!(credential, CallerCredential::Login(_)));
     let sessions = service
-        .sessions_for_credential(&user.id, credential)
+        .sessions(&user.id, Some(credential.login_id()))
         .await
         .unwrap();
     (0..f.upstreams.len())
@@ -247,6 +247,20 @@ async fn rejected_sign_in_fails_after_trying_every_server() {
     let (response, _) = try_sign_in(&f, "alice", "new-tv").await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     assert!(logins.iter().all(|logins| logins.count() == 1));
+}
+
+#[tokio::test]
+async fn a_wrong_local_password_never_reaches_a_server() {
+    let f = Fixture::new().await;
+    let logins = answer_logins(&f.upstreams[0], |_| (200, NOW)).await;
+    let users = &f.state.user_authorization;
+    users.create_user("locked", &"other".into()).await.unwrap();
+    users.create_user("open", &"".into()).await.unwrap();
+    for name in ["locked", "open"] {
+        let (response, _) = try_sign_in(&f, name, "new-tv").await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{name}");
+    }
+    assert_eq!(logins.count(), 0);
 }
 
 #[tokio::test]

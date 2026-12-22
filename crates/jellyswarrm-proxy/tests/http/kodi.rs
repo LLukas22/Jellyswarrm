@@ -20,16 +20,17 @@ async fn quick_connect(f: &Fixture) -> (String, String) {
         .fixture_user("kodi", &"password".into())
         .await
         .unwrap();
-    let (_, server) = f
+    let server = f
         .state
         .media_storage
-        .get_media_mapping_with_server(&f.items[1].as_str().into())
+        .item(&f.items[1].as_str().into())
         .await
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .server;
     f.state
         .user_authorization
-        .add_server_mapping(&user.id, &server, "kodi", &"password".into(), None)
+        .add_server_mapping(&user.id, &server, "kodi", &"password".into())
         .await
         .unwrap();
     f.state
@@ -387,10 +388,10 @@ async fn kodi_sync_queue_translates_user_and_changed_item_ids() {
         ("ItemsUpdated", ITEM),
         ("ItemsRemoved", REMOVED),
     ] {
-        let (mapping, server) = f
+        let crate::media::storage::MappedMember { mapping, server } = f
             .state
             .media_storage
-            .get_media_mapping_with_server(&result[field][0].as_str().unwrap().into())
+            .item(&result[field][0].as_str().unwrap().into())
             .await
             .unwrap()
             .unwrap();

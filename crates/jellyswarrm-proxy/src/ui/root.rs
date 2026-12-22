@@ -4,7 +4,7 @@ use axum::{extract::State, response::IntoResponse};
 use tracing::info;
 
 use crate::{
-    http::assets::JellyfinUiVersion,
+    handlers::system::{JellyfinUiVersion, JELLYFIN_UI_VERSION},
     ui::{
         auth::{AuthenticatedUser, UserRole},
         state::ManagementState,
@@ -21,7 +21,7 @@ pub(crate) struct UserIndexTemplate {
     pub(crate) build_hash: Option<&'static str>,
     pub(crate) ui_route: String,
     pub(crate) root: Option<String>,
-    pub(crate) jellyfin_ui_version: Option<JellyfinUiVersion>,
+    pub(crate) jellyfin_ui_version: Option<&'static JellyfinUiVersion>,
 }
 
 #[derive(Template)]
@@ -31,7 +31,7 @@ pub(crate) struct AdminIndexTemplate {
     pub(crate) build_hash: Option<&'static str>,
     pub(crate) ui_route: String,
     pub(crate) root: Option<String>,
-    pub(crate) jellyfin_ui_version: Option<JellyfinUiVersion>,
+    pub(crate) jellyfin_ui_version: Option<&'static JellyfinUiVersion>,
 }
 
 /// Root/home page
@@ -45,7 +45,7 @@ pub(crate) async fn index(
             build_hash: BUILD_HASH,
             ui_route: state.paths.ui_route(),
             root: state.paths.url_prefix(),
-            jellyfin_ui_version: state.jellyfin_ui_version,
+            jellyfin_ui_version: JELLYFIN_UI_VERSION.as_ref(),
         };
 
         crate::ui::render(template)
@@ -56,7 +56,7 @@ pub(crate) async fn index(
             build_hash: BUILD_HASH,
             ui_route: state.paths.ui_route(),
             root: state.paths.url_prefix(),
-            jellyfin_ui_version: state.jellyfin_ui_version,
+            jellyfin_ui_version: JELLYFIN_UI_VERSION.as_ref(),
         };
 
         crate::ui::render(template)

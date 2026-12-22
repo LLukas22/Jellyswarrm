@@ -1,6 +1,11 @@
 //! Resolve authorized virtual libraries and select deterministic backend routes.
+use jellyswarrm_media::VirtualItemId;
+
 use super::*;
-use crate::media::scope::{MediaCatalogScope, MediaScopeKind};
+use crate::media::{
+    scope::{MediaCatalogScope, MediaScopeKind},
+    storage::MediaMapping,
+};
 
 impl VirtualLibraryService {
     pub(crate) async fn resolve(
@@ -28,7 +33,7 @@ impl VirtualLibraryService {
         let viewer = access_scope.map(VirtualLibraryAccessScope::user_id);
         let automatic = kind == MediaScopeKind::Automatic;
         if automatic && viewer.is_none() {
-            return Ok(VirtualLibraryResolution::Empty { name: name.clone() });
+            return Ok(VirtualLibraryResolution::Empty);
         }
 
         // Both kinds use the latest complete viewer inventory, including an
@@ -85,27 +90,38 @@ impl VirtualLibraryService {
         Ok(result)
     }
 
-    pub(crate) async fn routing_target(
+    /// Every backend item behind a virtual ID: the item itself, each copy of a
+    /// merged one, or the library on each server. Empty for an unknown ID. All
+    /// routing goes through this list. Only libraries are limited to `scope`, so
+    /// callers can tell a forbidden item from an unknown one.
+    pub(crate) async fn copies(
         &self,
-        virtual_id: &str,
-        access_scope: Option<&VirtualLibraryAccessScope>,
-        required_server_id: Option<ServerId>,
-    ) -> Result<Option<MappedMember>, sqlx::Error> {
-        let VirtualLibraryResolution::Resolved(resolved) =
-            self.resolve(virtual_id, access_scope).await?
-        else {
+        id: &VirtualItemId,
+        scope: Option<&VirtualLibraryAccessScope>,
+    ) -> Result<Copies, sqlx::Error> {
+        let copies = self.media_storage.copies(id).await?;
+        if !copies.is_empty() {
+            return Ok(copies);
+        }
+        Ok(match self.resolve(id.as_str(), scope).await? {
+            VirtualLibraryResolution::Resolved(library) => library.members,
+            _ => copies,
+        })
+    }
+
+    /// The copy to use on an already chosen server, online or not.
+    pub(crate) async fn copy_on(
+        &self,
+        server: ServerId,
+        id: &VirtualItemId,
+        scope: Option<&VirtualLibraryAccessScope>,
+    ) -> Result<Option<MediaMapping>, sqlx::Error> {
+        if scope.is_some_and(|scope| !scope.allows(server)) {
             return Ok(None);
-        };
-        Ok(resolved
-            .members
-            .into_iter()
-            .filter(|member| {
-                VirtualLibraryAccessScope::permits(
-                    member.server.id,
-                    access_scope,
-                    required_server_id,
-                )
-            })
-            .max_by(MappedMember::compare_route))
+        }
+        let copies = self.copies(id, scope).await?;
+        let on_server = copies.iter().filter(|copy| copy.server.id == server);
+        let best = on_server.max_by(|a, b| a.compare_route(b));
+        Ok(best.map(|copy| copy.mapping.clone()))
     }
 }

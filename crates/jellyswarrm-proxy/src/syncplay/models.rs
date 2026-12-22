@@ -7,10 +7,6 @@ use serde::{Deserialize, Serialize};
 
 use uuid::Uuid;
 
-fn utc_now() -> DateTime<Utc> {
-    Utc::now()
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub(crate) enum GroupStateType {
@@ -20,9 +16,10 @@ pub(crate) enum GroupStateType {
     Playing,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub(crate) enum GroupQueueMode {
+    #[default]
     Queue,
     QueueNext,
 }
@@ -143,12 +140,8 @@ pub(crate) struct MovePlaylistItemRequestDto {
 pub(crate) struct QueueRequestDto {
     #[serde(default)]
     pub(crate) item_ids: Vec<String>,
-    #[serde(default = "default_queue_mode")]
+    #[serde(default)]
     pub(crate) mode: GroupQueueMode,
-}
-
-fn default_queue_mode() -> GroupQueueMode {
-    GroupQueueMode::Queue
 }
 
 #[multi_case_struct(pascal, camel)]
@@ -161,7 +154,7 @@ pub(crate) struct SeekRequestDto {
 #[multi_case_struct(pascal, camel)]
 #[derive(Debug, Deserialize)]
 pub(crate) struct BufferRequestDto {
-    #[serde(default = "utc_now")]
+    #[serde(default = "Utc::now")]
     pub(crate) when: DateTime<Utc>,
     #[serde(default)]
     pub(crate) position_ticks: i64,

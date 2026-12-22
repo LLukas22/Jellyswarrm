@@ -18,6 +18,12 @@ impl ServerId {
     }
 }
 
+impl From<i64> for ServerId {
+    fn from(value: i64) -> Self {
+        Self::new(value)
+    }
+}
+
 impl std::fmt::Display for ServerId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.0.fmt(f)

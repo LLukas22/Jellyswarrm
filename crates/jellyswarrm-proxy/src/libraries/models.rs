@@ -1,6 +1,6 @@
 //! Virtual library records, assignment errors, grouping modes, and access-scoped resolution results.
 
-use crate::media::storage::MappedMember;
+use crate::media::storage::Copies;
 use jellyswarrm_media::ServerId;
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -102,13 +102,13 @@ pub(crate) struct ResolvedVirtualLibrary {
     pub(crate) name: String,
     /// Accessible members report different types, so clients must not see one.
     pub(crate) mixed: bool,
-    pub(crate) members: Vec<MappedMember>,
+    pub(crate) members: Copies,
     pub(crate) catalog_scope_key: String,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) enum VirtualLibraryResolution {
     Unknown,
-    Empty { name: String },
+    Empty,
     Resolved(ResolvedVirtualLibrary),
 }

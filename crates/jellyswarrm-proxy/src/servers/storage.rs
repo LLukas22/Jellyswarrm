@@ -1,6 +1,5 @@
 //! Persist the backend registry and track availability through background health checks.
 use futures_util::StreamExt;
-use serde::{Deserialize, Serialize};
 use sqlx::{sqlite::SqliteRow, Row, SqlitePool};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -11,48 +10,37 @@ use jellyfin_api::{
     client::{ClientInfo, JellyfinClient},
     models::PublicSystemInfo,
 };
-
-use crate::config::MediaStreamingMode;
-use crate::domain::security::EncryptedPassword;
-use crate::servers::url::ServerUrl;
 use jellyswarrm_media::ServerId;
 
-#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq, Hash)]
+use crate::{
+    config::MediaStreamingMode,
+    domain::security::EncryptedPassword,
+    error::ApplicationError,
+    persistence::epochs::{Epoch, EpochCache, SERVERS},
+    servers::url::ServerUrl,
+};
+
+#[derive(Debug, Clone, Eq, PartialEq, Hash)]
 pub(crate) struct Server {
     pub(crate) id: ServerId,
     pub(crate) name: String,
     pub(crate) url: ServerUrl,
     pub(crate) priority: i32,
     pub(crate) media_streaming_mode: MediaStreamingMode,
-    pub(crate) created_at: chrono::DateTime<chrono::Utc>,
-    pub(crate) updated_at: chrono::DateTime<chrono::Utc>,
 }
 
 impl Server {
-    pub(crate) fn from_row(row: SqliteRow) -> Result<Self, sqlx::Error> {
-        Self::from_row_ref(&row)
-    }
-
-    pub(crate) fn from_row_ref(row: &SqliteRow) -> Result<Self, sqlx::Error> {
-        Self::from_columns(row, ["id", "name", "url", "created_at", "updated_at"])
+    pub(crate) fn from_row(row: &SqliteRow) -> Result<Self, sqlx::Error> {
+        Self::from_columns(row, ["id", "name", "url"])
     }
 
     pub(crate) fn from_session_join_row(row: &SqliteRow) -> Result<Self, sqlx::Error> {
-        Self::from_columns(
-            row,
-            [
-                "server_id",
-                "server_name",
-                "server_url_full",
-                "server_created_at",
-                "server_updated_at",
-            ],
-        )
+        Self::from_columns(row, ["server_id", "server_name", "server_url_full"])
     }
 
     fn from_columns(
         row: &SqliteRow,
-        [id, name, url, created_at, updated_at]: [&'static str; 5],
+        [id, name, url]: [&'static str; 3],
     ) -> Result<Self, sqlx::Error> {
         Ok(Server {
             id: ServerId::new(row.try_get(id)?),
@@ -63,8 +51,6 @@ impl Server {
                 .try_get::<String, _>("media_streaming_mode")?
                 .parse()
                 .unwrap_or(MediaStreamingMode::Redirect),
-            created_at: row.try_get(created_at)?,
-            updated_at: row.try_get(updated_at)?,
         })
     }
 }
@@ -79,27 +65,12 @@ pub(crate) fn parse_server_url_column(
     })
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, sqlx::FromRow)]
 pub(crate) struct ServerAdmin {
     pub(crate) id: i64,
-    pub(crate) server_id: ServerId,
     pub(crate) username: String,
     pub(crate) password: EncryptedPassword,
-    pub(crate) created_at: chrono::DateTime<chrono::Utc>,
     pub(crate) updated_at: chrono::DateTime<chrono::Utc>,
-}
-
-impl<'r> sqlx::FromRow<'r, SqliteRow> for ServerAdmin {
-    fn from_row(row: &SqliteRow) -> Result<Self, sqlx::Error> {
-        Ok(Self {
-            id: row.try_get("id")?,
-            server_id: ServerId::new(row.try_get("server_id")?),
-            username: row.try_get("username")?,
-            password: row.try_get("password")?,
-            created_at: row.try_get("created_at")?,
-            updated_at: row.try_get("updated_at")?,
-        })
-    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -110,24 +81,16 @@ pub(crate) enum ServerHealthStatus {
     Unhealthy(String),
 }
 
-impl ServerHealthStatus {
-    pub(crate) fn is_healthy(&self) -> bool {
-        matches!(self, ServerHealthStatus::Healthy(_))
-    }
-}
-
-const REGISTRY_DOMAINS: &[&crate::persistence::epochs::Epoch] =
-    &[&crate::persistence::epochs::SERVERS];
+const REGISTRY_DOMAINS: &[&Epoch] = &[&SERVERS];
 
 #[derive(Debug, Clone)]
 pub(crate) struct ServerStorageService {
     pool: SqlitePool,
     /// Every server, in priority order. The table is tiny and read by almost
     /// every request.
-    registry: crate::persistence::epochs::EpochCache<(), Arc<[Server]>>,
+    registry: EpochCache<(), Arc<[Server]>>,
     health_status: Arc<RwLock<HashMap<ServerId, ServerHealthStatus>>>,
-    pub(crate) http_client: reqwest::Client,
-    pub(crate) client_info: ClientInfo,
+    http_client: reqwest::Client,
 }
 
 impl ServerStorageService {
@@ -148,14 +111,9 @@ impl ServerStorageService {
             });
         Self {
             pool,
-            registry: crate::persistence::epochs::EpochCache::new(
-                REGISTRY_DOMAINS,
-                1,
-                std::time::Duration::from_secs(3600),
-            ),
+            registry: EpochCache::new(REGISTRY_DOMAINS, 1, std::time::Duration::from_secs(3600)),
             health_status: Arc::new(RwLock::new(HashMap::new())),
             http_client,
-            client_info: ClientInfo::default(),
         }
     }
 
@@ -165,17 +123,8 @@ impl ServerStorageService {
         url: &str,
         priority: i32,
         media_streaming_mode: MediaStreamingMode,
-    ) -> Result<ServerId, sqlx::Error> {
-        let url = match ServerUrl::parse(url) {
-            Ok(url) => url,
-            Err(_) => {
-                return Err(sqlx::Error::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "Invalid URL format",
-                )))
-            }
-        };
-
+    ) -> Result<ServerId, ApplicationError> {
+        let url = ServerUrl::parse(url).map_err(ApplicationError::invalid)?;
         let now = chrono::Utc::now();
 
         let result = sqlx::query(
@@ -192,7 +141,7 @@ impl ServerStorageService {
         .bind(now)
         .execute(&self.pool)
         .await?;
-        crate::persistence::epochs::SERVERS.bump();
+        SERVERS.bump();
 
         let server_id = ServerId::new(result.last_insert_rowid());
         info!(
@@ -208,14 +157,8 @@ impl ServerStorageService {
         url: &str,
         priority: i32,
         media_streaming_mode: MediaStreamingMode,
-    ) -> Result<ServerId, sqlx::Error> {
-        let url = ServerUrl::parse(url).map_err(|_| {
-            sqlx::Error::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "Invalid URL format",
-            ))
-        })?;
-
+    ) -> Result<ServerId, ApplicationError> {
+        let url = ServerUrl::parse(url).map_err(ApplicationError::invalid)?;
         let existing_id =
             sqlx::query_scalar::<_, i64>("SELECT id FROM servers WHERE RTRIM(TRIM(url), '/') = ?")
                 .bind(url.as_str())
@@ -228,22 +171,22 @@ impl ServerStorageService {
                 .await;
         };
 
-        sqlx::query(
-            r#"
-            UPDATE servers
-            SET name = ?, url = ?, priority = ?, media_streaming_mode = ?, updated_at = ?
-            WHERE id = ?
-            "#,
+        self.write(
+            sqlx::query(
+                r#"
+                UPDATE servers
+                SET name = ?, url = ?, priority = ?, media_streaming_mode = ?, updated_at = ?
+                WHERE id = ?
+                "#,
+            )
+            .bind(name)
+            .bind(url.as_str())
+            .bind(priority)
+            .bind(media_streaming_mode.to_string())
+            .bind(chrono::Utc::now())
+            .bind(existing_id),
         )
-        .bind(name)
-        .bind(url.as_str())
-        .bind(priority)
-        .bind(media_streaming_mode.to_string())
-        .bind(chrono::Utc::now())
-        .bind(existing_id)
-        .execute(&self.pool)
         .await?;
-        crate::persistence::epochs::SERVERS.bump();
 
         info!("Updated preconfigured server: {} ({})", name, url);
         Ok(ServerId::new(existing_id))
@@ -253,12 +196,8 @@ impl ServerStorageService {
         &self,
         id: ServerId,
     ) -> Result<Option<Server>, sqlx::Error> {
-        Ok(self
-            .registry()
-            .await?
-            .iter()
-            .find(|server| server.id == id)
-            .cloned())
+        let servers = self.registry().await?;
+        Ok(servers.iter().find(|server| server.id == id).cloned())
     }
 
     pub(crate) async fn list_servers(&self) -> Result<Vec<Server>, sqlx::Error> {
@@ -277,7 +216,7 @@ impl ServerStorageService {
                 )
                 .fetch_all(&self.pool)
                 .await?;
-                rows.into_iter()
+                rows.iter()
                     .map(Server::from_row)
                     .collect::<Result<Arc<[Server]>, sqlx::Error>>()
             })
@@ -325,23 +264,7 @@ impl ServerStorageService {
         query: sqlx::query::Query<'_, sqlx::Sqlite, sqlx::sqlite::SqliteArguments>,
     ) -> Result<bool, sqlx::Error> {
         let result = query.execute(&self.pool).await?;
-        crate::persistence::epochs::SERVERS.bump();
-        Ok(result.rows_affected() > 0)
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn delete_server_by_name(&self, name: &str) -> Result<bool, sqlx::Error> {
-        let result = sqlx::query(
-            r#"
-            DELETE FROM servers 
-            WHERE name = ?
-            "#,
-        )
-        .bind(name)
-        .execute(&self.pool)
-        .await?;
-        crate::persistence::epochs::SERVERS.bump();
-
+        SERVERS.bump();
         Ok(result.rows_affected() > 0)
     }
 
@@ -356,55 +279,32 @@ impl ServerStorageService {
 
     pub(crate) async fn check_servers_health(&self) {
         let servers = match self.list_servers().await {
-            Ok(s) => s,
+            Ok(servers) => servers,
             Err(e) => {
                 error!("Failed to list servers for health check: {}", e);
                 return;
             }
         };
+        let checks = servers.into_iter().map(|server| async move {
+            let info = match self.public_client(&server) {
+                Ok(client) => client.get_public_system_info().await,
+                Err(error) => Err(error),
+            };
+            let status = info.map_or_else(
+                |error| ServerHealthStatus::Unhealthy(error.to_string()),
+                ServerHealthStatus::Healthy,
+            );
+            (server.id, status)
+        });
+        let checks = futures_util::stream::iter(checks).buffer_unordered(5);
+        let statuses: Vec<_> = checks.collect().await;
 
-        let statuses: Vec<(ServerId, ServerHealthStatus)> =
-            futures_util::stream::iter(servers.into_iter().map(|server| {
-                let http_client = self.http_client.clone();
-                let client_info = self.client_info.clone();
-                async move {
-                    let client = match JellyfinClient::new_with_client(
-                        server.url.as_str(),
-                        client_info,
-                        http_client,
-                    ) {
-                        Ok(c) => c,
-                        Err(e) => {
-                            error!("Failed to create client for server {}: {}", server.name, e);
-                            return (server.id, ServerHealthStatus::Unhealthy(e.to_string()));
-                        }
-                    };
-
-                    let status = match client.get_public_system_info().await {
-                        Ok(info) => ServerHealthStatus::Healthy(info),
-                        Err(e) => ServerHealthStatus::Unhealthy(e.to_string()),
-                    };
-
-                    (server.id, status)
-                }
-            }))
-            .buffer_unordered(5)
-            .collect()
-            .await;
-
-        let mut lock = self.health_status.write().await;
+        let mut known = self.health_status.write().await;
         for (server_id, status) in statuses {
-            if let Some(old_status) = lock.get(&server_id) {
-                if *old_status == status {
-                    continue; // No change
-                } else {
-                    info!(
-                        "Server ID {} health status changed: {:?} -> {:?}",
-                        server_id, old_status, status
-                    );
-                }
+            if let Some(previous) = known.get(&server_id).filter(|known| **known != status) {
+                info!("Server ID {server_id} health status changed: {previous:?} -> {status:?}");
             }
-            lock.insert(server_id, status);
+            known.insert(server_id, status);
         }
     }
 
@@ -418,29 +318,33 @@ impl ServerStorageService {
             .clone()
     }
 
+    /// Whether the last health check reached the server.
+    pub(crate) async fn is_online(&self, server_id: ServerId) -> bool {
+        let health = self.health_status.read().await;
+        matches!(health.get(&server_id), Some(ServerHealthStatus::Healthy(_)))
+    }
+
+    /// For endpoints that need no login.
+    pub(crate) fn public_client(
+        &self,
+        server: &Server,
+    ) -> Result<JellyfinClient, jellyfin_api::error::Error> {
+        let http = self.http_client.clone();
+        JellyfinClient::new_with_client(server.url.as_str(), ClientInfo::default(), http)
+    }
+
     /// Get the best available server (highest priority, healthy, active)
     pub(crate) async fn get_best_server(&self) -> Result<Option<Server>, sqlx::Error> {
-        let servers = self.list_servers().await?;
-
-        if servers.is_empty() {
-            return Ok(None);
-        }
-
-        let mut best_healthy = None;
-        for server in &servers {
-            if self.server_status(server.id).await.is_healthy() {
-                best_healthy = Some(server);
-                break;
+        let servers = self.registry().await?;
+        for server in servers.iter() {
+            if self.is_online(server.id).await {
+                return Ok(Some(server.clone()));
             }
         }
-
-        if let Some(server) = best_healthy {
-            Ok(Some(server.clone()))
-        } else {
-            // Fallback to first if exists
+        if !servers.is_empty() {
             error!("No healthy servers found, falling back to first available server");
-            Ok(servers.into_iter().next())
         }
+        Ok(servers.first().cloned())
     }
 
     pub(crate) async fn add_server_admin(

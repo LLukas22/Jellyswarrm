@@ -1,5 +1,5 @@
 //! Manage virtual-library grouping, discovery, and member assignments in the administrative UI.
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc, time::Instant};
 
 use askama::Template;
 use axum::{
@@ -8,34 +8,40 @@ use axum::{
     response::{IntoResponse, Response},
     Form,
 };
+use futures_util::{stream, StreamExt};
+use jellyswarrm_media::ServerId;
 use serde::Deserialize;
+use tokio::sync::Mutex;
 use tracing::{error, info};
 
 use crate::{
-    application::admin::libraries::{DiscoveryIssue, DiscoveryStage},
+    auth::temporary_login::{AdminLoginError, AdminLogins},
     libraries::service::{collection_types_compatible, AssignLibraryError},
-    persistence::epochs::LIBRARIES,
-    ui::{render, state::ManagementState, UiError, UiResult},
+    persistence::epochs::{self, LIBRARIES},
+    servers::Server,
+    services::Services,
+    ui::{
+        library_views::{discovered, LibraryViews, ViewError, WINDOW},
+        render,
+        state::ManagementState,
+        UiError, UiResult,
+    },
 };
-use jellyswarrm_media::ServerId;
 
 #[derive(Template)]
 #[template(path = "admin/libraries.html")]
-pub(crate) struct LibrariesPageTemplate {
-    board: String,
+struct LibrariesPageTemplate {
+    merge_control: MergeLibrariesControlTemplate,
+    board: LibraryGroupsListTemplate,
     revision: u64,
-    pub(crate) merge_libraries: bool,
-    pub(crate) has_merge_libraries_error: bool,
-    pub(crate) merge_libraries_error: String,
-    pub(crate) ui_route: String,
+    ui_route: String,
 }
 
 #[derive(Template)]
 #[template(path = "admin/merge_libraries_control.html")]
 struct MergeLibrariesControlTemplate {
     merge_libraries: bool,
-    has_merge_libraries_error: bool,
-    merge_libraries_error: String,
+    error: Option<&'static str>,
     ui_route: String,
 }
 
@@ -117,55 +123,38 @@ pub(crate) struct UpdateMergeLibrariesForm {
 }
 
 pub(crate) async fn libraries_page(State(state): State<ManagementState>) -> UiResult {
-    let merge_libraries = state.settings.read().await.merge_libraries;
     let revision = LIBRARIES.current();
-    let board = library_board(&state, None).await?;
     Ok(render(LibrariesPageTemplate {
-        board: board.render().map_err(UiError::failed("Template error"))?,
+        merge_control: merge_control(&state, None).await,
+        board: library_board(&state, None).await?,
         revision,
-        merge_libraries,
-        has_merge_libraries_error: false,
-        merge_libraries_error: String::new(),
         ui_route: state.paths.ui_route(),
     }))
 }
 
-fn render_merge_libraries_control(
-    merge_libraries: bool,
-    ui_route: String,
-    error_message: Option<&str>,
-) -> Response {
-    let template = MergeLibrariesControlTemplate {
-        merge_libraries,
-        has_merge_libraries_error: error_message.is_some(),
-        merge_libraries_error: error_message.unwrap_or_default().to_string(),
-        ui_route,
-    };
-    render(template)
+async fn merge_control(
+    state: &ManagementState,
+    error: Option<&'static str>,
+) -> MergeLibrariesControlTemplate {
+    MergeLibrariesControlTemplate {
+        merge_libraries: state.config.read().await.merge_libraries,
+        error,
+        ui_route: state.paths.ui_route(),
+    }
 }
 
 pub(crate) async fn update_merge_libraries(
     State(state): State<ManagementState>,
     Form(form): Form<UpdateMergeLibrariesForm>,
 ) -> Response {
-    let ui_route = state.paths.ui_route();
-    let save_result = state
+    let saved = state
         .configuration
-        .set_library_merging(form.merge_libraries)
-        .await;
-
-    match save_result {
-        Ok(()) => render_merge_libraries_control(form.merge_libraries, ui_route, None),
-        Err(error) => {
-            error!("Failed to save automatic library merging setting: {error}");
-            let current_value = state.settings.read().await.merge_libraries;
-            render_merge_libraries_control(
-                current_value,
-                ui_route,
-                Some("Could not save this setting. The previous behavior is still active."),
-            )
-        }
-    }
+        .set_library_merging(form.merge_libraries);
+    let error = saved.await.err().map(|error| {
+        error!("Failed to save automatic library merging setting: {error}");
+        "Could not save this setting. The previous behavior is still active."
+    });
+    render(merge_control(&state, error).await)
 }
 
 #[derive(Deserialize)]
@@ -179,7 +168,7 @@ pub(crate) async fn check_libraries(
     State(state): State<ManagementState>,
     Query(check): Query<BoardCheck>,
 ) -> UiResult {
-    let issues = state.library_administration.refresh_if_due().await;
+    let issues = state.library_administration.discover(false).await;
     if issues.is_empty() && check.revision == LIBRARIES.current() {
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
@@ -187,13 +176,12 @@ pub(crate) async fn check_libraries(
 }
 
 pub(crate) async fn library_groups_list(State(state): State<ManagementState>) -> UiResult {
-    let issues = state.library_administration.refresh().await;
+    let issues = state.library_administration.discover(true).await;
     discovered_board(&state, issues).await
 }
 
-async fn discovered_board(state: &ManagementState, issues: Vec<DiscoveryIssue>) -> UiResult {
-    let errors = issues.into_iter().map(discovery_message).collect();
-    Ok(render(library_board(state, Some(errors)).await?))
+async fn discovered_board(state: &ManagementState, issues: Vec<String>) -> UiResult {
+    Ok(render(library_board(state, Some(issues)).await?))
 }
 
 async fn updated_board(state: &ManagementState) -> UiResult {
@@ -280,21 +268,6 @@ async fn library_board(
         ui_route: state.paths.ui_route(),
         discovery_errors,
     })
-}
-
-fn discovery_message(issue: DiscoveryIssue) -> String {
-    let server = issue.server.unwrap_or_default();
-    match issue.stage {
-        DiscoveryStage::Servers => "Could not load servers. Library discovery is incomplete.".into(),
-        DiscoveryStage::Users => "Could not load mapped users. Library discovery is incomplete.".into(),
-        DiscoveryStage::AdminCredentials => format!("{server}: could not load administrator credentials. Library discovery is incomplete."),
-        DiscoveryStage::Mapping => format!("{server}: could not load a user mapping. Library discovery is incomplete."),
-        DiscoveryStage::Authentication | DiscoveryStage::Inventory => match issue.user {
-            Some(user) => format!("{server}: could not refresh libraries for {user}. Showing previously discovered libraries where available."),
-            None => format!("{server}: could not fetch a complete library inventory. Showing previously discovered libraries where available."),
-        },
-        DiscoveryStage::Persistence => format!("{server}: could not save discovered libraries."),
-    }
 }
 
 pub(crate) async fn create_group(
@@ -405,22 +378,239 @@ pub(crate) async fn remove_member(
     updated_board(&state).await
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[derive(PartialEq, Eq)]
+struct DiscoveryKey {
+    url: String,
+    revision: u64,
+    admin: Option<(i64, chrono::DateTime<chrono::Utc>)>,
+    mappings: Option<epochs::Stamp>,
+}
+type LastDiscovery = Arc<Mutex<Option<(DiscoveryKey, Instant)>>>;
 
-    fn render_control(enabled: bool) -> String {
-        MergeLibrariesControlTemplate {
-            merge_libraries: enabled,
-            has_merge_libraries_error: false,
-            merge_libraries_error: String::new(),
-            ui_route: "admin".to_string(),
+const NO_CREDENTIALS: &str =
+    "could not load administrator credentials. Library discovery is incomplete.";
+const NO_INVENTORY: &str = "could not fetch a complete library inventory. Showing previously discovered libraries where available.";
+
+/// Finds the libraries of every server. An administrator sees all of them, so
+/// their list replaces the stored one. Linked users may see fewer, so theirs
+/// only add to it.
+#[derive(Clone)]
+pub(crate) struct LibraryAdministration {
+    services: Services,
+    views: LibraryViews,
+    admins: AdminLogins,
+    checks: moka::sync::Cache<ServerId, LastDiscovery>,
+}
+
+impl LibraryAdministration {
+    pub(crate) fn new(services: Services, views: LibraryViews, admins: AdminLogins) -> Self {
+        Self {
+            services,
+            views,
+            admins,
+            checks: moka::sync::Cache::new(1024),
         }
-        .render()
-        .unwrap()
     }
 
-    fn render_library_board() -> String {
+    /// Ask every server for its libraries, unless a recent answer still counts
+    /// and nobody insists. Returns what went wrong, for the page.
+    pub(crate) async fn discover(&self, force: bool) -> Vec<String> {
+        let servers = match self.services.server_storage.list_servers().await {
+            Ok(servers) => servers,
+            Err(error) => {
+                error!("Could not list servers for library discovery: {error}");
+                return vec!["Could not load servers. Library discovery is incomplete.".into()];
+            }
+        };
+        stream::iter(servers)
+            .map(|server| async move {
+                let refreshed = self.refresh_server(&server, force).await;
+                let issues = refreshed.unwrap_or_else(|issue| vec![issue.into()]);
+                stream::iter(issues).map(move |issue| format!("{}: {issue}", server.name))
+            })
+            .buffered(4)
+            .flatten()
+            .collect()
+            .await
+    }
+
+    async fn refresh_server(
+        &self,
+        server: &Server,
+        force: bool,
+    ) -> Result<Vec<String>, &'static str> {
+        // Serialize writes per backend. A slow inventory may never overwrite a
+        // newer explicit refresh, and concurrent page opens share its result.
+        let slot = self.checks.get_with(server.id, Default::default);
+        let mut last = slot.lock().await;
+        let admin = self.services.server_storage.get_server_admin(server.id);
+        let admin = admin.await.map_err(|_| NO_CREDENTIALS)?;
+        let key = DiscoveryKey {
+            url: server.url.as_str().to_owned(),
+            revision: self.views.revision(server.id),
+            admin: admin.as_ref().map(|a| (a.id, a.updated_at)),
+            mappings: admin.is_none().then(|| epochs::stamp(&[&epochs::AUTH])),
+        };
+        let recent = |(previous, at): &(DiscoveryKey, Instant)| {
+            *previous == key && at.elapsed() < WINDOW && self.views.caching_enabled()
+        };
+        if !force && last.as_ref().is_some_and(recent) {
+            return Ok(Vec::new());
+        }
+        *last = None;
+        let issues = if admin.is_some() {
+            self.discover_admin(server).await?;
+            Vec::new()
+        } else {
+            self.discover_mapped(server, force).await?
+        };
+        if issues.is_empty() {
+            *last = Some((key, Instant::now()));
+        }
+        Ok(issues)
+    }
+
+    async fn discover_admin(&self, server: &Server) -> Result<(), &'static str> {
+        let login = self.admins.open(server, "libraries").await;
+        let login = login.map_err(|error| match error {
+            AdminLoginError::Backend(_) => NO_INVENTORY,
+            _ => NO_CREDENTIALS,
+        })?;
+        let folders = login.client.get_media_folders(None).await;
+        login.close().await;
+        let libraries: Vec<_> = folders
+            .map_err(|_| NO_INVENTORY)?
+            .into_iter()
+            .filter_map(|folder| discovered(server.id, folder))
+            .collect();
+        self.services
+            .virtual_library_service
+            .replace_discovered_libraries(server.id, &libraries)
+            .await
+            .map_err(|_| "could not save discovered libraries.")
+    }
+
+    async fn discover_mapped(
+        &self,
+        server: &Server,
+        force: bool,
+    ) -> Result<Vec<String>, &'static str> {
+        let users = self.services.user_authorization.mapped_users(server.id);
+        let users = users
+            .await
+            .map_err(|_| "could not load mapped users. Library discovery is incomplete.")?;
+        let mut issues = Vec::new();
+        for user in users {
+            let refreshed = self.views.refresh_mapped_inventory(&user.id, server, force);
+            match refreshed.await {
+                Ok(()) => {}
+                Err(ViewError::Storage) => issues
+                    .push("could not load a user mapping. Library discovery is incomplete.".into()),
+                Err(_) => issues.push(format!(
+                    "could not refresh libraries for {}. Showing previously discovered libraries where available.",
+                    user.original_username
+                )),
+            }
+        }
+        Ok(issues)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use wiremock::{
+        matchers::{method, path},
+        Mock, MockServer, ResponseTemplate,
+    };
+
+    use crate::{
+        config::MediaStreamingMode, domain::security::Password,
+        libraries::service::DiscoveredLibrary, test_support::MediaFixture,
+    };
+
+    use super::*;
+
+    #[tokio::test]
+    async fn additive_or_failed_discovery_preserves_inventory_but_complete_admin_inventory_can_prune(
+    ) {
+        let upstream = MockServer::start().await;
+        let fixture = MediaFixture::in_memory().await;
+        let services = &fixture.services;
+        let registry = &services.server_storage;
+        let libraries = &services.virtual_library_service;
+        let id = registry
+            .add_server("Backend", &upstream.uri(), 100, MediaStreamingMode::Proxy)
+            .await
+            .unwrap();
+        libraries
+            .track_discovered_libraries(&[DiscoveredLibrary {
+                server_id: id,
+                original_library_id: "existing".into(),
+                name: "Movies".into(),
+                collection_type: "movies".into(),
+            }])
+            .await
+            .unwrap();
+        let password = Password::from("admin-key");
+        let operation = LibraryAdministration::new(
+            services.clone(),
+            LibraryViews::new(services.clone()),
+            AdminLogins::new(registry.clone(), &password, reqwest::Client::new()),
+        );
+        assert!(operation.discover(true).await.is_empty());
+        assert_eq!(
+            libraries.list_discovered_libraries().await.unwrap().len(),
+            1
+        );
+        registry
+            .add_server_admin(
+                id,
+                "admin",
+                &AdminLogins::key(&password)
+                    .encrypt(&"password".into())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        Mock::given(method("POST")).and(path("/Users/AuthenticateByName"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"AccessToken":"admin-token", "User":{"Id":"admin", "Name":"Admin"}})))
+            .mount(&upstream).await;
+        // Unmatched inventory fetch fails: not evidence for deleting old rows.
+        let problems = operation.discover(true).await;
+        assert!(problems
+            .iter()
+            .any(|problem| problem == &format!("Backend: {NO_INVENTORY}")));
+        assert_eq!(
+            libraries.list_discovered_libraries().await.unwrap().len(),
+            1
+        );
+        Mock::given(method("GET"))
+            .and(path("/Library/MediaFolders"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"Items":[]})))
+            .mount(&upstream)
+            .await;
+        assert!(operation.discover(true).await.is_empty());
+        let reads = upstream.received_requests().await.unwrap().len();
+        assert!(operation.discover(false).await.is_empty());
+        assert_eq!(upstream.received_requests().await.unwrap().len(), reads);
+        assert!(operation.discover(true).await.is_empty());
+        assert!(upstream.received_requests().await.unwrap().len() > reads);
+        assert!(libraries
+            .list_discovered_libraries()
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    fn control(enabled: bool) -> MergeLibrariesControlTemplate {
+        MergeLibrariesControlTemplate {
+            merge_libraries: enabled,
+            error: None,
+            ui_route: "admin".to_string(),
+        }
+    }
+
+    fn board() -> LibraryGroupsListTemplate {
         LibraryGroupsListTemplate {
             groups: vec![LibraryGroupView {
                 virtual_id: "group-id".to_string(),
@@ -448,13 +638,11 @@ mod tests {
             ui_route: "admin".to_string(),
             discovery_errors: None,
         }
-        .render()
-        .unwrap()
     }
 
     #[test]
     fn automatic_merge_control_is_checked_when_enabled() {
-        let html = render_control(true);
+        let html = control(true).render().unwrap();
 
         assert!(html.contains("name=\"merge_libraries\""));
         assert!(html.contains("checked"));
@@ -463,7 +651,7 @@ mod tests {
 
     #[test]
     fn automatic_merge_control_is_unchecked_when_disabled() {
-        let html = render_control(false);
+        let html = control(false).render().unwrap();
 
         assert!(html.contains("name=\"merge_libraries\""));
         assert!(!html.contains("checked"));
@@ -473,17 +661,18 @@ mod tests {
     #[test]
     fn libraries_page_contains_one_automatic_merge_control() {
         let html = LibrariesPageTemplate {
-            board: String::new(),
+            merge_control: control(true),
+            board: board(),
             revision: 42,
-            merge_libraries: true,
-            has_merge_libraries_error: false,
-            merge_libraries_error: String::new(),
             ui_route: "admin".to_string(),
         }
         .render()
         .unwrap();
 
         assert_eq!(html.matches("name=\"merge_libraries\"").count(), 1);
+        // Both parts are markup, not escaped text.
+        assert!(html.contains("<article id=\"merge-libraries-control\""));
+        assert!(html.contains("<div class=\"library-board\""));
     }
 
     #[test]
@@ -508,7 +697,7 @@ mod tests {
 
     #[test]
     fn library_board_renders_draggable_libraries_and_drop_zones() {
-        let html = render_library_board();
+        let html = board().render().unwrap();
 
         assert!(html.contains("data-library-card"));
         assert!(html.contains("data-library-drag-handle"));
@@ -520,7 +709,7 @@ mod tests {
 
     #[test]
     fn library_board_keeps_an_accessible_assignment_form() {
-        let html = render_library_board();
+        let html = board().render().unwrap();
 
         assert!(html.contains("class=\"library-assignment-form\""));
         assert!(html.contains("name=\"group_virtual_id\""));
@@ -531,7 +720,7 @@ mod tests {
 
     #[test]
     fn library_board_offers_search_filters_and_pagination() {
-        let html = render_library_board();
+        let html = board().render().unwrap();
         assert!(html.contains("data-library-search"));
         assert!(html.contains("data-library-server-filter"));
         assert!(html.contains("data-library-assignment-filter"));

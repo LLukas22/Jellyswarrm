@@ -4,7 +4,7 @@ use super::*;
 #[tokio::test]
 async fn production_authentication_wiring_logs_in_with_encrypted_mappings_and_reuses_stored_sessions(
 ) {
-    use crate::domain::security::{EncryptedPassword, MappingEncryptionKey};
+    use crate::domain::security::{EncryptedPassword, EncryptionKey};
     use wiremock::{
         matchers::{body_json, header_regex, method, path},
         Mock, ResponseTemplate,
@@ -20,7 +20,6 @@ async fn production_authentication_wiring_logs_in_with_encrypted_mappings_and_re
                 &server,
                 "remote-alice",
                 &"remote-password".into(),
-                Some(&f.user.local_credential.mapping_key()),
             )
             .await
             .unwrap();
@@ -65,7 +64,7 @@ async fn production_authentication_wiring_logs_in_with_encrypted_mappings_and_re
     assert_eq!(login["User"]["Name"], "alice");
 
     let config = f.state.config.read().await.clone();
-    let mapping_key = MappingEncryptionKey::from_session_key(&config.session_key).unwrap();
+    let mapping_key = EncryptionKey::for_mappings(&config.session_key).unwrap();
     let mappings: Vec<(String, String)> = sqlx::query_as(
         "SELECT mapped_password, credential_format FROM server_mappings WHERE user_id = ?",
     )
@@ -85,8 +84,7 @@ async fn production_authentication_wiring_logs_in_with_encrypted_mappings_and_re
             "remote-password"
         );
     }
-    let session_key =
-        MappingEncryptionKey::for_authorization_sessions(&config.session_key).unwrap();
+    let session_key = EncryptionKey::for_authorization_sessions(&config.session_key).unwrap();
     let sessions: Vec<String> =
         sqlx::query_scalar("SELECT jellyfin_token FROM login_sessions WHERE user_id = ?")
             .bind(&f.user.id)
@@ -109,7 +107,7 @@ async fn production_authentication_wiring_logs_in_with_encrypted_mappings_and_re
         .unwrap();
     let (_, credential) = rebuilt.resolve_credential(token).await.unwrap().unwrap();
     let sessions = rebuilt
-        .sessions_for_credential(&f.user.id, credential)
+        .sessions(&f.user.id, Some(credential.login_id()))
         .await
         .unwrap();
     assert_eq!(sessions.len(), 2);
@@ -257,7 +255,7 @@ async fn concurrent_tv_logins_route_and_revoke_independently() {
         assert_eq!(owner.id, f.user.id);
         assert_eq!(
             service
-                .sessions_for_credential(&owner.id, credential)
+                .sessions(&owner.id, Some(credential.login_id()))
                 .await
                 .unwrap()
                 .len(),
@@ -381,7 +379,7 @@ async fn mapping_relinked_during_login_skips_only_that_backend() {
     let mut backends = Vec::new();
     for server in f.state.server_storage.list_servers().await.unwrap() {
         let mapping = service
-            .get_server_mapping_by_server_id(&f.user.id, server.id)
+            .get_server_mapping(&f.user.id, server.id)
             .await
             .unwrap()
             .unwrap();
@@ -418,7 +416,6 @@ async fn mapping_relinked_during_login_skips_only_that_backend() {
             &backends[1].server,
             "new-owner",
             &"new-password".into(),
-            Some(&f.user.local_credential.mapping_key()),
         )
         .await
         .unwrap();
@@ -431,7 +428,7 @@ async fn mapping_relinked_during_login_skips_only_that_backend() {
     let (_, credential) = service.resolve_credential(&token).await.unwrap().unwrap();
     assert_eq!(
         service
-            .sessions_for_credential(&f.user.id, credential)
+            .sessions(&f.user.id, Some(credential.login_id()))
             .await
             .unwrap()
             .len(),
@@ -527,21 +524,22 @@ async fn placeholder_logins_coexist_and_an_unbound_key_signs_in_on_first_use() {
         .unwrap();
     let key_login = crate::auth::service::CallerCredential::ApplicationKey(login_id);
     assert!(service
-        .sessions_for_credential(&f.user.id, key_login)
+        .sessions(&f.user.id, Some(key_login.login_id()))
         .await
         .unwrap()
         .is_empty());
     let hydrate = || {
-        f.state.mapping_authenticator.ensure_key_sessions(
+        f.state.mapping_authenticator.ensure_sessions(
             &f.user,
             login_id,
             &f.state.server_storage,
+            false,
         )
     };
     tokio::try_join!(hydrate(), hydrate()).unwrap();
     assert_eq!(
         service
-            .sessions_for_credential(&f.user.id, key_login)
+            .sessions(&f.user.id, Some(key_login.login_id()))
             .await
             .unwrap()
             .len(),
@@ -554,11 +552,13 @@ async fn placeholder_logins_coexist_and_an_unbound_key_signs_in_on_first_use() {
 
 #[tokio::test]
 async fn admin_revocation_disconnects_a_player_without_another_client_request() {
+    use crate::handlers::sessions::operations::maintenance_loop;
     use futures_util::StreamExt;
     let f = Fixture::new().await;
     let mut socket = f.socket("tv").await;
-    let operations = f.state.sessions.clone();
-    let task = tokio::spawn(async move { operations.maintenance_loop(0).await });
+    let services = f.state.services.clone();
+    let task = tokio::spawn(async move { maintenance_loop(&services, 0).await });
+
     f.state
         .user_authorization
         .delete_all_sessions_for_user(&f.user.id)
@@ -595,7 +595,7 @@ async fn rejected_key_password_is_shared_across_keys_and_restarts_until_relinked
     let hydrate = |id| {
         f.state
             .mapping_authenticator
-            .ensure_key_sessions(&f.user, id, servers)
+            .ensure_sessions(&f.user, id, servers, false)
     };
 
     // Unknown/offline backends receive no automatic authentication traffic.
@@ -617,13 +617,9 @@ async fn rejected_key_password_is_shared_across_keys_and_restarts_until_relinked
             .await;
     }
     tokio::try_join!(hydrate(first), hydrate(second)).unwrap();
-    let fresh = MappingAuthenticator::new(
-        service.clone(),
-        reqwest::Client::new(),
-        f.state.config.read().await.password.clone(),
-    );
+    let fresh = MappingAuthenticator::new(service.clone(), reqwest::Client::new());
     fresh
-        .ensure_key_sessions(&f.user, second, servers)
+        .ensure_sessions(&f.user, second, servers, false)
         .await
         .unwrap();
     for backend in &f.upstreams {
@@ -632,7 +628,7 @@ async fn rejected_key_password_is_shared_across_keys_and_restarts_until_relinked
     }
     let server = servers.list_servers().await.unwrap().remove(0);
     service
-        .add_server_mapping(&f.user.id, &server, "alice", &"corrected".into(), None)
+        .add_server_mapping(&f.user.id, &server, "alice", &"corrected".into())
         .await
         .unwrap();
     for backend in &f.upstreams {
@@ -644,14 +640,14 @@ async fn rejected_key_password_is_shared_across_keys_and_restarts_until_relinked
             }))).expect(count).mount(backend).await;
     }
     fresh
-        .ensure_key_sessions(&f.user, second, servers)
+        .ensure_sessions(&f.user, second, servers, false)
         .await
         .unwrap();
     assert_eq!(
         service
-            .sessions_for_credential(
+            .sessions(
                 &f.user.id,
-                crate::auth::service::CallerCredential::ApplicationKey(second)
+                Some(crate::auth::service::CallerCredential::ApplicationKey(second).login_id())
             )
             .await
             .unwrap()
@@ -682,7 +678,7 @@ async fn healthy_key_session_remains_available_during_slow_backend_login() {
     let hydrate = || {
         f.state
             .mapping_authenticator
-            .ensure_key_sessions(&f.user, id, &f.state.server_storage)
+            .ensure_sessions(&f.user, id, &f.state.server_storage, false)
     };
     tokio::time::timeout(Duration::from_secs(2), async {
         tokio::try_join!(hydrate(), hydrate()).unwrap();
@@ -888,13 +884,7 @@ async fn check_live_mapping(connected: bool) {
     let mapping = f
         .state
         .user_authorization
-        .add_server_mapping(
-            &f.user.id,
-            &server,
-            "new-alice",
-            &"saved-password".into(),
-            None,
-        )
+        .add_server_mapping(&f.user.id, &server, "new-alice", &"saved-password".into())
         .await
         .unwrap();
     if let Some(mut socket) = socket {
@@ -906,7 +896,7 @@ async fn check_live_mapping(connected: bool) {
                 assert_eq!(event["Data"]["ViewsChanged"], true);
                 if f.state
                     .user_authorization
-                    .get_user_sessions(&f.user.id)
+                    .sessions(&f.user.id, None)
                     .await
                     .unwrap()
                     .len()

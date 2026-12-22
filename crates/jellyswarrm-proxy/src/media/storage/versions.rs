@@ -1,5 +1,7 @@
 //! Resolve version groups, parent groups, and observed media-source routes.
-use super::*;
+use sqlx::FromRow;
+
+use super::{models::select_members, *};
 
 impl MediaStorageService {
     /// Resolve episode continuity from persisted catalog identity, not the
@@ -78,25 +80,13 @@ impl MediaStorageService {
         &self,
         virtual_media_id: &VirtualItemId,
     ) -> Result<Option<MediaVersionGroup>, sqlx::Error> {
-        let row = sqlx::query(
-            r#"
-            SELECT
-                group_row.id,
-                group_id.virtual_media_id,
-                group_row.scope_id,
-                group_row.published,
-                group_row.ambiguous
-            FROM movie_version_group_ids group_id
-            JOIN movie_version_groups group_row ON group_row.id = group_id.group_id
-            WHERE group_id.virtual_media_id = ?
-            "#,
+        sqlx::query_as(
+            "SELECT group_id AS id, virtual_media_id FROM movie_version_group_ids
+             WHERE virtual_media_id = ?",
         )
         .bind(virtual_media_id.normalized().into_string())
         .fetch_optional(&self.pool)
-        .await?;
-        row.as_ref()
-            .map(Self::media_version_group_from_row)
-            .transpose()
+        .await
     }
 
     /// Detail-only reverse lookup. Never infer a group from memberships that
@@ -133,7 +123,6 @@ impl MediaStorageService {
                 WHERE member_mapping_id = (SELECT id FROM media_mappings WHERE virtual_media_id = ?)
             )
             SELECT DISTINCT group_row.id, group_id.virtual_media_id,
-                group_row.scope_id, group_row.published, group_row.ambiguous,
                 scope.scope_key, route.member_mapping_id
             FROM routes route
             JOIN movie_version_groups group_row ON group_row.id = route.group_id
@@ -159,7 +148,7 @@ impl MediaStorageService {
             if !MediaCatalogScope::belongs_to(&key, viewer) {
                 continue;
             }
-            let group = Self::media_version_group_from_row(&row)?;
+            let group = MediaVersionGroup::from_row(&row)?;
             let member_id: i64 = row.try_get("member_mapping_id")?;
             let members = self.get_media_version_members(group.id).await?;
             let Some(member) = members.iter().find(|member| member.mapping.id == member_id) else {
@@ -178,17 +167,7 @@ impl MediaStorageService {
         Ok(result)
     }
 
-    #[cfg(test)]
     pub(crate) async fn get_media_parent_group_id(
-        &self,
-        virtual_media_id: &VirtualItemId,
-        viewer: &str,
-    ) -> Result<Option<VirtualItemId>, sqlx::Error> {
-        self.get_media_parent_group_id_for_scope(virtual_media_id, viewer, None)
-            .await
-    }
-
-    pub(crate) async fn get_media_parent_group_id_for_scope(
         &self,
         virtual_media_id: &VirtualItemId,
         viewer: &str,
@@ -303,39 +282,15 @@ impl MediaStorageService {
     pub(crate) async fn get_media_version_members(
         &self,
         group_id: i64,
-    ) -> Result<Vec<MappedMember>, sqlx::Error> {
-        Ok(self
-            .version_members
-            .get_or_load(group_id, async {
-                self.load_media_version_members(group_id)
-                    .await
-                    .map(Arc::from)
-            })
-            .await?
-            .to_vec())
+    ) -> Result<Copies, sqlx::Error> {
+        self.version_members
+            .get_or_load(group_id, self.load_media_version_members(group_id))
+            .await
     }
 
-    async fn load_media_version_members(
-        &self,
-        group_id: i64,
-    ) -> Result<Vec<MappedMember>, sqlx::Error> {
-        let rows = sqlx::query(
-            r#"
-            SELECT
-                m.id AS media_id,
-                m.virtual_media_id,
-                m.original_media_id,
-                m.server_id AS media_server_id,
-                m.server_url AS media_server_url,
-                m.created_at AS media_created_at,
-                s.id AS server_id,
-                s.name AS server_name,
-                s.url AS server_url_full,
-                s.priority,
-                s.media_streaming_mode,
-                s.created_at AS server_created_at,
-                s.updated_at AS server_updated_at
-            FROM movie_version_members vm
+    async fn load_media_version_members(&self, group_id: i64) -> Result<Copies, sqlx::Error> {
+        let members = sqlx::query_as::<_, MappedMember>(select_members!(
+            "FROM movie_version_members vm
             JOIN media_mappings m ON m.id = vm.media_mapping_id
             JOIN servers s ON s.id = m.server_id
             JOIN movie_version_groups version_group ON version_group.id = vm.group_id
@@ -349,105 +304,22 @@ impl MediaStorageService {
                   SELECT 1 FROM movie_version_aliases alias
                   WHERE alias.scope_id = vm.scope_id
                     AND alias.media_mapping_id = vm.media_mapping_id
-              )
-            "#,
-        )
-        .bind(group_id)
-        .fetch_all(&self.pool)
-        .await?;
-
-        rows.into_iter()
-            .map(|row| {
-                let mapping = MediaMapping {
-                    id: row.try_get("media_id")?,
-                    virtual_media_id: VirtualItemId::from(
-                        row.try_get::<String, _>("virtual_media_id")?,
-                    ),
-                    original_media_id: row.try_get("original_media_id")?,
-                    server_id: ServerId::new(row.try_get("media_server_id")?),
-                    server_url: row.try_get("media_server_url")?,
-                    created_at: row.try_get("media_created_at")?,
-                };
-                Ok(MappedMember {
-                    mapping,
-                    server: Server::from_session_join_row(&row)?,
-                })
-            })
-            .collect()
+              )"
+        ));
+        let members = members.bind(group_id).fetch_all(&self.pool).await?;
+        Ok(members.into())
     }
 
-    /// The preferred copy of a merged item on one server.
-    pub(crate) async fn member_on_server(
+    /// Remember which copy has which version. Copies that are not in
+    /// `refreshed_member_mapping_ids`, which may be inaccessible or offline,
+    /// are left untouched.
+    pub(crate) async fn store_media_version_sources(
         &self,
-        merged_id: &VirtualItemId,
-        server_id: ServerId,
-    ) -> Result<Option<MediaMapping>, sqlx::Error> {
-        let members = self
-            .get_media_version_members_by_virtual_id(merged_id)
-            .await?;
-        Ok(members
-            .into_iter()
-            .filter(|member| member.server.id == server_id)
-            .max_by(MappedMember::compare_route)
-            .map(|member| member.mapping))
-    }
-
-    pub(crate) async fn get_media_version_members_by_virtual_id(
-        &self,
-        group_virtual_id: &VirtualItemId,
-    ) -> Result<Vec<MappedMember>, sqlx::Error> {
-        let Some(group) = self.get_media_version_group(group_virtual_id).await? else {
-            return Ok(Vec::new());
-        };
-        self.get_media_version_members(group.id).await
-    }
-
-    /// Replaces source routing observations only for members included in this
-    /// detail response, leaving inaccessible or temporarily offline members
-    /// untouched.
-    pub(crate) async fn replace_media_version_sources(
-        &self,
+        coverage: VersionCoverage,
         group_id: i64,
         generation: ReconciliationGeneration,
         refreshed_member_mapping_ids: &[i64],
         observations: &[MediaVersionSourceObservation],
-    ) -> Result<bool, sqlx::Error> {
-        self.store_media_version_sources(
-            group_id,
-            generation.0,
-            refreshed_member_mapping_ids,
-            observations,
-            true,
-        )
-        .await
-    }
-
-    /// PlaybackInfo can be filtered by source, live stream, or client capabilities.
-    /// Record its positive observations without removing other advertised versions.
-    pub(crate) async fn observe_media_version_sources(
-        &self,
-        group_id: i64,
-        generation: ReconciliationGeneration,
-        member_mapping_ids: &[i64],
-        observations: &[MediaVersionSourceObservation],
-    ) -> Result<bool, sqlx::Error> {
-        self.store_media_version_sources(
-            group_id,
-            generation.0,
-            member_mapping_ids,
-            observations,
-            false,
-        )
-        .await
-    }
-
-    pub(super) async fn store_media_version_sources(
-        &self,
-        group_id: i64,
-        generation: i64,
-        refreshed_member_mapping_ids: &[i64],
-        observations: &[MediaVersionSourceObservation],
-        replace: bool,
     ) -> Result<bool, sqlx::Error> {
         let refreshed_members = refreshed_member_mapping_ids
             .iter()
@@ -476,7 +348,7 @@ impl MediaStorageService {
                AND EXISTS (SELECT 1 FROM movie_catalog_sightings s
                            WHERE s.scope_id = member.scope_id AND s.media_mapping_id = member.media_mapping_id)
              RETURNING scope_id",
-        ).bind(generation).bind(group_id).bind(&ids).bind(generation)
+        ).bind(generation.0).bind(group_id).bind(&ids).bind(generation.0)
             .fetch_all(&mut *transaction).await?;
         if scopes.len() != refreshed_members.len() || scopes.iter().any(|scope| *scope != scopes[0])
         {
@@ -484,7 +356,7 @@ impl MediaStorageService {
             return Ok(false);
         }
         let scope_id = scopes[0];
-        if replace {
+        if coverage == VersionCoverage::Complete {
             sqlx::query(
                 "DELETE FROM movie_version_sources WHERE scope_id = ? AND group_id = ?
                  AND member_mapping_id IN (SELECT value FROM json_each(?))",
@@ -511,7 +383,7 @@ impl MediaStorageService {
         Ok(true)
     }
 
-    pub(super) async fn upsert_movie_version_source_route(
+    async fn upsert_movie_version_source_route(
         transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         scope_id: i64,
         group_id: i64,
@@ -549,11 +421,12 @@ impl MediaStorageService {
         Ok(())
     }
 
+    /// The copy of a merged item that has this version of it.
     pub(crate) async fn get_media_version_source_route(
         &self,
         group_id: i64,
         source_virtual_id: &VirtualItemId,
-    ) -> Result<Option<MediaVersionSourceRoute>, sqlx::Error> {
+    ) -> Result<Option<MediaMapping>, sqlx::Error> {
         self.source_routes
             .get_or_load(
                 (group_id, source_virtual_id.normalized().into_string()),
@@ -566,22 +439,11 @@ impl MediaStorageService {
         &self,
         group_id: i64,
         source_virtual_id: &VirtualItemId,
-    ) -> Result<Option<MediaVersionSourceRoute>, sqlx::Error> {
-        let row = sqlx::query(
+    ) -> Result<Option<MediaMapping>, sqlx::Error> {
+        sqlx::query_as(
             r#"
-            SELECT
-                source.id AS source_id,
-                source.virtual_media_id AS source_virtual_media_id,
-                source.original_media_id AS source_original_media_id,
-                source.server_id AS source_server_id,
-                source.server_url AS source_server_url,
-                source.created_at AS source_created_at,
-                member.id AS member_id,
-                member.virtual_media_id AS member_virtual_media_id,
-                member.original_media_id AS member_original_media_id,
-                member.server_id AS member_server_id,
-                member.server_url AS member_server_url,
-                member.created_at AS member_created_at
+            SELECT member.id AS media_id, member.virtual_media_id, member.original_media_id,
+                member.server_id
             FROM movie_version_sources source_route
             JOIN movie_version_members version_member ON
                 version_member.scope_id = source_route.scope_id
@@ -604,41 +466,6 @@ impl MediaStorageService {
         .bind(group_id)
         .bind(source_virtual_id.normalized().into_string())
         .fetch_optional(&self.pool)
-        .await?;
-
-        Ok(row.map(|row| MediaVersionSourceRoute {
-            source_mapping: MediaMapping {
-                id: row.get("source_id"),
-                virtual_media_id: VirtualItemId::from(
-                    row.get::<String, _>("source_virtual_media_id"),
-                ),
-                original_media_id: row.get("source_original_media_id"),
-                server_id: ServerId::new(row.get("source_server_id")),
-                server_url: row.get("source_server_url"),
-                created_at: row.get("source_created_at"),
-            },
-            member_mapping: MediaMapping {
-                id: row.get("member_id"),
-                virtual_media_id: VirtualItemId::from(
-                    row.get::<String, _>("member_virtual_media_id"),
-                ),
-                original_media_id: row.get("member_original_media_id"),
-                server_id: ServerId::new(row.get("member_server_id")),
-                server_url: row.get("member_server_url"),
-                created_at: row.get("member_created_at"),
-            },
-        }))
-    }
-
-    pub(super) fn media_version_group_from_row(
-        row: &SqliteRow,
-    ) -> Result<MediaVersionGroup, sqlx::Error> {
-        Ok(MediaVersionGroup {
-            id: row.try_get("id")?,
-            virtual_media_id: VirtualItemId::from(row.try_get::<String, _>("virtual_media_id")?),
-            scope_id: row.try_get("scope_id")?,
-            published: row.try_get("published")?,
-            ambiguous: row.try_get::<i64, _>("ambiguous")? != 0,
-        })
+        .await
     }
 }

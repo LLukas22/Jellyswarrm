@@ -4,6 +4,7 @@ use crate::media::disjoint::DisjointSets;
 
 /// Rows per batched statement: at most five bound values each, well under
 /// SQLite's variable limit.
+///
 /// Only cache full batches. Each tail length otherwise leaves a distinct
 /// prepared statement with potentially thousands of bindings per connection.
 const BATCH_ROWS: usize = 500;
@@ -110,33 +111,12 @@ impl MediaStorageService {
         snapshots: &[MediaCatalogSnapshot],
         prune_missing_sources: bool,
     ) -> Result<HashMap<VirtualItemId, StableMediaGroup>, sqlx::Error> {
-        self.reconcile_media_catalog_with_coverage(
-            scope_key,
-            generation,
-            snapshots,
-            prune_missing_sources,
-            &MediaKind::ALL.into_iter().collect(),
-        )
-        .await
-    }
-
-    /// A complete source scan replaces sightings only for the types covered by
-    /// the query. Per-type watermarks also fence older full or filtered scans.
-    #[cfg(test)]
-    pub(crate) async fn reconcile_media_catalog_with_coverage(
-        &self,
-        scope_key: &str,
-        generation: ReconciliationGeneration,
-        snapshots: &[MediaCatalogSnapshot],
-        prune_missing_sources: bool,
-        complete_types: &BTreeSet<MediaKind>,
-    ) -> Result<HashMap<VirtualItemId, StableMediaGroup>, sqlx::Error> {
         self.reconcile_inventory(
             scope_key,
             generation,
             snapshots,
             prune_missing_sources,
-            complete_types,
+            &MediaKind::ALL.into_iter().collect(),
         )
         .await
     }
@@ -168,6 +148,8 @@ impl MediaStorageService {
         }
     }
 
+    /// A complete source scan replaces sightings only for the types covered by
+    /// the query. Per-type watermarks also fence older full or filtered scans.
     pub(super) async fn reconcile_inventory(
         &self,
         scope_key: &str,
@@ -453,31 +435,25 @@ impl MediaStorageService {
         plan: &InventoryPlan<'_>,
     ) -> Result<(), sqlx::Error> {
         let observed_at = chrono::Utc::now();
-        for chunk in plan.members.chunks(BATCH_ROWS) {
-            let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-                "INSERT INTO movie_version_members \
-                 (scope_id, media_mapping_id, aliases_generation, observed_at, media_kind) ",
-            );
-            query.push_values(chunk, |mut row, (mapping_id, kind)| {
+        Self::insert_batches(
+            transaction,
+            "INSERT INTO movie_version_members \
+             (scope_id, media_mapping_id, aliases_generation, observed_at, media_kind) ",
+            &plan.members,
+            |mut row, (mapping_id, kind)| {
                 row.push_bind(scope_id)
                     .push_bind(*mapping_id)
                     .push_bind(generation)
                     .push_bind(observed_at)
                     .push_bind(kind.as_str());
-            });
-            query.push(
-                " ON CONFLICT (scope_id, media_mapping_id) DO UPDATE SET \
-                    aliases_generation = excluded.aliases_generation, \
-                    media_kind = excluded.media_kind, \
-                    observed_at = excluded.observed_at \
-                 WHERE movie_version_members.aliases_generation < excluded.aliases_generation",
-            );
-            query
-                .build()
-                .persistent(chunk.len() == BATCH_ROWS)
-                .execute(&mut **transaction)
-                .await?;
-        }
+            },
+            " ON CONFLICT (scope_id, media_mapping_id) DO UPDATE SET \
+                aliases_generation = excluded.aliases_generation, \
+                media_kind = excluded.media_kind, \
+                observed_at = excluded.observed_at \
+             WHERE movie_version_members.aliases_generation < excluded.aliases_generation",
+        )
+        .await?;
         Self::execute_batches(
             transaction,
             "DELETE FROM movie_version_aliases
@@ -486,24 +462,19 @@ impl MediaStorageService {
             &plan.replace_aliases,
         )
         .await?;
-        for chunk in plan.aliases.chunks(BATCH_ROWS) {
-            let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-                "INSERT INTO movie_version_aliases (scope_id, media_mapping_id, provider, provider_id) ",
-            );
-            query.push_values(chunk, |mut row, (mapping_id, alias)| {
+        Self::insert_batches(
+            transaction,
+            "INSERT INTO movie_version_aliases (scope_id, media_mapping_id, provider, provider_id) ",
+            &plan.aliases,
+            |mut row, (mapping_id, alias)| {
                 row.push_bind(scope_id)
                     .push_bind(*mapping_id)
                     .push_bind(alias.storage_provider())
-                    .push_bind(alias.provider_id.clone());
-            });
-            query
-                .build()
-                .persistent(chunk.len() == BATCH_ROWS)
-                .execute(&mut **transaction)
-                .await?;
-        }
-
-        Ok(())
+                    .push_bind(&alias.provider_id);
+            },
+            "",
+        )
+        .await
     }
 
     async fn apply_sources(
@@ -528,34 +499,28 @@ impl MediaStorageService {
                 snapshot.server_id,
             )
             .await?;
-            let sighted = sighted.iter().copied().collect::<Vec<_>>();
-            for chunk in sighted.chunks(BATCH_ROWS) {
-                let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-                    "INSERT INTO movie_catalog_sightings \
-                     (source_id, scope_id, media_mapping_id, generation) ",
-                );
-                query.push_values(chunk, |mut row, mapping_id| {
+            // A complete source advances its own watermark below. Only
+            // partial sightings need an individual fence against late deletes.
+            let on_conflict = if snapshot.complete && all_types {
+                " ON CONFLICT (source_id, media_mapping_id) DO NOTHING"
+            } else {
+                " ON CONFLICT (source_id, media_mapping_id) DO UPDATE SET
+                  generation = excluded.generation WHERE generation < excluded.generation"
+            };
+            Self::insert_batches(
+                transaction,
+                "INSERT INTO movie_catalog_sightings \
+                 (source_id, scope_id, media_mapping_id, generation) ",
+                &sighted.iter().copied().collect::<Vec<_>>(),
+                |mut row, mapping_id| {
                     row.push_bind(source_id)
                         .push_bind(scope_id)
                         .push_bind(*mapping_id)
                         .push_bind(generation);
-                });
-                // A complete source advances its own watermark below. Only
-                // partial sightings need an individual fence against late deletes.
-                if snapshot.complete && all_types {
-                    query.push(" ON CONFLICT (source_id, media_mapping_id) DO NOTHING");
-                } else {
-                    query.push(
-                        " ON CONFLICT (source_id, media_mapping_id) DO UPDATE SET
-                        generation = excluded.generation WHERE generation < excluded.generation",
-                    );
-                }
-                query
-                    .build()
-                    .persistent(chunk.len() == BATCH_ROWS)
-                    .execute(&mut **transaction)
-                    .await?;
-            }
+                },
+                on_conflict,
+            )
+            .await?;
 
             if snapshot.complete {
                 for chunk in unseen.chunks(BATCH_ROWS) {
@@ -611,6 +576,26 @@ impl MediaStorageService {
             sqlx::query(sql)
                 .bind(scope_id)
                 .bind(serde_json::json!(chunk).to_string())
+                .execute(&mut **transaction)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Runs `insert` per batch of `rows`. `bind` adds the values of one row.
+    async fn insert_batches<T>(
+        transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        insert: &str,
+        rows: &[T],
+        bind: impl Fn(sqlx::query_builder::Separated<'_, sqlx::Sqlite, &'static str>, &T),
+        on_conflict: &str,
+    ) -> Result<(), sqlx::Error> {
+        for chunk in rows.chunks(BATCH_ROWS) {
+            let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(insert);
+            query.push_values(chunk, &bind).push(on_conflict);
+            query
+                .build()
+                .persistent(chunk.len() == BATCH_ROWS)
                 .execute(&mut **transaction)
                 .await?;
         }
@@ -1080,23 +1065,19 @@ impl MediaStorageService {
             &plan.reset_aliases,
         )
         .await?;
-        for chunk in plan.aliases.chunks(BATCH_ROWS) {
-            let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-                "INSERT INTO movie_version_group_aliases
-                 (scope_id, group_id, provider, provider_id) ",
-            );
-            query.push_values(chunk, |mut row, (group_id, alias)| {
+        Self::insert_batches(
+            transaction,
+            "INSERT INTO movie_version_group_aliases (scope_id, group_id, provider, provider_id) ",
+            &plan.aliases,
+            |mut row, (group_id, alias)| {
                 row.push_bind(scope_id)
                     .push_bind(*group_id)
                     .push_bind(alias.storage_provider())
                     .push_bind(&alias.provider_id);
-            });
-            query
-                .build()
-                .persistent(chunk.len() == BATCH_ROWS)
-                .execute(&mut **transaction)
-                .await?;
-        }
+            },
+            "",
+        )
+        .await?;
 
         for (&(ambiguous, published), groups) in &plan.new_groups {
             for chunk in groups.chunks(BATCH_ROWS) {

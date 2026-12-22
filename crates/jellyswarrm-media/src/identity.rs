@@ -212,11 +212,7 @@ impl MediaAlias {
         if item.item_type != BaseItemKind::Season {
             return None;
         }
-        let number = item
-            .extra
-            .get("IndexNumber")
-            .or_else(|| item.extra.get("indexNumber"))?
-            .as_i64()?;
+        let number = item.number("IndexNumber")?;
         if number < 0 {
             return None;
         }
@@ -233,14 +229,8 @@ impl MediaAlias {
         if item.item_type != BaseItemKind::Episode {
             return None;
         }
-        let number = |upper, lower| {
-            item.extra
-                .get(upper)
-                .or_else(|| item.extra.get(lower))?
-                .as_i64()
-        };
-        let season = number("ParentIndexNumber", "parentIndexNumber")?;
-        let episode = number("IndexNumber", "indexNumber")?;
+        let season = item.number("ParentIndexNumber")?;
+        let episode = item.number("IndexNumber")?;
         if season < 0 || episode < 0 {
             return None;
         }
@@ -257,19 +247,12 @@ impl MediaAlias {
     /// A combined episode is not a playback substitute for its first episode.
     /// Preserve legacy single-episode keys, but qualify ranges on every alias.
     fn episode_range_suffix(item: &MediaItem) -> Option<String> {
-        let end = item
-            .extra
-            .get("IndexNumberEnd")
-            .or_else(|| item.extra.get("indexNumberEnd"));
+        let end = item.extra.get("IndexNumberEnd");
         let Some(end) = end.filter(|value| !value.is_null()) else {
             return Some(String::new());
         };
         let end = end.as_i64()?;
-        let start = item
-            .extra
-            .get("IndexNumber")
-            .or_else(|| item.extra.get("indexNumber"))?
-            .as_i64()?;
+        let start = item.number("IndexNumber")?;
         if start < 0 || end < start {
             return None;
         }
@@ -475,7 +458,7 @@ mod tests {
         let missing = serde_json::from_value(json!({"Id": "season", "Type": "Season"})).unwrap();
         assert_eq!(MediaAlias::for_season(&missing, "show"), None);
         let specials =
-            serde_json::from_value(json!({"Id": "season", "Type": "Season", "indexNumber": 0}))
+            serde_json::from_value(json!({"Id": "season", "Type": "Season", "IndexNumber": 0}))
                 .unwrap();
         assert_eq!(
             MediaAlias::for_season(&specials, "show")

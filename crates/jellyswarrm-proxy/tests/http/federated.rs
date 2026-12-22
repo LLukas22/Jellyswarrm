@@ -1,18 +1,21 @@
 //! Route/admin assertions retained at the HTTP boundary.
-use crate::auth::service::UserAuthorizationService;
-use crate::test_support::catalog::{library_items, setup};
+
 use axum::extract::State;
 use hyper::StatusCode;
 use serde_json::{json, Value};
-use std::sync::Arc;
 use wiremock::{
     matchers::{method, path},
     Mock, ResponseTemplate,
 };
 
+use crate::test_support::{
+    analyzed,
+    catalog::{library_items, setup},
+};
+
 #[tokio::test]
 async fn routing_storage_failure_returns_internal_error_without_contacting_a_backend() {
-    let fixture = super::support::Fixture::new().await;
+    let fixture = crate::http_tests::support::Fixture::new().await;
     fixture.healthy().await;
     sqlx::query(
         "ALTER TABLE media_mappings RENAME COLUMN virtual_media_id TO unavailable_virtual_id",
@@ -47,7 +50,7 @@ async fn routing_storage_failure_returns_internal_error_without_contacting_a_bac
 
 #[tokio::test]
 async fn post_body_lookup_failure_is_internal_error_but_invalid_selection_is_bad_request() {
-    let fixture = super::support::Fixture::new().await;
+    let fixture = crate::http_tests::support::Fixture::new().await;
     fixture.healthy().await;
     let invalid = fixture
         .request(reqwest::Method::POST, "/BodyLookup", &fixture.user, "tv")
@@ -107,7 +110,7 @@ async fn http_catalog_input_validates_offline_ids_without_initial_backend_select
     for (_, server) in &sessions {
         state
             .user_authorization
-            .add_server_mapping(&user.id, server, "catalog-input", &"password".into(), None)
+            .add_server_mapping(&user.id, server, "catalog-input", &"password".into())
             .await
             .unwrap();
         state
@@ -145,12 +148,15 @@ async fn http_catalog_input_validates_offline_ids_without_initial_backend_select
                 .virtual_media_id,
         );
     }
-    let app = axum::Router::new()
-        .route(
-            "/Items",
-            axum::routing::get(crate::http::client_routes::catalog_read),
-        )
-        .with_state(state.services.clone());
+    let app = analyzed(
+        axum::Router::new()
+            .route(
+                "/Items",
+                axum::routing::get(crate::handlers::library::listing),
+            )
+            .with_state(state.services.clone()),
+        &state.services,
+    );
     let send = |uri: String| {
         let app = app.clone();
         let auth = format!("MediaBrowser Client=\"test\", Device=\"test\", DeviceId=\"test\", Version=\"1\", Token=\"{}\"", user.fixture_token);
@@ -185,13 +191,12 @@ async fn http_catalog_input_validates_offline_ids_without_initial_backend_select
         .any(|(key, value)| key == "GenreIds" && value == "genre"));
     let before = online.len();
 
-    // A concrete offline owner still has the legacy FORBIDDEN contract,
-    // rather than being redirected to the healthy source.
+    // A concrete offline owner is not replaced by the healthy source.
     assert_eq!(
         send(format!("/Items?SeriesId={}", facets[0].as_str()))
             .await
             .status(),
-        StatusCode::FORBIDDEN
+        StatusCode::SERVICE_UNAVAILABLE
     );
     assert_eq!(
         upstreams[1].received_requests().await.unwrap().len(),
@@ -201,7 +206,7 @@ async fn http_catalog_input_validates_offline_ids_without_initial_backend_select
     // Removing access to the offline source rejects its IDs before any fan-out.
     let mapping = state
         .user_authorization
-        .get_server_mapping_by_server_id(&user.id, sessions[0].1.id)
+        .get_server_mapping(&user.id, sessions[0].1.id)
         .await
         .unwrap()
         .unwrap();
@@ -250,12 +255,7 @@ async fn http_catalog_input_validates_offline_ids_without_initial_backend_select
 #[tokio::test]
 async fn admin_library_page_discovers_mapped_users_without_prior_catalog_requests() {
     use axum::response::IntoResponse;
-    let (mut state, pool, sessions, upstreams) = setup().await;
-    state.services.user_authorization = Arc::new(UserAuthorizationService::with_mapping_key(
-        pool,
-        crate::domain::security::MappingEncryptionKey::from_session_key(&[7; 64]).unwrap(),
-        (&state.config.read().await.password).into(),
-    ));
+    let (state, _, sessions, upstreams) = setup().await;
     let server = &sessions[0].1;
     Mock::given(method("GET"))
         .and(path("/System/Info/Public"))
@@ -270,7 +270,7 @@ async fn admin_library_page_discovers_mapped_users_without_prior_catalog_request
             .unwrap();
         state
             .user_authorization
-            .add_server_mapping(&user.id, server, username, &"password".into(), None)
+            .add_server_mapping(&user.id, server, username, &"password".into())
             .await
             .unwrap();
         let backend_id = format!("user-{index}");
@@ -343,10 +343,15 @@ async fn admin_library_page_discovers_mapped_users_without_prior_catalog_request
     );
 
     // Editing groups uses the completed cache, not another upstream discovery.
-    use crate::ui::admin::libraries::{
-        assign_library, create_group, delete_group, remove_member, rename_group, AssignLibraryForm,
-        CreateGroupForm, RemoveMemberForm, RenameGroupForm,
-    };
+    use crate::ui::admin::libraries::assign_library;
+    use crate::ui::admin::libraries::create_group;
+    use crate::ui::admin::libraries::delete_group;
+    use crate::ui::admin::libraries::remove_member;
+    use crate::ui::admin::libraries::rename_group;
+    use crate::ui::admin::libraries::AssignLibraryForm;
+    use crate::ui::admin::libraries::CreateGroupForm;
+    use crate::ui::admin::libraries::RemoveMemberForm;
+    use crate::ui::admin::libraries::RenameGroupForm;
     let request_count = upstreams[0].received_requests().await.unwrap().len();
     let created = create_group(
         State(management.clone()),
@@ -471,7 +476,7 @@ async fn check_web_album_sorting(sort_by: &str, ascending_names: &[&str]) {
     for (index, (_, server)) in sessions.iter().enumerate() {
         state
             .user_authorization
-            .add_server_mapping(&user.id, server, "album-viewer", &"password".into(), None)
+            .add_server_mapping(&user.id, server, "album-viewer", &"password".into())
             .await
             .unwrap();
         state
@@ -520,12 +525,15 @@ async fn check_web_album_sorting(sort_by: &str, ascending_names: &[&str]) {
             .await;
     }
     state.server_storage.check_servers_health().await;
-    let app = axum::Router::new()
-        .route(
-            "/Items",
-            axum::routing::get(crate::http::client_routes::catalog_read),
-        )
-        .with_state(state.services.clone());
+    let app = analyzed(
+        axum::Router::new()
+            .route(
+                "/Items",
+                axum::routing::get(crate::handlers::library::listing),
+            )
+            .with_state(state.services.clone()),
+        &state.services,
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}", listener.local_addr().unwrap());
     let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -611,15 +619,19 @@ async fn web_album_artist_sorting_http_integration() {
 
 #[tokio::test]
 async fn management_library_views_share_reads_and_recheck_mapping_access() {
-    use crate::ui::{
-        admin::libraries::{check_libraries, libraries_page, BoardCheck},
-        auth::{AuthenticatedUser, UiUser, UserRole},
-        user::media::{get_library_items, get_server_libraries, get_user_media, Pagination},
-    };
-    use axum::{
-        extract::{Path, Query},
-        response::IntoResponse,
-    };
+    use crate::ui::admin::libraries::check_libraries;
+    use crate::ui::admin::libraries::libraries_page;
+    use crate::ui::admin::libraries::BoardCheck;
+    use crate::ui::auth::AuthenticatedUser;
+    use crate::ui::auth::UiUser;
+    use crate::ui::auth::UserRole;
+    use crate::ui::user::media::get_library_items;
+    use crate::ui::user::media::get_server_libraries;
+    use crate::ui::user::media::get_user_media;
+    use crate::ui::user::media::Pagination;
+    use axum::extract::Path;
+    use axum::extract::Query;
+    use axum::response::IntoResponse;
     use wiremock::matchers::query_param;
     async fn html(response: impl IntoResponse) -> String {
         let response = response.into_response();
@@ -632,12 +644,7 @@ async fn management_library_views_share_reads_and_recheck_mapping_access() {
         )
         .unwrap()
     }
-    let (mut media, pool, sessions, upstreams) = setup().await;
-    media.services.user_authorization = Arc::new(UserAuthorizationService::with_mapping_key(
-        pool,
-        crate::domain::security::MappingEncryptionKey::from_session_key(&[7; 64]).unwrap(),
-        (&media.config.read().await.password).into(),
-    ));
+    let (media, _, sessions, upstreams) = setup().await;
     let state = crate::test_support::adapters::AdapterFixture::from_media(media)
         .await
         .management;
@@ -650,7 +657,7 @@ async fn management_library_views_share_reads_and_recheck_mapping_access() {
         .unwrap();
     let mapping = state
         .user_authorization
-        .add_server_mapping(&local.id, server, "remote", &"password".into(), None)
+        .add_server_mapping(&local.id, server, "remote", &"password".into())
         .await
         .unwrap();
     let viewer = || {

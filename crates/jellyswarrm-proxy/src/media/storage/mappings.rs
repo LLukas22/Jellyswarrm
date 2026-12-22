@@ -1,5 +1,5 @@
 //! Create, look up, cache, and delete stable proxy-to-backend media mappings.
-use super::*;
+use super::{models::select_members, *};
 use std::collections::HashMap;
 
 /// IDs per batched mapping statement: five bound values each, well under
@@ -173,37 +173,41 @@ impl MediaStorageService {
         jellyswarrm_media::normalize_media_id(s)
     }
 
-    /// Get media mapping by virtual media ID. Misses are cached too: a
-    /// virtual ID is a fresh random token, never one a client sent before.
-    pub(crate) async fn get_media_mapping_by_virtual(
-        &self,
-        virtual_media_id: &VirtualItemId,
-    ) -> Result<Option<MediaMapping>, sqlx::Error> {
-        let virtual_media_id = virtual_media_id.normalized();
-        self.by_virtual
-            .get_or_load(
-                virtual_media_id.as_str().to_owned(),
-                self.load_mapping_by_virtual(&virtual_media_id),
-            )
-            .await
+    /// Every backend item behind a virtual ID: the item itself, or each copy of a
+    /// merged one. Empty for an unknown ID.
+    pub(crate) async fn copies(&self, id: &VirtualItemId) -> Result<Copies, sqlx::Error> {
+        let item = self.load_item(id).await?;
+        if !item.is_empty() {
+            return Ok(item);
+        }
+        match self.get_media_version_group(id).await? {
+            Some(group) => self.get_media_version_members(group.id).await,
+            None => Ok(item),
+        }
     }
 
-    async fn load_mapping_by_virtual(
+    /// One backend's item by its own virtual ID, not a merged one.
+    pub(crate) async fn item(
         &self,
-        virtual_media_id: &VirtualItemId,
-    ) -> Result<Option<MediaMapping>, sqlx::Error> {
-        let mapping = sqlx::query_as::<_, MediaMapping>(
-            r#"
-            SELECT id, virtual_media_id, original_media_id, server_id, server_url, created_at
-            FROM media_mappings 
-            WHERE virtual_media_id = ?
-            "#,
-        )
-        .bind(virtual_media_id.as_str())
-        .fetch_optional(&self.pool)
-        .await?;
+        id: &VirtualItemId,
+    ) -> Result<Option<MappedMember>, sqlx::Error> {
+        Ok(self.load_item(id).await?.first().cloned())
+    }
 
-        Ok(mapping)
+    /// Misses are cached too: a virtual ID is a fresh random token, never one a
+    /// client sent before. A read that began before a registry commit may finish
+    /// with its earlier snapshot; the commit then discards it.
+    async fn load_item(&self, id: &VirtualItemId) -> Result<Copies, sqlx::Error> {
+        let id = id.normalized().into_string();
+        let load = async {
+            let item = sqlx::query_as::<_, MappedMember>(select_members!(
+                "FROM media_mappings m JOIN servers s ON s.id = m.server_id
+                 WHERE m.virtual_media_id = ?"
+            ));
+            let item = item.bind(&id).fetch_all(&self.pool).await?;
+            Ok(item.into())
+        };
+        self.items.get_or_load(id.clone(), load).await
     }
 
     /// Get media mapping by original media ID and server
@@ -213,111 +217,13 @@ impl MediaStorageService {
         server_id: ServerId,
     ) -> Result<Option<MediaMapping>, sqlx::Error> {
         let original_media_id = original_media_id.normalized();
-
-        let mapping = sqlx::query_as::<_, MediaMapping>(
-            r#"
-            SELECT id, virtual_media_id, original_media_id, server_id, server_url, created_at
-            FROM media_mappings 
-            WHERE original_media_id = ? AND server_id = ?
-            "#,
+        sqlx::query_as(
+            "SELECT id AS media_id, virtual_media_id, original_media_id, server_id
+             FROM media_mappings WHERE original_media_id = ? AND server_id = ?",
         )
         .bind(original_media_id)
         .bind(server_id.as_i64())
         .fetch_optional(&self.pool)
-        .await?;
-
-        Ok(mapping)
-    }
-
-    /// Resolve against the current registry in one SQL snapshot. A read that
-    /// began before a registry commit may finish with its earlier snapshot;
-    /// the commit then discards it, so later reads see the committed
-    /// settings or deletion.
-    pub(crate) async fn get_media_mapping_with_server(
-        &self,
-        virtual_media_id: &VirtualItemId,
-    ) -> Result<Option<(MediaMapping, Server)>, sqlx::Error> {
-        let virtual_media_id = virtual_media_id.normalized();
-        self.with_server
-            .get_or_load(
-                virtual_media_id.as_str().to_owned(),
-                self.load_mapping_with_server(&virtual_media_id),
-            )
-            .await
-    }
-
-    async fn load_mapping_with_server(
-        &self,
-        virtual_media_id: &VirtualItemId,
-    ) -> Result<Option<(MediaMapping, Server)>, sqlx::Error> {
-        let row = sqlx::query(
-            r#"
-            SELECT 
-                m.id as media_id,
-                m.virtual_media_id,
-                m.original_media_id,
-                m.server_id as media_server_id,
-                m.server_url as media_server_url,
-                m.created_at as media_created_at,
-                
-                s.id as server_id,
-                s.name as server_name,
-                s.url as server_url_full,
-                s.priority,
-                s.media_streaming_mode,
-                s.created_at as server_created_at,
-                s.updated_at as server_updated_at
-            FROM media_mappings m
-            JOIN servers s ON m.server_id = s.id
-            WHERE m.virtual_media_id = ?
-            "#,
-        )
-        .bind(virtual_media_id.as_str())
-        .fetch_optional(&self.pool)
-        .await?;
-
-        if let Some(row) = row {
-            let mapping = MediaMapping {
-                id: row.get("media_id"),
-                virtual_media_id: VirtualItemId::from(row.get::<String, _>("virtual_media_id")),
-                original_media_id: row.get("original_media_id"),
-                server_id: ServerId::new(row.get("media_server_id")),
-                server_url: row.get("media_server_url"),
-                created_at: row.get("media_created_at"),
-            };
-
-            let server = Server::from_session_join_row(&row)?;
-
-            Ok(Some((mapping, server)))
-        } else {
-            Ok(None)
-        }
-    }
-
-    /// Delete a media mapping
-    #[cfg(test)]
-    pub(crate) async fn delete_media_mapping(
-        &self,
-        virtual_media_id: &VirtualItemId,
-    ) -> Result<bool, sqlx::Error> {
-        let result = sqlx::query(
-            r#"
-            DELETE FROM media_mappings WHERE virtual_media_id = ?
-            "#,
-        )
-        .bind(virtual_media_id.as_str())
-        .execute(&self.pool)
-        .await?;
-
-        if result.rows_affected() > 0 {
-            let key = virtual_media_id.normalized().into_string();
-            self.by_virtual.invalidate(&key);
-            self.with_server.invalidate(&key);
-            self.virtual_ids.invalidate_all();
-            tracing::info!("Deleted media mapping: {}", virtual_media_id.as_str());
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+        .await
     }
 }

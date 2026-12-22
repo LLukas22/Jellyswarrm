@@ -40,13 +40,12 @@ pub enum ResponseShape {
 }
 
 impl ResponseShape {
-    pub fn from_responses<'a>(
-        responses: impl IntoIterator<Item = &'a ItemsResponseVariants>,
-    ) -> Self {
-        if responses
-            .into_iter()
-            .any(|response| matches!(response, ItemsResponseVariants::WithCount(_)))
-        {
+    pub fn of(response: &ItemsResponseVariants) -> Self {
+        Self::counted_if(matches!(response, ItemsResponseVariants::WithCount(_)))
+    }
+
+    pub fn counted_if(counted: bool) -> Self {
+        if counted {
             Self::Counted
         } else {
             Self::Bare
@@ -238,33 +237,15 @@ mod tests {
     }
 
     #[test]
-    fn response_shape_detects_counted_response() {
-        let responses = [
-            ItemsResponseVariants::Bare(Vec::new()),
-            ItemsResponseVariants::WithCount(ItemsResponseWithCount {
-                items: Vec::new(),
-                total_record_count: 0,
-                start_index: 0,
-            }),
-        ];
-
-        assert_eq!(
-            ResponseShape::from_responses(&responses),
-            ResponseShape::Counted
-        );
-    }
-
-    #[test]
-    fn response_shape_is_bare_when_all_responses_are_bare() {
-        let responses = [
-            ItemsResponseVariants::Bare(Vec::new()),
-            ItemsResponseVariants::Bare(Vec::new()),
-        ];
-
-        assert_eq!(
-            ResponseShape::from_responses(&responses),
-            ResponseShape::Bare
-        );
+    fn only_counted_responses_have_the_counted_shape() {
+        let bare = ItemsResponseVariants::Bare(Vec::new());
+        let counted = ItemsResponseVariants::WithCount(ItemsResponseWithCount {
+            items: Vec::new(),
+            total_record_count: 0,
+            start_index: 0,
+        });
+        assert_eq!(ResponseShape::of(&bare), ResponseShape::Bare);
+        assert_eq!(ResponseShape::of(&counted), ResponseShape::Counted);
     }
 
     fn item_ids(items: &[MediaItem]) -> Vec<&str> {

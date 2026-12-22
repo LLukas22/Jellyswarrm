@@ -123,7 +123,7 @@ async fn movie_inventory_removes_deleted_member_and_preserves_other_types() {
     assert_eq!(
         f.state
             .media_storage
-            .get_media_version_members_by_virtual_id(&series.into())
+            .copies(&series.into())
             .await
             .unwrap()
             .len(),
@@ -166,13 +166,14 @@ async fn movie_inventory_removes_deleted_member_and_preserves_other_types() {
 async fn offline_id_does_not_block_other_lookup_results() {
     let f = Fixture::new().await;
     healthy(&f).await;
-    let (mapping, _) = f
+    let mapping = f
         .state
         .media_storage
-        .get_media_mapping_with_server(&f.items[0].as_str().into())
+        .item(&f.items[0].as_str().into())
         .await
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .mapping;
     Mock::given(path("/Items")).and(query_param("Ids", mapping.original_media_id.as_str()))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "Items": [{"Id": mapping.original_media_id.as_str(), "Type": "Movie", "Name": "Online movie"}], "TotalRecordCount": 1, "StartIndex": 0
@@ -213,24 +214,26 @@ async fn offline_id_does_not_block_other_lookup_results() {
 async fn batch_lookup_does_not_forward_unauthorized_ids() {
     let f = Fixture::new().await;
     healthy(&f).await;
-    let (online, _) = f
+    let online = f
         .state
         .media_storage
-        .get_media_mapping_with_server(&f.items[0].as_str().into())
+        .item(&f.items[0].as_str().into())
         .await
         .unwrap()
-        .unwrap();
-    let (_, foreign_server) = f
+        .unwrap()
+        .mapping;
+    let foreign_server = f
         .state
         .media_storage
-        .get_media_mapping_with_server(&f.items[1].as_str().into())
+        .item(&f.items[1].as_str().into())
         .await
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .server;
     let mapping = f
         .state
         .user_authorization
-        .get_server_mapping(&f.user.id, &foreign_server)
+        .get_server_mapping(&f.user.id, foreign_server.id)
         .await
         .unwrap()
         .unwrap();

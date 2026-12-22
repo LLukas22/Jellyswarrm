@@ -3,27 +3,16 @@
 //! Only progressive media is ever redirected. Apple's HLS authoring
 //! specification (§8.18) forbids redirects for HLS media requests, so playlists
 //! and every other HLS resource are answered with a 200/206 from here.
-
 use std::{io, pin::Pin};
 
 use futures_util::{Stream, StreamExt};
 use hyper::{body::Bytes, header, HeaderMap, StatusCode};
 
-use super::hls;
-use crate::protocol::media::{is_playlist_path, set_backend_credential};
-use crate::upstream::headers::{mime_type, remove_hop_by_hop_headers};
-
-#[derive(thiserror::Error)]
-pub(crate) enum DeliveryError {
-    #[error("upstream transport failure")]
-    Transport(#[source] reqwest::Error),
-    #[error("redirect encoding failed")]
-    Header(#[source] hyper::header::InvalidHeaderValue),
-    #[error("playlist delivery failed")]
-    Playlist(#[from] hls::HlsError),
-}
-
-crate::domain::debug_as_display!(DeliveryError);
+use crate::{
+    error::ApplicationError,
+    protocol::media::{is_playlist_path, set_backend_credential},
+    upstream::{hls, mime_type, remove_hop_by_hop_headers},
+};
 
 pub(crate) type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, io::Error>> + Send>>;
 
@@ -44,14 +33,14 @@ pub(crate) struct DeliveryResponse {
 pub(crate) fn redirect(
     mut url: url::Url,
     backend_token: Option<&str>,
-) -> Result<DeliveryResponse, DeliveryError> {
+) -> Result<DeliveryResponse, ApplicationError> {
     if let Some(token) = backend_token {
         set_backend_credential(&mut url, token);
     }
     let mut headers = HeaderMap::new();
     headers.insert(
         header::LOCATION,
-        header::HeaderValue::from_str(url.as_ref()).map_err(DeliveryError::Header)?,
+        header::HeaderValue::from_str(url.as_ref()).map_err(ApplicationError::internal)?,
     );
     headers.insert(
         header::REFERRER_POLICY,
@@ -77,7 +66,7 @@ pub(crate) async fn proxy(
     client: &reqwest::Client,
     hls: &hls::HlsContext<'_>,
     mut request: reqwest::Request,
-) -> Result<DeliveryResponse, DeliveryError> {
+) -> Result<DeliveryResponse, ApplicationError> {
     let playlist_path = is_playlist_path(request.url());
     let head = request.method() == reqwest::Method::HEAD;
     request.headers_mut().insert(
@@ -98,13 +87,15 @@ pub(crate) async fn proxy(
     let response = client
         .execute(request)
         .await
-        .map_err(|error| DeliveryError::Transport(error.without_url()))?;
+        .map_err(ApplicationError::transport)?;
 
     if response.status().is_redirection() && response.status() != StatusCode::NOT_MODIFIED {
-        return Err(hls::HlsError::InvalidPayload("unexpected upstream media redirect").into());
+        return Err(ApplicationError::InvalidUpstreamPayload(
+            "unexpected upstream media redirect",
+        ));
     }
     if playlist_path || hls::is_playlist_type(response.headers()) {
-        return Ok(hls::response(hls, response, head).await?);
+        return hls::response(hls, response, head).await;
     }
 
     let status = response.status();

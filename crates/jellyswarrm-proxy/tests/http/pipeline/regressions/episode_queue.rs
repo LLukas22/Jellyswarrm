@@ -24,7 +24,7 @@ async fn secondary_show(count: usize) -> (Fixture, String, Vec<String>) {
     for (session, server) in f
         .state
         .user_authorization
-        .get_user_sessions(&f.user.id)
+        .sessions(&f.user.id, None)
         .await
         .unwrap()
     {

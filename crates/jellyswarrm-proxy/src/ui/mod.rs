@@ -29,8 +29,10 @@ pub(crate) mod admin;
 pub(crate) mod auth;
 pub(crate) mod bandwidth;
 pub(crate) mod error;
+pub(crate) mod library_views;
 pub(crate) mod release_status;
 pub(crate) mod root;
+pub(crate) mod server_mappings;
 pub(crate) mod server_status;
 pub(crate) mod state;
 pub(crate) mod user;
@@ -103,7 +105,7 @@ pub(crate) fn router(
         .with_secure(false)
         .with_same_site(SameSite::Lax)
         .with_expiry(Expiry::OnInactivity(time::Duration::days(1)))
-        .with_signed(Key::from(startup.session_key.as_slice()));
+        .with_signed(Key::from(&startup.session_key));
     let backend = Backend::new(state.credentials.clone(), state.user_authorization.clone());
     routes()
         .layer(AuthManagerLayerBuilder::new(backend, sessions).build())

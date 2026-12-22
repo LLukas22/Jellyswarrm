@@ -50,7 +50,7 @@ async fn filter_routes_union_options_and_translate_filter_ids() {
         assert!(f
             .state
             .media_storage
-            .get_media_mapping_by_virtual(&genre["Id"].as_str().unwrap().into())
+            .item(&genre["Id"].as_str().unwrap().into())
             .await
             .unwrap()
             .is_some());
@@ -352,13 +352,14 @@ async fn watched_actions_preflight_offline_members() {
 async fn watched_actions_propagate_partial_failures_and_keep_member_actions_local() {
     for explicit_member in [false, true] {
         let (f, aggregate, _) = web_fixture().await;
-        let (_, server) = f
+        let server = f
             .state
             .media_storage
-            .get_media_mapping_with_server(&f.items[0].as_str().into())
+            .item(&f.items[0].as_str().into())
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .server;
         let member = f
             .state
             .media_storage

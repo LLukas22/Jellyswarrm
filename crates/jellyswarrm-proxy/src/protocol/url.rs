@@ -1,8 +1,11 @@
 //! Jellyfin URL conventions for ID lookup/replacement and URL composition.
-use super::routes::matches_case_insensitive;
 use std::borrow::Cow;
+
+use jellyswarrm_media::VirtualItemId;
 use url::Url;
 use uuid::Uuid;
+
+use crate::{domain::ids::PlaybackSessionId, error::ApplicationError};
 
 pub(crate) fn is_id_like(segment: &str) -> bool {
     Uuid::parse_str(segment).is_ok()
@@ -51,11 +54,18 @@ pub(crate) fn decoded_path_segments(path: &str) -> Vec<String> {
 }
 
 /// The ID segment right after the `name` segments (`/`-separated, any case).
-/// Routing calls this for every known tag on every request, so it only
-/// allocates for the match.
 pub(crate) fn contains_id(url: &Url, name: &str) -> Option<String> {
-    let decoded = percent_encoding::percent_decode_str(url.path()).decode_utf8_lossy();
-    let mut rest = decoded.strip_prefix('/').unwrap_or(&decoded);
+    id_after(name, &decoded_path(url))
+}
+
+fn decoded_path(url: &Url) -> Cow<'_, str> {
+    percent_encoding::percent_decode_str(url.path()).decode_utf8_lossy()
+}
+
+/// [`path_media_ids`] calls this for every known tag on every request, so it
+/// only allocates for the match.
+fn id_after(name: &str, path: &str) -> Option<String> {
+    let mut rest = path.strip_prefix('/').unwrap_or(path);
     loop {
         let mut parts = rest.split('/');
         let tags_match = name.split('/').all(|tag| {
@@ -70,26 +80,89 @@ pub(crate) fn contains_id(url: &Url, name: &str) -> Option<String> {
     }
 }
 
-pub(crate) fn replace_id(url: Url, original: &str, replacement: &str) -> Url {
-    let mut url = url;
+/// Exchange whole path segments, compared without their percent encoding.
+pub(crate) fn rewrite_path<'a>(url: &mut Url, replacement: impl Fn(&str) -> Option<&'a str>) {
     let segments = decoded_path_segments(url.path());
     if let Ok(mut path) = url.path_segments_mut() {
-        path.clear().extend(segments.iter().map(|segment| {
-            if segment == original {
-                replacement
-            } else {
-                segment.as_str()
-            }
-        }));
+        let segments = segments.iter();
+        path.clear()
+            .extend(segments.map(|segment| replacement(segment).unwrap_or(segment)));
     }
-    url
 }
 
 /// Replaces the media ID immediately following `path_tag` without requiring
 /// callers to know the request's full route shape.
 pub(crate) fn replace_path_id(url: &Url, path_tag: &str, replacement: &str) -> Option<Url> {
     let original = contains_id(url, path_tag)?;
-    Some(replace_id(url.clone(), &original, replacement))
+    let mut url = url.clone();
+    rewrite_path(&mut url, |segment| {
+        (segment == original).then_some(replacement)
+    });
+    Some(url)
+}
+
+/// Repeating a value is fine, contradicting it is not.
+pub(crate) fn single<T: PartialEq>(
+    values: impl IntoIterator<Item = T>,
+    conflict: &'static str,
+) -> Result<Option<T>, ApplicationError> {
+    let mut values = values.into_iter();
+    let first = values.next();
+    if values.any(|value| first.as_ref() != Some(&value)) {
+        return Err(ApplicationError::InvalidInput(conflict));
+    }
+    Ok(first)
+}
+
+/// The media IDs after a [`MEDIA_ID_PATH_TAGS`] name, in the order of that list.
+pub(crate) fn path_media_ids(url: &Url) -> Vec<String> {
+    let path = decoded_path(url);
+    if !path.split('/').any(is_id_like) {
+        return Vec::new();
+    }
+    let tags = MEDIA_ID_PATH_TAGS.iter();
+    tags.filter_map(|tag| id_after(tag, &path)).collect()
+}
+
+/// The media IDs in the query.
+pub(crate) fn query_media_ids(url: &Url) -> Vec<String> {
+    let mut ids = Vec::new();
+    for (key, value) in url.query_pairs() {
+        if matches_case_insensitive(&key, MEDIA_ID_QUERY_TAGS) {
+            let values = value.split(',').map(str::trim);
+            ids.extend(values.filter(|id| !id.is_empty()).map(str::to_owned));
+        }
+    }
+    ids
+}
+
+/// The second ID of `Videos/{item}/{source}/Subtitles` and `…/Attachments`.
+pub(crate) fn path_media_source(url: &Url) -> Option<String> {
+    decoded_path_segments(url.path())
+        .windows(4)
+        .find(|parts| {
+            parts[0].eq_ignore_ascii_case("Videos")
+                && is_id_like(&parts[1])
+                && is_id_like(&parts[2])
+                && matches_case_insensitive(&parts[3], &["Subtitles", "Attachments"])
+        })
+        .map(|parts| parts[2].clone())
+}
+
+/// The version of an item a URL names. The path and the query count the same.
+pub(crate) fn selected_media_source(url: &Url) -> Result<Option<VirtualItemId>, ApplicationError> {
+    let query = query_list(url, "MediaSourceId");
+    let sources = path_media_source(url).into_iter().chain(query);
+    let sources = sources.map(|id| VirtualItemId::from(id).normalized());
+    single(sources, "conflicting media source selections")
+}
+
+pub(crate) fn play_session_id(url: &Url) -> Result<Option<PlaybackSessionId>, ApplicationError> {
+    let sessions = url.query_pairs().filter(|(key, value)| {
+        matches_case_insensitive(key, &["PlaySessionId", "SessionId"]) && !value.is_empty()
+    });
+    let sessions = sessions.map(|(_, id)| PlaybackSessionId::from(id.into_owned()));
+    single(sessions, "conflicting playback session IDs")
 }
 
 pub(crate) fn has_query_key(url: &Url, names: &[&str]) -> bool {
@@ -162,6 +235,65 @@ pub(crate) fn ensure_query_list_values(url: &mut Url, expected_key: &str, requir
         .append_pair(expected_key, &unique.join(","));
 }
 
+pub(crate) static MEDIA_ID_PATH_TAGS: &[&str] = &[
+    "Items",
+    "Items/RemoteSearch/Apply",
+    "Audio",
+    "Shows",
+    "Videos",
+    "Playlists",
+    "Collections",
+    "PlayedItems",
+    "FavoriteItems",
+    "MediaSegments",
+    "PlayingItems",
+    "Recordings",
+    "Channels",
+    "Programs",
+    "SeriesTimers",
+    "Timers",
+    "UserFavoriteItems",
+    "UserItems",
+    "UserPlayedItems",
+];
+
+// Image Tag values are opaque cache tokens, not media identities.
+pub(crate) static MEDIA_ID_QUERY_TAGS: &[&str] = &[
+    "AlbumId",
+    "AlbumIds",
+    "ParentId",
+    "ItemId",
+    "SeriesId",
+    "LibrarySeriesId",
+    "ChannelIds",
+    "ProgramId",
+    "GenreIds",
+    "StudioIds",
+    "ExcludeItemIds",
+    "SeriesTimerId",
+    "MediaSourceId",
+    "SeasonId",
+    "startItemId",
+    "IDs",
+    "EntryIds",
+    "PlaylistItemId",
+    "PlaylistItemIds",
+    "PersonIds",
+    "ArtistIds",
+    "ContributingArtistIds",
+    "AlbumArtistIds",
+    "ExcludeArtistIds",
+];
+pub(crate) static API_KEY_QUERY_TAGS: &[&str] = &["api_key", "ApiKey"];
+pub(crate) static USER_ID_PATH_TAGS: &[&str] = &["Users", "Jellyfin.Plugin.KodiSyncQueue"];
+pub(crate) static USER_ID_QUERY_TAGS: &[&str] = &["UserId"];
+
+pub(crate) fn matches_case_insensitive(value: &str, candidates: &[&str]) -> bool {
+    candidates
+        .iter()
+        .any(|candidate| value.eq_ignore_ascii_case(candidate))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,7 +317,8 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(contains_id(&url, "Playlists"), Some(id.into()));
-        let rewritten = replace_id(url, id, "backend");
+        let mut rewritten = url;
+        rewrite_path(&mut rewritten, |part| (part == id).then_some("backend"));
         assert_eq!(rewritten.path(), "/Playlists/backend/Users/name%252Fvalue/");
         assert_eq!(rewritten.query(), Some("keep=%2F"));
     }
@@ -251,14 +384,14 @@ mod tests {
     }
 
     #[test]
-    fn test_replace_id() {
+    fn rewrites_matching_path_segments() {
         let url =
             Url::parse("https://example.com/foo/0123456789abcdef0123456789abcdef/bar").unwrap();
-        let replaced = replace_id(
-            url,
-            "0123456789abcdef0123456789abcdef",
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        );
+        let mut replaced = url;
+        rewrite_path(&mut replaced, |part| {
+            (part == "0123456789abcdef0123456789abcdef")
+                .then_some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        });
         assert_eq!(replaced.path(), "/foo/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bar");
     }
 

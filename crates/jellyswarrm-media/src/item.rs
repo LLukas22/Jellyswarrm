@@ -181,17 +181,9 @@ impl MediaItem {
         )
     }
 
-    fn extra_field(&self, name: &str) -> Option<&serde_json::Value> {
-        self.extra
-            .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value)
-    }
-
-    pub fn item_number(&self, name: &str) -> i64 {
-        self.extra_field(name)
-            .and_then(serde_json::Value::as_i64)
-            .unwrap_or(i64::MAX)
+    /// A numeric field without one of its own here, such as `IndexNumber`.
+    pub fn number(&self, name: &str) -> Option<i64> {
+        self.extra.get(name)?.as_i64()
     }
 
     pub fn cmp_by(&self, other: &Self, sort_by: ItemSortBy) -> std::cmp::Ordering {
@@ -204,10 +196,13 @@ impl MediaItem {
 
         let user_data = self.user_data.as_ref();
         match field {
-            ParentIndexNumber => Integer(Some(self.item_number("ParentIndexNumber"))),
-            IndexNumber => Integer(Some(self.item_number("IndexNumber"))),
+            ParentIndexNumber => {
+                Integer(Some(self.number("ParentIndexNumber").unwrap_or(i64::MAX)))
+            }
+            IndexNumber => Integer(Some(self.number("IndexNumber").unwrap_or(i64::MAX))),
             StartDate => Date(
-                self.extra_field("StartDate")
+                self.extra
+                    .get("StartDate")
                     .and_then(serde_json::Value::as_str)
                     .map(Into::into),
             ),

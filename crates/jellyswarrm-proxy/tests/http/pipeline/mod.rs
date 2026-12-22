@@ -3,7 +3,7 @@ use super::*;
 mod media_paths;
 mod regressions;
 mod virtual_libraries;
-use crate::media::storage::{MediaCatalogSnapshot, MediaVersionSourceObservation};
+use crate::media::storage::{MediaCatalogSnapshot, MediaVersionSourceObservation, VersionCoverage};
 use jellyswarrm_media::{MediaAlias, MediaObservation};
 use std::sync::atomic::{AtomicBool, Ordering};
 use wiremock::{
@@ -116,7 +116,8 @@ async fn same_server_episode_selection_survives_streams_and_all_playback_reports
         .unwrap();
     f.state
         .media_storage
-        .replace_media_version_sources(
+        .store_media_version_sources(
+            VersionCoverage::Complete,
             group.id,
             generation,
             &members.iter().map(|member| member.id).collect::<Vec<_>>(),
@@ -397,7 +398,7 @@ async fn offline_authorized_sources_retain_sightings_and_recover_without_identit
     assert_eq!(
         f.state
             .media_storage
-            .get_media_version_members_by_virtual_id(&id.into())
+            .copies(&id.into())
             .await
             .unwrap()
             .len(),
@@ -417,7 +418,7 @@ async fn offline_authorized_sources_retain_sightings_and_recover_without_identit
     let sessions = f
         .state
         .user_authorization
-        .get_user_sessions(&f.user.id)
+        .sessions(&f.user.id, None)
         .await
         .unwrap();
     let (session, server) = sessions
@@ -427,22 +428,23 @@ async fn offline_authorized_sources_retain_sightings_and_recover_without_identit
     let mapping = f
         .state
         .user_authorization
-        .get_server_mapping(&f.user.id, server)
+        .get_server_mapping(&f.user.id, server.id)
         .await
         .unwrap()
         .unwrap();
-    f.state
-        .user_authorization
-        .delete_sessions_for_mapping(mapping.id)
+    sqlx::query("DELETE FROM login_sessions WHERE mapping_id = ?")
+        .bind(mapping.id)
+        .execute(&f.pool)
         .await
         .unwrap();
+    drop(crate::auth::service::AuthChange);
     let degraded = catalog(&f, &query).await;
     assert_eq!(degraded["Items"][0]["Id"], id);
     assert_eq!(degraded["Items"][0]["MediaSourceCount"], 1);
     assert_eq!(
         f.state
             .media_storage
-            .get_media_version_members_by_virtual_id(&id.into())
+            .copies(&id.into())
             .await
             .unwrap()
             .len(),
@@ -581,7 +583,7 @@ async fn automatic_library_keeps_its_id_and_surviving_member_during_an_outage() 
     let sessions = f
         .state
         .user_authorization
-        .get_user_sessions(&f.user.id)
+        .sessions(&f.user.id, None)
         .await
         .unwrap();
     let scope = crate::libraries::service::VirtualLibraryAccessScope::new(

@@ -1,18 +1,8 @@
 //! HTTP coverage through the real proxy handler, preprocessing, SQLite mappings,
 //! request/response translation and the production item-detail method router.
-use crate::config::MediaStreamingMode;
-use crate::translation::response_processor::ResponseProcessingProfile;
-use crate::{
-    auth::service::LocalUser,
-    config::AppConfig,
-    http::{client_routes::item_detail_routes, forwarding},
-    persistence::MIGRATOR,
-    protocol::authorization::Authorization,
-    servers::Server,
-    test_support::adapters::AdapterFixture,
-};
 use axum::{
     http::{Method, StatusCode},
+    routing::get,
     Router,
 };
 use serde_json::{json, Value};
@@ -20,6 +10,16 @@ use sqlx::sqlite::SqlitePoolOptions;
 use wiremock::{
     matchers::{body_json, method, path, query_param},
     Mock, MockServer, ResponseTemplate,
+};
+
+use crate::{
+    auth::service::LocalUser,
+    config::{AppConfig, MediaStreamingMode},
+    handlers::{forward::forward, library},
+    persistence::MIGRATOR,
+    protocol::authorization::Authorization,
+    servers::Server,
+    test_support::{adapters::AdapterFixture, analyzed},
 };
 
 struct Fixture {
@@ -94,10 +94,14 @@ impl Fixture {
             upstreams.push(upstream);
         }
         state.server_storage.check_servers_health().await;
-        let app = Router::new()
-            .route("/Items/{item_id}", item_detail_routes())
-            .fallback(forwarding::forward)
-            .with_state(state.app.clone());
+        let item = get(library::item_or_counts).post(forward).delete(forward);
+        let app = analyzed(
+            Router::new()
+                .route("/Items/{item_id}", item)
+                .fallback(forward)
+                .with_state(state.services.clone()),
+            &state.services,
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let task = tokio::spawn(async move {
@@ -127,7 +131,6 @@ impl Fixture {
                 server,
                 &user.original_username,
                 &"password".into(),
-                None,
             )
             .await
             .unwrap();
@@ -574,18 +577,13 @@ async fn playlist_mapping_database_failures_are_internal_errors() {
     let f = Fixture::new().await;
     f.pool.close().await;
     let mut permissions = json!([{"UserId":"caller-0", "CanEdit":true}]);
+    let translated = f
+        .state
+        .translation
+        .playlist_users(&mut permissions, &f.servers[0])
+        .await;
     assert_eq!(
-        crate::http::error::status(
-            &(f.state
-                .process_response_json(
-                    &mut permissions,
-                    &f.servers[0],
-                    ResponseProcessingProfile::PlaylistPermissions,
-                    None
-                )
-                .await
-                .unwrap_err())
-        ),
+        crate::response::status(&translated.unwrap_err()),
         StatusCode::INTERNAL_SERVER_ERROR
     );
 }

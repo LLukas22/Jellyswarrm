@@ -1,11 +1,4 @@
 //! HTTP/WebSocket integration tests with real SQLite authorization and zero-upstream assertions.
-use crate::application::client_sessions::decorate_authentication;
-use crate::client_sessions::models;
-use crate::{
-    http_tests::support::{device, Fixture},
-    protocol::authorization::Authorization,
-    protocol::device::Device,
-};
 use axum::http::StatusCode;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use futures_util::{SinkExt, StreamExt};
@@ -15,6 +8,12 @@ use tokio::{
     time::{timeout, Duration},
 };
 use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+use crate::{
+    client_sessions::models,
+    http_tests::support::{device, Fixture},
+    protocol::{authorization::Authorization, caller::Device},
+};
 
 #[tokio::test]
 async fn token_only_stream_with_device_query_keeps_upstream_access() {
@@ -446,17 +445,19 @@ async fn identity_reconnect_revocation_and_authentication_dto_are_consistent() {
         version: "1".into(),
         token: None,
     };
-    let mut response: crate::protocol::models::AuthenticateResponse = serde_json::from_value(json!({
+    let response = serde_json::from_value(json!({
         "User":{"Id":"backend-user", "Name":"Alice", "ServerId":"backend", "Policy":{"IsAdministrator":false, "SyncPlayAccess":"None"}},
         "SessionInfo":{"Id":"backend-session", "UserId":"backend-user", "UserName":"Alice", "ServerId":"backend"},
-        "AccessToken":f.user.fixture_token, "ServerId":"backend"
+        "AccessToken":"backend-token", "ServerId":"backend"
     })).unwrap();
-    decorate_authentication(
-        &f.state.client_sessions,
-        &f.state.config.read().await.server_id,
+    let token = f.user.fixture_token.clone();
+    let response = crate::handlers::accounts::present_login(
+        &f.state,
         &f.user,
+        "Alice",
         &authorization,
-        &mut response,
+        response,
+        token,
     )
     .await;
     let id = response.session_info.extra["Id"]
@@ -528,10 +529,10 @@ async fn identity_reconnect_revocation_and_authentication_dto_are_consistent() {
 
 #[tokio::test]
 async fn telemetry_still_reaches_its_media_backend_and_updates_local_state() {
-    use wiremock::{
-        matchers::{method, path},
-        Mock, ResponseTemplate,
-    };
+    use wiremock::matchers::method;
+    use wiremock::matchers::path;
+    use wiremock::Mock;
+    use wiremock::ResponseTemplate;
     let f = Fixture::new().await;
     for server in &f.upstreams {
         Mock::given(method("GET"))
@@ -662,7 +663,7 @@ async fn query_capabilities_filters_browse_and_admin_reset_are_local() {
         .status(),
         StatusCode::CONFLICT
     );
-    f.state.sessions.end_user_sessions(&f.user.id).await;
+    crate::handlers::sessions::operations::end_user_sessions(&f.state, &f.user.id).await;
     assert!(!f.state.client_sessions.connections.is_connected(id));
     assert!(f.state.client_sessions.get(id).await.is_none());
     f.no_upstream_requests().await;
@@ -759,7 +760,8 @@ async fn distinct_clients_with_the_same_device_id_are_not_merged() {
 #[tokio::test]
 async fn syncplay_two_devices_share_queue_and_resume_clock_across_servers() {
     use crate::http_tests::support::Scenario;
-    use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+    use tokio_tungstenite::MaybeTlsStream;
+    use tokio_tungstenite::WebSocketStream;
 
     async fn event(ws: &mut WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>) -> Value {
         let msg = timeout(Duration::from_secs(3), ws.next())
@@ -899,7 +901,8 @@ async fn caps_full(f: &Fixture, body: Value) -> reqwest::Response {
 
 #[tokio::test]
 async fn upload_that_outlives_its_login_does_not_restore_the_client_session() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncReadExt;
+    use tokio::io::AsyncWriteExt;
     let f = Fixture::new().await;
     f.healthy().await;
     let address = f.url.strip_prefix("http://").unwrap();
@@ -908,7 +911,7 @@ async fn upload_that_outlives_its_login_does_not_restore_the_client_session() {
     let head = format!(
         "POST /{prefix}/SomePlugin/Upload HTTP/1.1\r\nHost: {address}\r\nAuthorization: {}\r\n\
          Content-Type: application/json\r\nConnection: close\r\nContent-Length: 2\r\n\r\n",
-        super::support::auth(&f.user, "tv")
+        crate::http_tests::support::auth(&f.user, "tv")
     );
     upload.write_all(head.as_bytes()).await.unwrap();
     let sessions = || f.state.client_sessions.for_user(&f.user.id);

@@ -24,9 +24,11 @@ pub(crate) fn compare_routes(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::{config::MediaStreamingMode, servers::url::ServerUrl};
     use jellyswarrm_media::ServerId;
+
+    use crate::{config::MediaStreamingMode, servers::url::ServerUrl};
+
+    use super::*;
 
     fn server(priority: i32, name: &str, id: i64) -> Server {
         Server {
@@ -35,8 +37,6 @@ mod tests {
             id: ServerId::new(id),
             url: ServerUrl::parse("http://backend.invalid").unwrap(),
             media_streaming_mode: MediaStreamingMode::Redirect,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
         }
     }
 

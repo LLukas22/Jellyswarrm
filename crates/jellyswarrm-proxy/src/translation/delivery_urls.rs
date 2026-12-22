@@ -1,18 +1,179 @@
-//! Translate backend delivery URLs into client-facing proxy URLs.
-use std::sync::Arc;
+//! Media URLs in responses and playlists, as the client should request them.
+use anyhow::anyhow;
 
-use anyhow::Result;
+use super::Translator;
+use crate::{
+    error::ApplicationError,
+    protocol::{
+        media::{is_token_alias, set_backend_credential, MediaResource},
+        url::{
+            is_id_like, matches_case_insensitive, rewrite_path, API_KEY_QUERY_TAGS,
+            MEDIA_ID_QUERY_TAGS,
+        },
+    },
+    servers::Server,
+};
 
-use crate::protocol::routes::{matches_case_insensitive, API_KEY_QUERY_TAGS, MEDIA_ID_QUERY_TAGS};
-use crate::{media::MediaStorageService, protocol::url::is_id_like, servers::Server};
+/// Where a playlist's media comes from. Its other links always go to the proxy.
+#[derive(Clone, Copy)]
+pub(crate) enum HlsLink<'a> {
+    Proxy,
+    Direct { backend_token: Option<&'a str> },
+}
+
+/// Whom a playlist is for. Not a caller the proxy does not know.
+#[derive(Clone, Copy)]
+pub(crate) struct Viewer<'a> {
+    pub(crate) user_id: &'a str,
+    pub(crate) token: &'a str,
+}
+
+impl Translator {
+    /// A URL in a backend's JSON. `token` replaces the backend's own.
+    pub(super) async fn delivery_url(
+        &self,
+        value: &str,
+        server: &Server,
+        token: Option<&str>,
+    ) -> Result<Option<String>, sqlx::Error> {
+        let Some((mut url, style)) = parse_delivery_url(value) else {
+            return Ok(None);
+        };
+        self.virtual_path(&mut url, server).await?;
+        let mut changed = false;
+        let mut pairs = Vec::new();
+        for (key, value) in url.query_pairs() {
+            let translated = self.virtual_query(&key, &value, server, token).await?;
+            changed |= translated.as_deref() != Some(&*value);
+            pairs.extend(translated.map(|value| (key.into_owned(), value)));
+        }
+        if changed {
+            url.query_pairs_mut().clear().extend_pairs(pairs);
+        }
+        Ok(Some(format_delivery_url(url, style)))
+    }
+
+    /// A link in the playlist a backend served at `playlist`. External links get
+    /// no credentials, and direct media links keep the backend's IDs.
+    pub(crate) async fn playlist_url(
+        &self,
+        value: &str,
+        playlist: &url::Url,
+        server: &Server,
+        viewer: Option<Viewer<'_>>,
+        link: HlsLink<'_>,
+    ) -> Result<String, ApplicationError> {
+        let invalid = ApplicationError::InvalidPlaylist;
+        let mut url = playlist
+            .join(value)
+            .map_err(|error| invalid(error.into()))?;
+        if url.origin() != server.url.origin() {
+            return Ok(value.to_owned());
+        }
+        if let HlsLink::Direct { backend_token } = link {
+            match MediaResource::classify(&server.url, &url) {
+                MediaResource::Segment | MediaResource::ItemStream => {
+                    return direct_media_url(url, server, backend_token).map_err(invalid);
+                }
+                MediaResource::Playlist | MediaResource::Subtitle => {}
+                _ => return Err(invalid(anyhow!("unsupported HLS media path"))),
+            }
+        }
+        self.virtual_path(&mut url, server).await?;
+        let mut pairs = Vec::new();
+        for (key, value) in url.query_pairs() {
+            let value = if is_token_alias(&key) {
+                None
+            } else if key.eq_ignore_ascii_case("LiveStreamId") {
+                match viewer {
+                    Some(Viewer { user_id, .. }) => {
+                        let (id, viewer) = (value.as_ref().into(), user_id.into());
+                        let live = self.playback.register_live_binding(&id, &viewer, server.id);
+                        Some(live.await.as_str().to_owned())
+                    }
+                    None => None,
+                }
+            } else {
+                let token = viewer.map(|viewer| viewer.token);
+                self.virtual_query(&key, &value, server, token).await?
+            };
+            pairs.extend(value.map(|value| (key.into_owned(), value)));
+        }
+        if let Some(viewer) = viewer {
+            let is_key = |(key, _): &(String, _)| matches_case_insensitive(key, API_KEY_QUERY_TAGS);
+            if !pairs.iter().any(is_key) {
+                pairs.push(("ApiKey".into(), viewer.token.into()));
+            }
+        }
+        url.query_pairs_mut().clear().extend_pairs(pairs);
+
+        let backend_prefix = server.url.path().trim_end_matches('/');
+        let path = url
+            .path()
+            .strip_prefix(backend_prefix)
+            .filter(|path| path.is_empty() || path.starts_with('/'))
+            .unwrap_or(url.path());
+        let path = match &self.url_prefix {
+            Some(prefix) => format!("/{prefix}/{}", path.trim_start_matches('/')),
+            None => path.to_owned(),
+        };
+        // A network-path reference would send the proxy token to another host.
+        if path.starts_with("//") {
+            return Err(invalid(anyhow!("invalid HLS proxy path")));
+        }
+        url.set_path(&path);
+        Ok(relative_url_from_parts(&url))
+    }
+
+    async fn virtual_path(&self, url: &mut url::Url, server: &Server) -> Result<(), sqlx::Error> {
+        let mut virtual_ids = std::collections::HashMap::new();
+        for id in url.path_segments().into_iter().flatten() {
+            if is_id_like(id) {
+                let virtual_id = self.media.virtual_media_id(id, server).await?;
+                virtual_ids.insert(id.to_owned(), virtual_id);
+            }
+        }
+        if !virtual_ids.is_empty() {
+            rewrite_path(url, |id| virtual_ids.get(id).map(String::as_str));
+        }
+        Ok(())
+    }
+
+    /// `None` drops the field.
+    async fn virtual_query(
+        &self,
+        key: &str,
+        value: &str,
+        server: &Server,
+        token: Option<&str>,
+    ) -> Result<Option<String>, sqlx::Error> {
+        if matches_case_insensitive(key, API_KEY_QUERY_TAGS) {
+            return Ok(token.map(str::to_owned));
+        }
+        if !matches_case_insensitive(key, MEDIA_ID_QUERY_TAGS)
+            || !value.split(',').any(|id| is_id_like(id.trim()))
+        {
+            return Ok(Some(value.to_owned()));
+        }
+        let mut ids = Vec::new();
+        for id in value.split(',').map(str::trim).filter(|id| !id.is_empty()) {
+            ids.push(if is_id_like(id) {
+                self.media.virtual_media_id(id, server).await?
+            } else {
+                id.to_owned()
+            });
+        }
+        Ok(Some(ids.join(",")))
+    }
+}
 
 /// Only add credentials to ordinary Jellyfin media URLs. The issuer of a
 /// signed URL owns its entire query, including the original escaping.
-pub(super) fn direct_media_url(
+fn direct_media_url(
     mut url: url::Url,
     server: &Server,
     token: Option<&str>,
-) -> Result<String> {
+) -> anyhow::Result<String> {
     let path = url
         .path()
         .strip_prefix(server.url.path())
@@ -33,120 +194,9 @@ pub(super) fn direct_media_url(
             )
     });
     if let Some(token) = token.filter(|_| !signed) {
-        crate::protocol::media::set_backend_credential(&mut url, token);
+        set_backend_credential(&mut url, token);
     }
     Ok(url.into())
-}
-
-#[derive(Clone)]
-pub(crate) struct DeliveryUrlTranslator {
-    media: Arc<MediaStorageService>,
-}
-
-impl DeliveryUrlTranslator {
-    pub(crate) fn new(media: Arc<MediaStorageService>) -> Self {
-        Self { media }
-    }
-
-    pub(crate) async fn translate(
-        &self,
-        value: &str,
-        server: &Server,
-        proxy_api_key: Option<&str>,
-    ) -> Result<Option<String>> {
-        let Some((mut url, style)) = parse_delivery_url(value) else {
-            return Ok(None);
-        };
-        self.remap_path(&mut url, server).await?;
-        self.remap_query(&mut url, server, proxy_api_key).await?;
-        Ok(Some(format_delivery_url(url, style)))
-    }
-
-    pub(super) async fn remap_path(&self, url: &mut url::Url, server: &Server) -> Result<()> {
-        let Some(segments) = url.path_segments() else {
-            return Ok(());
-        };
-        let mut changed = false;
-        let mut remapped_segments = Vec::new();
-        for segment in segments {
-            if is_id_like(segment) {
-                remapped_segments.push(self.media.virtual_media_id(segment, server).await?);
-                changed = true;
-            } else {
-                remapped_segments.push(segment.to_string());
-            }
-        }
-        if changed {
-            url.set_path(&remapped_segments.join("/"));
-        }
-        Ok(())
-    }
-
-    async fn remap_query(
-        &self,
-        url: &mut url::Url,
-        server: &Server,
-        proxy_api_key: Option<&str>,
-    ) -> Result<()> {
-        let Some(query) = url.query() else {
-            return Ok(());
-        };
-        let mut changed = false;
-        let mut pairs = Vec::new();
-        for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
-            let translated = self
-                .query_value(&key, &value, server, proxy_api_key)
-                .await?;
-            changed |= translated.as_deref() != Some(&*value);
-            if let Some(translated) = translated {
-                pairs.push((key.into_owned(), translated));
-            }
-        }
-        if changed {
-            url.query_pairs_mut().clear().extend_pairs(pairs);
-        }
-        Ok(())
-    }
-
-    /// One query field as the client sees it: the proxy API key replaces the
-    /// backend's and media IDs become virtual. `None` drops the field.
-    pub(super) async fn query_value(
-        &self,
-        key: &str,
-        value: &str,
-        server: &Server,
-        proxy_api_key: Option<&str>,
-    ) -> Result<Option<String>> {
-        if matches_case_insensitive(key, API_KEY_QUERY_TAGS) {
-            return Ok(proxy_api_key.map(str::to_owned));
-        }
-        if matches_case_insensitive(key, MEDIA_ID_QUERY_TAGS) {
-            return self.remap_query_value(value, server).await.map(Some);
-        }
-        Ok(Some(value.to_owned()))
-    }
-
-    async fn remap_query_value(&self, value: &str, server: &Server) -> Result<String> {
-        let mut changed = false;
-        let mut remapped_ids = Vec::new();
-        for raw_id in value.split(',') {
-            let id = raw_id.trim();
-            if id.is_empty() {
-                continue;
-            }
-            if is_id_like(id) {
-                remapped_ids.push(self.media.virtual_media_id(id, server).await?);
-                changed = true;
-            } else {
-                remapped_ids.push(id.to_string());
-            }
-        }
-        Ok(if changed {
-            remapped_ids.join(",")
-        } else {
-            value.to_string()
-        })
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -199,56 +249,21 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn delivery_translation_needs_only_media_storage_and_a_resolved_server() {
-        use crate::{
-            config::MediaStreamingMode, persistence::MIGRATOR, servers::ServerStorageService,
-        };
-        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        MIGRATOR.run(&pool).await.unwrap();
-        let registry = ServerStorageService::new(pool.clone());
-        let id = registry
-            .add_server(
-                "Backend",
-                "http://backend.example",
-                100,
-                MediaStreamingMode::Proxy,
-            )
-            .await
-            .unwrap();
-        let server = registry.get_server_by_id(id).await.unwrap().unwrap();
-        let media = Arc::new(MediaStorageService::new(pool));
+    async fn json_urls_get_virtual_ids_and_only_the_callers_key() {
+        let data = crate::test_support::MediaFixture::in_memory().await;
+        let server = data
+            .add_server("Backend", "http://backend.example", 1)
+            .await;
         let original = "11111111111111111111111111111111";
-        let mapped = media
-            .get_or_create_media_mapping(&original.into(), &server)
-            .await
-            .unwrap()
-            .virtual_media_id
-            .into_string();
-        let translator = DeliveryUrlTranslator::new(media);
-        let source = format!("/Videos/{original}/stream?MediaSourceId={original}&ApiKey=backend-secret&Tag=opaque#part");
-        let translated = translator
-            .translate(&source, &server, Some("proxy-key"))
-            .await
-            .unwrap()
-            .unwrap();
-        let url = url::Url::parse(&format!("http://proxy{translated}")).unwrap();
-        assert_eq!(url.path(), format!("/Videos/{mapped}/stream"));
-        let query = url
-            .query_pairs()
-            .collect::<std::collections::HashMap<_, _>>();
-        assert_eq!(query["MediaSourceId"], mapped);
-        assert_eq!(query["ApiKey"], "proxy-key");
-        assert_eq!(query["Tag"], "opaque");
-        assert_eq!(url.fragment(), Some("part"));
-        assert!(!translated.contains("backend-secret"));
-
-        let anonymous = translator
-            .translate(&source, &server, None)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(!anonymous.contains("ApiKey"));
-        assert!(!anonymous.contains("backend-secret"));
+        let id = data.add_item(original, &server).await;
+        let source = format!(
+            "/Videos/{original}/stream?MediaSourceId={original}&ApiKey=backend-secret&Tag=opaque#part"
+        );
+        for (token, key) in [(Some("proxy-key"), "&ApiKey=proxy-key"), (None, "")] {
+            let url = data.translation.delivery_url(&source, &server, token).await;
+            let expected = format!("/Videos/{id}/stream?MediaSourceId={id}{key}&Tag=opaque#part");
+            assert_eq!(url.unwrap(), Some(expected));
+        }
     }
 
     #[test]
