@@ -190,3 +190,74 @@ async fn read_contract(route: &str, shape: Shape) {
         .unwrap()
         .contains(&format!("backend-token-{owner}")));
 }
+
+/// "Latest" shows a single episode with its season's poster, which the web client asks
+/// for by `ParentPrimaryImageItemId`: the id must lead back to the episode's server.
+#[tokio::test]
+async fn latest_episode_season_poster_loads_from_the_owning_server() {
+    let f = Fixture::for_scenario(Scenario::NormalServers).await;
+    f.healthy().await;
+    for owner in 0..2 {
+        let library = f.original(owner).await;
+        let season = format!("{owner}5").repeat(16);
+        let tag = format!("{owner}6").repeat(16);
+        Mock::given(method("GET"))
+            .and(path("/Items/Latest"))
+            .and(query_param("ParentId", library.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+                "Id": format!("{owner}7").repeat(16),
+                "Name": "Contract episode",
+                "Type": "Episode",
+                "SeasonId": season,
+                "ParentPrimaryImageItemId": season,
+                "ParentPrimaryImageTag": tag,
+                "ImageBlurHashes": {"Primary": {tag.as_str(): "blur"}}
+            }])))
+            .expect(1)
+            .mount(&f.upstreams[owner])
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/Items/{season}/Images/Primary")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes([owner as u8, 255]))
+            .expect(1)
+            .mount(&f.upstreams[owner])
+            .await;
+
+        let latest: Value = f
+            .request(
+                reqwest::Method::GET,
+                &format!(
+                    "/Items/Latest?ParentId={}&UserId={}&Limit=8",
+                    f.items[owner], f.user.id
+                ),
+                &f.user,
+                "tv",
+            )
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let episode = &latest[0];
+        let poster = episode["ParentPrimaryImageItemId"].as_str().unwrap();
+        assert_ne!(poster, season, "server {owner}: backend id left in place");
+        assert_eq!(episode["ParentPrimaryImageItemId"], episode["SeasonId"]);
+        // The client looks up the blurred placeholder by the image's tag.
+        let poster_tag = episode["ParentPrimaryImageTag"].as_str().unwrap();
+        assert_eq!(episode["ImageBlurHashes"]["Primary"][poster_tag], "blur");
+
+        let image = f
+            .request(
+                reqwest::Method::GET,
+                &format!("/Items/{poster}/Images/Primary?tag={poster_tag}"),
+                &f.user,
+                "tv",
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(image.status(), StatusCode::OK, "server {owner}");
+        assert_eq!(image.bytes().await.unwrap().as_ref(), [owner as u8, 255]);
+    }
+}
