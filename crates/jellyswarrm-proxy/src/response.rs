@@ -165,7 +165,7 @@ pub(crate) fn status(error: &ApplicationError) -> StatusCode {
         Deadline(_) => StatusCode::GATEWAY_TIMEOUT,
         // Clients sign in again on 401 but keep retrying on 503.
         _ if error.is_rejected_login() => StatusCode::UNAUTHORIZED,
-        Unavailable | SourcesFailed(_) | IncompleteCatalog { .. } => {
+        Unavailable | NotIndexed | SourcesFailed(_) | IncompleteCatalog { .. } => {
             StatusCode::SERVICE_UNAVAILABLE
         }
         MissingIdentity(_)

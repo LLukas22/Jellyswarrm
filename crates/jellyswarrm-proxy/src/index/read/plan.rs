@@ -14,13 +14,13 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     index::{
-        changes,
         disk_cache::PersistTarget,
         read::page,
         request_policy::CatalogRequestPolicy,
-        snapshots::{Snapshot, ViewerRevisions, Wanted, SHARED_TOKEN},
-        sources::Sources,
+        snapshots::{Follows, Snapshot, ViewerRevisions, Wanted, SHARED_TOKEN},
+        sources::{CatalogFetchTarget, Sources},
     },
+    indexer::{Followed, Topic},
     protocol::{caller::JellyfinAuthorization, url::matches_case_insensitive},
     request::ClientRequest,
     services::Services,
@@ -39,10 +39,14 @@ pub(in crate::index) struct IndexQuery {
     pub(super) search: Option<SearchRequest>,
     pub(super) token: Option<String>,
     pub(super) user_data_revision: u64,
-    /// Refreshes the user data of a served page when the snapshot predates a
-    /// watched or favorite change. `None` when the key already covers it or
-    /// the page is too large to refresh.
-    pub(super) refresh: Option<ClientRequest>,
+    /// Looks up the user data that a served page lacks or, if `refresh`, all of
+    /// it. `None` for listings that depend on it.
+    pub(super) lookup: Option<ClientRequest>,
+    /// A page is refreshed when the snapshot predates a watched or favorite
+    /// change. Otherwise it is too large, or the key already covers that.
+    pub(super) refresh: bool,
+    /// The client did not decline user data.
+    pub(super) wants_user_data: bool,
 }
 
 impl IndexQuery {
@@ -101,8 +105,9 @@ impl ListingPlan {
             {
                 policy.cold_feed = Some(wanted.build_key());
             }
-            policy.changes = wanted.changes.clone();
         }
+        let prepares = plan.snapshot.as_ref().is_some_and(|wanted| wanted.prepares);
+        policy.only_indexed = prepares && plan.is_materialized();
         if plan.is_materialized() {
             policy.search = plan
                 .index
@@ -141,9 +146,11 @@ pub(in crate::index) struct Planner<'a> {
     request: &'a ClientRequest,
     sources: &'a Sources,
     token: Option<String>,
+    /// A client asks, not [`crate::index::prepare`].
+    in_use: bool,
     viewer: String,
-    /// Change signals of the sources, if the catalog tracks changes.
-    signals: Option<Vec<Arc<changes::Signal>>>,
+    /// The accounts of the sources, unless the indexer lacks one.
+    accounts: Option<Arc<[Followed]>>,
     revisions: ViewerRevisions,
     outage: u64,
     /// The viewer has a server that this request cannot use.
@@ -173,14 +180,14 @@ impl<'a> Planner<'a> {
             .unwrap_or("anonymous")
             .to_string();
         let snapshots = &state.catalog_snapshots;
-        let signals = snapshots.signals(targets);
-        let playback = signals
-            .iter()
-            .flatten()
-            .map(|signal| signal.playback_revision())
-            .max()
-            .unwrap_or_default();
-        let revisions = snapshots.observe_playback(&viewer, playback);
+        let in_use = token.as_deref() != Some(SHARED_TOKEN);
+        let account = |target: &CatalogFetchTarget| {
+            let indexer = &state.indexer;
+            indexer.account(&target.session, &target.server, in_use)
+        };
+        let accounts: Vec<_> = targets.iter().map(account).collect();
+        let revisions = snapshots.observe(&viewer, accounts.iter().flatten());
+        let accounts = accounts.into_iter().collect::<Option<Arc<[_]>>>();
         let usable: HashSet<ServerId> = request
             .context
             .sessions()
@@ -229,8 +236,9 @@ impl<'a> Planner<'a> {
             request,
             sources,
             token,
+            in_use,
             viewer,
-            signals,
+            accounts,
             revisions,
             outage,
             missing_server,
@@ -243,22 +251,35 @@ impl<'a> Planner<'a> {
     /// Plan a read from listings that are already indexed. `query` selects
     /// from them on behalf of the request and is never sent to a backend.
     pub(in crate::index) fn index(&self, query: CatalogQuery, scope: &str) -> IndexQuery {
-        let user_data_revision = self.user_data_revision(query.endpoint());
-        let query = self.normalize(query);
+        let user_data_revision = self.user_data_revision(&query);
         let sort = SortPolicy::from_query(&query);
+        self.index_query(&self.normalize(query), sort, scope, user_data_revision)
+    }
+
+    fn index_query(
+        &self,
+        query: &CatalogQuery,
+        sort: SortPolicy,
+        scope: &str,
+        user_data_revision: u64,
+    ) -> IndexQuery {
         IndexQuery {
-            search: self.search(&query, sort, scope),
+            search: self.search(query, sort, scope),
             token: self.token.clone(),
             user_data_revision,
-            refresh: None,
+            lookup: None,
+            refresh: false,
+            wants_user_data: !query.has_value("EnableUserData", "false"),
         }
     }
 
-    /// Playback cannot change folder membership. Keep the same root and
-    /// per-source baselines across progress writes and watched-state events.
-    fn user_data_revision(&self, endpoint: CatalogEndpoint) -> u64 {
-        if endpoint.is_library_root() {
+    /// Playback changes neither the libraries nor the people in them. Keep
+    /// these listings across progress writes and watched-state events.
+    fn user_data_revision(&self, query: &CatalogQuery) -> u64 {
+        if query.endpoint().is_library_root() {
             0
+        } else if query.is_search_directory() {
+            self.revisions.ratings
         } else {
             self.revisions.user_data
         }
@@ -271,16 +292,11 @@ impl<'a> Planner<'a> {
         let endpoint = query.endpoint();
         tracing::debug!(?endpoint, scope, "Planning catalog materialization");
         let patchable = endpoint == CatalogEndpoint::Items && !depends_on_user_data(&query);
-        let changes = self.track_changes(&query, policy, patchable);
+        let follows = self.follows(&query, policy, patchable);
         let page = query.pagination;
-        let user_data_revision = self.user_data_revision(endpoint);
+        let user_data_revision = self.user_data_revision(&query);
         let query = self.normalize(query);
-        let mut index = IndexQuery {
-            search: self.search(&query, policy.sort.clone(), scope),
-            token: self.token.clone(),
-            user_data_revision,
-            refresh: None,
-        };
+        let mut index = self.index_query(&query, policy.sort.clone(), scope, user_data_revision);
         let plan = |index, snapshot, reuse, page| ListingPlan {
             index,
             snapshot,
@@ -307,14 +323,13 @@ impl<'a> Planner<'a> {
         } else {
             MAX_REFRESHED_PAGE
         };
-        if patchable && page.limit.is_some_and(|rows| rows <= limit) {
-            index.refresh = self
-                .request
-                .http
-                .try_clone()
-                .map(|request| ClientRequest::new(request, self.request.context.clone()));
+        if patchable && self.in_use {
+            let request = self.request.http.try_clone();
+            index.lookup =
+                request.map(|http| ClientRequest::new(http, self.request.context.clone()));
+            index.refresh = page.limit.is_some_and(|rows| rows <= limit);
         }
-        let current_user_data = windowed || (patchable && index.refresh.is_none());
+        let current_user_data = windowed || (patchable && !index.refresh);
         let identity = self.listing_identity(&query, scope, windowed.then_some(page));
         let mut hash = Sha256::new();
         hash.update(identity.as_bytes());
@@ -337,7 +352,8 @@ impl<'a> Planner<'a> {
                 snapshots.listing_freshness()
             },
             persist: None,
-            changes,
+            follows,
+            prepares: !self.in_use,
         };
         if row {
             let revision = if current_user_data {
@@ -407,36 +423,30 @@ impl<'a> Planner<'a> {
         hex::encode(hash.finalize())
     }
 
-    /// How a refresh can tell that the listing is unchanged.
-    fn track_changes(
+    /// What makes the listing out of date.
+    fn follows(
         &self,
         query: &CatalogQuery,
         policy: &CatalogRequestPolicy,
         patchable: bool,
-    ) -> Option<Arc<changes::Plan>> {
+    ) -> Option<Follows> {
+        if self.request.http.method() != reqwest::Method::GET {
+            return None;
+        }
         let endpoint = query.endpoint();
-        let tracking = if self.request.http.method() != reqwest::Method::GET {
-            changes::Tracking::None
-        } else if patchable && !policy.inventory_types.is_empty() {
-            changes::Tracking::Inventory
-        } else if endpoint.is_library_root()
-            || endpoint == CatalogEndpoint::Latest
-            || policy.is_bounded_row()
-        {
-            changes::Tracking::Window
-        } else if query.follows_library_events() {
-            changes::Tracking::Stream
+        let announced = query.follows_library_events();
+        let (topic, announced) = if endpoint.is_library_root() {
+            (Topic::Libraries, true)
+        } else if query.is_search_directory() && query.parent_id().is_none() {
+            (Topic::Directories, announced)
         } else {
-            changes::Tracking::None
+            let known = patchable && !policy.inventory_types.is_empty()
+                || endpoint == CatalogEndpoint::Latest
+                || policy.is_bounded_row();
+            (Topic::Items, announced || known)
         };
-        Some(changes::Plan::new(
-            self.signals.as_deref()?,
-            &self.state.reqwest_client,
-            &self.sources.targets,
-            query,
-            tracking,
-            self.state.catalog_snapshots.budget(),
-        ))
+        let accounts = self.accounts.as_ref().filter(|on| !on.is_empty())?;
+        Some(Follows::new(Arc::clone(accounts), topic, announced))
     }
 
     /// Routes and parameters that mean the same to this viewer share listings.
@@ -488,7 +498,7 @@ impl<'a> Planner<'a> {
         {
             search.scope.id_key = Some(self.item_ids_key(query));
         }
-        search.scope.library_feed = self.token.as_deref() == Some(SHARED_TOKEN)
+        search.scope.library_feed = !self.in_use
             && self
                 .sources
                 .targets

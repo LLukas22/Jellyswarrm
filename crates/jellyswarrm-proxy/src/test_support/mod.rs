@@ -133,6 +133,7 @@ impl MediaFixture {
             provider_id: "42".into(),
         };
         let snapshots = copies.iter().map(|(id, server)| MediaCatalogSnapshot {
+            as_of: None,
             source_key: (*id).into(),
             server_id: server.id,
             complete: true,

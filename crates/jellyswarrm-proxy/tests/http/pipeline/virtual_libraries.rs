@@ -792,6 +792,25 @@ async fn indexed_show_links_drive_seasons_episodes_next_up_and_grouped_latest() 
     assert_eq!(episodes["Items"][0]["IndexNumber"], 2);
     assert_eq!(episodes["Items"][0]["Overview"], "Plot");
     assert!(episodes["Items"][0].get("Path").is_none());
+    // The index lists the merged season, not the copies it consists of. Only
+    // its server can tell what is in one.
+    let episode = json!({"Id":"ep-0-1","Type":"Episode","SeriesId":"show-0","SeasonId":"season-0",
+        "IndexNumber":1,"ParentIndexNumber":1});
+    Mock::given(path("/Shows/show-0/Episodes"))
+        .respond_with(list(vec![episode]))
+        .expect(1)
+        .mount(&f.upstreams[0])
+        .await;
+    let servers = f.state.server_storage.list_servers().await.unwrap();
+    let is_first =
+        |server: &&crate::servers::Server| server.url.as_str().starts_with(&f.upstreams[0].uri());
+    let server = servers.iter().find(is_first).unwrap();
+    let storage = &f.state.media_storage;
+    let copy = "season-0".into();
+    let copy = storage.get_or_create_media_mapping(&copy, server);
+    let copy = copy.await.unwrap().virtual_media_id;
+    let route = format!("/Shows/{series}/Episodes?SeasonId={}", copy.as_str());
+    assert_eq!(catalog(&f, &route).await["TotalRecordCount"], 1);
     let anchor = episodes["Items"][0]["Id"].as_str().unwrap();
     let rest = catalog(
         &f,

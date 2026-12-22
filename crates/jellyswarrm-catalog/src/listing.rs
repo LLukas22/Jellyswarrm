@@ -1,6 +1,6 @@
 //! The ordered items of one cached listing.
 use crate::{
-    item_store::{Encoded, Handle, ItemStore, PendingEntry, PendingItem, PreparedItems, Records},
+    item_store::{Encoded, Handle, ItemStore, PendingEntry, PreparedItems, Records},
     page::merge_fields,
     search::Index,
     CatalogError, Pagination, RawPage, ResponseShape, SearchRequest, SearchScope, SortKey,
@@ -57,9 +57,21 @@ impl StoredListing {
         }
     }
 
+    /// The items at `rows`, as they were stored.
+    pub fn media_items(
+        &self,
+        rows: impl IntoIterator<Item = usize>,
+    ) -> impl Iterator<Item = Result<MediaItem, CatalogError>> {
+        let entries: Vec<_> = rows.into_iter().map(|row| self.entries[row]).collect();
+        let page = self.render(&entries, Pagination::unbounded());
+        page.items
+            .into_iter()
+            .map(|item| serde_json::from_slice(&item).map_err(CatalogError::Serialization))
+    }
+
     pub fn media_item(&self, index: usize) -> Result<MediaItem, CatalogError> {
-        let page = self.render(&self.entries[index..=index], Pagination::unbounded());
-        serde_json::from_slice(&page.items[0]).map_err(CatalogError::Serialization)
+        let mut items = self.media_items([index]);
+        items.next().expect("one row was selected")
     }
 
     pub fn extend_values(
@@ -85,35 +97,21 @@ impl StoredListing {
     fn intern_batch(&mut self, batch: Vec<PendingEntry>) {
         let store = Arc::clone(&self.store);
         let mut records = store.write();
-        let mut acquire = |item| {
-            let (handle, bytes) = match item {
-                PendingItem::Content(value, hash) => {
-                    records.acquire(value, hash, |stored, value| {
-                        // Only records stored before the dictionary existed
-                        // differ in encoding from equal content.
-                        std::mem::discriminant(stored) != std::mem::discriminant(value)
-                            && store.json(stored) == store.json(value)
-                    })
-                }
-                PendingItem::Keyed {
-                    key,
-                    etag,
-                    value,
-                    known,
-                } => records.acquire_keyed(key, etag, value, known),
-            };
+        let mut acquire = |(value, hash)| {
+            let (handle, bytes) = records.acquire(value, hash, |stored, value| {
+                // Only records stored before the dictionary existed differ in
+                // encoding from equal content.
+                std::mem::discriminant(stored) != std::mem::discriminant(value)
+                    && store.json(stored) == store.json(value)
+            });
             self.new_bytes += bytes;
             self.referenced_bytes += records.size(handle);
             handle
         };
-        self.entries.extend(batch.into_iter().map(|entry| {
-            Entry {
-                item: acquire(entry.item),
-                overlay: entry
-                    .overlay
-                    .map(|(value, hash)| acquire(PendingItem::Content(value, hash))),
-                overrides: entry.overrides,
-            }
+        self.entries.extend(batch.into_iter().map(|entry| Entry {
+            item: acquire(entry.item),
+            overlay: entry.overlay.map(&mut acquire),
+            overrides: entry.overrides,
         }));
     }
 
@@ -136,20 +134,46 @@ impl StoredListing {
         self.referenced_bytes += source.referenced_bytes;
     }
 
+    /// A new listing of the rows `keep` selects. Their records are shared, not
+    /// copied.
+    pub fn retained(&self, keep: impl Fn(usize) -> bool) -> Self {
+        let mut next = Self::new(Arc::clone(&self.store));
+        for (chunk, entries) in self.entries.chunks(CHUNK).enumerate() {
+            let mut records = self.store.write();
+            for (offset, entry) in entries.iter().enumerate() {
+                if !keep(chunk * CHUNK + offset) {
+                    continue;
+                }
+                for handle in std::iter::once(entry.item).chain(entry.overlay) {
+                    records.retain(handle);
+                    next.referenced_bytes += records.size(handle);
+                }
+                next.entries.push(*entry);
+            }
+        }
+        next
+    }
+
+    /// Whether row `index` is the same item with the same content as row
+    /// `other_index` of `other`.
+    pub fn same_row(&self, index: usize, other: &Self, other_index: usize) -> bool {
+        // One store holds equal content only once.
+        debug_assert!(Arc::ptr_eq(&self.store, &other.store));
+        let (row, other) = (self.entries[index], other.entries[other_index]);
+        row.item == other.item && row.overlay == other.overlay
+    }
+
     /// Finish a listing whose entries were collected in any order. `rows` holds
     /// the positions to show, in order ([`SortPolicy::arrange`]); entries it
     /// leaves out, such as copies merged into another row, are released.
     /// `total` counts the rows before they were cut to a page. With a `scope`,
-    /// every key needs its title. Pass the `store_revision` from before the
-    /// scan if the listing references registered records, which a later scan
-    /// can replace.
+    /// every key needs its title.
     pub fn finish(
         mut self,
         rows: Vec<(usize, SortKey)>,
         total: usize,
         shape: ResponseShape,
         scope: Option<SearchScope>,
-        store_revision: Option<u64>,
     ) -> Self {
         let order = rows
             .iter()
@@ -161,7 +185,7 @@ impl StoredListing {
             let titles = rows
                 .into_iter()
                 .map(|(_, key)| key.title.expect("indexed sort key"));
-            Index::new(scope, titles, store_revision)
+            Index::new(scope, titles)
         });
         self.select(order);
         if let Some(index) = index {
@@ -197,9 +221,7 @@ impl StoredListing {
             let mut records = self.store.write();
             for entry in chunk.iter().flatten() {
                 for handle in std::iter::once(entry.item).chain(entry.overlay) {
-                    // Registered records may have been replaced since.
-                    self.referenced_bytes =
-                        self.referenced_bytes.saturating_sub(records.size(handle));
+                    self.referenced_bytes -= records.size(handle);
                     records.release(handle);
                 }
             }
@@ -232,6 +254,22 @@ impl StoredListing {
     /// Bytes the listing would retain if it shared no record.
     pub fn standalone_bytes(&self) -> usize {
         self.own_bytes() + self.referenced_bytes
+    }
+
+    /// Bytes `listings` of one store take together. Records they share count
+    /// once.
+    pub fn joint_bytes(listings: &[&Self]) -> usize {
+        let Some(first) = listings.first() else {
+            return 0;
+        };
+        let entries = listings.iter().flat_map(|listing| &listing.entries);
+        let handles = entries.flat_map(|entry| std::iter::once(entry.item).chain(entry.overlay));
+        let records = first.store.read().distinct_bytes(handles);
+        records
+            + listings
+                .iter()
+                .map(|listing| listing.own_bytes())
+                .sum::<usize>()
     }
 
     /// Bytes of the records this listing added to the store when it was built.
@@ -416,17 +454,7 @@ impl StoredListing {
     /// Write the items as one JSON array, a chunk at a time, so a large
     /// listing never exists as one JSON tree. Locks are held only while a
     /// chunk is expanded, not while it is written.
-    pub(crate) fn write_items(&self, out: impl std::io::Write) -> std::io::Result<()> {
-        self.write_entries(out, true)
-    }
-
-    /// Write the items as one JSON array, without the names this listing
-    /// presents differently: items keep the fields their records hold.
-    pub fn write_unpresented_items(&self, out: impl std::io::Write) -> std::io::Result<()> {
-        self.write_entries(out, false)
-    }
-
-    fn write_entries(&self, mut out: impl std::io::Write, presented: bool) -> std::io::Result<()> {
+    pub(crate) fn write_items(&self, mut out: impl std::io::Write) -> std::io::Result<()> {
         out.write_all(b"[")?;
         let mut first = true;
         for chunk in self.entries.chunks(CHUNK) {
@@ -452,11 +480,6 @@ impl StoredListing {
                     && item.starts_with(b"{")
                     && overlay.len() >= 2
                     && overlay.starts_with(b"{");
-                if overrides && objects && !presented {
-                    // The item's own fields win over the overlay's.
-                    write_merged(&mut out, &overlay, &item)?;
-                    continue;
-                }
                 if overrides || !objects {
                     write_merged(&mut out, &item, &overlay)?;
                     continue;

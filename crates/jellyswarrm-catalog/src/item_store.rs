@@ -11,14 +11,9 @@
 //! happens when the cache evicts or replaces it. The store therefore knows its
 //! exact retained size, and the cache charges shared records once.
 //!
-//! Items of scans that share data between viewers are registered under
-//! their identity: backend, response shape and backend ID, see
-//! [`crate::shared_records`]. Every listing of such an item points at the one
-//! registered record, which a later scan of any viewer replaces in place when
-//! the backend reports a new version, so every listing serves the newest
-//! data anyone fetched. Other records are matched by exact content,
-//! including which fields are present. A response that requested fewer
-//! fields gets its own record and never renders fields it did not receive.
+//! Records never change. They are matched by exact content, including which
+//! fields are present: a response that requested fewer fields gets its own
+//! record and never renders fields it did not receive.
 //!
 //! A record is JSON text. Once the store has seen enough records, it trains
 //! a zstd dictionary on them and compresses each further record with it, on
@@ -28,14 +23,14 @@
 //! items of a served page pay.
 mod records;
 
-use crate::{shared_records::PageRecords, CatalogError};
-use jellyswarrm_media::{MediaItem, ServerId};
-pub(crate) use records::{Handle, ItemKey, Records};
+use crate::CatalogError;
+use jellyswarrm_media::MediaItem;
+pub(crate) use records::{Handle, Records};
 use serde_json::{Map, Value};
 use std::{
     cell::RefCell,
     hash::{Hash, Hasher},
-    sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
+    sync::{Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 use zstd::zstd_safe::{CCtx, CDict, DCtx, DDict};
 
@@ -64,28 +59,14 @@ impl Encoded {
         }
     }
 }
-/// An item converted to records, not yet referenced by a listing.
+/// An item converted to records with their content hashes, not yet referenced
+/// by a listing.
 pub(crate) struct PendingEntry {
-    pub(crate) item: PendingItem,
+    pub(crate) item: (Encoded, u64),
     /// The viewer's part of the item, as a JSON object.
     pub(crate) overlay: Option<(Encoded, u64)>,
     /// The overlay replaces fields of the item.
     pub(crate) overrides: bool,
-}
-
-pub(crate) enum PendingItem {
-    /// Stored by content, with its content hash.
-    Content(Encoded, u64),
-    /// Registered under its identity.
-    Keyed {
-        key: ItemKey,
-        /// Hash of the backend's `Etag`.
-        etag: u64,
-        value: Encoded,
-        /// `value` is the registered record, read when the scan found it
-        /// current.
-        known: bool,
-    },
 }
 
 /// The store's compression dictionary, trained on the first items it saw.
@@ -111,8 +92,6 @@ fn content_hash(bytes: &[u8]) -> u64 {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StoreStats {
     pub records: usize,
-    /// Records registered under an item's identity.
-    pub keyed: usize,
     pub bytes: usize,
     /// Bytes of the records that cached listings reference. Records held only
     /// by running scans or by readers of evicted listings are not included.
@@ -130,17 +109,10 @@ pub struct ItemStore {
 }
 
 impl ItemStore {
-    /// Changes whenever a registered record is replaced, which changes the
-    /// contents of listings that already exist.
-    pub fn revision(&self) -> u64 {
-        self.read().revision
-    }
-
     pub fn stats(&self) -> StoreStats {
         let records = self.read();
         StoreStats {
             records: records.records,
-            keyed: records.keyed_records,
             bytes: records.bytes,
             cached_bytes: records.cached_bytes,
         }
@@ -194,9 +166,7 @@ impl ItemStore {
         Ok((self.encode_json(json), hash))
     }
 
-    /// Encode JSON text the way records are, for other item data kept in
-    /// memory, such as the data shared between viewers.
-    pub(crate) fn encode_json(&self, json: Vec<u8>) -> Encoded {
+    fn encode_json(&self, json: Vec<u8>) -> Encoded {
         let Some(dictionary) = self.dictionary() else {
             self.sample(&json);
             return Encoded::Json(json.into_boxed_slice());
@@ -258,9 +228,8 @@ impl ItemStore {
             other => (other, None),
         };
         let encode = |value: &Value| self.encode(value).expect("JSON values always serialize");
-        let (item, hash) = encode(&item);
         PendingEntry {
-            item: PendingItem::Content(item, hash),
+            item: encode(&item),
             overlay: user_data.map(|user_data| {
                 encode(&Value::Object(Map::from_iter([(
                     USER_DATA.into(),
@@ -270,29 +239,6 @@ impl ItemStore {
             overrides: false,
         }
     }
-
-    /// The registered records of `items` that are still current, read under
-    /// one lock.
-    pub(crate) fn current_records<'a>(
-        &self,
-        items: impl Iterator<Item = Option<(&'a ItemKey, u64)>>,
-    ) -> Vec<Option<Encoded>> {
-        let records = self.read();
-        items
-            .map(|item| item.and_then(|(key, etag)| records.current(key, etag).cloned()))
-            .collect()
-    }
-
-    /// Whether items of this backend and response shape are registered.
-    pub(crate) fn has_shape(&self, server: ServerId, shape: u64) -> bool {
-        self.read().has_shape(server, shape)
-    }
-
-    /// Stop finding registered records by identity, for example because the
-    /// backends they came from changed. Listings keep serving them.
-    pub fn forget_identities(&self) {
-        self.write().detach_keys();
-    }
 }
 
 /// Items converted to records, not yet added to a listing. Converting is the
@@ -301,52 +247,27 @@ impl ItemStore {
 pub struct PreparedItems(pub(crate) Vec<PendingEntry>);
 
 impl ItemStore {
-    /// Convert translated items. `records` registers the items of a scan
-    /// that shares item data, and names the fields that go to each viewer's
-    /// overlay. `renamed` gives fields this listing presents differently,
-    /// which go to the overlay too, so the registered record stays as the
-    /// backend described the item.
+    /// Convert translated items. `renamed` gives fields this listing presents
+    /// differently. They go to the overlay, next to the viewer's `UserData`,
+    /// so other listings still share the record.
     pub fn prepare(
         &self,
         items: Vec<MediaItem>,
-        records: Option<PageRecords>,
         renamed: impl Fn(&MediaItem) -> Map<String, Value>,
     ) -> Result<PreparedItems, CatalogError> {
-        let (personal, mut records) = match records {
-            Some(records) if records.items.len() == items.len() => {
-                (records.personal, Some(records.items.into_iter()))
-            }
-            _ => (Arc::from([USER_DATA].as_slice()), None),
-        };
         items
             .into_iter()
             .map(|mut item| {
-                let renamed = renamed(&item);
-                let mut overlay = take_overlay(&mut item, &personal)?;
-                let item = match records.as_mut().and_then(Iterator::next).flatten() {
-                    Some(record) => PendingItem::Keyed {
-                        key: record.key,
-                        etag: record.etag,
-                        known: record.known.is_some(),
-                        value: match record.known {
-                            Some(value) => value,
-                            None => {
-                                self.encode_json(serde_json::to_vec(&serde_json::to_value(item)?)?)
-                            }
-                        },
-                    },
-                    None => {
-                        let (value, hash) = self.encode(&serde_json::to_value(item)?)?;
-                        PendingItem::Content(value, hash)
-                    }
-                };
-                let overrides = !renamed.is_empty();
-                overlay.extend(renamed);
+                let mut overlay = renamed(&item);
+                let overrides = !overlay.is_empty();
+                if let Some(user_data) = item.user_data.take() {
+                    overlay.insert(USER_DATA.into(), serde_json::to_value(user_data)?);
+                }
                 let overlay = (!overlay.is_empty())
                     .then(|| self.encode(&Value::Object(overlay)))
                     .transpose()?;
                 Ok(PendingEntry {
-                    item,
+                    item: self.encode(&serde_json::to_value(item)?)?,
                     overlay,
                     overrides,
                 })
@@ -355,28 +276,4 @@ impl ItemStore {
             .map(PreparedItems)
             .map_err(CatalogError::Serialization)
     }
-}
-
-/// Move the `personal` fields out of a translated item, as a JSON object.
-fn take_overlay(
-    item: &mut MediaItem,
-    personal: &[&'static str],
-) -> Result<Map<String, Value>, serde_json::Error> {
-    let mut overlay = Map::new();
-    for field in personal {
-        let value = match *field {
-            USER_DATA => item
-                .user_data
-                .take()
-                .map(serde_json::to_value)
-                .transpose()?,
-            "ChildCount" => item.child_count.take().map(Value::from),
-            "CanDelete" => item.can_delete.take().map(Value::from),
-            other => item.extra.remove(other),
-        };
-        if let Some(value) = value {
-            overlay.insert((*field).to_string(), value);
-        }
-    }
-    Ok(overlay)
 }

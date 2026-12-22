@@ -9,8 +9,15 @@
 //! response   how the result, or an error, is written back
 //! ```
 //!
-//! `index` is the background copy of every library. It fills itself, and only
-//! listing handlers read it. ARCHITECTURE.md describes the rest.
+//! Behind that, two modules make browsing fast:
+//!
+//! ```text
+//! backends --> indexer    a copy of each library, kept up to date in the background
+//!              index      each viewer's listings, built from those copies
+//!              handlers   ask the index first, and a backend only for the rest
+//! ```
+//!
+//! ARCHITECTURE.md describes the rest.
 
 // The path of a request.
 mod error;
@@ -19,9 +26,11 @@ mod request;
 mod response;
 mod router;
 
-// Browsing: the background index, and one item's full document.
+// Browsing: what the backends have, each viewer's listings of it, and one
+// item's full document.
 mod details;
 mod index;
+mod indexer;
 
 // What handlers work with. `services` bundles it.
 mod auth;

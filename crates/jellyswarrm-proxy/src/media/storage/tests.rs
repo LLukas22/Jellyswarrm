@@ -70,6 +70,7 @@ async fn episode_continuity_parent_uses_persisted_viewer_scoped_unambiguous_iden
         }))
         .unwrap();
         let snapshots = vec![MediaCatalogSnapshot {
+            as_of: None,
             source_key: "episodes".into(),
             server_id: server.id,
             complete: false,
@@ -142,6 +143,7 @@ async fn episode_continuity_parent_uses_persisted_viewer_scoped_unambiguous_iden
             "aggregate:other:alice",
             generation,
             &[MediaCatalogSnapshot {
+                as_of: None,
                 source_key: "other".into(),
                 server_id: server.id,
                 complete: false,
@@ -169,6 +171,7 @@ async fn episode_continuity_parent_uses_persisted_viewer_scoped_unambiguous_iden
 #[tokio::test]
 async fn inventory_authority_requires_matching_source_identity_and_nonempty_coverage() {
     let snapshot = || MediaCatalogSnapshot {
+        as_of: None,
         source_key: "source".into(),
         server_id: ServerId::new(1),
         complete: true,
@@ -239,6 +242,7 @@ async fn validated_inventory_keeps_observations_bounded_and_missing_sources_non_
             .await
             .unwrap();
         snapshots.push(MediaCatalogSnapshot {
+            as_of: None,
             source_key: format!("source-{}", server.id),
             server_id: server.id,
             complete: false,
@@ -367,6 +371,7 @@ async fn typed_inventory_removals_fence_old_scans_without_pruning_other_types() 
         aliases: BTreeSet::new(),
     });
     let snapshot = |observations, complete| MediaCatalogSnapshot {
+        as_of: None,
         source_key: "library".into(),
         server_id: server.id,
         complete,
@@ -462,6 +467,7 @@ async fn typed_inventory_migration_preserves_ids_and_backfills_existing_members(
             "configured:library:viewer",
             generation,
             &[MediaCatalogSnapshot {
+                as_of: None,
                 source_key: "library".into(),
                 server_id: server.id,
                 complete: true,
@@ -494,6 +500,7 @@ async fn typed_inventory_migration_preserves_ids_and_backfills_existing_members(
             "configured:library:viewer",
             generation,
             &[MediaCatalogSnapshot {
+                as_of: None,
                 source_key: "library".into(),
                 server_id: server.id,
                 complete: true,
@@ -560,6 +567,7 @@ async fn playback_source_observations_preserve_siblings_and_respect_full_refresh
             "scope",
             initial,
             &[MediaCatalogSnapshot {
+                as_of: None,
                 source_key: "library".into(),
                 server_id: server.id,
                 complete: true,
@@ -674,6 +682,7 @@ async fn parent_navigation_accepts_filtered_subsets_but_rejects_incomparable_gro
             .await
             .unwrap();
         snapshots.push(MediaCatalogSnapshot {
+            as_of: None,
             source_key: server.url.to_string(),
             server_id: server.id,
             complete: false,
@@ -784,6 +793,15 @@ async fn stored_virtual_ids_are_read_back_verbatim() {
 
 #[tokio::test]
 async fn older_full_catalog_merges_after_newer_filtered_catalog() {
+    check_older_full_catalog(false).await;
+}
+
+#[tokio::test]
+async fn a_later_build_from_older_data_keeps_what_was_seen_since() {
+    check_older_full_catalog(true).await;
+}
+
+async fn check_older_full_catalog(from_index: bool) {
     let (pool, service) = migrated_service().await;
     let server = create_test_server(&pool).await;
     let mut observations = Vec::new();
@@ -798,6 +816,7 @@ async fn older_full_catalog_merges_after_newer_filtered_catalog() {
         ));
     }
     let snapshot = |observations, complete| MediaCatalogSnapshot {
+        as_of: None,
         source_key: "source".to_string(),
         server_id: server.id,
         complete,
@@ -827,13 +846,14 @@ async fn older_full_catalog_merges_after_newer_filtered_catalog() {
         .await
         .unwrap();
 
+    let mut full = snapshot(observations[..2].to_vec(), true);
+    let mut build = older;
+    if from_index {
+        full.as_of = Some(older);
+        build = service.begin_media_reconciliation().await.unwrap();
+    }
     let merged = service
-        .reconcile_media_catalog(
-            "scope",
-            older,
-            &[snapshot(observations[..2].to_vec(), true)],
-            true,
-        )
+        .reconcile_media_catalog("scope", build, &[full], true)
         .await
         .unwrap();
     assert!(
@@ -858,7 +878,7 @@ async fn older_full_catalog_merges_after_newer_filtered_catalog() {
         ]
     );
     let watermarks: (i64, i64) = sqlx::query_as("SELECT scope.committed_generation, source.committed_generation FROM movie_catalog_scopes scope JOIN movie_catalog_sources source ON source.scope_id = scope.id WHERE scope.scope_key = 'scope'").fetch_one(&pool).await.unwrap();
-    assert_eq!(watermarks, (newer.as_i64(), older.as_i64()));
+    assert_eq!(watermarks, (newer.max(build).as_i64(), older.as_i64()));
 }
 
 #[tokio::test]
@@ -870,6 +890,7 @@ async fn stale_catalogs_cannot_revive_newer_full_removals() {
         .await
         .unwrap();
     let mut snapshot = MediaCatalogSnapshot {
+        as_of: None,
         source_key: "source".to_string(),
         server_id: server.id,
         complete: true,
@@ -886,6 +907,7 @@ async fn stale_catalogs_cannot_revive_newer_full_removals() {
     let older = service.begin_media_reconciliation().await.unwrap();
     let newer = service.begin_media_reconciliation().await.unwrap();
     let empty = MediaCatalogSnapshot {
+        as_of: None,
         observations: vec![],
         ..snapshot.clone()
     };
@@ -927,6 +949,7 @@ async fn overlapping_catalog_sources_have_independent_freshness() {
             .await
             .unwrap();
         snapshots.push(MediaCatalogSnapshot {
+            as_of: None,
             source_key: server.id.to_string(),
             server_id: server.id,
             complete: true,
@@ -1005,6 +1028,7 @@ async fn detail_routes_require_equivalent_viewer_scopes() {
             .await
             .unwrap();
         snapshots.push(MediaCatalogSnapshot {
+            as_of: None,
             source_key: server.url.to_string(),
             server_id: server.id,
             complete: true,
@@ -1198,12 +1222,14 @@ async fn media_groups_have_stable_ids_and_exact_source_routes() {
             generation,
             &[
                 MediaCatalogSnapshot {
+                    as_of: None,
                     source_key: "primary:library".to_string(),
                     server_id: primary.id,
                     complete: true,
                     observations: vec![primary_observation.clone()],
                 },
                 MediaCatalogSnapshot {
+                    as_of: None,
                     source_key: "sibling:library".to_string(),
                     server_id: sibling.id,
                     complete: true,
@@ -1295,6 +1321,7 @@ async fn media_groups_have_stable_ids_and_exact_source_routes() {
             "configured:library:user",
             ambiguous_generation,
             &[MediaCatalogSnapshot {
+                as_of: None,
                 source_key: "sibling:library".to_string(),
                 server_id: sibling.id,
                 complete: false,
@@ -1312,6 +1339,7 @@ async fn media_groups_have_stable_ids_and_exact_source_routes() {
             "configured:library:user",
             recovery_generation,
             &[MediaCatalogSnapshot {
+                as_of: None,
                 source_key: "sibling:library".to_string(),
                 server_id: sibling.id,
                 complete: true,
@@ -1332,6 +1360,7 @@ async fn media_groups_have_stable_ids_and_exact_source_routes() {
             "configured:library:user",
             fresh_generation,
             &[MediaCatalogSnapshot {
+                as_of: None,
                 source_key: "sibling:library".to_string(),
                 server_id: sibling.id,
                 complete: true,
@@ -1346,6 +1375,7 @@ async fn media_groups_have_stable_ids_and_exact_source_routes() {
             "configured:library:user",
             stale_generation,
             &[MediaCatalogSnapshot {
+                as_of: None,
                 source_key: "sibling:library".to_string(),
                 server_id: sibling.id,
                 complete: true,
@@ -1372,6 +1402,7 @@ async fn media_groups_have_stable_ids_and_exact_source_routes() {
             replacement_generation,
             &[
                 MediaCatalogSnapshot {
+                    as_of: None,
                     source_key: "primary:library".to_string(),
                     server_id: primary.id,
                     complete: true,
@@ -1381,6 +1412,7 @@ async fn media_groups_have_stable_ids_and_exact_source_routes() {
                     )],
                 },
                 MediaCatalogSnapshot {
+                    as_of: None,
                     source_key: "sibling:library".to_string(),
                     server_id: sibling.id,
                     complete: true,
@@ -1514,6 +1546,7 @@ async fn removing_provider_ids_deletes_recorded_sources_only_in_the_current_scop
         .await
         .unwrap();
     let mut snapshots = vec![MediaCatalogSnapshot {
+        as_of: None,
         source_key: "library".to_string(),
         server_id: server.id,
         complete: true,
@@ -1608,6 +1641,7 @@ async fn rebuilding_one_scope_does_not_move_another_scopes_source_routes() {
     let snapshots = || {
         vec![
             MediaCatalogSnapshot {
+                as_of: None,
                 source_key: "primary:library".to_string(),
                 server_id: primary.id,
                 complete: true,
@@ -1617,6 +1651,7 @@ async fn rebuilding_one_scope_does_not_move_another_scopes_source_routes() {
                 )],
             },
             MediaCatalogSnapshot {
+                as_of: None,
                 source_key: "sibling:library".to_string(),
                 server_id: sibling.id,
                 complete: true,
@@ -1751,6 +1786,7 @@ async fn repeat_inventory_writes_only_watermarks_and_changed_groups() {
     let (pool, service) = migrated_service().await;
     let server = create_test_server(&pool).await;
     let mut snapshot = MediaCatalogSnapshot {
+        as_of: None,
         source_key: "source".into(),
         server_id: server.id,
         complete: true,
@@ -1804,6 +1840,7 @@ async fn unchanged_inventory_fences_late_aliases_from_a_recreated_source() {
         .await
         .unwrap();
     let snapshot = MediaCatalogSnapshot {
+        as_of: None,
         source_key: "primary".into(),
         server_id: server.id,
         complete: true,
@@ -1838,6 +1875,7 @@ async fn unchanged_inventory_fences_late_aliases_from_a_recreated_source() {
             "scope",
             partial,
             &[MediaCatalogSnapshot {
+                as_of: None,
                 observations: vec![],
                 ..alternate.clone()
             }],
@@ -1898,6 +1936,7 @@ async fn wal_inventory(
         .await
         .unwrap();
     let snapshot = MediaCatalogSnapshot {
+        as_of: None,
         source_key: "source".into(),
         server_id: server.id,
         complete: true,

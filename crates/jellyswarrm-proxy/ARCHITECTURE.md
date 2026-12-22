@@ -17,7 +17,9 @@ flowchart LR
     Router --> Handlers["handlers/<br/>what happens"]
     Handlers --> Response["response.rs<br/>how the result is written"]
     Handlers <--> Backends[(Jellyfin servers)]
-    Handlers <--> Index["index/<br/>background catalog"]
+    Handlers <--> Index["index/<br/>each viewer's listings"]
+    Backends -->|in the background| Indexer["indexer/<br/>one copy of every library"]
+    Indexer --> Index
     Response --> Client
 ```
 
@@ -47,17 +49,54 @@ To follow one request, find its line in `router.rs` and open the handler it name
 
 | Module | Purpose |
 |---|---|
-| `index/` | The background copy of every library. It scans, merges, stores and refreshes listings on its own, and answers reads from them. Handlers only call the functions `index/mod.rs` exports. |
+| `indexer/` | Reads the backends' libraries in the background and keeps one copy of each. See [below](#reading-the-backends-libraries). |
+| `index/` | Each viewer's listings. It builds them from the indexer's copies, merges the servers, keeps them in memory and on disk, and answers reads from them. Handlers only call the functions `index/mod.rs` exports. |
 | `details/` | One item's full document from its owner, with the versions other backends have of it. |
 
 | In `index/` | Purpose |
 |---|---|
 | `read.rs`, `read/` | One entry point per operation. `plan` names the listing a request needs, `index` answers from indexed listings and `page` serves the result. |
 | `sources.rs` | Which backends a listing reads, the library or show it reads on each, and how their rows become one listing. |
-| `build.rs`, `fetch.rs` | Scan the sources of a missing listing and finish it. |
+| `build.rs`, `fetch.rs` | Build a missing listing. `fetch` takes the items from the indexer's copies, or from the backend if they do not hold what the request asks for. |
 | `merge.rs` | Merges the sources of every listing, bounded or complete, into one order and groups their copies. |
 | `snapshots.rs` | Keeps finished listings: admission, eviction, revisions, freshness and one shared build per listing. |
-| `preload.rs`, `changes/` | The background work: prepare each viewer's catalog and notice what changed. |
+| `prepare.rs` | Builds the listings of everyone who is around before they ask, from the copies alone. |
+
+## Reading the backends' libraries
+
+`indexer/` is the only module that asks a backend for something no client is
+waiting for. Its aim is to ask for as little as possible: a library is read once
+for all users who see the same in it, and later only what changed.
+
+```mermaid
+flowchart LR
+    Follow["follow.rs<br/>who is there, who may see what,<br/>what Jellyfin announces"] -->|plan| Sync["sync.rs<br/>read once, then only changes"]
+    Sync --> Copy["copy.rs<br/>one copy per library"]
+    Copy --> Read["read.rs<br/>add what the user has watched"]
+    Read --> Index["index/"]
+```
+
+| In `indexer/` | Question it answers |
+|---|---|
+| `mod.rs` | What does the rest of the proxy call, and which tasks run? There are two per backend, `follow` and `sync`. |
+| `plan.rs` | Who reads what? One request lists all accounts with their permissions. Accounts under the same restrictions form a group, and one account of the group reads each library for all of it. |
+| `follow.rs`, `socket.rs` | Who uses the backend, and what does it announce? One WebSocket per account that reads or is in use. |
+| `sync.rs` | What has to be asked now? The first read of a library, then only items saved since the last look, plus a total that shows whether anything is missing. |
+| `scan.rs` | How is one long listing read page by page? Client requests that reach a backend use it, too. |
+| `copy.rs` | What is kept of a library? Everything that is the same for all of its users. |
+| `account.rs` | What has a user watched? Loaded when the account is in use, then updated from what the backend announces. |
+| `read.rs` | Can the copies answer this request? If not, `index/` asks the backend itself. |
+
+To see what it does, look for these messages in the log:
+
+| Message | Level | Meaning |
+|---|---|---|
+| `Planned the library index` | info | Which account reads which library. |
+| `Updated the library index` | info | What was read or changed, with the number of requests it took. |
+| `The library index misses changes. Reading the library again` | info | The total did not fit twice in a row. |
+| `Read a listing from the backend that the library index does not hold` | info | A client asked for something the copies cannot answer. |
+| `The library index is up to date` | debug | The backend was asked and nothing had changed. |
+| `Prepared a viewer's catalog` | debug | `index/prepare.rs` built somebody's listings. This asks no backend for items. |
 
 ## What handlers work with
 
@@ -71,7 +110,7 @@ of them imports `handlers/` or `ui/`.
 | `servers/` | Backend registration, addresses, health and stable server ordering. |
 | `libraries/` | Virtual library groups and their backend members. |
 | `media/` | Media grouping and deduplication rules, virtual ID mappings, versions and catalog inventory. |
-| `statistics/` | What each host holds, for the admin statistics: items from the catalog index, sizes and formats from explicit scans, and the title ranking. |
+| `statistics/` | What each host holds, for the admin statistics: items from the indexer's copies, sizes and formats from explicit scans, and the title ranking. |
 | `bandwidth/` | Observed connection speeds. Meters and playback reports feed it. `BandwidthService` returns the best estimate per device (`devices`) and per backend (`backends`). |
 | `playback.rs` | Playback-session and stream bindings that keep later requests on the right backend. |
 | `client_sessions/` | Connected client presence, observed playback state and bounded message delivery. A request's own client session is found once, by `request/`. |
@@ -112,7 +151,7 @@ layered inside the router that `router.rs` mounts. Handlers return `UiResult`;
 | Crate | Purpose |
 |---|---|
 | [`jellyswarrm-media`](../jellyswarrm-media/src/lib.rs) | Media items, listing envelopes and their enums, server and virtual item IDs, ID normalization and media identity rules. It has no HTTP, SQL or credential dependencies, so `media/storage/` converts virtual IDs to and from text. |
-| [`jellyswarrm-catalog`](../jellyswarrm-catalog/src/lib.rs) | In-memory item listings, the index that answers other reads from them, and what a client's catalog query means. It does no I/O and knows no servers, requests or credentials: `index/` fetches and translates items, decides who may read a listing and how long it is valid, and keeps listings on disk. |
+| [`jellyswarrm-catalog`](../jellyswarrm-catalog/src/lib.rs) | In-memory item listings, the index that answers other reads from them, and what a client's catalog query means. It does no I/O and knows no servers, requests or credentials: `indexer/` and `index/` fetch and translate items, and `index/` decides who may read a listing and how long it is valid, and keeps listings on disk. |
 
 ## Tests
 

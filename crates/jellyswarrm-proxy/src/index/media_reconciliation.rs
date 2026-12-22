@@ -12,9 +12,8 @@ use crate::{
     index::{
         fetch::{fetch_page, FetchedSource},
         merge::{RowReader, Rows},
-        request_policy::{
-            normalize_upstream_pagination, CatalogRequestPolicy, UPSTREAM_SCAN_CONCURRENCY,
-        },
+        report::{CatalogReport, FetchOutcome},
+        request_policy::{normalize_upstream_pagination, CatalogRequestPolicy},
         sources::CatalogFetchTarget,
     },
     media::storage::{
@@ -54,6 +53,9 @@ pub(super) fn show_catalog_aliases(
     MediaAlias::from_item(item)
 }
 
+/// Lookups of copies that are in flight at the same time.
+const CONCURRENT_LOOKUPS: usize = 4;
+
 /// A completed copy disappears from Resume, and a show's furthest episode
 /// may fall outside another server's Next Up page. Check only known siblings
 /// of visible entries, then run the ordinary merge once.
@@ -62,7 +64,7 @@ pub(super) async fn complete_playback_window(
     request: &ClientRequest,
     reader: &RowReader,
     sources: &mut [FetchedSource<Rows>],
-    report: &mut crate::index::scan::CatalogReport,
+    report: &mut CatalogReport,
 ) -> Result<(), ApplicationError> {
     let ClientRequest {
         http: request,
@@ -132,13 +134,13 @@ pub(super) async fn complete_playback_window(
             checks.push(async move { (index, fetch_page(state, &lookup, &target).await) });
         }
     }
-    let mut checks = futures_util::stream::iter(checks).buffered(UPSTREAM_SCAN_CONCURRENCY);
+    let mut checks = futures_util::stream::iter(checks).buffered(CONCURRENT_LOOKUPS);
     while let Some((index, found)) = checks.next().await {
         let FetchedSource { server, items, .. } = &mut sources[index];
         match found {
             Ok(found) => {
                 let store = state.catalog_snapshots.store.clone();
-                items.extend(reader.read(&store, &server.name, found, None)?);
+                items.extend(reader.read(&store, &server.name, found.into_items())?);
             }
             Err(_) => report.incomplete_source(server.id),
         }
@@ -153,7 +155,7 @@ pub(super) fn source_key(server: ServerId, parent: Option<&BackendItemId>) -> St
 
 pub(super) fn inventory_update(
     authoritative_inventory: bool,
-    report: &crate::index::scan::CatalogReport,
+    report: &CatalogReport,
     snapshots: Vec<MediaCatalogSnapshot>,
     policy: &CatalogRequestPolicy,
 ) -> Result<InventoryUpdate, ApplicationError> {
@@ -165,12 +167,11 @@ pub(super) fn inventory_update(
                 source_key: source_key(source.server_id, source.parent_id.as_ref()),
                 server_id: source.server_id,
                 status: match source.outcome {
-                    crate::index::scan::FetchOutcome::Complete => InventorySourceStatus::Complete,
-                    crate::index::scan::FetchOutcome::BoundedFeed => InventorySourceStatus::Bounded,
-                    crate::index::scan::FetchOutcome::Reused
-                    | crate::index::scan::FetchOutcome::Partial(_) => {
-                        InventorySourceStatus::Incomplete
+                    FetchOutcome::Complete | FetchOutcome::Indexed(_) => {
+                        InventorySourceStatus::Complete
                     }
+                    FetchOutcome::BoundedFeed => InventorySourceStatus::Bounded,
+                    FetchOutcome::Partial(_) => InventorySourceStatus::Incomplete,
                 },
             })
             .collect::<Vec<_>>();
@@ -391,6 +392,7 @@ mod tests {
                     "aggregate:show:user",
                     generation,
                     &[MediaCatalogSnapshot {
+                        as_of: None,
                         source_key: format!("{}:show", server.id),
                         server_id: server.id,
                         complete,

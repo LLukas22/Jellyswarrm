@@ -53,12 +53,15 @@ pub(crate) struct MediaCatalogSnapshot {
     pub(crate) source_key: String,
     pub(crate) server_id: ServerId,
     pub(crate) complete: bool,
+    /// When this was true, if that is before the update it is part of.
+    /// Whatever was seen since then stays.
+    pub(crate) as_of: Option<ReconciliationGeneration>,
     pub(crate) observations: Vec<MediaObservation>,
 }
 
 /// Issued by the persistent reconciliation clock; cannot be fabricated from an
 /// item/group ID or a caller-provided integer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct ReconciliationGeneration(pub(super) i64);
 
 impl ReconciliationGeneration {

@@ -20,7 +20,8 @@ struct InventoryPlan<'a> {
     scope: Option<Scope>,
     prune: bool,
     pruned: Vec<i64>,
-    members: Vec<(i64, MediaKind)>,
+    /// With the generation of what was observed.
+    members: Vec<(i64, MediaKind, i64)>,
     replace_aliases: Vec<i64>,
     aliases: Vec<(i64, MediaAlias)>,
     sources: Vec<SourceWrites<'a>>,
@@ -29,6 +30,7 @@ struct InventoryPlan<'a> {
 
 struct SourceWrites<'a> {
     snapshot: &'a MediaCatalogSnapshot,
+    generation: i64,
     /// Ordered so adjacent inserts land on the same B-tree pages.
     sighted: BTreeSet<i64>,
     unseen: Vec<i64>,
@@ -128,6 +130,12 @@ impl MediaStorageService {
         update: InventoryUpdate,
     ) -> Result<HashMap<VirtualItemId, StableMediaGroup>, sqlx::Error> {
         match update {
+            // This proves nothing, and the update would load the whole scope.
+            InventoryUpdate::Observations(snapshots)
+                if snapshots.iter().all(|s| s.observations.is_empty()) =>
+            {
+                Ok(HashMap::new())
+            }
             InventoryUpdate::Observations(mut snapshots) => {
                 for snapshot in &mut snapshots {
                     snapshot.complete = false;
@@ -187,15 +195,8 @@ impl MediaStorageService {
                 continue;
             };
             let started = std::time::Instant::now();
-            Self::apply_members(&mut transaction, scope_id, generation, &plan).await?;
-            Self::apply_sources(
-                &mut transaction,
-                scope_id,
-                generation,
-                complete_types,
-                &plan,
-            )
-            .await?;
+            Self::apply_members(&mut transaction, scope_id, &plan).await?;
+            Self::apply_sources(&mut transaction, scope_id, complete_types, &plan).await?;
             Self::apply_groups(&mut transaction, scope_id, &mut plan.groups).await?;
             transaction.commit().await?;
             Self::versions_changed();
@@ -237,7 +238,7 @@ impl MediaStorageService {
         let mut sources = Vec::with_capacity(snapshots.len());
         let mut by_source = HashMap::new();
         let mut stored = Self::load_inventory(&mut reader, scope_id).await?;
-        let mut aliases_by_mapping = HashMap::<i64, (MediaKind, BTreeSet<MediaAlias>)>::new();
+        let mut aliases_by_mapping = HashMap::<i64, (MediaKind, i64, BTreeSet<MediaAlias>)>::new();
         for snapshot in snapshots {
             let previous = sqlx::query_as::<_, (i64, i64)>(
                 "SELECT id, committed_generation FROM movie_catalog_sources
@@ -247,8 +248,8 @@ impl MediaStorageService {
             .bind(&snapshot.source_key)
             .fetch_optional(&mut *reader)
             .await?;
-            if generation <= scope_sources_generation
-                || previous.is_some_and(|(_, g)| generation <= g)
+            let seen_at = snapshot.as_of.map_or(generation, |seen| seen.0);
+            if generation <= scope_sources_generation || previous.is_some_and(|(_, g)| seen_at <= g)
             {
                 continue;
             }
@@ -271,7 +272,7 @@ impl MediaStorageService {
                 .filter(|observation| {
                     !type_generations
                         .get(observation.kind.as_str())
-                        .is_some_and(|committed| generation <= *committed)
+                        .is_some_and(|committed| seen_at <= *committed)
                 })
                 .collect::<Vec<_>>();
             let mapping_ids = Self::mapping_ids_on_server(
@@ -306,15 +307,16 @@ impl MediaStorageService {
                         active: false,
                     })
                     .active = true;
-                aliases_by_mapping
+                let (_, seen, aliases) = aliases_by_mapping
                     .entry(mapping_id)
-                    .or_insert_with(|| (observation.kind, BTreeSet::new()))
-                    .1
-                    .extend(observation.aliases.iter().cloned());
+                    .or_insert_with(|| (observation.kind, seen_at, BTreeSet::new()));
+                *seen = seen_at.max(*seen);
+                aliases.extend(observation.aliases.iter().cloned());
             }
 
             sources.push(SourceWrites {
                 snapshot,
+                generation: seen_at,
                 sighted,
                 unseen: Vec::new(),
                 watermarks: type_generations,
@@ -324,9 +326,9 @@ impl MediaStorageService {
         let mut members = Vec::new();
         let mut replace_aliases = Vec::new();
         let mut aliases = Vec::new();
-        for (id, (kind, incoming)) in aliases_by_mapping {
+        for (id, (kind, seen_at, incoming)) in aliases_by_mapping {
             let old = stored.get_mut(&id).expect("resolved mapping");
-            if old.generation >= generation {
+            if old.generation >= seen_at {
                 continue;
             }
             if old.kind.as_deref() == Some(kind.as_str()) && old.member.aliases == incoming {
@@ -341,9 +343,9 @@ impl MediaStorageService {
                 old.member.aliases.clone_from(&incoming);
                 aliases.extend(incoming.into_iter().map(|alias| (id, alias)));
             }
-            members.push((id, kind));
+            members.push((id, kind, seen_at));
         }
-        members.sort_unstable_by_key(|(id, _)| *id);
+        members.sort_unstable_by_key(|(id, ..)| *id);
         aliases.sort_unstable_by_key(|(id, _)| *id);
         replace_aliases.sort_unstable();
 
@@ -391,14 +393,17 @@ impl MediaStorageService {
                 let delta = &mut sources[index];
                 let complete = delta.snapshot.complete && all_types;
                 if delta.sighted.contains(&id) {
-                    if complete || seen >= generation {
+                    if complete || seen >= delta.generation {
                         delta.sighted.remove(&id);
                     }
                 } else if delta.snapshot.complete
-                    && seen <= generation
+                    && seen <= delta.generation
                     && old.kind.as_deref().map_or(complete, |kind| {
                         MediaKind::parse(kind).is_some_and(|k| complete_types.contains(&k))
-                            && delta.watermarks.get(kind).is_none_or(|g| generation > *g)
+                            && delta
+                                .watermarks
+                                .get(kind)
+                                .is_none_or(|g| delta.generation > *g)
                     })
                 {
                     delta.unseen.push(id);
@@ -431,7 +436,6 @@ impl MediaStorageService {
     async fn apply_members(
         transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         scope_id: i64,
-        generation: i64,
         plan: &InventoryPlan<'_>,
     ) -> Result<(), sqlx::Error> {
         let observed_at = chrono::Utc::now();
@@ -440,10 +444,10 @@ impl MediaStorageService {
             "INSERT INTO movie_version_members \
              (scope_id, media_mapping_id, aliases_generation, observed_at, media_kind) ",
             &plan.members,
-            |mut row, (mapping_id, kind)| {
+            |mut row, (mapping_id, kind, generation)| {
                 row.push_bind(scope_id)
                     .push_bind(*mapping_id)
-                    .push_bind(generation)
+                    .push_bind(*generation)
                     .push_bind(observed_at)
                     .push_bind(kind.as_str());
             },
@@ -480,13 +484,13 @@ impl MediaStorageService {
     async fn apply_sources(
         transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         scope_id: i64,
-        generation: i64,
         complete_types: &BTreeSet<MediaKind>,
         plan: &InventoryPlan<'_>,
     ) -> Result<(), sqlx::Error> {
         let all_types = complete_types.len() == MediaKind::ALL.len();
         for SourceWrites {
             snapshot,
+            generation,
             sighted,
             unseen,
             ..
@@ -516,7 +520,7 @@ impl MediaStorageService {
                     row.push_bind(source_id)
                         .push_bind(scope_id)
                         .push_bind(*mapping_id)
-                        .push_bind(generation);
+                        .push_bind(*generation);
                 },
                 on_conflict,
             )

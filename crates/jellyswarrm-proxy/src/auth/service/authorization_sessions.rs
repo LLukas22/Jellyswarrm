@@ -1,5 +1,8 @@
 //! Persist and revoke per-login backend credentials.
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 use super::*;
 use crate::{
@@ -347,6 +350,48 @@ impl UserAuthorizationService {
             .find(|(_, server)| server.id == server_id))
     }
 
+    /// Everybody's logins on one server and when each was last used, the most
+    /// recent first.
+    pub(crate) async fn sessions_on(
+        &self,
+        server_id: ServerId,
+    ) -> Result<Vec<(AuthorizationSession, Option<Instant>)>, sqlx::Error> {
+        let rows = sqlx::query(
+            "SELECT
+                 auth.user_id AS auth_user_id, auth.upstream_device_id, auth.jellyfin_token,
+                 auth.original_user_id,
+                 l.client, l.device, l.device_id, l.version, unixepoch() - l.last_used_at AS idle
+             FROM login_sessions auth JOIN client_logins l ON l.id = auth.login_id
+             JOIN server_mappings m ON m.id = auth.mapping_id
+             WHERE m.server_id = ? AND (auth.expires_at IS NULL OR auth.expires_at > ?)
+             ORDER BY l.last_used_at DESC, auth.id DESC",
+        )
+        .bind(server_id.as_i64())
+        .bind(chrono::Utc::now())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                let idle: i64 = row.try_get("idle")?;
+                let idle = Duration::from_secs(idle.max(0).unsigned_abs());
+                Ok((
+                    self.session_from_row(row)?,
+                    Instant::now().checked_sub(idle),
+                ))
+            })
+            .collect()
+    }
+
+    fn session_from_row(
+        &self,
+        row: &sqlx::sqlite::SqliteRow,
+    ) -> Result<AuthorizationSession, sqlx::Error> {
+        let mut session = AuthorizationSession::from_user_sessions_row(row)?;
+        let token = EncryptedPassword::from_raw(session.jellyfin_token);
+        session.jellyfin_token = self.decrypt_session_token(&token)?;
+        Ok(session)
+    }
+
     /// Mapped servers and bindings for one player or integration login.
     pub(crate) async fn session_bindings(
         &self,
@@ -429,10 +474,10 @@ impl UserAuthorizationService {
                 {
                     expires_at = Some(expires_at.map_or(expiry, |earliest| earliest.min(expiry)));
                 }
-                let mut session = AuthorizationSession::from_user_sessions_row(&row)?;
-                let token = EncryptedPassword::from_raw(session.jellyfin_token);
-                session.jellyfin_token = self.decrypt_session_token(&token)?;
-                Ok((session, Server::from_session_join_row(&row)?))
+                Ok((
+                    self.session_from_row(&row)?,
+                    Server::from_session_join_row(&row)?,
+                ))
             })
             .collect::<Result<_, sqlx::Error>>()?;
 

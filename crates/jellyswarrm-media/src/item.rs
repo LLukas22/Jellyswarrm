@@ -398,7 +398,7 @@ pub struct ExternalUrl {
 
 #[skip_serializing_none]
 #[multi_case_struct(pascal, camel)]
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct UserData {
     pub rating: Option<f64>,
     pub likes: Option<bool>,

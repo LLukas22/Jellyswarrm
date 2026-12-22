@@ -1,9 +1,10 @@
 # How Jellyswarrm serves media requests
 
-Jellyswarrm builds a **local catalog for each viewer** from the Jellyfin
-servers they can access. One scan can answer many different requests. Once
-a TV library is indexed, listing seasons, browsing episodes and finding
-the next episode can all use the same local data.
+Jellyswarrm keeps **one copy of every library** and builds a **local catalog
+for each viewer** from the copies they can see. One scan serves all users with
+the same access, and one catalog can answer many different requests. Once a TV
+library is indexed, listing seasons, browsing episodes and finding the next
+episode all use the same local data.
 
 Jellyfin still owns the media files, playback negotiation and saved changes.
 The proxy uses the IDs established during indexing to route those operations
@@ -11,8 +12,8 @@ to the right server.
 
 ```mermaid
 flowchart TD
-    Servers[Authorized Jellyfin servers] --> Scan[Scan visible libraries and directories]
-    Scan --> Merge[Translate IDs and group copies]
+    Servers[Jellyfin servers] -->|one user per library, then only changes| Copies[One copy of every library]
+    Copies -->|plus what the viewer has watched| Merge[Group copies of a title across servers]
     Merge --> Index[Local catalog for this viewer]
     Client[Client request] --> Access[Authenticate and check access]
     Access -->|Catalog read| Read{Does the index cover the request?}
@@ -28,28 +29,47 @@ flowchart TD
 
 ## 1. Build the index
 
-After the first health check, the [preload worker](src/index/preload.rs)
-prepares the catalog for each mapped viewer. A client can browse before the
-worker finishes. Both paths use the same [catalog read](src/index/read.rs)
-and can share a [build](src/index/build.rs) already in progress.
+Two steps lead to a viewer's catalog. The [indexer](src/indexer/mod.rs) reads
+the servers, and [`prepare`](src/index/prepare.rs) builds each viewer's listings
+from what it holds. The second step asks the servers for no items.
 
-1. **Establish access.** The worker reuses active backend sessions or signs in
-   with saved mappings. It can prepare a catalog before the viewer logs in.
-   Each backend account determines which folders and items that viewer can see.
-2. **Discover libraries.** The proxy reads the viewer's folders and resolves
+### Read each library once
+
+1. **Find out who sees what.** One `GET /Users` returns every account's
+   permissions. The [plan](src/indexer/plan.rs) puts accounts under the same
+   restrictions, such as an age limit or blocked tags, into one group. 200 users
+   without restrictions are one group. An unknown permission separates accounts
+   rather than letting one see too much. If a server does not list its accounts,
+   each is read on its own.
+2. **Read.** One account of each group [reads](src/indexer/sync.rs) every library
+   that somebody in the group can open, and the lists of people, artists, album
+   artists, genres, studios and years. Groups that nobody used for a week wait
+   until they are used again.
+3. **Keep one copy.** The [copy](src/indexer/copy.rs) has translated IDs and no
+   watched state. Copies that share an item store it once.
+4. **Add the viewer.** For accounts in use, the indexer loads
+   [what they have watched](src/indexer/account.rs), and adds it whenever items
+   are read from a copy.
+
+If nobody is signed in yet, the indexer signs in with a saved mapping, reads
+everything once and signs out again. The copies also supply the
+[admin statistics](src/statistics/mod.rs) with the items each server has.
+
+### Build each viewer's listings
+
+A [listing](src/index/build.rs) is built when a client asks for it. For viewers
+who were here in the last ten minutes it is also built ahead of time, and again
+after a change, as long as the cache has room.
+
+1. **Discover libraries.** The proxy reads the viewer's folders and resolves
    [library groups](src/index/library_root.rs). A compatible
    manual assignment takes precedence over automatic grouping. A library
    with one source keeps that owner.
-3. **Scan the contents.** The proxy pages through recursive item listings
-   and separate directories for people, artists, album artists, genres,
-   studios and years. It also prepares library-specific listings, including
-   seasons and episodes for TV and albums and tracks for music.
-4. **Publish the result.** The proxy [translates and reconciles identities](src/index/media_reconciliation.rs)
+2. **Take the items.** [`fetch`](src/index/fetch.rs) reads them from the copies.
+   Only what these [cannot answer](src/indexer/read.rs) goes to the servers.
+3. **Publish the result.** The proxy [reconciles identities](src/index/media_reconciliation.rs)
    before indexing. When several copies become one visible title, the proxy
    keeps the member IDs needed to select a particular copy later.
-
-A scan of an account's whole library also records which items that server has
-for the [admin statistics](src/statistics/mod.rs), before copies are grouped.
 
 The local catalog consists of **complete listings and their indexes**.
 The [item store](../jellyswarrm-catalog/src/item_store.rs) holds translated
@@ -57,10 +77,9 @@ metadata. The [index](../jellyswarrm-catalog/src/search.rs) points into a listin
 by ID, searchable name and parent relationship. A series lookup can go
 straight to its children without scanning every title.
 
-Devices signed in as the same viewer can share listings. Different viewers
-can [share item metadata](../jellyswarrm-catalog/src/shared_records.rs) while
-keeping separate visibility, progress, favorites and counts. The proxy adds
-the caller's token to delivery URLs when it serves the response.
+Devices signed in as the same viewer share listings. Different viewers share
+the stored items and keep separate visibility, progress, favorites and counts.
+The proxy adds the caller's token to delivery URLs when it serves the response.
 
 ## 2. Answer a read
 
@@ -83,7 +102,7 @@ pagination. Only the requested page needs to be rendered.
 | `/Items/Latest`, `/Shows/Upcoming` | Latest uses creation dates and can group by show or album. Upcoming uses episode premiere dates starting at midnight UTC yesterday. |
 | `/UserItems/{id}/UserData`, `/UserItems/Resume`, `/Shows/NextUp` | Use current viewer progress. Rewatching, ambiguous episode history and requests to exclude active sessions need Jellyfin. |
 | `/Search/Hints` and named directory lookups | Combine enabled directories and media before paging. A [named lookup](src/index/read/index.rs) needs one exact match before server labels are added. |
-| `/Items/Filters`, `/Items/Filters2` | Derive options from covered rows. Filters2 needs translated genre IDs and stream languages. The default preload omits streams, so this often needs a backend response. |
+| `/Items/Filters`, `/Items/Filters2` | Derive options from covered rows. Filters2 needs translated genre IDs and stream languages. The indexer reads no streams, so this often needs a backend response. |
 
 ### When the index cannot answer
 
@@ -138,22 +157,29 @@ WebSocket message. The receiving client starts its own playback request.
 
 ## 4. Keep the index current
 
+Jellyfin announces changes over a WebSocket. While all connections are up, the
+proxy asks a server for nothing unless it hears of a change.
+
 | What changed | What happens next |
 |---|---|
-| Progress, favorite or rating | The viewer's user-data revision advances. A browse page can refresh just its user data. Reads whose membership or order depends on progress need current data. |
-| Library contents or server connection | [Backend events and change checks](src/index/changes/mod.rs) mark affected listings due for verification. The proxy can reuse unchanged sources and rescan changed ones. |
-| Account mapping or server availability | The worker revisits the viewer's sources. An inventory built for a different set of accounts cannot satisfy the new request. |
-| Restart | Eligible [disk snapshots](src/index/disk_cache.rs) can serve their saved listings while the worker rebuilds the in-memory indexes. |
+| Items were added, edited or removed | `LibraryChanged` names them. For each affected library the [indexer](src/indexer/sync.rs) asks for the items saved since its last look, and for the total. If the total does not fit twice in a row, it reads that library again. |
+| A viewer's permissions | `UserUpdated` makes the indexer ask for the permissions again. The viewer may now share other copies. Listings from before the change are not served any more. |
+| A library was added or removed | The indexer asks for the library lists again, and reads only what is new. |
+| Progress, favorite or rating | `UserDataChanged` contains the new state, so nothing has to be asked. The viewer's user-data revision advances. A browse page can refresh just its user data. Reads whose membership or order depends on progress need current data. |
+| A client changes a library through the proxy | The proxy does not wait for the announcement. That client's next read waits until the change is in. |
+| People, genres, studios and years | Jellyfin never announces these. They are checked after a library changed, at most every 30 minutes. |
+| A connection was lost | After it is back, the indexer looks at everything that account reads. While it is down and somebody uses the server, that happens every `catalog_cache_fresh_secs`. |
+| Restart | The copies are read again. Eligible [disk snapshots](src/index/disk_cache.rs) serve their saved listings until then. |
 
-A saved listing can still answer its original query while it refreshes,
-up to its maximum age. A home feed can likewise read an index that is due
-for its background refresh and at most ten minutes old. Any other derived
-result requires a fresh index.
-A failed refresh leaves the previous complete listing intact.
+After a change, a cached listing is rebuilt from the copies when somebody asks
+for it. The request waits up to one second for that. If it takes longer, the
+previous listing answers, up to its maximum age. A home feed can likewise read
+an index that is at most ten minutes old. Any other derived result requires a
+current index. A failed refresh leaves the previous complete listing intact.
 
 See [catalog settings](../../docs/config.md) for memory, disk and refresh
-limits. Setting `catalog_cache_size_mb` to `0` disables catalog caching and
-automatic preloading.
+limits. Setting `catalog_cache_size_mb` to `0` disables the indexer and all
+catalog caching. Then every request goes to the servers.
 
 ## Trace a request
 

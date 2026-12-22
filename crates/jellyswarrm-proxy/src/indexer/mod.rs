@@ -1,0 +1,488 @@
+//! Reading the backends' libraries. Apart from requests that a client waits
+//! for, everything the proxy asks a backend about its library is asked here.
+//!
+//! ```text
+//! follow ── who reads what (plan) ──▶ sync ── one copy per library ──▶ read ──▶ crate::index
+//!    ▲                                 ▲
+//!    └── Jellyfin's WebSockets ────────┘  what changed
+//! ```
+//!
+//! Each backend has two tasks:
+//! - [`follow`] knows the accounts and what each may see ([`plan`]). It picks
+//!   one account to read each library for everyone with the same access, and
+//!   listens to what Jellyfin announces ([`socket`]).
+//! - [`sync`] keeps a [`copy`] of each library. It reads a library once from
+//!   start to end ([`scan`]) and from then on only what changed.
+//!
+//! [`crate::index`] builds each viewer's listings from the copies through
+//! [`Indexer::read`], which adds what the viewer has watched ([`account`]).
+//! Without a copy it asks the backend itself, so nothing here has to work for
+//! a client to get an answer.
+mod account;
+mod copy;
+mod follow;
+mod plan;
+mod read;
+pub(crate) mod scan;
+mod socket;
+mod sync;
+#[cfg(test)]
+mod tests;
+
+use std::{
+    collections::HashMap,
+    hash::{DefaultHasher, Hash, Hasher},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, PoisonError, RwLock, RwLockReadGuard,
+    },
+    time::{Duration, Instant},
+};
+
+use http::header::{self, HeaderValue};
+use jellyswarrm_catalog::ItemStore;
+use jellyswarrm_media::{normalize_media_id, ServerId};
+use sha2::{Digest, Sha256};
+use tokio::{
+    sync::{watch, Notify, Semaphore},
+    task::JoinSet,
+};
+
+pub(crate) use account::Topic;
+pub(crate) use copy::FIELDS;
+pub(crate) use read::Answer;
+
+use crate::{
+    auth::service::AuthorizationSession, config::CatalogCacheSettings, error::ApplicationError,
+    persistence::epochs, protocol::url::join_server_url, servers::Server, services::Services,
+};
+use account::Account;
+use copy::SourceCopy;
+use plan::{CopyKey, Plan};
+use sync::Pending;
+
+/// How often to look for new servers, logins and accounts that went idle.
+/// This asks no backend.
+const TICK: Duration = wait(2);
+
+/// Seconds of waiting for something that is not due yet. Tests wait less.
+pub(crate) const fn wait(seconds: u64) -> Duration {
+    Duration::from_millis(seconds * if cfg!(test) { 20 } else { 1000 })
+}
+
+pub(crate) struct Indexer {
+    /// Shared with the viewers' listings, so that they hold no second copy of
+    /// an unchanged item.
+    store: Arc<ItemStore>,
+    settings: CatalogCacheSettings,
+    /// Empty until [`run`] starts.
+    backends: RwLock<HashMap<ServerId, Arc<Backend>>>,
+    /// Pages in flight against each backend, across all scans.
+    scan_permits: Mutex<HashMap<ServerId, Arc<Semaphore>>>,
+    /// Ticks when an account's items or watched state changed.
+    changed: watch::Sender<()>,
+}
+
+/// What the indexer knows about one backend.
+struct Backend {
+    server: Server,
+    /// Digest of the settings that shape the stored items.
+    shape: u64,
+    /// How long a look at everything counts without WebSockets.
+    fresh_for: Duration,
+    /// By the backend's ID.
+    accounts: RwLock<HashMap<String, Arc<Account>>>,
+    plan: RwLock<Arc<Plan>>,
+    copies: RwLock<HashMap<CopyKey, CopyState>>,
+    pending: Mutex<Pending>,
+    /// Wakes [`follow`]: an account needs a plan.
+    replan: Notify,
+    /// Wakes [`sync`]: there is something pending.
+    resync: Notify,
+    /// The last client write that the copies reflect.
+    reflected: AtomicU64,
+    /// Ticks when a read that waits should look again.
+    progress: watch::Sender<()>,
+    /// When all copies were last compared with the backend.
+    checked: Mutex<Option<Instant>>,
+    /// The server was removed or changed, so nothing here moves any more.
+    retired: AtomicBool,
+}
+
+enum CopyState {
+    /// Being read for the first time.
+    Reading,
+    Ready(Arc<SourceCopy>),
+    /// Not available for now.
+    Failed,
+    /// It does not fit into the cache.
+    TooLarge,
+}
+
+impl CopyState {
+    fn ready(&self) -> Option<Arc<SourceCopy>> {
+        match self {
+            Self::Ready(copy) => Some(Arc::clone(copy)),
+            _ => None,
+        }
+    }
+}
+
+/// An account on a backend that the indexer follows. Tells what was built from
+/// its items when they changed.
+#[derive(Clone)]
+pub(crate) struct Followed {
+    backend: Arc<Backend>,
+    account: Arc<Account>,
+}
+
+impl Followed {
+    /// Changes with what `topic` is about. A later change has a higher number,
+    /// also compared with other accounts.
+    pub(crate) fn revision(&self, topic: Topic) -> u64 {
+        self.account.revision(topic)
+    }
+
+    /// Whether the revisions can be relied on: the backend would have told
+    /// about a change, or was asked a moment ago.
+    pub(crate) fn hears_changes(&self) -> bool {
+        let Self { backend, account } = self;
+        let checked = *lock(&backend.checked);
+        let recently = checked.is_some_and(|checked| checked.elapsed() < backend.fresh_for);
+        let connected = || {
+            let plan = backend.plan();
+            let mut readers = plan.iter().map(|planned| &planned.reader);
+            account.is_connected() && readers.all(|reader| reader.is_connected())
+        };
+        !backend.retired.load(Ordering::Acquire)
+            && account.is_planned()
+            && account.view().is_some()
+            && (recently || connected())
+    }
+
+    pub(crate) fn last_used(&self) -> Option<Instant> {
+        self.account.last_used()
+    }
+
+    /// Whether all of the account's items are at hand.
+    pub(crate) fn has_items(&self) -> bool {
+        let view = self.account.view().filter(|_| self.account.is_planned());
+        view.is_some_and(|view| {
+            let mut copies = view.libraries.iter().chain([&view.own]);
+            view.complete && copies.all(|key| self.backend.copy(key).is_some())
+        })
+    }
+}
+
+impl Indexer {
+    pub(crate) fn new(store: Arc<ItemStore>, settings: CatalogCacheSettings) -> Self {
+        Self {
+            store,
+            settings,
+            backends: RwLock::default(),
+            scan_permits: Mutex::default(),
+            changed: watch::channel(()).0,
+        }
+    }
+
+    pub(crate) fn scan_permits(&self, server: ServerId) -> Arc<Semaphore> {
+        let mut permits = lock(&self.scan_permits);
+        let permits = permits.entry(server);
+        Arc::clone(permits.or_insert_with(|| Arc::new(Semaphore::new(scan::PAGES_PER_BACKEND))))
+    }
+
+    /// Resolves when an account's items or watched state changed since the
+    /// last call on the same receiver.
+    pub(crate) fn changes(&self) -> watch::Receiver<()> {
+        self.changed.subscribe()
+    }
+
+    fn backend(&self, server: &Server) -> Option<Arc<Backend>> {
+        let backends = self.backends.read().unwrap_or_else(PoisonError::into_inner);
+        let backend = backends.get(&server.id);
+        backend
+            .filter(|backend| backend.server.url == server.url)
+            .cloned()
+    }
+
+    /// Every library and directory that is held, of all backends.
+    fn copies(&self) -> Vec<Arc<SourceCopy>> {
+        let backends = self.backends.read().unwrap_or_else(PoisonError::into_inner);
+        let mut held = Vec::new();
+        for backend in backends.values() {
+            held.extend(backend.copies().values().filter_map(CopyState::ready));
+        }
+        held
+    }
+
+    /// The backend account behind `session`. `None` if the indexer does not
+    /// follow `server`. `in_use` if a client sent the request.
+    pub(crate) fn account(
+        &self,
+        session: &AuthorizationSession,
+        server: &Server,
+        in_use: bool,
+    ) -> Option<Followed> {
+        let backend = self.backend(server)?;
+        let account = backend.account(session);
+        if in_use && account.touch() {
+            // Its access may have changed while nobody listened.
+            account.await_plan();
+            backend.replan.notify_one();
+        }
+        Some(Followed { backend, account })
+    }
+
+    /// Changes with the libraries of `server`, whoever can see them.
+    pub(crate) fn library_revision(&self, server: ServerId) -> u64 {
+        let backends = self.backends.read().unwrap_or_else(PoisonError::into_inner);
+        let accounts = backends.get(&server).map(|backend| backend.accounts());
+        let accounts = accounts.unwrap_or_default().into_iter();
+        let revision = |account: Arc<Account>| {
+            let topics = [Topic::Items, Topic::Libraries];
+            topics.map(|topic| account.revision(topic))
+        };
+        accounts.flat_map(revision).max().unwrap_or_default()
+    }
+
+    /// A client changed something in the library other than its watched
+    /// state. Later reads of this account wait until that is taken in.
+    /// `removed` names deleted items by the backend's IDs.
+    pub(crate) fn library_written(
+        &self,
+        session: &AuthorizationSession,
+        server: &Server,
+        removed: &[String],
+    ) {
+        let Some(backend) = self.backend(server) else {
+            return;
+        };
+        let account = backend.account(session);
+        backend.expect_changes(&account, removed.iter().map(|id| ItemId::new(id)));
+    }
+
+    /// A client changed its watched state. Later reads wait for the result.
+    pub(crate) async fn watched_state_written(
+        &self,
+        session: &AuthorizationSession,
+        server: &Server,
+    ) {
+        if let Some(backend) = self.backend(server) {
+            backend.account(session).expect_change().await;
+        }
+    }
+}
+
+impl Backend {
+    fn new(server: Server, shape: u64, fresh_for: Duration) -> Self {
+        Self {
+            server,
+            shape,
+            fresh_for,
+            accounts: RwLock::default(),
+            plan: RwLock::default(),
+            copies: RwLock::default(),
+            pending: Mutex::default(),
+            replan: Notify::new(),
+            resync: Notify::new(),
+            reflected: AtomicU64::default(),
+            progress: watch::channel(()).0,
+            checked: Mutex::default(),
+            retired: AtomicBool::default(),
+        }
+    }
+
+    fn account(&self, session: &AuthorizationSession) -> Arc<Account> {
+        let id = &session.original_user_id;
+        let known = self.accounts.read().unwrap_or_else(PoisonError::into_inner);
+        if let Some(account) = known.get(id) {
+            return Arc::clone(account);
+        }
+        drop(known);
+        let mut accounts = self
+            .accounts
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let account = accounts.entry(id.clone());
+        Arc::clone(account.or_insert_with(|| Arc::new(Account::new(session.clone(), None))))
+    }
+
+    /// Every account, the most recently used first.
+    fn accounts(&self) -> Vec<Arc<Account>> {
+        let accounts = self.accounts.read().unwrap_or_else(PoisonError::into_inner);
+        let mut accounts: Vec<_> = accounts.values().cloned().collect();
+        accounts.sort_by(|a, b| {
+            let used = b.last_used().cmp(&a.last_used());
+            used.then_with(|| a.id.cmp(&b.id))
+        });
+        accounts
+    }
+
+    fn is_in_use(&self) -> bool {
+        let accounts = self.accounts.read().unwrap_or_else(PoisonError::into_inner);
+        accounts.values().any(|account| account.is_active())
+    }
+
+    fn plan(&self) -> Arc<Plan> {
+        let plan = self.plan.read().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(&plan)
+    }
+
+    fn copies(&self) -> RwLockReadGuard<'_, HashMap<CopyKey, CopyState>> {
+        self.copies.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn copy(&self, key: &CopyKey) -> Option<Arc<SourceCopy>> {
+        self.copies().get(key)?.ready()
+    }
+}
+
+/// Follow every server until the proxy stops.
+pub(crate) async fn run(state: Services) {
+    if state.indexer.settings.max_bytes == 0 {
+        return;
+    }
+    let mut followed: HashMap<ServerId, (Arc<Backend>, JoinSet<()>)> = HashMap::new();
+    let mut known = None;
+    loop {
+        let settings = settings_digest(&state).await;
+        let current = (epochs::stamp(&[&epochs::SERVERS]), settings);
+        if known != Some(current) {
+            if let Ok(servers) = state.server_storage.list_servers().await {
+                known = Some(current);
+                let shape = |server: &Server| digest((settings, server_digest(server)));
+                followed.retain(|id, (backend, _)| {
+                    let same = |server: &Server| {
+                        server.id == *id
+                            && server.url == backend.server.url
+                            && shape(server) == backend.shape
+                    };
+                    let same = servers.iter().any(same);
+                    backend.retired.store(!same, Ordering::Release);
+                    same
+                });
+                for server in servers {
+                    followed.entry(server.id).or_insert_with(|| {
+                        let fresh_for = state.indexer.settings.fresh_for;
+                        let backend = Backend::new(server.clone(), shape(&server), fresh_for);
+                        let backend = Arc::new(backend);
+                        let mut tasks = JoinSet::new();
+                        tasks.spawn(follow::run(state.clone(), Arc::clone(&backend)));
+                        tasks.spawn(sync::run(state.clone(), Arc::clone(&backend)));
+                        (backend, tasks)
+                    });
+                }
+                let backends = followed
+                    .iter()
+                    .map(|(id, (backend, _))| (*id, Arc::clone(backend)));
+                *state
+                    .indexer
+                    .backends
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner) = backends.collect();
+            }
+        }
+        tokio::time::sleep(TICK).await;
+    }
+}
+
+/// Digest of everything besides the backend's answer that shapes an item.
+async fn shape(state: &Services, server: &Server) -> u64 {
+    digest((settings_digest(state).await, server_digest(server)))
+}
+
+fn server_digest(server: &Server) -> u64 {
+    digest(server.media_streaming_mode.to_string())
+}
+
+/// The proxy's own identity is part of every translated item.
+async fn settings_digest(state: &Services) -> u64 {
+    let config = state.config.read().await;
+    digest(format!(
+        "{:?}|{:?}|{:?}|{:?}|{:?}",
+        config.url_prefix,
+        config.public_address,
+        config.server_id,
+        config.server_name,
+        config.media_streaming_mode,
+    ))
+}
+
+/// A `GET` as the account of `session`.
+fn get(
+    session: &AuthorizationSession,
+    server: &Server,
+    path: &str,
+    query: &[(&str, &str)],
+) -> reqwest::Request {
+    let mut url = join_server_url(&server.url, &format!("/{path}"));
+    url.query_pairs_mut()
+        .append_pair("userId", &session.original_user_id)
+        .extend_pairs(query);
+    let mut request = reqwest::Request::new(reqwest::Method::GET, url);
+    if let Some(value) = authorization(session) {
+        request.headers_mut().insert(header::AUTHORIZATION, value);
+    }
+    request
+}
+
+fn authorization(session: &AuthorizationSession) -> Option<HeaderValue> {
+    let value = session.to_authorization().to_header_value();
+    let mut value = HeaderValue::from_str(&value).ok()?;
+    value.set_sensitive(true);
+    Some(value)
+}
+
+/// Revisions grow across all accounts, so that two can be compared even if
+/// they belong to different ones.
+fn next_revision() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+/// A backend's ID of an item. Jellyfin's are 128 bits written in hex, and a
+/// large library holds four for each item.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+struct ItemId(u128);
+
+impl ItemId {
+    /// Stands for a link an item does not have.
+    const NONE: Self = Self(0);
+
+    fn new(id: &str) -> Self {
+        let id = normalize_media_id(id);
+        let parsed = u128::from_str_radix(&id, 16).ok();
+        Self(parsed.filter(|_| id.len() == 32).unwrap_or_else(|| {
+            let hash = Sha256::digest(id.as_bytes());
+            u128::from_be_bytes(hash[..16].try_into().expect("the slice has 16 bytes"))
+        }))
+    }
+
+    fn of(id: Option<&str>) -> Self {
+        id.map_or(Self::NONE, Self::new)
+    }
+}
+
+impl std::fmt::Display for ItemId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:032x}", self.0)
+    }
+}
+
+fn digest(value: impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Run CPU-bound work off the async workers.
+pub(crate) async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, ApplicationError> {
+    let result = tokio::task::spawn_blocking(work).await;
+    result.map_err(|error| ApplicationError::Internal(error.into()))
+}

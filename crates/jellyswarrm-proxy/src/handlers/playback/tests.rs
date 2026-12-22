@@ -199,6 +199,7 @@ async fn fixture() -> Fixture {
             sources.push(source.virtual_media_id.into_string());
         }
         snapshots.push(MediaCatalogSnapshot {
+            as_of: None,
             source_key: upstream.uri(),
             server_id: server.id,
             complete: true,
@@ -511,6 +512,7 @@ async fn aggregate_source_from_any_scope_names_no_version() {
             })
             .collect();
         snapshots.push(MediaCatalogSnapshot {
+            as_of: None,
             source_key: upstream.uri(),
             server_id: server.id,
             complete: true,

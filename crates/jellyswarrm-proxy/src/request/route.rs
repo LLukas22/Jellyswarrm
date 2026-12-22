@@ -67,8 +67,11 @@ pub(crate) enum WriteEffect {
     /// these on every start or view change, so treating them as inventory
     /// writes would discard every cached listing of the caller.
     None,
-    /// The watched, favorite, rating or progress state. Listings keep their
-    /// inventory and refresh this state per page.
+    /// What was watched, and up to where. Listings keep their inventory and
+    /// refresh this state per page.
+    Playback,
+    /// Like `Playback`, and also favorites and ratings, which people and
+    /// artists have too.
     UserData,
     /// Everything else discards the caller's cached listings.
     Inventory,
@@ -200,8 +203,10 @@ impl WriteEffect {
             | ["playingitems", _, _]
             | ["users", _, "playingitems", _]
             | ["users", _, "playingitems", _, _]
-            | ["userplayeditems" | "userfavoriteitems", _]
-            | ["users", _, "playeditems" | "favoriteitems", _]
+            | ["userplayeditems", _]
+            | ["users", _, "playeditems", _] => Self::Playback,
+            ["userfavoriteitems", _]
+            | ["users", _, "favoriteitems", _]
             | ["users", _, "items", _, "rating" | "userdata"]
             | ["useritems", _, "rating" | "userdata"] => Self::UserData,
             ["displaypreferences" | "clientlog" | "sessions" | "syncplay" | "quickconnect", ..]
@@ -545,22 +550,27 @@ mod tests {
     fn writes_keep_the_cached_listings_they_cannot_change() {
         for (effect, paths) in [
             (
-                WriteEffect::UserData,
+                WriteEffect::Playback,
                 &[
                     "/Sessions/Playing",
                     "/Sessions/Playing/Progress",
                     "/Users/u/PlayedItems/item",
                     "/UserPlayedItems/item",
-                    "/Users/u/FavoriteItems/item",
-                    "/UserFavoriteItems/item",
-                    "/Users/u/Items/item/Rating",
-                    "/UserItems/item/Rating",
-                    "/UserItems/item/UserData",
                     "/PlayingItems/item",
                     "/PlayingItems/item/Progress",
                     "/Users/u/PlayingItems/item",
                     "/Users/u/PlayingItems/item/Progress",
                 ][..],
+            ),
+            (
+                WriteEffect::UserData,
+                &[
+                    "/Users/u/FavoriteItems/item",
+                    "/UserFavoriteItems/item",
+                    "/Users/u/Items/item/Rating",
+                    "/UserItems/item/Rating",
+                    "/UserItems/item/UserData",
+                ],
             ),
             (
                 WriteEffect::None,

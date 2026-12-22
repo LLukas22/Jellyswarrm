@@ -1,0 +1,421 @@
+//! Know who uses a backend, and hear from it what changed.
+//!
+//! This decides who reads what whenever that can have changed: somebody signs
+//! in, comes back after a while or gets other permissions, or there is a new
+//! library. It connects to Jellyfin as every account that reads a library, and
+//! as those in use, because only they hear of their own watched state.
+use std::{
+    collections::HashMap,
+    sync::{Arc, PoisonError},
+    time::{Duration, Instant},
+};
+
+use tokio::{sync::mpsc, task::AbortHandle};
+
+use super::{
+    account::Account,
+    plan::{CopyKey, Plan, Rules, Source},
+    socket::{listen, Event},
+    wait, Backend, CopyState, TICK,
+};
+use crate::{
+    auth::{mapping_authentication::UncommittedLogin, service::AuthorizationSession},
+    persistence::epochs::{self, Stamp},
+    services::Services,
+};
+
+/// Several announcements often belong to one change.
+const SETTLE: Duration = wait(2);
+const RETRY_AFTER: Duration = wait(60);
+const RECONNECT_AFTER: Duration = wait(5);
+const MAX_RECONNECT_AFTER: Duration = wait(300);
+/// How often to look for accounts that are no longer in use.
+const REVIEW: Duration = Duration::from_secs(60);
+
+pub(super) async fn run(state: Services, backend: Arc<Backend>) {
+    let (report, mut events) = mpsc::unbounded_channel();
+    let mut follow = Follow {
+        state,
+        backend,
+        rules: None,
+        reload: Some(Reload::All),
+        reload_at: Instant::now(),
+        reviewed: Instant::now(),
+        polled: Instant::now(),
+        known: None,
+        borrowed: None,
+        connections: HashMap::new(),
+        report,
+    };
+    loop {
+        follow.update().await;
+        tokio::select! {
+            Some((account, event)) = events.recv() => follow.hear(&account, event).await,
+            () = follow.backend.replan.notified() => {
+                if follow.rules.is_none() && follow.reload_at > Instant::now() {
+                    follow.give_up();
+                }
+                follow.reload_soon(Reload::Accounts, Duration::ZERO);
+            }
+            () = tokio::time::sleep(TICK) => {}
+        }
+    }
+}
+
+struct Follow {
+    state: Services,
+    backend: Arc<Backend>,
+    rules: Option<Rules>,
+    /// What to ask the backend for again, and from when on.
+    reload: Option<Reload>,
+    reload_at: Instant,
+    reviewed: Instant,
+    /// When everything was last looked at without an announcement.
+    polled: Instant,
+    /// State of the logins when `accounts` was last updated.
+    known: Option<Stamp>,
+    /// A login of our own, while no client has one. Password logins end with
+    /// their guard.
+    borrowed: Option<Option<UncommittedLogin>>,
+    connections: HashMap<String, Connection>,
+    report: mpsc::UnboundedSender<(Arc<Account>, Event)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Reload {
+    /// What each account may see.
+    Accounts,
+    /// The libraries, too.
+    All,
+}
+
+/// A connection as one account, for as long as this exists.
+struct Connection {
+    account: Arc<Account>,
+    task: AbortHandle,
+    report: mpsc::UnboundedSender<(Arc<Account>, Event)>,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.task.abort();
+        let _ = self
+            .report
+            .send((Arc::clone(&self.account), Event::Disconnected));
+    }
+}
+
+impl Follow {
+    async fn hear(&mut self, account: &Arc<Account>, event: Event) {
+        let changed = account.hear(&event).await;
+        match event {
+            // What happened before that was not announced.
+            Event::Connected => self.backend.announcements_missed(Some(account)),
+            Event::Permissions => self.reload_soon(Reload::Accounts, SETTLE),
+            Event::Library(change) => {
+                let libraries_changed = match change {
+                    Some(change) => self.backend.library_announced(account, &change),
+                    None => {
+                        self.backend.announcements_missed(Some(account));
+                        true
+                    }
+                };
+                if libraries_changed {
+                    self.reload_soon(Reload::All, SETTLE);
+                }
+            }
+            Event::Disconnected | Event::UserData(_) => {}
+        }
+        if changed {
+            self.state.indexer.changed.send_replace(());
+        }
+    }
+
+    fn reload_soon(&mut self, what: Reload, settle: Duration) {
+        let at = Instant::now() + settle;
+        self.reload_at = match self.reload {
+            Some(_) => self.reload_at.max(at),
+            None => at,
+        };
+        self.reload = self.reload.max(Some(what));
+    }
+
+    async fn update(&mut self) {
+        let server = &self.backend.server;
+        if !self.state.server_storage.is_online(server.id).await {
+            self.give_up();
+            return;
+        }
+        if let Err(error) = self.update_accounts().await {
+            tracing::warn!(
+                error = &error as &dyn std::error::Error,
+                "Could not list logins"
+            );
+            return;
+        }
+        self.return_login();
+        self.poll();
+        let due = self.reload.is_some() && self.reload_at <= Instant::now();
+        if due {
+            let what = self.reload.take();
+            let accounts = self.usable_accounts();
+            if accounts.is_empty() {
+                self.give_up();
+                return;
+            }
+            let known = self.rules.take().filter(|_| what == Some(Reload::Accounts));
+            match Rules::load(&self.state, &self.backend.server, &accounts, known).await {
+                Ok(rules) => self.rules = Some(rules),
+                Err(error) => {
+                    tracing::warn!(
+                        error = &error as &dyn std::error::Error,
+                        server = %self.backend.server.name,
+                        "Could not find out who sees which library"
+                    );
+                    self.reload_soon(Reload::All, RETRY_AFTER);
+                    self.give_up();
+                    return;
+                }
+            }
+        }
+        if due || self.reviewed.elapsed() >= REVIEW {
+            self.reviewed = Instant::now();
+            self.assign();
+        }
+    }
+
+    /// Take in who is signed in.
+    async fn update_accounts(&mut self) -> Result<(), sqlx::Error> {
+        let stamp = epochs::stamp(&[&epochs::AUTH]);
+        if self.known == Some(stamp) {
+            return Ok(());
+        }
+        let server = &self.backend.server;
+        let auth = &self.state.user_authorization;
+        let mut sessions = auth.sessions_on(server.id).await?;
+        if sessions.is_empty() && self.backend.copies().is_empty() {
+            // Read the libraries once, so that the first login finds an index.
+            if let Some((session, login)) = self.borrow_login().await? {
+                self.borrowed = Some(login);
+                sessions.push((session, None));
+            }
+        }
+        self.known = Some(stamp);
+        let mut accounts = self
+            .backend
+            .accounts
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        // The most recent login of each account comes first.
+        let mut logins: HashMap<String, Vec<(AuthorizationSession, Option<Instant>)>> =
+            HashMap::new();
+        for (session, used) in sessions {
+            let account = logins.entry(session.original_user_id.clone());
+            account.or_default().push((session, used));
+        }
+        let before = accounts.len();
+        if self.borrowed.is_none() || !logins.is_empty() {
+            accounts.retain(|id, _| logins.contains_key(id));
+        }
+        let mut changed = accounts.len() != before;
+        for (id, mut logins) in logins {
+            match accounts.get(&id) {
+                Some(account) => {
+                    let ended = account.session().jellyfin_token;
+                    if account.is_rejected() {
+                        logins.retain(|(session, _)| session.jellyfin_token != ended);
+                    }
+                    let current =
+                        |(session, _): &(AuthorizationSession, _)| session.jellyfin_token == ended;
+                    if logins.iter().any(current) {
+                        continue;
+                    }
+                    if let Some((session, _)) = logins.into_iter().next() {
+                        account.sign_in(session);
+                        self.connections.remove(&id);
+                        changed = true;
+                    }
+                }
+                None => {
+                    let (session, used) = logins.swap_remove(0);
+                    accounts.insert(id, Arc::new(Account::new(session, used)));
+                    changed = true;
+                }
+            }
+        }
+        drop(accounts);
+        if changed {
+            self.reload_soon(Reload::Accounts, Duration::ZERO);
+        }
+        Ok(())
+    }
+
+    /// Everything is read once. Whoever signs in next goes on from there.
+    fn return_login(&mut self) {
+        let copies = self.backend.copies();
+        let reading = |state: &CopyState| matches!(state, CopyState::Reading);
+        let done = !copies.is_empty() && !copies.values().any(reading);
+        drop(copies);
+        if done && self.borrowed.take().is_some() {
+            // Without a login there is nothing to update either.
+            self.known = None;
+        }
+    }
+
+    async fn borrow_login(
+        &self,
+    ) -> Result<Option<(AuthorizationSession, Option<UncommittedLogin>)>, sqlx::Error> {
+        let server = &self.backend.server;
+        let auth = &self.state.user_authorization;
+        for user in auth.list_users().await? {
+            let mappings = auth.list_server_mappings(&user.id).await?;
+            for mapping in mappings.iter().filter(|m| m.server_id == server.id) {
+                let authenticator = &self.state.mapping_authenticator;
+                if let Some(login) = authenticator.index_login(&user, server, mapping).await? {
+                    return Ok(Some(login));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Those with a login the backend accepts. Whoever reads something already
+    /// comes first and goes on, then the most recently used.
+    fn usable_accounts(&self) -> Vec<Arc<Account>> {
+        let plan = self.backend.plan();
+        let mut accounts = self.backend.accounts();
+        accounts.retain(|account| !account.is_rejected());
+        accounts.sort_by_key(|account| !plan.iter().any(|planned| planned.reader.id == account.id));
+        accounts
+    }
+
+    /// Without connections, look at everything now and then while the backend
+    /// is in use.
+    fn poll(&mut self) {
+        if self.polled.elapsed() < self.state.indexer.settings.fresh_for {
+            return;
+        }
+        let plan = self.backend.plan();
+        let accounts = self.backend.accounts();
+        let mut active = accounts.iter().filter(|account| account.is_active());
+        let deaf = plan.iter().any(|planned| !planned.reader.is_connected())
+            || active.any(|account| !account.is_connected());
+        if !plan.is_empty() && deaf && self.backend.is_in_use() {
+            self.polled = Instant::now();
+            self.reload_soon(Reload::All, Duration::ZERO);
+            self.backend.announcements_missed(None);
+        }
+    }
+
+    /// Nobody can tell what the accounts may see. Let reads go to the backend.
+    fn give_up(&self) {
+        for account in self.backend.accounts() {
+            if !account.is_planned() {
+                account.set_view(None);
+            }
+        }
+        self.backend.progress.send_replace(());
+    }
+
+    fn assign(&mut self) {
+        let Some(rules) = &self.rules else {
+            return;
+        };
+        let accounts = self.usable_accounts();
+        if accounts.is_empty() {
+            // Keep the copies for the next login.
+            self.connections.clear();
+            return;
+        }
+        let (plan, mut views) = rules.assign(&accounts);
+        self.publish(plan);
+        for account in self.backend.accounts() {
+            account.set_view(views.remove(&account.id));
+        }
+        self.backend.progress.send_replace(());
+        self.backend.resync.notify_one();
+        self.state.indexer.changed.send_replace(());
+        self.connect(&accounts);
+    }
+
+    fn publish(&self, plan: Plan) {
+        let before = self.backend.plan();
+        let added = |key: &CopyKey| !before.iter().any(|planned| planned.key == *key);
+        let mut new = plan.iter().filter(|planned| added(&planned.key)).peekable();
+        if new.peek().is_some() {
+            let libraries = plan.iter().filter_map(|planned| match planned.key.source {
+                Source::Library(_) => Some(format!("{} as {}", planned.name, planned.reader.id)),
+                Source::Directory(_) | Source::Own => None,
+            });
+            tracing::info!(
+                server = %self.backend.server.name,
+                accounts = self.backend.accounts().len(),
+                libraries = libraries.collect::<Vec<_>>().join(", "),
+                "Planned the library index"
+            );
+        }
+        let mut copies = self
+            .backend
+            .copies
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        copies.retain(|key, _| plan.iter().any(|planned| planned.key == *key));
+        for planned in new {
+            let state = copies.entry(planned.key.clone());
+            state.or_insert(CopyState::Reading);
+        }
+        drop(copies);
+        let mut current = self
+            .backend
+            .plan
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        *current = Arc::new(plan);
+    }
+
+    /// Connect as the readers and as the accounts in use.
+    fn connect(&mut self, accounts: &[Arc<Account>]) {
+        let plan = self.backend.plan();
+        let listens = |account: &&Arc<Account>| {
+            let reads = plan.iter().any(|planned| planned.reader.id == account.id);
+            reads || account.is_active()
+        };
+        let wanted: Vec<_> = accounts.iter().filter(listens).collect();
+        self.connections.retain(|_, connection| {
+            let mut wanted = wanted.iter();
+            wanted.any(|account| Arc::ptr_eq(account, &connection.account))
+        });
+        for account in wanted {
+            let connection = self.connections.entry(account.id.clone());
+            connection.or_insert_with(|| {
+                let (backend, report) = (Arc::clone(&self.backend), self.report.clone());
+                let listener = keep_listening(backend, Arc::clone(account), report.clone());
+                Connection {
+                    account: Arc::clone(account),
+                    task: tokio::spawn(listener).abort_handle(),
+                    report,
+                }
+            });
+        }
+    }
+}
+
+async fn keep_listening(
+    backend: Arc<Backend>,
+    account: Arc<Account>,
+    report: mpsc::UnboundedSender<(Arc<Account>, Event)>,
+) {
+    let mut pause = RECONNECT_AFTER;
+    loop {
+        let began = Instant::now();
+        listen(&backend.server, &account.session(), |event| {
+            let _ = report.send((Arc::clone(&account), event));
+        })
+        .await;
+        if began.elapsed() > MAX_RECONNECT_AFTER {
+            pause = RECONNECT_AFTER;
+        }
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(MAX_RECONNECT_AFTER);
+    }
+}

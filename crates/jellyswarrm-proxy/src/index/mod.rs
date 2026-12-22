@@ -7,7 +7,6 @@
 //! them is the `jellyswarrm-catalog` crate, which knows nothing of servers or
 //! requests. See `../../DATA_FLOW.md`.
 mod build;
-mod changes;
 mod disk_cache;
 mod episode_queue;
 mod fetch;
@@ -17,15 +16,14 @@ mod library_root;
 mod media_reconciliation;
 mod merge;
 mod postprocessing;
-pub(crate) mod preload;
+pub(crate) mod prepare;
 pub(crate) mod read;
 #[cfg(test)]
 mod reliability_tests;
+pub(crate) mod report;
 mod request_policy;
 #[cfg(test)]
 mod scale_tests;
-pub(crate) mod scan;
-mod shared_items;
 #[cfg(test)]
 mod snapshot_tests;
 pub(crate) mod snapshots;
@@ -60,27 +58,6 @@ impl CatalogResponse {
 impl From<serde_json::Value> for CatalogResponse {
     fn from(value: serde_json::Value) -> Self {
         Self::Json(value)
-    }
-}
-
-/// Run CPU-bound work off the async workers.
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> T + Send + 'static,
-) -> Result<T, ApplicationError> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|error| ApplicationError::Internal(error.into()))
-}
-
-/// [`blocking`] for `large` work. The rest is not worth the thread switch.
-async fn offload<T: Send + 'static>(
-    large: bool,
-    work: impl FnOnce() -> T + Send + 'static,
-) -> Result<T, ApplicationError> {
-    if large {
-        blocking(work).await
-    } else {
-        Ok(work())
     }
 }
 

@@ -34,6 +34,9 @@ pub(crate) enum ApplicationError {
     /// It is the right one, but offline or not usable by the caller right now.
     #[error("selected backend unavailable")]
     Unavailable,
+    /// Work ahead of any request gives up rather than ask a backend.
+    #[error("not in the library index")]
+    NotIndexed,
     #[error("upstream transport failure")]
     UpstreamTransport(#[source] reqwest::Error),
     #[error("upstream response failure")]
@@ -50,7 +53,7 @@ pub(crate) enum ApplicationError {
     SourcesFailed(Vec<ApplicationError>),
     #[error("incomplete catalog inventory")]
     IncompleteCatalog {
-        reason: crate::index::scan::PartialReason,
+        reason: crate::indexer::scan::PartialReason,
         #[source]
         cause: Option<Box<ApplicationError>>,
     },
@@ -197,7 +200,7 @@ mod tests {
 
     #[test]
     fn only_sources_that_all_answered_unauthorized_count_as_a_rejected_login() {
-        use crate::index::scan::PartialReason;
+        use crate::indexer::scan::PartialReason;
         use ApplicationError::IncompleteCatalog;
         use ApplicationError::Shared;
         use ApplicationError::SourcesFailed;
@@ -259,7 +262,7 @@ mod tests {
             (
                 ApplicationError::SourcesFailed(vec![ApplicationError::Shared(
                     ApplicationError::IncompleteCatalog {
-                        reason: crate::index::scan::PartialReason::Failed,
+                        reason: crate::indexer::scan::PartialReason::Failed,
                         cause: Some(Box::new(storage())),
                     }
                     .into(),

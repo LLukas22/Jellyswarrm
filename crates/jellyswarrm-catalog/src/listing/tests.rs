@@ -154,6 +154,41 @@ fn identical_items_are_stored_once_and_freed_with_their_last_listing() {
 }
 
 #[test]
+fn a_listing_with_changed_rows_shares_the_others() {
+    let store = Arc::new(ItemStore::default());
+    let old = store
+        .store_json(json!([
+            episode("a", false),
+            episode("b", false),
+            episode("c", false)
+        ]))
+        .unwrap();
+    let changed = store
+        .store_json(json!([
+            episode("c", false),
+            episode("b", true),
+            episode("d", false)
+        ]))
+        .unwrap();
+    assert!(old.same_row(2, &changed, 0));
+    assert!(!old.same_row(1, &changed, 1));
+
+    let mut new = old.retained(|row| row == 0);
+    new.append(changed);
+    assert_eq!(new.referenced_bytes, {
+        let copy = store.store_json(new.page(all())).unwrap();
+        copy.referenced_bytes
+    });
+    let joint = StoredListing::joint_bytes(&[&old, &new]);
+    let own = old.own_bytes() + new.own_bytes();
+    assert_eq!(joint, own + store.stats().bytes);
+    drop(old);
+    assert_ids(new.raw_page(all()), &["a", "c", "b", "d"]);
+    drop(new);
+    assert_eq!(store.stats(), StoreStats::default());
+}
+
+#[test]
 fn a_narrow_response_never_renders_fields_from_a_richer_one() {
     let store = Arc::new(ItemStore::default());
     let rich = store
@@ -216,7 +251,7 @@ fn finishing_sorts_rows_and_index_together_and_releases_the_rest() {
             .into();
         let listing = {
             let total = sort.arrange(&mut rows, None, all());
-            listing.finish(rows, total, shape, search.then_some(scope), Some(7))
+            listing.finish(rows, total, shape, search.then_some(scope))
         };
 
         assert_ids(listing.raw_page(all()), &["a", "b", "c"]);
@@ -228,7 +263,6 @@ fn finishing_sorts_rows_and_index_together_and_releases_the_rest() {
         let index = listing.index();
         assert_eq!(index.is_some(), search);
         if let Some(index) = index {
-            assert_eq!(index.store_revision, Some(7));
             assert_eq!(index.position("merged-away"), None);
             let ids = ["c", "a"].map(String::from);
             assert_ids(listing.by_ids(&ids).unwrap(), &["c", "a"]);
@@ -252,7 +286,7 @@ fn labelled_rows_are_indexed_by_their_original_names() {
             .extend_values(std::iter::once(serde_json::to_value(row.present())))
             .unwrap();
     }
-    let listing = listing.finish(keys, 2, ResponseShape::Counted, Some(scope), None);
+    let listing = listing.finish(keys, 2, ResponseShape::Counted, Some(scope));
     assert_eq!(
         listing.page(all()),
         json!({"Items": [

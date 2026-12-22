@@ -1,14 +1,16 @@
 //! Cache and materialize catalog snapshots with query-aware pagination and refresh policy.
 //!
-//! A snapshot is the processed listing of one query. Building it scans every
-//! backend. For complete recursive listings, background refreshes first check
-//! backend change signals ([`super::changes`]). A client that gives up does not
-//! cancel the scan, and concurrent requests share one build. A snapshot stays
-//! fresh for [`CatalogCacheSettings::fresh_for`]. After that it is still served,
-//! up to [`CatalogCacheSettings::max_age`], while a rebuild runs in the
-//! background, so a large library is scanned behind the client rather than
-//! while it waits. A rebuild that fails or comes back partial keeps the old
-//! snapshot, and the next attempt waits another freshness period.
+//! A snapshot is the processed listing of one query, built from what the
+//! indexer knows of every backend ([`crate::indexer`]) or from the backends
+//! themselves. A client that gives up does not cancel the build, and concurrent
+//! requests share one. A snapshot stays fresh until the indexer hears of a
+//! change ([`Follows`]), or for [`CatalogCacheSettings::fresh_for`] if it would
+//! not. After that it is still served, up to [`CatalogCacheSettings::max_age`],
+//! while a rebuild runs in the background, so a large library is read behind
+//! the client rather than while it waits. Only a rebuild from the library index
+//! is worth a short wait ([`REBUILT_WITHIN`]). A rebuild that fails or comes back
+//! partial keeps the old snapshot, and the next attempt waits another freshness
+//! period.
 //! During an outage, callers share fresh results but wait for due refreshes.
 //! A failed refresh never extends the lifetime of a degraded listing.
 //!
@@ -22,8 +24,7 @@
 //! A snapshot belongs to a viewer, not to a session: every device and login of
 //! the viewer shares it. Builds run with [`SHARED_TOKEN`] in place of the
 //! caller's token, and serving a page writes in the caller's own. Other
-//! viewers get their own snapshots, but their scans reuse the item data
-//! earlier scans left behind ([`super::shared_items`]).
+//! viewers get their own snapshots of the same stored items.
 //!
 //! Bounded home rows and library roots are cached briefly per window. Resume
 //! and Next Up share the merged scan across windows and refresh behind each view.
@@ -33,7 +34,8 @@
 //!
 //! Two revisions per viewer fence snapshots. Changes to what a viewer may see
 //! or to the library bump the inventory revision, which is part of every key.
-//! Watched, favorite and progress writes bump only the user-data revision:
+//! Watched, favorite and progress writes bump only the user-data revision (and
+//! lists of people and artists only follow favorites and ratings):
 //! queries that filter or sort by user data include it in their key. Other
 //! item listings share one snapshot per query: small pages refresh their user
 //! data with batch lookups and remember the result, and larger pages wait for
@@ -47,7 +49,10 @@
 mod materialization_tests;
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, MutexGuard,
+    },
     time::{Duration, Instant},
 };
 
@@ -64,10 +69,11 @@ use crate::{
     config::CatalogCacheSettings,
     error::ApplicationError,
     index::{
-        changes,
         disk_cache::{DiskCache, PersistTarget},
-        sources::CatalogFetchTarget,
+        prepare::READY_FOR,
+        report::CatalogReport,
     },
+    indexer::{Followed, Indexer, Topic},
     protocol::url::matches_case_insensitive,
     services::Services,
 };
@@ -92,34 +98,28 @@ pub(crate) struct CatalogSnapshots {
     // At most 100 positions per query. Never hold item payloads, credentials
     // or a reference to the source listing after it is evicted.
     pub(super) home_rows: moka::sync::Cache<(u64, [u8; 32]), Option<HomeWindow>>,
-    monitors: Option<changes::Monitors>,
     metadata: moka::sync::Cache<[u8; 32], SourceDocument>,
-    settings: CatalogCacheSettings,
-    pub(super) store: Arc<ItemStore>,
+    pub(crate) settings: CatalogCacheSettings,
+    /// Shared with the indexer, so that items are not kept twice.
+    pub(crate) store: Arc<ItemStore>,
     cache: Mutex<ListingCache>,
+    /// A prepared listing did not find room.
+    crowded: AtomicBool,
     builds: InFlight<BuildOutcome>,
     revisions: Mutex<HashMap<String, ViewerRevisions>>,
     /// Answers to cold feeds by source. A read that gave up on a slow source
     /// leaves its request running, and the next read uses all the answers.
     /// They expire before the complete feed built from them.
     pub(super) feed_sources: moka::future::Cache<String, jellyswarrm_media::ItemsResponseVariants>,
-    /// Upstream scan pages in flight per backend, across all builds.
-    scan_permits: Mutex<HashMap<ServerId, Arc<tokio::sync::Semaphore>>>,
     /// Listings kept across restarts, if enabled.
     disk: Option<Arc<DiskCache>>,
     /// Running loads from disk, so concurrent requests read a file once.
     restores: InFlight<Option<Arc<Snapshot>>>,
-    /// Item data shared by every viewer of a backend.
-    pub(super) shared_items: crate::index::shared_items::SharedItems,
 }
 
-/// Scan pages that may be in flight against one backend across every running
-/// build. One scan uses up to [`UPSTREAM_SCAN_CONCURRENCY`] of them, so two
-/// scans can overlap and further scans queue instead of flooding the backend.
-///
-/// [`UPSTREAM_SCAN_CONCURRENCY`]: super::request_policy::UPSTREAM_SCAN_CONCURRENCY
-const SCAN_PAGES_PER_BACKEND: usize = 2 * crate::index::request_policy::UPSTREAM_SCAN_CONCURRENCY;
-
+/// Wait this long for a rebuild from the library index before serving the
+/// listing from before the change.
+const REBUILT_WITHIN: Duration = Duration::from_secs(1);
 /// Playback writes and backend events invalidate feeds immediately. Poll
 /// only as a fallback for changes we did not observe.
 const FEED_FRESH_FOR: Duration = Duration::from_secs(30);
@@ -145,10 +145,13 @@ pub(super) struct ViewerRevisions {
     usable: HashSet<ServerId>,
     /// Fences listings built without all servers. See [`CatalogSnapshots::observe_servers`].
     outage: u64,
-    playback_event: u64,
+    /// The last changes the indexer reported, see [`CatalogSnapshots::observe`].
+    heard: [u64; 3],
     resume_scan: u64,
     pub(super) inventory: u64,
     pub(super) user_data: u64,
+    /// The part of `user_data` that concerns favorites and ratings.
+    pub(super) ratings: u64,
 }
 
 pub(crate) struct Snapshot {
@@ -156,13 +159,16 @@ pub(crate) struct Snapshot {
     pub(super) id: u64,
     pub(super) listing: StoredListing,
     /// Cached results with unavailable sources require synchronous refresh.
-    pub(super) report: crate::index::scan::CatalogReport,
+    pub(super) report: CatalogReport,
     /// The viewer's user-data revision when the build started.
     pub(super) user_data_revision: u64,
     /// When a hit should start a rebuild. Pushed back by each attempt, so a
     /// failing rebuild is retried once per freshness period, not per request.
     refresh_at: Mutex<Instant>,
-    baseline: Option<changes::Baseline>,
+    /// `None` if only its age can tell that the listing is out of date.
+    follows: Option<Follows>,
+    /// The latest change that a rebuild was started for.
+    claimed: AtomicU64,
     /// How long the listing is served without a rebuild.
     fresh_for: Duration,
     /// Loaded from disk rather than built in this run. Its user data may
@@ -188,8 +194,51 @@ pub(super) struct Wanted {
     pub(super) freshness: Freshness,
     /// Where the listing is kept on disk, for listings that are.
     pub(super) persist: Option<PersistTarget>,
-    /// How a refresh can tell that the listing is unchanged.
-    pub(super) changes: Option<Arc<changes::Plan>>,
+    /// What makes the listing out of date.
+    pub(super) follows: Option<Follows>,
+    /// Asked for by [`super::prepare`]: wait for the rebuild of an outdated
+    /// listing, and do not displace what others use. It is only built from the
+    /// library index, so clients do not join it.
+    pub(super) prepares: bool,
+}
+
+/// The accounts a listing is built from, and what about them it depends on.
+#[derive(Clone)]
+pub(super) struct Follows {
+    accounts: Arc<[Followed]>,
+    topic: Topic,
+    /// Whether the backends announce everything that can change the listing.
+    /// If not, only one from the library index can be followed.
+    announced: bool,
+    /// The last change before the build started.
+    seen: u64,
+}
+
+impl Follows {
+    pub(super) fn new(accounts: Arc<[Followed]>, topic: Topic, announced: bool) -> Self {
+        let mut follows = Self {
+            accounts,
+            topic,
+            announced,
+            seen: 0,
+        };
+        follows.seen = follows.latest();
+        follows
+    }
+
+    /// The number of the last change.
+    fn latest(&self) -> u64 {
+        let revisions = self.accounts.iter().map(|on| on.revision(self.topic));
+        revisions.max().unwrap_or_default()
+    }
+
+    fn changed(&self) -> bool {
+        self.latest() != self.seen
+    }
+
+    fn hears_changes(&self) -> bool {
+        self.accounts.iter().all(Followed::hears_changes)
+    }
 }
 
 impl Wanted {
@@ -197,7 +246,8 @@ impl Wanted {
     /// user-data revision, so a caller that needs current user data never
     /// receives a build that predates the change.
     pub(super) fn build_key(&self) -> String {
-        format!("{}@{}", self.key, self.user_data_revision)
+        let prepares = if self.prepares { "prepare|" } else { "" };
+        format!("{prepares}{}@{}", self.key, self.user_data_revision)
     }
 }
 
@@ -217,11 +267,6 @@ impl<T: Clone + Send + Sync + 'static> InFlight<T> {
             running: Arc::default(),
             panicked,
         }
-    }
-
-    fn get(&self, key: &str) -> Option<SharedWork<T>> {
-        let running = self.running.lock().expect("running work poisoned");
-        running.get(key).cloned()
     }
 
     /// Join the work running for `key`, or start `work`.
@@ -267,14 +312,14 @@ impl<T> Drop for Slot<T> {
 }
 
 pub(super) fn next_id() -> u64 {
-    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
 impl Snapshot {
     fn new(
         listing: StoredListing,
-        report: crate::index::scan::CatalogReport,
+        report: CatalogReport,
         user_data_revision: u64,
         fresh_for: Duration,
     ) -> Self {
@@ -284,7 +329,8 @@ impl Snapshot {
             report,
             user_data_revision,
             refresh_at: Mutex::new(Instant::now() + fresh_for),
-            baseline: None,
+            follows: None,
+            claimed: AtomicU64::default(),
             fresh_for,
             restored: false,
             user_data: Mutex::default(),
@@ -295,9 +341,21 @@ impl Snapshot {
         self.user_data_revision >= user_data_revision && !self.is_due()
     }
 
-    /// The backends reported a change, or the listing is no longer fresh.
+    /// Rows without `UserData` have one that only the backend knows.
+    pub(super) fn may_lack_user_data(&self) -> bool {
+        self.restored || self.report.is_indexed()
+    }
+
+    /// A rebuild could bring something new.
     fn is_due(&self) -> bool {
-        self.baseline.as_ref().is_some_and(|b| b.dirty()) || *self.refresh_at() <= Instant::now()
+        self.has_changed()
+            || (*self.refresh_at() <= Instant::now()
+                && !self.follows.as_ref().is_some_and(Follows::hears_changes))
+    }
+
+    /// The backends reported a change since the build started.
+    fn has_changed(&self) -> bool {
+        self.follows.as_ref().is_some_and(Follows::changed)
     }
 
     fn refresh_at(&self) -> MutexGuard<'_, Instant> {
@@ -309,12 +367,16 @@ impl Snapshot {
     }
 
     /// Whether this hit should rebuild the snapshot. Claiming pushes the next
-    /// attempt one freshness period out.
+    /// attempt one freshness period out, unless there is another change.
     fn claim_refresh(&self) -> bool {
+        if !self.is_due() {
+            return false;
+        }
+        let latest = self.follows.as_ref().map_or(0, Follows::latest);
+        let claimed = self.claimed.swap(latest, Ordering::AcqRel);
         let now = Instant::now();
         let mut refresh_at = self.refresh_at();
-        let changed = self.baseline.as_ref().is_some_and(|b| b.claim_change());
-        if !changed && now < *refresh_at {
+        if (claimed == latest || !self.has_changed()) && now < *refresh_at {
             return false;
         }
         *refresh_at = now + self.fresh_for;
@@ -337,7 +399,6 @@ struct ListingCache {
     entries: HashMap<String, CachedListing>,
     listing_bytes: usize,
     page_bytes: usize,
-    clock: u64,
 }
 
 struct CachedListing {
@@ -345,9 +406,8 @@ struct CachedListing {
     page: Option<ServedPage>,
     snapshot: Arc<Snapshot>,
     inserted: Instant,
-    verified: Instant,
     max_age: Duration,
-    last_used: u64,
+    last_used: Instant,
     bytes: usize,
 }
 
@@ -361,12 +421,13 @@ impl ListingCache {
         Some(removed.snapshot)
     }
 
-    fn least_recently_used(&self, except: &str) -> Option<String> {
+    fn least_recently_used(&self, except: &str) -> Option<(String, Instant)> {
         self.entries
             .iter()
             .filter(|(key, _)| key.as_str() != except)
-            .min_by_key(|(_, entry)| entry.last_used)
-            .map(|(key, _)| key.clone())
+            .map(|(key, entry)| (key, entry.last_used))
+            .min_by_key(|(_, last_used)| *last_used)
+            .map(|(key, last_used)| (key.clone(), last_used))
     }
 }
 
@@ -378,10 +439,8 @@ impl Default for CatalogSnapshots {
 
 impl CatalogSnapshots {
     pub(crate) fn new(settings: CatalogCacheSettings) -> Self {
-        let store = Arc::<ItemStore>::default();
         Self {
             settings,
-            monitors: None,
             home_rows: moka::sync::Cache::new(512),
             metadata: moka::sync::Cache::builder()
                 .max_capacity((settings.max_bytes / 32).min(16 * 1024 * 1024))
@@ -390,22 +449,17 @@ impl CatalogSnapshots {
                 })
                 .time_to_live(settings.fresh_for.min(Duration::from_secs(300)))
                 .build(),
-            store: Arc::clone(&store),
+            store: Arc::default(),
             cache: Mutex::default(),
+            crowded: AtomicBool::default(),
             builds: InFlight::new(|error| Err(Arc::new(ApplicationError::Internal(error.into())))),
             revisions: Mutex::default(),
             feed_sources: moka::future::Cache::builder()
                 .max_capacity(256)
                 .time_to_live(FEED_MAX_AGE.min(settings.max_age))
                 .build(),
-            scan_permits: Mutex::default(),
             disk: None,
             restores: InFlight::new(|_| None),
-            // Shared item data is registered among the listings' records.
-            shared_items: crate::index::shared_items::SharedItems::new(
-                store,
-                settings.max_bytes == 0,
-            ),
         }
     }
 
@@ -415,6 +469,7 @@ impl CatalogSnapshots {
 
     pub(crate) fn document_identity(
         &self,
+        indexer: &Indexer,
         request: &reqwest::Request,
         target: &crate::request::caller::AuthorizedTarget,
     ) -> Option<DocumentIdentity> {
@@ -427,10 +482,9 @@ impl CatalogSnapshots {
         {
             return None;
         }
-        let event = self.monitors.as_ref().map_or(0, |monitors| {
-            monitors.watch(session, server).playback_revision()
-        });
-        let revision = self.observe_playback(&session.user_id, event);
+        let account = indexer.account(session, server, true);
+        let changed = |topic| account.as_ref().map_or(0, |on| on.revision(topic));
+        let revision = self.observe(&session.user_id, account.iter());
         let mut hash = Sha256::new();
         hash.update(format!(
             "{}|{}|{}|{}|{}|{}",
@@ -438,7 +492,7 @@ impl CatalogSnapshots {
             session.user_id,
             session.original_user_id,
             revision.inventory,
-            self.library_revision(server.id),
+            changed(Topic::Items).max(changed(Topic::Libraries)),
             CatalogQuery::from_url(request.url()).metadata_identity()
         ));
         let key: [u8; 32] = hash.finalize().into();
@@ -492,7 +546,7 @@ impl CatalogSnapshots {
             .path_segments()
             .and_then(Iterator::last)
             .is_some_and(|path| matches_case_insensitive(path, &["Filters", "Filters2"]));
-        let identity = self.document_identity(&request, target);
+        let identity = self.document_identity(&state.indexer, &request, target);
         let cached = identity.and_then(|identity| self.document(identity));
         let hit = cached.is_some();
         let document: Arc<str> = match cached {
@@ -520,48 +574,18 @@ impl CatalogSnapshots {
         Ok(payload)
     }
 
-    pub(crate) fn with_change_tracking(mut self) -> Self {
-        if self.caching_enabled() {
-            self.monitors = Some(Default::default());
-        }
-        self
-    }
-
-    pub(super) fn preload_interval(&self) -> Duration {
-        self.settings
-            .fresh_for
-            .clamp(Duration::from_secs(30), Duration::from_secs(300))
-    }
-
     pub(crate) fn caching_enabled(&self) -> bool {
         self.settings.max_bytes > 0
+    }
+
+    /// Whether a prepared listing did not find room since the last call.
+    pub(super) fn was_crowded(&self) -> bool {
+        self.crowded.swap(false, Ordering::AcqRel)
     }
 
     /// Bytes the cached listings may take.
     pub(super) fn budget(&self) -> usize {
         usize::try_from(self.settings.max_bytes).unwrap_or(usize::MAX)
-    }
-
-    pub(crate) fn library_revision(&self, server: ServerId) -> u64 {
-        self.monitors
-            .as_ref()
-            .map_or(0, |monitors| monitors.revision(server))
-    }
-
-    /// The management UI may join an existing Jellyfin session's listener.
-    /// Temporary password logins must still be closed after each operation.
-    pub(crate) fn watch_libraries(
-        &self,
-        sessions: Vec<(
-            crate::auth::service::AuthorizationSession,
-            crate::servers::Server,
-        )>,
-    ) {
-        if let Some(monitors) = &self.monitors {
-            for (session, server) in sessions {
-                monitors.watch(&session, &server);
-            }
-        }
     }
 
     /// Keep complete listings in `dir` across restarts, up to the configured
@@ -571,38 +595,6 @@ impl CatalogSnapshots {
             self.disk = DiskCache::open(dir, self.settings.disk_bytes, self.settings.max_age);
         }
         self
-    }
-
-    /// The semaphore bounding scan pages in flight against `server`.
-    pub(super) fn scan_permits(&self, server: ServerId) -> Arc<tokio::sync::Semaphore> {
-        Arc::clone(
-            self.scan_permits
-                .lock()
-                .expect("scan permits poisoned")
-                .entry(server)
-                .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(SCAN_PAGES_PER_BACKEND))),
-        )
-    }
-
-    /// The change signals of `targets`, in order, if changes are tracked.
-    pub(super) fn signals(
-        &self,
-        targets: &[CatalogFetchTarget],
-    ) -> Option<Vec<Arc<changes::Signal>>> {
-        let monitors = self.monitors.as_ref()?;
-        Some(
-            targets
-                .iter()
-                .map(|target| monitors.watch(&target.session, &target.server))
-                .collect(),
-        )
-    }
-
-    /// Wait for the running build of `wanted`, if there is one.
-    pub(super) async fn join_build(&self, wanted: &Wanted) {
-        if let Some(running) = self.builds.get(&wanted.build_key()) {
-            let _ = running.await;
-        }
     }
 
     /// The page last rendered from the listing at `key`, if it shows `id`
@@ -629,11 +621,8 @@ impl CatalogSnapshots {
         by_id: bool,
         user_data: Option<u64>,
     ) -> Vec<Arc<Snapshot>> {
-        let revision = self.store.revision();
         let mut matches = {
             let mut listings = self.cache();
-            listings.clock += 1;
-            let clock = listings.clock;
             listings
                 .entries
                 .values_mut()
@@ -646,17 +635,15 @@ impl CatalogSnapshots {
                         search.accepts(index)
                     };
                     (compatible
-                        && index.store_revision.is_none_or(|r| r == revision)
                         && user_data.is_none_or(|revision| s.user_data_revision == revision)
                         && entry.inserted.elapsed() < entry.max_age
+                        && !s.has_changed()
                         && ((search.home_key.is_some() && entry.inserted.elapsed() < FEED_MAX_AGE)
-                            || (entry.verified.elapsed() < s.fresh_for
-                                && *s.refresh_at() > Instant::now()))
-                        && !s.baseline.as_ref().is_some_and(|b| b.dirty()))
+                            || !s.is_due()))
                     .then(|| {
                         // An index hit keeps its backing listing in the LRU.
                         if !by_id {
-                            entry.last_used = clock;
+                            entry.last_used = Instant::now();
                         }
                         (entry.inserted, s.clone())
                     })
@@ -674,8 +661,6 @@ impl CatalogSnapshots {
     /// A cached listing that has not outlived `max_age`.
     pub(super) fn cached(&self, key: &str) -> Option<Arc<Snapshot>> {
         let mut cache = self.cache();
-        cache.clock += 1;
-        let clock = cache.clock;
         let entry = cache.entries.get_mut(key)?;
         if entry.inserted.elapsed() >= entry.max_age {
             let expired = cache.remove(key);
@@ -683,7 +668,7 @@ impl CatalogSnapshots {
             release(expired);
             return None;
         }
-        entry.last_used = clock;
+        entry.last_used = Instant::now();
         Some(Arc::clone(&entry.snapshot))
     }
 
@@ -725,12 +710,12 @@ impl CatalogSnapshots {
     }
 
     /// Cache a complete listing, evicting the least recently used ones until
-    /// the budget fits. Victims are released outside the cache lock.
-    fn admit(&self, key: String, snapshot: Arc<Snapshot>, max_age: Duration) {
+    /// the budget fits. If it `yields`, it goes itself before another one that
+    /// was used recently. Victims are released outside the cache lock.
+    fn admit(&self, key: String, snapshot: Arc<Snapshot>, max_age: Duration, yields: bool) {
         let budget = self.budget();
         let items = snapshot.listing.len();
-        let bytes =
-            snapshot.listing.own_bytes() + snapshot.baseline.as_ref().map_or(0, |b| b.bytes());
+        let bytes = snapshot.listing.own_bytes();
         // A listing that cannot fit even in an empty cache must not flush
         // every other viewer's listings first. The listing it replaces is out
         // of date, so it goes too.
@@ -759,8 +744,6 @@ impl CatalogSnapshots {
                 snapshot.listing.unmark_cached();
                 return;
             }
-            cache.clock += 1;
-            let clock = cache.clock;
             let replaced = cache.remove(&key);
             cache.listing_bytes += bytes;
             cache.entries.insert(
@@ -769,9 +752,8 @@ impl CatalogSnapshots {
                     page: None,
                     snapshot,
                     inserted: Instant::now(),
-                    verified: Instant::now(),
                     max_age,
-                    last_used: clock,
+                    last_used: Instant::now(),
                     bytes,
                 },
             );
@@ -801,10 +783,15 @@ impl CatalogSnapshots {
                     cache.page_bytes = 0;
                     continue;
                 }
-                let Some(victim) = cache.least_recently_used(&key) else {
+                let Some((victim, last_used)) = cache.least_recently_used(&key) else {
                     break;
                 };
-                cache.remove(&victim)
+                if yields && last_used.elapsed() < READY_FOR {
+                    self.crowded.store(true, Ordering::Release);
+                    cache.remove(&key)
+                } else {
+                    cache.remove(&victim)
+                }
             };
             release(victim);
         }
@@ -843,9 +830,19 @@ impl CatalogSnapshots {
         if hit.is_none() {
             hit = self.restore(wanted).await;
         }
-        let mut outdated = None;
         if let Some(snapshot) = hit {
-            if snapshot.report.failure_count() == 0 {
+            let outdated = wanted.prepares && snapshot.is_due();
+            if snapshot.report.failure_count() == 0 && !outdated {
+                // The library index usually has the current one in a moment.
+                if snapshot.has_changed()
+                    && snapshot.report.is_only_indexed()
+                    && snapshot.claim_refresh()
+                {
+                    let rebuilt = self.start_build(wanted, build);
+                    let rebuilt = tokio::time::timeout(REBUILT_WITHIN, rebuilt).await;
+                    let current = rebuilt.ok().and_then(Result::ok);
+                    return Ok((current.unwrap_or(snapshot), None));
+                }
                 let refresh = snapshot
                     .claim_refresh()
                     .then(|| self.refresh_later(wanted, &snapshot, build));
@@ -854,11 +851,10 @@ impl CatalogSnapshots {
             if snapshot.is_current(revision) {
                 return Ok((snapshot, None));
             }
-            // A due outage listing must be verified before serving it. Leave its
+            // A due outage listing must be rebuilt before serving it. Leave its
             // deadline expired so concurrent readers join the build and failures retry.
-            outdated = Some(snapshot);
         }
-        let built = self.start_build(wanted, outdated, build).await;
+        let built = self.start_build(wanted, build).await;
         built
             .map(|snapshot| (snapshot, None))
             .map_err(ApplicationError::Shared)
@@ -877,13 +873,12 @@ impl CatalogSnapshots {
         let (snapshots, wanted) = (Arc::clone(self), wanted.clone());
         let stale = Arc::clone(stale);
         PendingRefresh(Some(Box::new(move || {
-            let served = Arc::clone(&stale);
             let build = async move {
                 let result = build.await;
-                served.postpone_refresh();
+                stale.postpone_refresh();
                 result
             };
-            drop(snapshots.start_build(&wanted, Some(stale), build));
+            drop(snapshots.start_build(&wanted, build));
         })))
     }
 
@@ -904,14 +899,14 @@ impl CatalogSnapshots {
                 elapsed = ?began.elapsed(),
                 "Loaded catalog listing from disk"
             );
-            let report = crate::index::scan::CatalogReport::new(Vec::new(), 0);
+            let report = CatalogReport::new(Vec::new(), 0);
             let snapshot = Arc::new(Snapshot {
                 restored: true,
                 // Due at once: the request that loads it also refreshes it.
                 refresh_at: Mutex::new(Instant::now()),
                 ..Snapshot::new(listing, report, revision, freshness.fresh_for)
             });
-            snapshots.admit(key, Arc::clone(&snapshot), remaining);
+            snapshots.admit(key, Arc::clone(&snapshot), remaining, false);
             Some(snapshot)
         };
         let load = async { tokio::task::spawn_blocking(load).await.ok().flatten() };
@@ -934,49 +929,21 @@ impl CatalogSnapshots {
         }
     }
 
-    /// Join the running build of `wanted`, or start one. The build is skipped
-    /// if the listing it replaces turns out to be unchanged.
+    /// Join the running build of `wanted`, or start one.
     fn start_build(
         self: &Arc<Self>,
         wanted: &Wanted,
-        replaces: Option<Arc<Snapshot>>,
         build: impl std::future::Future<Output = Result<SnapshotResponse, ApplicationError>>
             + Send
             + 'static,
     ) -> SharedWork<BuildOutcome> {
         let (snapshots, wanted) = (Arc::clone(self), wanted.clone());
         self.builds.join(wanted.build_key(), async move {
-            if let Some(previous) = replaces {
-                if snapshots.renew(&wanted, &previous).await {
-                    return Ok(previous);
-                }
-            }
             let built = build.await;
             built
                 .and_then(|built| snapshots.keep(wanted, built))
                 .map_err(Arc::new)
         })
-    }
-
-    /// Whether the sources of a listing are unchanged since it was built. A
-    /// successful probe renews local search coverage, but never extends the
-    /// hard expiry or a replacement listing.
-    async fn renew(&self, wanted: &Wanted, previous: &Arc<Snapshot>) -> bool {
-        let (Some(changes), Some(baseline)) = (&wanted.changes, &previous.baseline) else {
-            return false;
-        };
-        if previous.user_data_revision != wanted.user_data_revision
-            || !changes.unchanged(baseline).await
-        {
-            return false;
-        }
-        if let Some(entry) = self.cache().entries.get_mut(&wanted.key) {
-            if Arc::ptr_eq(&entry.snapshot, previous) {
-                entry.verified = Instant::now();
-                previous.postpone_refresh();
-            }
-        }
-        true
     }
 
     /// Store a finished build, and cache it if its sources answered.
@@ -992,19 +959,16 @@ impl CatalogSnapshots {
         } else {
             report.can_cache_listing()
         };
-        let mut snapshot = Snapshot::new(
-            listing,
-            report,
-            wanted.user_data_revision,
-            freshness.fresh_for,
-        );
-        snapshot.baseline = wanted.changes.map(|changes| {
-            let listing = snapshot.listing.standalone_bytes();
-            changes.baseline(self.budget().saturating_sub(listing))
-        });
+        let revision = wanted.user_data_revision;
+        let known = |follows: &Follows| follows.announced || report.is_only_indexed();
+        let snapshot = Snapshot {
+            follows: wanted.follows.filter(known),
+            ..Snapshot::new(listing, report, revision, freshness.fresh_for)
+        };
         let snapshot = Arc::new(snapshot);
         if cacheable && self.caching_enabled() {
-            self.admit(wanted.key, Arc::clone(&snapshot), freshness.max_age);
+            let (kept, yields) = (Arc::clone(&snapshot), wanted.prepares);
+            self.admit(wanted.key, kept, freshness.max_age, yields);
             if let Some(target) = wanted.persist {
                 self.persist(target, Arc::clone(&snapshot));
             }
@@ -1034,17 +998,33 @@ impl CatalogSnapshots {
     }
 
     pub(super) fn revisions(&self, viewer: &str) -> ViewerRevisions {
-        self.observe_playback(viewer, 0)
+        self.viewer(viewer, |revisions| revisions.clone())
     }
 
-    pub(super) fn observe_playback(&self, viewer: &str, event: u64) -> ViewerRevisions {
-        self.viewer(viewer, |revisions| {
-            if event > revisions.playback_event {
-                revisions.playback_event = event;
-                revisions.user_data += 1;
-            }
-            revisions.clone()
-        })
+    /// Take in what the indexer heard of the viewer's `accounts`.
+    pub(super) fn observe<'a>(
+        &self,
+        viewer: &str,
+        accounts: impl Iterator<Item = &'a Followed> + Clone,
+    ) -> ViewerRevisions {
+        let heard = [Topic::Access, Topic::UserData, Topic::Ratings].map(|topic| {
+            let revisions = accounts.clone().map(|account| account.revision(topic));
+            revisions.max().unwrap_or_default()
+        });
+        let access_changed = self.viewer(viewer, |revisions| {
+            let [access, user_data, ratings] = [0, 1, 2].map(|topic| {
+                let new = heard[topic] > revisions.heard[topic];
+                revisions.heard[topic] = revisions.heard[topic].max(heard[topic]);
+                new
+            });
+            revisions.user_data += u64::from(user_data);
+            revisions.ratings += u64::from(ratings);
+            access
+        });
+        if access_changed {
+            self.invalidate_viewer(viewer);
+        }
+        self.revisions(viewer)
     }
 
     fn viewer<T>(&self, viewer: &str, update: impl FnOnce(&mut ViewerRevisions) -> T) -> T {
@@ -1085,6 +1065,7 @@ impl CatalogSnapshots {
         self.viewer(viewer, |revisions| {
             revisions.inventory += 1;
             revisions.user_data += 1;
+            revisions.ratings += 1;
         });
         if let Some(disk) = &self.disk {
             disk.remove_viewer(viewer);
@@ -1094,6 +1075,14 @@ impl CatalogSnapshots {
     /// Only the viewer's watched, favorite or progress state changed. Listings
     /// keep their inventory and refresh the user data of the page they serve.
     pub(crate) fn user_data_changed(&self, viewer: &str) {
+        self.viewer(viewer, |revisions| {
+            revisions.user_data += 1;
+            revisions.ratings += 1;
+        });
+    }
+
+    /// Like [`Self::user_data_changed`], but no favorite or rating changed.
+    pub(crate) fn playback_changed(&self, viewer: &str) {
         self.viewer(viewer, |revisions| revisions.user_data += 1);
     }
 
@@ -1101,14 +1090,12 @@ impl CatalogSnapshots {
     /// also fences builders that started before this mutation, not just entries
     /// already present in the cache.
     pub(crate) fn invalidate_all(&self) {
-        if let Some(monitors) = &self.monitors {
-            monitors.clear();
-        }
         let fence = self.disk.as_ref().map(|disk| disk.fence());
         let mut revisions = self.revisions.lock().expect("snapshot revisions poisoned");
         for revision in revisions.values_mut() {
             revision.inventory += 1;
             revision.user_data += 1;
+            revision.ratings += 1;
         }
         drop(revisions);
         if let Some(disk) = &self.disk {
@@ -1116,7 +1103,6 @@ impl CatalogSnapshots {
         }
         drop(fence);
         self.metadata.invalidate_all();
-        self.shared_items.clear();
         self.clear();
     }
 
@@ -1160,15 +1146,10 @@ impl CatalogSnapshots {
         }
     }
 
-    /// Advance the source ages too, after test readers and builds have finished.
-    pub(super) fn age_sources(&self, elapsed: Duration) {
-        self.age();
-        for entry in self.cache().entries.values_mut() {
-            let snapshot = Arc::get_mut(&mut entry.snapshot).expect("snapshot still in use");
-            if let Some(baseline) = &mut snapshot.baseline {
-                baseline.age_sources(elapsed);
-            }
-        }
+    /// The number of rows of each cached listing.
+    pub(crate) fn cached_rows(&self) -> Vec<usize> {
+        let snapshots = self.cached_snapshots().into_iter();
+        snapshots.map(|snapshot| snapshot.listing.len()).collect()
     }
 
     pub(super) fn cached_snapshots(&self) -> Vec<Arc<Snapshot>> {
@@ -1233,7 +1214,7 @@ impl From<serde_json::Value> for SnapshotBody {
 
 pub(crate) struct SnapshotResponse {
     pub(crate) response: SnapshotBody,
-    pub(crate) report: crate::index::scan::CatalogReport,
+    pub(crate) report: CatalogReport,
 }
 
 /// Stands in for the caller's token while a shared listing is built. Builds

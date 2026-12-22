@@ -9,12 +9,13 @@ use crate::{
     error::ApplicationError,
     index::{
         build,
-        fetch::{fetch_inventory, translate_items, Fetched},
+        fetch::{fetch_inventory, Fetched},
         postprocessing::FederatedItems,
         request_policy::CatalogRequestPolicy,
         snapshots::{SnapshotBody, SnapshotResponse},
         sources::{library_metadata, Sources},
     },
+    indexer::scan,
     libraries::service::{
         automatic_library_key, normalize_library_id, AutomaticVirtualLibrary, LibraryIndex,
         VirtualLibraryAccessScope, VirtualLibraryResolution,
@@ -123,7 +124,7 @@ pub(super) async fn build(
                 Some(FolderGroup::Unassigned(key))
             })
             .collect();
-        translate_items(&mut response, state, &server, token.as_deref()).await?;
+        scan::translate(&mut response, state, &server, token.as_deref()).await?;
         let mut other = Vec::new();
         for (key, item) in keys.into_iter().zip(response.into_items()) {
             if let Some(key) = key {

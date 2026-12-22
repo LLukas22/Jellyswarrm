@@ -88,6 +88,7 @@ async fn same_server_episode_selection_survives_streams_and_all_playback_reports
             &format!("aggregate:series:{}", f.user.id),
             generation,
             &[MediaCatalogSnapshot {
+                as_of: None,
                 source_key: "episodes".into(),
                 server_id: server.id,
                 complete: true,

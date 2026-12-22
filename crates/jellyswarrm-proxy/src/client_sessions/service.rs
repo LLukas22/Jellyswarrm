@@ -95,7 +95,6 @@ pub(crate) struct ClientSessionService {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct PageId {
     pub(crate) snapshot: u64,
-    pub(crate) revision: u64,
     pub(crate) start: usize,
     pub(crate) limit: Option<usize>,
 }
@@ -599,7 +598,6 @@ mod tests {
         let service = ClientSessionService::new(ConnectionHub::default());
         let page = PageId {
             snapshot: 1,
-            revision: 0,
             start: 0,
             limit: Some(20),
         };
@@ -610,13 +608,6 @@ mod tests {
             "a",
             PageId {
                 snapshot: 2,
-                ..page
-            }
-        ));
-        assert!(service.first_page_serving(
-            "a",
-            PageId {
-                revision: 1,
                 ..page
             }
         ));

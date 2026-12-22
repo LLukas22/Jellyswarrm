@@ -26,7 +26,10 @@ use crate::{
         system,
     },
     index::{self, snapshots::DocumentIdentity},
-    protocol::{media::MediaResource, url::replace_path_id},
+    protocol::{
+        media::MediaResource,
+        url::{contains_id, query_list, replace_path_id},
+    },
     request::{
         caller::AuthorizedTarget,
         route::{RouteKind, WriteEffect},
@@ -157,7 +160,7 @@ async fn send(state: &Services, prepared: Prepared) -> Result<Response<Bytes>, A
     let snapshots = &state.catalog_snapshots;
     let mut page = None;
     if request.route.reusable && request.can_reuse_read() {
-        page = snapshots.document_identity(&upstream, target);
+        page = snapshots.document_identity(&state.indexer, &upstream, target);
     }
     let mut response = match page.and_then(|page| snapshots.source_page(page)) {
         Some(body) => {
@@ -182,6 +185,7 @@ async fn fetch(
     upstream: reqwest::Request,
     direct: bool,
 ) -> Result<Response<Bytes>, ApplicationError> {
+    let url = upstream.url().clone();
     let answer = state.reqwest_client.execute(upstream).await;
     let answer = answer.map_err(ApplicationError::transport)?;
     if direct && is_media_body(answer.headers()) {
@@ -191,7 +195,7 @@ async fn fetch(
     }
     let status = answer.status();
     if status.is_success() {
-        observe_success(state, prepared).await;
+        observe_success(state, prepared, &url).await;
     } else {
         match upstream_status_level(status) {
             Level::DEBUG => debug!("Upstream server returned {}", status),
@@ -221,20 +225,63 @@ fn upstream_status_level(status: StatusCode) -> Level {
 }
 
 /// The backend accepted the request. Its answer is not read or checked yet.
-async fn observe_success(state: &Services, prepared: &Prepared) {
+async fn observe_success(state: &Services, prepared: &Prepared, upstream: &url::Url) {
     let request = &prepared.request;
     let read = matches!(*request.http.method(), Method::GET | Method::HEAD);
     if let (false, Some(user)) = (read, request.context.user()) {
         match request.route.writes {
             WriteEffect::None => {}
+            WriteEffect::Playback => state.catalog_snapshots.playback_changed(&user.id),
             WriteEffect::UserData => state.catalog_snapshots.user_data_changed(&user.id),
             WriteEffect::Inventory => state.catalog_snapshots.invalidate_viewer(&user.id),
         }
+        tell_indexer(state, prepared, upstream).await;
     }
     if let Some(report) = &prepared.report {
         let server = prepared.target.server().id;
         report.accepted(state, request, server).await;
     }
+}
+
+/// The backend may take a moment to announce a change. Listings read before
+/// that would not show what the client just did.
+async fn tell_indexer(state: &Services, prepared: &Prepared, upstream: &url::Url) {
+    let (indexer, target) = (&state.indexer, &prepared.target);
+    let (server, Some(session)) = (target.server(), target.session()) else {
+        return;
+    };
+    match prepared.request.route.writes {
+        WriteEffect::None => {}
+        // Jellyfin does not announce progress during playback.
+        WriteEffect::Playback if is_progress(upstream.path()) => {}
+        WriteEffect::Playback | WriteEffect::UserData => {
+            indexer.watched_state_written(session, server).await
+        }
+        WriteEffect::Inventory => {
+            let deletes = prepared.request.http.method() == Method::DELETE;
+            let removed = deletes.then(|| deleted_items(upstream));
+            indexer.library_written(session, server, &removed.unwrap_or_default());
+        }
+    }
+}
+
+/// The items a `DELETE` removes from the server. Others only take an item out
+/// of a playlist or collection, or remove a picture of it.
+fn deleted_items(url: &url::Url) -> Vec<String> {
+    let path = url.path().trim_end_matches('/');
+    let within = |name| contains_id(url, name).is_some();
+    match contains_id(url, "Items") {
+        Some(id) if path.ends_with(&id) => vec![id],
+        None if path.ends_with("/Items") && !within("Collections") && !within("Playlists") => {
+            query_list(url, "ids")
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn is_progress(path: &str) -> bool {
+    let last = path.trim_end_matches('/').rsplit('/').next();
+    last.is_some_and(|last| last.eq_ignore_ascii_case("Progress"))
 }
 
 /// Backend→virtual IDs in a JSON response. Other bodies pass through. `save`
@@ -342,13 +389,17 @@ async fn update_all_copies(
         *upstream.url_mut() = replace_path_id(upstream.url(), tag, id)
             .ok_or(ApplicationError::InvalidInput("aggregate path identity"))?;
         let upstream = state.translation.to_backend(&target, &upstream).await?;
-        updates.push((upstream, &copy.server));
+        updates.push((upstream, target));
     }
     let mut result = None;
-    for (upstream, server) in updates {
+    for (upstream, target) in updates {
         let mut data: Value = execute_json_request(&state.reqwest_client, upstream).await?;
         // Also invalidate after a partial write if a later member rejects it.
-        state.catalog_snapshots.user_data_changed(scope.user_id());
+        state.catalog_snapshots.playback_changed(scope.user_id());
+        let server = target.server();
+        if let Some(session) = target.session() {
+            state.indexer.watched_state_written(session, server).await;
+        }
         if result.is_some() {
             continue;
         }
@@ -380,6 +431,21 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn only_deleting_an_item_removes_it() {
+        const ID: &str = "11111111111111111111111111111111";
+        for (path, expected) in [
+            (&*format!("/Items/{ID}"), &[ID][..]),
+            ("/jellyfin/Items?ids=a,b", &["a", "b"]),
+            (&*format!("/Items/{ID}/Images/Primary"), &[]),
+            (&*format!("/Collections/{ID}/Items?ids=a"), &[]),
+            (&*format!("/Playlists/{ID}/Items?entryIds=a"), &[]),
+        ] {
+            let url = format!("http://backend{path}").parse().unwrap();
+            assert_eq!(deleted_items(&url), expected, "{path}");
+        }
+    }
 
     #[test]
     fn upstream_status_log_levels() {

@@ -24,7 +24,8 @@ impl ApplicationRuntime {
             state.server_storage.check_servers_health().await;
             tokio::join!(
                 state.server_storage.health_check_loop(health_interval),
-                crate::index::preload::run(state.clone()),
+                crate::indexer::run(state.clone()),
+                crate::index::prepare::run(state.clone()),
             );
         });
         tasks.spawn(async move {

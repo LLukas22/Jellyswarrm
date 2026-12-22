@@ -13,7 +13,6 @@ use jellyswarrm_catalog::{ItemNamePolicy, ResponseShape, SortKey, StoredListing}
 use crate::{
     error::ApplicationError,
     index::{
-        blocking,
         fetch::{fetch_rows, Fetched},
         library_root,
         merge::{self, RowReader},
@@ -22,6 +21,7 @@ use crate::{
         snapshots::{SnapshotBody, SnapshotResponse},
         sources::{Combine, Sources},
     },
+    indexer::blocking,
     request::ClientRequest,
     services::Services,
 };
@@ -44,7 +44,6 @@ pub(super) async fn listing(
         Combine::Owner => ItemNamePolicy::Preserve,
         Combine::Interleave => name_policy(state).await,
     };
-    let store_revision = state.catalog_snapshots.store.revision();
     let policy = Arc::new(policy);
     let reader = Arc::new(RowReader {
         policy: policy.clone(),
@@ -69,11 +68,8 @@ pub(super) async fn listing(
             .collect();
         let rows = interleave_sources(rows, |(_, key): &(_, SortKey)| key.is_live_tv_view());
         let start_id = policy.episode_start_id.as_deref();
-        let revision = Some(store_revision);
         SnapshotResponse {
-            response: SnapshotBody::Stored(finish(
-                listing, rows, &policy, start_id, shape, revision,
-            )),
+            response: SnapshotBody::Stored(finish(listing, rows, &policy, start_id, shape)),
             report,
         }
     })
@@ -96,8 +92,7 @@ pub(super) fn finish(
     policy: &CatalogRequestPolicy,
     start_id: Option<&str>,
     shape: ResponseShape,
-    store_revision: Option<u64>,
 ) -> StoredListing {
     let total = policy.sort.arrange(&mut rows, start_id, policy.pagination);
-    listing.finish(rows, total, shape, policy.search.clone(), store_revision)
+    listing.finish(rows, total, shape, policy.search.clone())
 }

@@ -466,8 +466,7 @@ async fn scale_listing_memory() {
     eprintln!("total retained by 4 listings: {}", mib(previous - start));
     let stats = state.catalog_snapshots.store_stats();
     eprintln!(
-        "registry: {} items shared by all listings, {} records, {} in all",
-        stats.keyed,
+        "registry: {} records, {} in all",
         stats.records,
         mib(stats.bytes as isize)
     );

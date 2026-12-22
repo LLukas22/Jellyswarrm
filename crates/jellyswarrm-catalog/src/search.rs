@@ -329,6 +329,8 @@ impl SearchRequest {
     }
 
     /// Remove fields that `inventory` holds but this request did not ask for.
+    /// Others are small, and stay. Among them are `ProviderIds` and `SortName`,
+    /// which fetched listings also carry unasked, to be merged and sorted by.
     pub fn project_item(&self, value: &mut serde_json::Value, inventory: &SearchScope) {
         if let Some(item) = value.as_object_mut() {
             for field in ["Path", "Overview", "MediaStreams"] {
@@ -410,6 +412,8 @@ impl SearchRequest {
                             | "path"
                             | "overview"
                             | "mediastreams"
+                            | "providerids"
+                            | "sortname"
                     )
             })
             && (inventory.image_types.is_empty() || self.scope.image_types == inventory.image_types)
@@ -461,6 +465,13 @@ struct Title {
     kind: BaseItemKind,
     names: Box<str>,
     missing: bool,
+}
+
+impl Title {
+    fn is_container(&self) -> bool {
+        use BaseItemKind::{BoxSet, Folder, Playlist, Season, Series};
+        matches!(self.kind, Series | Season | BoxSet | Playlist | Folder)
+    }
 }
 
 /// Build-only fields. Once the index is published, the ID belongs to
@@ -555,9 +566,6 @@ pub struct Index {
     positions: HashMap<Box<str>, usize>,
     children: HashMap<usize, Vec<usize>>,
     unlinked: std::collections::HashSet<String>,
-    /// The item store's revision when the listing was built, if a later scan
-    /// can replace its records and leave the index outdated.
-    pub store_revision: Option<u64>,
     // A Vec collected from sort keys can reuse their much larger buffer.
     // Charge and retain exactly one position per item.
     pub(crate) order: std::sync::Mutex<Option<(SortPolicy, Box<[usize]>)>>,
@@ -567,7 +575,6 @@ impl Index {
     pub(crate) fn new(
         scope: SearchScope,
         pending: impl ExactSizeIterator<Item = PendingTitle>,
-        store_revision: Option<u64>,
     ) -> Self {
         let mut positions = HashMap::with_capacity(pending.len());
         let mut titles = Vec::with_capacity(pending.len());
@@ -579,6 +586,8 @@ impl Index {
                         resume.push((i, row.played, row.id.clone()));
                     }
                 }
+                // Only what plays can be resumed.
+                None if row.title.is_container() => {}
                 // A narrower request may still be answerable. Let normal
                 // filtering decide whether the unknown row is relevant.
                 None => resume = None,
@@ -619,7 +628,6 @@ impl Index {
             scope,
             titles,
             positions,
-            store_revision,
             order: Default::default(),
         };
         index.build_home_rows();
@@ -877,7 +885,7 @@ mod tests {
             rows.push((rows.len(), scope.sort.indexed_key(&typed, None)));
             listing.extend_values(std::iter::once(Ok(item))).unwrap();
         }
-        listing.finish(rows, 2, ResponseShape::Counted, Some(scope), None)
+        listing.finish(rows, 2, ResponseShape::Counted, Some(scope))
     }
 
     #[test]
@@ -909,5 +917,20 @@ mod tests {
         assert!(!request("", 1).accepts(movies));
         assert!(!request("IncludeItemTypes=Movie&Fields=Overview", 1).accepts(movies));
         assert!(!request("IncludeItemTypes=Movie&Genres=Drama", 1).accepts(movies));
+    }
+
+    #[test]
+    fn an_index_adds_no_large_fields_and_drops_none_that_merging_needs() {
+        let rich = listing("Fields=Overview,Path,ProviderIds,SortName");
+        let scope = &rich.index().unwrap().scope;
+        let search = request("Fields=Path", 1);
+        assert!(search.accepts(rich.index().unwrap()));
+        let mut item = serde_json::json!({
+            "Id": "a", "Overview": "Plot", "Path": "/a", "ProviderIds": {"Tmdb": "1"}, "SortName": "alpha"
+        });
+        let mut expected = item.clone();
+        expected.as_object_mut().unwrap().remove("Overview");
+        search.project_item(&mut item, scope);
+        assert_eq!(item, expected);
     }
 }

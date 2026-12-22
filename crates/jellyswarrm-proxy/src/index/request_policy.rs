@@ -6,19 +6,16 @@ use jellyswarrm_catalog::{
 };
 use jellyswarrm_media::MediaKind;
 
-use crate::{
-    error::ApplicationError,
-    protocol::url::{
-        ensure_query_list_values, has_query_key, matches_case_insensitive, query_list,
-        remove_query, rewrite_query,
-    },
-    translation::update_posted_guide,
+use crate::protocol::url::{
+    ensure_query_list_values, has_query_key, matches_case_insensitive, query_list, remove_query,
+    rewrite_query,
 };
 
 /// One interpretation of the client query, shared by fetching and finalization.
 pub(crate) struct CatalogRequestPolicy {
     pub(super) search: Option<SearchScope>,
-    pub(super) changes: Option<std::sync::Arc<crate::index::changes::Plan>>,
+    /// Only build the listing if the indexer holds all of it.
+    pub(super) only_indexed: bool,
     endpoint: CatalogEndpoint,
     pub(super) pagination: Pagination,
     pub(super) sort: SortPolicy,
@@ -83,7 +80,7 @@ impl CatalogRequestPolicy {
             || (endpoint.is_feed() && query.pagination.limit.is_some() && query.declines_count());
         Self {
             search: None,
-            changes: None,
+            only_indexed: false,
             endpoint,
             pagination: query.pagination,
             sort: SortPolicy::from_query(query),
@@ -170,6 +167,13 @@ impl CatalogRequestPolicy {
             fields.push(IDENTITY_FIELD);
         }
         ensure_query_list_values(url, "Fields", &fields);
+        // Servers that group movies into collections list a collection in
+        // place of each of its movies, even repeatedly, unless told otherwise.
+        if !self.inventory_types.is_empty()
+            && !has_query_key(url, &["ParentId", "IncludeItemTypes", UNGROUPED.0])
+        {
+            url.query_pairs_mut().append_pair(UNGROUPED.0, UNGROUPED.1);
+        }
     }
 
     pub(crate) fn matches_playback(&self, item: &jellyswarrm_media::MediaItem) -> bool {
@@ -185,12 +189,6 @@ impl CatalogRequestPolicy {
             })
     }
 }
-
-/// Items per upstream page of a full scan. Large pages keep the number of
-/// round trips low: 22,000 episodes take 44 pages instead of 220.
-pub(super) const UPSTREAM_PAGE_SIZE: usize = 500;
-/// Pages of one scan that may be in flight against one backend at a time.
-pub(super) const UPSTREAM_SCAN_CONCURRENCY: usize = 4;
 
 /// Leave other parent references for the per-server request processor.
 pub(super) fn replace_aggregate_parent_id(
@@ -294,38 +292,10 @@ fn stabilize_random_sort(url: &mut url::Url) {
         .append_pair("SortOrder", &orders.join(","));
 }
 
-pub(super) fn set_upstream_page(
-    request: &mut reqwest::Request,
-    start_index: usize,
-    limit: usize,
-) -> Result<(), ApplicationError> {
-    let url = request.url_mut();
-    remove_query(url, &["StartIndex", "Limit", "EnableTotalRecordCount"]);
-    url.query_pairs_mut()
-        .append_pair("EnableTotalRecordCount", "true")
-        .append_pair("StartIndex", &start_index.to_string())
-        .append_pair("Limit", &limit.to_string());
-    update_posted_guide(request)
-}
-
 /// The field that identifies copies of one title across servers.
 const IDENTITY_FIELD: &str = "ProviderIds";
 
-/// Whether a query key narrows an item listing to a part of the library.
-pub(super) fn narrows_library(key: &str) -> bool {
-    key.eq_ignore_ascii_case("ParentId") || key.eq_ignore_ascii_case("IncludeItemTypes")
-}
-
-/// Adapt a listing of an account's whole library. Servers that group movies
-/// into collections list a collection in place of each of its movies, even
-/// repeatedly, unless told otherwise. Statistics match titles across hosts by
-/// provider ID, also when versions are not merged.
-pub(super) fn complete_library_listing(url: &mut url::Url) {
-    ensure_query_list_values(url, "Fields", &[IDENTITY_FIELD]);
-    url.query_pairs_mut().append_pair(UNGROUPED.0, UNGROUPED.1);
-}
-
-pub(super) const UNGROUPED: (&str, &str) = ("CollapseBoxSetItems", "false");
+const UNGROUPED: (&str, &str) = ("CollapseBoxSetItems", "false");
 
 #[cfg(test)]
 fn ensure_global_sort_fields(url: &mut url::Url) {
@@ -490,24 +460,6 @@ mod tests {
         assert_eq!(
             query_pairs(&url),
             vec![("Limit".to_string(), usize::MAX.to_string())]
-        );
-    }
-
-    #[test]
-    fn upstream_page_preserves_non_pagination_parameters() {
-        let url = "http://localhost/Items?StartIndex=20&Limit=10&Recursive=true&Fields=Genres";
-        let mut request = reqwest::Request::new(http::Method::GET, url.parse().unwrap());
-        set_upstream_page(&mut request, 300, 100).unwrap();
-
-        assert_eq!(
-            query_pairs(request.url()),
-            vec![
-                ("Recursive".to_string(), "true".to_string()),
-                ("Fields".to_string(), "Genres".to_string()),
-                ("EnableTotalRecordCount".to_string(), "true".to_string()),
-                ("StartIndex".to_string(), "300".to_string()),
-                ("Limit".to_string(), "100".to_string()),
-            ]
         );
     }
 

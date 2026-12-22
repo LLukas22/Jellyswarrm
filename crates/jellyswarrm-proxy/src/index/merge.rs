@@ -8,19 +8,16 @@ use std::{
 };
 
 use jellyswarrm_catalog::{
-    CatalogEndpoint, CatalogItem, ItemNamePolicy, ItemStore, PageRecords, PreparedItems, SortKey,
-    StoredListing,
+    CatalogEndpoint, CatalogItem, ItemNamePolicy, ItemStore, PreparedItems, SortKey, StoredListing,
 };
 use jellyswarrm_media::{
-    BaseItemKind, ItemsResponseVariants, MediaAlias, MediaItem, MediaKind, MediaObservation,
-    UserData, VirtualItemId,
+    BaseItemKind, MediaAlias, MediaItem, MediaKind, MediaObservation, UserData, VirtualItemId,
 };
 
 use crate::{
     details::sources::navigation_links,
     error::ApplicationError,
     index::{
-        blocking,
         build::finish,
         fetch::{fetch_rows, Fetched, FetchedSource},
         media_reconciliation::{
@@ -29,10 +26,10 @@ use crate::{
         },
         postprocessing::interleave_sources,
         request_policy::CatalogRequestPolicy,
-        scan::FetchOutcome,
         snapshots::{SnapshotBody, SnapshotResponse},
         sources::Sources,
     },
+    indexer::blocking,
     media::{
         grouping::{duplicate_key, MediaDedupPlan, TaggedMediaItem},
         storage::{InventoryUpdate, MediaCatalogSnapshot},
@@ -64,17 +61,13 @@ pub(super) struct Page {
 }
 
 impl RowReader {
-    /// Runs on the page's own task. `records` identifies items shared between
-    /// viewers. Merged listings store their rows by content instead, which no
-    /// later scan replaces.
+    /// Runs on the page's own task.
     pub(super) fn read(
         &self,
         store: &ItemStore,
         server: &str,
-        page: ItemsResponseVariants,
-        records: Option<PageRecords>,
+        mut items: Vec<MediaItem>,
     ) -> Result<Page, ApplicationError> {
-        let mut items = page.into_items();
         let sort = &self.policy.sort;
         let keys = items
             .iter()
@@ -87,8 +80,7 @@ impl RowReader {
             .merging
             .as_ref()
             .map(|merging| merging.facts(&mut items, &self.policy));
-        let records = records.filter(|_| facts.is_none());
-        let items = store.prepare(items, records, |item| self.names.renamed(item, server))?;
+        let items = store.prepare(items, |item| self.names.renamed(item, server))?;
         Ok(Page {
             keys,
             items,
@@ -212,17 +204,13 @@ impl Rows {
 }
 
 impl FetchedSource<Rows> {
-    /// What this source proves about the inventory. Only a scan of this
-    /// generation may change storage; reused rows still take part in ordering
-    /// and merging.
-    fn observations(&self, series_only: bool, complete: bool) -> Option<MediaCatalogSnapshot> {
-        if self.outcome == FetchOutcome::Reused {
-            return None;
-        }
-        Some(MediaCatalogSnapshot {
+    /// What this source proves about the inventory.
+    fn observations(&self, series_only: bool, complete: bool) -> MediaCatalogSnapshot {
+        MediaCatalogSnapshot {
             source_key: source_key(self.server.id, self.parent.as_ref()),
             server_id: self.server.id,
-            complete: complete && self.outcome == FetchOutcome::Complete,
+            complete: complete && self.outcome.is_complete(),
+            as_of: self.outcome.as_of(),
             observations: self
                 .items
                 .facts
@@ -237,7 +225,7 @@ impl FetchedSource<Rows> {
                     })
                 })
                 .collect(),
-        })
+        }
     }
 }
 
@@ -287,7 +275,7 @@ pub(super) async fn build(
         let authoritative = !policy.inventory_types.is_empty();
         let observations = sources
             .iter()
-            .filter_map(|source| source.observations(false, authoritative))
+            .map(|source| source.observations(false, authoritative))
             .collect();
         let update = inventory_update(authoritative, &report, observations, &policy)?;
         stable = storage
@@ -329,7 +317,6 @@ pub(super) async fn build(
                 &policy,
                 start_id.as_deref(),
                 shape,
-                None,
             )),
             report,
         })
@@ -388,7 +375,7 @@ async fn match_shows(
     }
     let shows = sources
         .iter()
-        .filter_map(|source| source.observations(true, false))
+        .map(|source| source.observations(true, false))
         .collect::<Vec<_>>();
     if shows.iter().any(|source| !source.observations.is_empty()) {
         state

@@ -14,6 +14,7 @@ use crate::{
     client_sessions::{connections::ConnectionHub, ClientSessionService},
     config::{AppConfig, SettingsView, StartupConfig},
     index::snapshots::CatalogSnapshots,
+    indexer::Indexer,
     libraries::VirtualLibraryService,
     media::{version_preference::VersionHints, MediaStorageService},
     playback::PlaybackRegistry,
@@ -66,6 +67,9 @@ pub(crate) struct ServiceHandles {
     pub(crate) client_sessions: Arc<ClientSessionService>,
     pub(crate) syncplay: Arc<SyncPlayService>,
     pub(crate) quick_connect: QuickConnectStorage,
+    /// Reads the backends' libraries in the background.
+    pub(crate) indexer: Arc<Indexer>,
+    /// Each viewer's listings.
     pub(crate) catalog_snapshots: Arc<CatalogSnapshots>,
     /// Default version per merged item for playback that names none.
     pub(crate) version_hints: Arc<VersionHints>,
@@ -135,6 +139,10 @@ impl Services {
             syncplay: Arc::new(SyncPlayService::with_connections(connections.clone())),
             client_sessions: Arc::new(ClientSessionService::new(connections)),
             quick_connect: QuickConnectStorage::new(),
+            indexer: Arc::new(Indexer::new(
+                catalog_snapshots.store.clone(),
+                catalog_snapshots.settings,
+            )),
             catalog_snapshots: Arc::new(catalog_snapshots),
             version_hints: Arc::new(VersionHints::new()),
         })))

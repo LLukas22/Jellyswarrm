@@ -98,6 +98,29 @@ impl RawPage {
             .collect()
     }
 
+    /// The items that lack the watched state they should have. What only groups
+    /// media, such as a genre, never has one.
+    pub fn missing_user_data(&self) -> Vec<usize> {
+        #[derive(serde::Deserialize)]
+        struct Watched<'a> {
+            #[serde(rename = "Type")]
+            kind: Option<&'a str>,
+            #[serde(rename = "UserData")]
+            user_data: Option<serde::de::IgnoredAny>,
+        }
+        const WITHOUT: &[&str] = &["Genre", "MusicGenre", "Person", "Studio", "Year"];
+        let lacks = |item: &Vec<u8>| {
+            serde_json::from_slice::<Watched>(item).is_ok_and(|item| {
+                item.user_data.is_none() && item.kind.is_none_or(|kind| !WITHOUT.contains(&kind))
+            })
+        };
+        let items = self.items.iter().enumerate();
+        items
+            .filter(|(_, item)| lacks(item))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
     /// Set one top-level field of item `index`, as `item[key] = value` would.
     pub fn set_item_field(&mut self, index: usize, key: &str, value: &Value) {
         let Some(item) = self.items.get_mut(index) else {
@@ -197,6 +220,20 @@ mod tests {
             json!({"a\nb": 1, "keep": true, "over": "new", "é": 2})
         );
         assert_eq!(merge_fields(b"[1]".to_vec(), br#"{"x":1}"#), b"[1]");
+    }
+
+    #[test]
+    fn items_without_the_watched_state_they_should_have_are_found() {
+        let items = [
+            json!({"Id": "movie", "Type": "Movie", "UserData": {"Played": true}}),
+            json!({"Id": "collection", "Type": "BoxSet"}),
+            json!({"Id": "genre", "Type": "Genre"}),
+        ];
+        let page = RawPage {
+            envelope: None,
+            items: items.iter().map(|item| item.to_string().into()).collect(),
+        };
+        assert_eq!(page.missing_user_data(), [1]);
     }
 
     #[test]

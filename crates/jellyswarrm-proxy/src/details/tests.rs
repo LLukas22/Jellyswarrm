@@ -104,6 +104,7 @@ async fn check_selected_source_detail(catalog_scopes: &[&str]) {
             .await
             .unwrap();
         snapshots.push(MediaCatalogSnapshot {
+            as_of: None,
             source_key: upstream.uri(),
             server_id: server.id,
             complete: true,

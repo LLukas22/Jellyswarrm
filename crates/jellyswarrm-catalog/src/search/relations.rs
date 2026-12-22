@@ -113,6 +113,15 @@ impl Selection {
         {
             return false;
         }
+        // Nor does it know the episodes of a season it has under another ID.
+        if let Self::Children {
+            season: Some(id), ..
+        } = self
+        {
+            if index.position(id).is_none() {
+                return false;
+            }
+        }
         let covers =
             |kind: &str| inventory.kinds.is_empty() || inventory.kinds.iter().any(|k| k == kind);
         if matches!(self, Self::GroupedLatest)
@@ -192,7 +201,9 @@ impl Selection {
                             }
                             parent
                         }
-                        Series | Season | MusicAlbum | Playlist
+                        // Jellyfin lists no folders here, only what is in them.
+                        Series | Season | MusicAlbum | Playlist | BoxSet | Folder | MusicArtist
+                        | PhotoAlbum
                             if !index.scope.kinds.is_empty() || index.scope.has_parent =>
                         {
                             continue

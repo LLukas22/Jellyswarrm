@@ -35,7 +35,6 @@ async fn serve(paths: Paths) -> Result<(), Box<dyn Error>> {
     let pool = crate::persistence::database::connect(&paths).await?;
     let users = UserAuthorizationService::from_config(pool.clone(), &config).await?;
     let snapshots = CatalogSnapshots::new(startup.catalog_cache)
-        .with_change_tracking()
         .with_disk(paths.data.join("cache").join("catalog"));
     let config = Arc::new(RwLock::new(config));
     let services = Services::new(pool.clone(), config.clone(), &startup, users, snapshots)?;

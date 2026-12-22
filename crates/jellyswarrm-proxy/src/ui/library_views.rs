@@ -129,7 +129,9 @@ impl LibraryViews {
 
     pub(crate) async fn watch(&self, user: &str) {
         if let Ok(sessions) = self.services.user_authorization.sessions(user, None).await {
-            self.services.catalog_snapshots.watch_libraries(sessions);
+            for (session, server) in sessions {
+                self.services.indexer.account(&session, &server, true);
+            }
         }
     }
 
@@ -153,7 +155,7 @@ impl LibraryViews {
     }
 
     pub(crate) fn revision(&self, server: ServerId) -> u64 {
-        self.services.catalog_snapshots.library_revision(server)
+        self.services.indexer.library_revision(server)
     }
 
     fn key(&self, server: &Server, mapping: &ServerMapping) -> ViewKey {
@@ -181,7 +183,7 @@ impl LibraryViews {
             url: server.url.as_str().to_owned(),
             mapping: mapping.id,
             credential: digest.finalize().into(),
-            revision: self.services.catalog_snapshots.library_revision(server.id),
+            revision: self.services.indexer.library_revision(server.id),
         }
     }
 

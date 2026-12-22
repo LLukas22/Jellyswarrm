@@ -1,44 +1,7 @@
 //! The records behind an [`ItemStore`](super::ItemStore): reference-counted
-//! slots, found again by content or by an item's identity.
+//! slots, found again by content.
 use super::Encoded;
-use jellyswarrm_media::ServerId;
-use std::{
-    collections::HashMap,
-    hash::{Hash, Hasher},
-    num::NonZeroU32,
-};
-
-/// An item's registered identity: the backend, the response shape and a
-/// 128-bit digest of the item's backend ID, which no two items share in
-/// practice.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct ItemKey {
-    server: ServerId,
-    shape: u64,
-    id: u128,
-}
-
-impl ItemKey {
-    pub(crate) fn new(server: ServerId, shape: u64, id: &str) -> Self {
-        let half = |seed: u8| {
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            seed.hash(&mut hasher);
-            id.hash(&mut hasher);
-            hasher.finish()
-        };
-        Self {
-            server,
-            shape,
-            id: (u128::from(half(0)) << 64) | u128::from(half(1)),
-        }
-    }
-
-    fn hash_value(&self) -> u64 {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        self.hash(&mut hasher);
-        hasher.finish()
-    }
-}
+use std::{collections::HashMap, num::NonZeroU32};
 
 /// Index of an occupied slot. Debug builds also check the slot's generation,
 /// so a released record can never be read through a stale handle.
@@ -60,29 +23,12 @@ struct Slot {
     references: u32,
     /// References held by listings that are in the cache.
     cached: u32,
-    /// Content hash, or the identity's hash of a registered record.
+    /// Content hash.
     hash: u64,
-    /// Next slot with the same hash in the same index.
+    /// Next slot with the same hash.
     next: Option<NonZeroU32>,
     bytes: usize,
     value: Option<Encoded>,
-    link: Link,
-}
-
-/// How a slot is found.
-enum Link {
-    /// By content, through `Records::index`.
-    Content,
-    /// By identity, through `Records::keyed`.
-    Keyed(Box<Keyed>),
-    /// No longer found: a registered record whose identity was forgotten.
-    Detached,
-}
-
-struct Keyed {
-    key: ItemKey,
-    /// Hash of the backend's `Etag` for the stored version.
-    etag: u64,
 }
 
 /// Accounted per record in addition to its value: the slot and its share of
@@ -91,19 +37,12 @@ const SLOT_OVERHEAD: usize = std::mem::size_of::<Slot>() + 24;
 
 #[derive(Default)]
 pub(crate) struct Records {
-    /// Existing listings can change only when a registered item is replaced.
-    pub(super) revision: u64,
     slots: Slab,
     free: Vec<u32>,
     /// First slot of each content hash chain.
     index: HashMap<u64, NonZeroU32>,
-    /// First slot of each identity hash chain.
-    keyed: HashMap<u64, NonZeroU32>,
-    /// Registered records per backend and response shape.
-    shapes: HashMap<(ServerId, u64), usize>,
     pub(super) bytes: usize,
     pub(super) records: usize,
-    pub(super) keyed_records: usize,
     /// Bytes of the records referenced by at least one cached listing.
     pub(super) cached_bytes: usize,
 }
@@ -134,10 +73,6 @@ impl Slab {
             .push(slot);
         self.len += 1;
     }
-
-    fn iter_mut(&mut self) -> impl Iterator<Item = &mut Slot> {
-        self.chunks.iter_mut().flatten()
-    }
 }
 
 impl std::ops::Index<usize> for Slab {
@@ -153,38 +88,32 @@ impl std::ops::IndexMut<usize> for Slab {
     }
 }
 
-/// Remove `target` from the hash chain of `hash` in `index`.
-fn unlink(
-    slots: &mut Slab,
-    index: &mut HashMap<u64, NonZeroU32>,
-    hash: u64,
-    target: NonZeroU32,
-    next: Option<NonZeroU32>,
-) {
-    let head = index.get(&hash).copied();
-    if head == Some(target) {
-        match next {
-            Some(next) => {
-                index.insert(hash, next);
-            }
-            None => {
-                index.remove(&hash);
-            }
-        }
-        return;
-    }
-    let mut cursor = head;
-    while let Some(index) = cursor {
-        let previous = &mut slots[index.get() as usize - 1];
-        if previous.next == Some(target) {
-            previous.next = next;
+impl Records {
+    /// Remove `target` from the chain of `hash`.
+    fn unlink(&mut self, hash: u64, target: NonZeroU32, next: Option<NonZeroU32>) {
+        let mut cursor = self.index.get(&hash).copied();
+        if cursor == Some(target) {
+            match next {
+                Some(next) => self.index.insert(hash, next),
+                None => self.index.remove(&hash),
+            };
             return;
         }
-        cursor = previous.next;
+        while let Some(index) = cursor {
+            let previous = &mut self.slots[index.get() as usize - 1];
+            if previous.next == Some(target) {
+                previous.next = next;
+                return;
+            }
+            cursor = previous.next;
+        }
     }
-}
 
-impl Records {
+    /// Add a reference to a record that is already referenced.
+    pub(crate) fn retain(&mut self, handle: Handle) {
+        self.slots[handle.slot()].references += 1;
+    }
+
     /// Reference an existing record with this exact content or add it.
     /// Returns the handle and the bytes newly allocated for it.
     /// `same` compares the content of records in different encodings.
@@ -215,105 +144,11 @@ impl Records {
             cursor = slot.next;
         }
         let bytes = SLOT_OVERHEAD + value.len();
-        self.allocate(value, hash, Link::Content, bytes)
+        self.allocate(value, hash, bytes)
     }
 
-    fn handle(&self, index: NonZeroU32) -> Handle {
-        Handle {
-            index,
-            #[cfg(debug_assertions)]
-            generation: self.slots[index.get() as usize - 1].generation,
-        }
-    }
-
-    /// The registered record of `key`.
-    fn find_keyed(&self, key: &ItemKey, hash: u64) -> Option<NonZeroU32> {
-        let mut cursor = self.keyed.get(&hash).copied();
-        while let Some(index) = cursor {
-            let slot = &self.slots[index.get() as usize - 1];
-            if matches!(&slot.link, Link::Keyed(keyed) if keyed.key == *key) {
-                return Some(index);
-            }
-            cursor = slot.next;
-        }
-        None
-    }
-
-    /// Reference the record registered under `key`, or register `value`.
-    /// A record of another version is replaced in place, so every listing
-    /// referencing it serves `value` from now on, unless `value` was read
-    /// from the registry: the record then changed since and is newer.
-    /// Returns the handle and the bytes newly allocated for it.
-    pub(crate) fn acquire_keyed(
-        &mut self,
-        key: ItemKey,
-        etag: u64,
-        value: Encoded,
-        known: bool,
-    ) -> (Handle, usize) {
-        let hash = key.hash_value();
-        let bytes = SLOT_OVERHEAD + std::mem::size_of::<Keyed>() + value.len();
-        let Some(index) = self.find_keyed(&key, hash) else {
-            let shape = (key.server, key.shape);
-            let link = Link::Keyed(Box::new(Keyed { key, etag }));
-            *self.shapes.entry(shape).or_default() += 1;
-            self.keyed_records += 1;
-            return self.allocate(value, hash, link, bytes);
-        };
-        let slot = &mut self.slots[index.get() as usize - 1];
-        slot.references += 1;
-        let Link::Keyed(keyed) = &mut slot.link else {
-            unreachable!("registered records are keyed");
-        };
-        let mut added = 0;
-        if !known && keyed.etag != etag {
-            self.revision = self.revision.wrapping_add(1);
-            keyed.etag = etag;
-            let previous = std::mem::replace(&mut slot.bytes, bytes);
-            slot.value = Some(value);
-            self.bytes = self.bytes - previous + bytes;
-            if slot.cached > 0 {
-                self.cached_bytes = self.cached_bytes - previous + bytes;
-            }
-            added = bytes;
-        }
-        (self.handle(index), added)
-    }
-
-    /// Whether items of this backend and response shape are registered.
-    pub(super) fn has_shape(&self, server: ServerId, shape: u64) -> bool {
-        self.shapes.contains_key(&(server, shape))
-    }
-
-    /// The record registered under `key`, if its version is still `etag`.
-    pub(crate) fn current(&self, key: &ItemKey, etag: u64) -> Option<&Encoded> {
-        let index = self.find_keyed(key, key.hash_value())?;
-        let slot = &self.slots[index.get() as usize - 1];
-        match &slot.link {
-            Link::Keyed(keyed) if keyed.etag == etag => slot.value.as_ref(),
-            _ => None,
-        }
-    }
-
-    /// Stop finding registered records by identity. Listings keep them.
-    pub(crate) fn detach_keys(&mut self) {
-        for slot in self.slots.iter_mut() {
-            if matches!(slot.link, Link::Keyed(_)) {
-                slot.link = Link::Detached;
-                slot.next = None;
-            }
-        }
-        self.keyed.clear();
-        self.shapes.clear();
-        self.keyed_records = 0;
-    }
-
-    fn allocate(&mut self, value: Encoded, hash: u64, link: Link, bytes: usize) -> (Handle, usize) {
-        let index_map = match link {
-            Link::Keyed(_) => &self.keyed,
-            _ => &self.index,
-        };
-        let next = index_map.get(&hash).copied();
+    fn allocate(&mut self, value: Encoded, hash: u64, bytes: usize) -> (Handle, usize) {
+        let next = self.index.get(&hash).copied();
         let position = match self.free.pop() {
             Some(position) => position as usize,
             None => {
@@ -325,7 +160,6 @@ impl Records {
                     next: None,
                     bytes: 0,
                     value: None,
-                    link: Link::Content,
                 });
                 self.slots.len() - 1
             }
@@ -341,13 +175,7 @@ impl Records {
         slot.next = next;
         slot.bytes = bytes;
         slot.value = Some(value);
-        let keyed = matches!(link, Link::Keyed(_));
-        slot.link = link;
-        if keyed {
-            self.keyed.insert(hash, index);
-        } else {
-            self.index.insert(hash, index);
-        }
+        self.index.insert(hash, index);
         self.bytes += bytes;
         self.records += 1;
         (
@@ -384,41 +212,33 @@ impl Records {
         }
         debug_assert_eq!(slot.cached, 0, "cached record released");
         let (hash, next) = (slot.hash, slot.next.take());
-        let link = std::mem::replace(&mut slot.link, Link::Content);
         self.bytes -= slot.bytes;
         self.records -= 1;
         slot.value = None;
         slot.bytes = 0;
         slot.generation = slot.generation.wrapping_add(1);
-        match link {
-            Link::Content => unlink(&mut self.slots, &mut self.index, hash, handle.index, next),
-            Link::Keyed(keyed) => {
-                unlink(&mut self.slots, &mut self.keyed, hash, handle.index, next);
-                self.keyed_records -= 1;
-                let shape = (keyed.key.server, keyed.key.shape);
-                if let Some(count) = self.shapes.get_mut(&shape) {
-                    *count -= 1;
-                    if *count == 0 {
-                        self.shapes.remove(&shape);
-                    }
-                }
-            }
-            Link::Detached => {}
-        }
+        self.unlink(hash, handle.index, next);
         self.free.push(position as u32);
         // Let a store that shrank a lot return its slab to the allocator.
         if self.records == 0 {
             self.slots = Slab::default();
             self.free = Vec::new();
             self.index = HashMap::new();
-            self.keyed = HashMap::new();
-            self.shapes = HashMap::new();
         }
     }
 
     /// Bytes accounted to a record.
     pub(crate) fn size(&self, handle: Handle) -> usize {
         self.slots[handle.slot()].bytes
+    }
+
+    /// Bytes of the records behind `handles`, each counted once.
+    pub(crate) fn distinct_bytes(&self, handles: impl Iterator<Item = Handle>) -> usize {
+        let mut counted = vec![false; self.slots.len()];
+        handles
+            .filter(|handle| !std::mem::replace(&mut counted[handle.slot()], true))
+            .map(|handle| self.size(handle))
+            .sum()
     }
 
     /// Count a cached listing's reference. A record shared by several cached

@@ -1,8 +1,11 @@
 use std::time::Duration;
 
-use crate::index::{
-    scan::{FetchOutcome, PartialReason, SourceOutcome},
-    snapshots::*,
+use crate::{
+    index::{
+        report::{FetchOutcome, SourceOutcome},
+        snapshots::*,
+    },
+    indexer::scan::PartialReason,
 };
 
 fn wanted(cache: &CatalogSnapshots, key: &str, user_data_revision: u64) -> Wanted {
@@ -13,7 +16,8 @@ fn wanted(cache: &CatalogSnapshots, key: &str, user_data_revision: u64) -> Wante
         windowed: false,
         freshness: cache.listing_freshness(),
         persist: None,
-        changes: None,
+        follows: None,
+        prepares: false,
     }
 }
 
@@ -65,7 +69,7 @@ fn result(outcome: FetchOutcome) -> SnapshotResponse {
 fn reported(outcome: FetchOutcome, unavailable: usize) -> SnapshotResponse {
     SnapshotResponse {
         response: serde_json::json!({"Items": [{"Id": "a", "Future": {"kept": true}}, {"Id": "b"}], "TotalRecordCount": 2, "FutureEnvelope": 42}).into(),
-        report: crate::index::scan::CatalogReport::new(
+        report: crate::index::report::CatalogReport::new(
             vec![SourceOutcome {
                 server_id: jellyswarrm_media::ServerId::new(1),
                 parent_id: Some("library".into()),
@@ -268,7 +272,6 @@ async fn rendered_pages_are_charged_replaced_and_released_with_their_listing() {
         };
         let id = PageId {
             snapshot: snapshot.id,
-            revision: cache.store.revision(),
             start: 0,
             limit: range.limit,
         };
@@ -365,6 +368,39 @@ async fn shared_items_are_charged_once_and_least_recently_used_listings_go_first
     cache.invalidate_all();
     assert_eq!(cache.store_stats(), Default::default());
     assert_eq!(cache.retained_bytes(), 0);
+}
+
+#[tokio::test]
+async fn a_prepared_listing_never_displaces_one_in_use() {
+    let probe = Arc::new(CatalogSnapshots::default());
+    build(&probe, "probe", listing(0..100)).await;
+    let cache = Arc::new(CatalogSnapshots::new(CatalogCacheSettings {
+        max_bytes: (probe.retained_bytes() * 5 / 2) as u64,
+        ..CatalogCacheSettings::default()
+    }));
+    let prepare = |key: &str, ids| {
+        let snapshot = Arc::new(Snapshot::new(
+            listing(ids).response.store(&cache.store).unwrap(),
+            result(FetchOutcome::Complete).report,
+            0,
+            HOUR,
+        ));
+        cache.admit(key.into(), snapshot, HOUR, true);
+        cache.was_crowded()
+    };
+    const HOUR: Duration = Duration::from_secs(3600);
+    build(&cache, "a", listing(0..100)).await;
+    assert!(!prepare("b", 100..200), "there is room for two");
+    assert!(prepare("c", 200..300));
+    assert!(cache.cached_for_test("a").is_some());
+    assert!(cache.cached_for_test("b").is_some());
+    assert!(cache.cached_for_test("c").is_none());
+    // Its own older version makes room, and so does what nobody uses.
+    assert!(!prepare("b", 200..300));
+    let unused = Instant::now().checked_sub(READY_FOR).unwrap();
+    cache.cache().entries.get_mut("a").unwrap().last_used = unused;
+    assert!(!prepare("c", 300..400));
+    assert!(cache.cached_for_test("a").is_none());
 }
 
 #[tokio::test]

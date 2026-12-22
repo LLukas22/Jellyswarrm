@@ -991,7 +991,7 @@ async fn catalog_pagination_follows_backend_caps_and_detects_stalled_pages() {
         } else {
             for result in catalog.unwrap().sources {
                 assert_eq!(result.items.len(), 5);
-                assert_eq!(result.outcome, crate::index::scan::FetchOutcome::Complete);
+                assert_eq!(result.outcome, crate::index::report::FetchOutcome::Complete);
             }
         }
         let mut offsets = upstreams[0]
@@ -1692,10 +1692,8 @@ async fn latest_virtual_parent_reuses_browse_scope_and_member_routes() {
                     "ProviderIds",
                 ];
                 if request.url.path().eq_ignore_ascii_case("/Items") {
-                    // A listing scan also asks for what shared item data
-                    // needs.
-                    expected.extend(["Etag", "SortName"]);
-                    expected.sort_unstable();
+                    // A listing scan also asks for what it sorts by.
+                    expected.push("SortName");
                 }
                 if values != expected {
                     return ResponseTemplate::new(400);
@@ -2289,7 +2287,7 @@ async fn home_windows_follow_playback_and_keep_filters_and_offsets_separate() {
         .unwrap();
     let resume = "/UserItems/Resume?MediaTypes=Video&Limit=1";
     for aged in [false, true] {
-        // An aged inventory still answers while the preload worker refreshes it.
+        // An aged inventory still answers while it is refreshed.
         if aged {
             state.catalog_snapshots.age();
         }
@@ -2432,8 +2430,6 @@ async fn every_listing_build_resolves_ids_and_parents_to_its_rendered_rows() {
             panic!("expected one listing")
         };
         let index = snapshot.listing.index().unwrap();
-        // Only the compact build references records a later scan can replace.
-        assert_eq!(index.store_revision.is_some(), build == "compact");
         for (position, row) in items.iter().enumerate() {
             let id = row["Id"].as_str().unwrap();
             assert_eq!(index.position(id), Some(position), "{build}");

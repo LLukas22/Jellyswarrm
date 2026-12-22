@@ -353,6 +353,10 @@ impl IndexQuery {
             else {
                 continue;
             };
+            let lacking = match self.wants_user_data && snapshot.may_lack_user_data() {
+                true => raw.missing_user_data(),
+                false => Vec::new(),
+            };
             let bytes = raw.into_bytes();
             let bytes = match self.token.as_deref() {
                 Some(token) => restore_token_text(&bytes, token),
@@ -364,7 +368,10 @@ impl IndexQuery {
                 items: Vec<Value>,
             }
             if let Ok(batch) = serde_json::from_slice::<Batch>(&bytes) {
-                for mut item in batch.items {
+                for (position, mut item) in batch.items.into_iter().enumerate() {
+                    if lacking.contains(&position) {
+                        continue;
+                    }
                     if let Some(search) = &self.search {
                         if let Some(index) = snapshot.listing.index() {
                             search.project_item(&mut item, &index.scope);
@@ -396,7 +403,6 @@ impl IndexQuery {
     /// Select the requested page from the newest listing that covers it.
     pub(super) async fn page(&mut self, state: &Services) -> Option<ServedPage> {
         let snapshots = &state.catalog_snapshots;
-        let revision = snapshots.store.revision();
         let snapshot = self.candidates(state, false).into_iter().next()?;
         // A new order can require decoding a large library. Keep it off
         // the HTTP worker and never hold the listing cache lock while sorting.
@@ -417,20 +423,22 @@ impl IndexQuery {
         })
         .await
         .ok()??;
-        if snapshot.user_data_revision < self.user_data_revision {
-            refresh_user_data(
-                state,
-                self.refresh.take()?,
-                &snapshot,
-                self.user_data_revision,
-                &mut raw,
-            )
-            .await;
+        let outdated = snapshot.user_data_revision < self.user_data_revision;
+        match self.lookup.take() {
+            Some(lookup) => {
+                let revision = self.user_data_revision;
+                refresh_user_data(state, lookup, &snapshot, revision, outdated, &mut raw).await;
+            }
+            None => {
+                let wanted = self.wants_user_data && snapshot.may_lack_user_data();
+                if wanted && !raw.missing_user_data().is_empty() {
+                    return None;
+                }
+            }
         }
         tracing::debug!(snapshot = snapshot.id, "Served page from catalog index");
         let id = PageId {
             snapshot: next_id(),
-            revision,
             start: page.start_index,
             limit: page.limit,
         };
@@ -444,7 +452,7 @@ impl IndexQuery {
         };
         // A page whose user data can be refreshed may come from a listing
         // that predates the viewer's latest change.
-        let user_data = (by_id || self.refresh.is_none()).then_some(self.user_data_revision);
+        let user_data = (by_id || !self.refresh).then_some(self.user_data_revision);
         state.catalog_snapshots.indexed(search, by_id, user_data)
     }
 }

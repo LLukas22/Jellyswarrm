@@ -55,7 +55,7 @@ impl ListingPlan {
             }
         }
         let token = index.token.as_deref();
-        let hydration = index.refresh;
+        let (lookup, refresh_page) = (index.lookup, index.refresh);
         // The build can contain an entire discovery and merge workflow.
         // Keep it off the stack as it moves through refresh scheduling.
         let build = {
@@ -78,23 +78,20 @@ impl ListingPlan {
             // invalidate this page on the next read.
             let id = PageId {
                 snapshot: snapshot.id,
-                revision: snapshots.store.revision(),
                 start: pagination.start_index,
                 limit: pagination.limit,
             };
-            let refresh = hydration.and_then(|template| {
-                let current = snapshots.revisions(&viewer).user_data;
-                (snapshot.user_data_revision < current || snapshot.restored)
-                    .then_some((template, current))
-            });
-            let refreshed_at = refresh.as_ref().map(|(_, revision)| *revision);
+            let current = snapshots.revisions(&viewer).user_data;
+            let refreshed_at = lookup.is_some().then_some(current);
             if let Some(page) = snapshots.rendered_page(key, id, refreshed_at) {
                 return page;
             }
             let mut raw = snapshot.listing.raw_page(pagination);
-            let complete = match refresh {
-                Some((template, current)) => {
-                    refresh_user_data(state, template, &snapshot, current, &mut raw).await
+            let complete = match lookup {
+                Some(lookup) => {
+                    let outdated = refresh_page
+                        && (snapshot.user_data_revision < current || snapshot.restored);
+                    refresh_user_data(state, lookup, &snapshot, current, outdated, &mut raw).await
                 }
                 None => true,
             };
@@ -124,15 +121,6 @@ impl ListingPlan {
                 }
             }
         };
-        // The indexer uses Views to decide which folders to warm next. Join
-        // its refresh (including one started by a client) in this same pass.
-        // Foreground callers can keep using the previous complete page.
-        if token == Some(SHARED_TOKEN) && wanted.freshness.bounded {
-            drop(refresh);
-            snapshots.join_build(&wanted).await;
-            let page = serve_page(snapshots.cached(key).unwrap_or(snapshot)).await;
-            return page.deliver(state, token).await;
-        }
         let page = serve_page(snapshot).await;
         drop(refresh);
         page.deliver(state, token).await
@@ -223,8 +211,9 @@ fn encoded_token(token: &str) -> String {
 /// request-line limits.
 const REFRESH_LOOKUP_IDS: usize = 100;
 
-/// Replace the `UserData` of a page's items with the backends' current state,
-/// using batch `Ids` lookups. Membership and order stay as in the snapshot.
+/// Add the `UserData` a page's items lack or, if it is `outdated`, replace all of
+/// it with the backends' current state, using batch `Ids` lookups. Membership
+/// and order stay as in the snapshot.
 /// Results are remembered on the snapshot at revision `current`, so later
 /// pages look up only items they have not refreshed since the last change.
 /// Return false if any lookup is missing so the next request retries it.
@@ -234,13 +223,25 @@ pub(super) async fn refresh_user_data(
     template: ClientRequest,
     snapshot: &Snapshot,
     current: u64,
+    outdated: bool,
     page: &mut RawPage,
 ) -> bool {
     let url = template.http.url();
     if query_values(url, "EnableUserData").any(|value| value.eq_ignore_ascii_case("false")) {
         return true;
     }
-    let page_ids = page.item_ids();
+    let mut page_ids = page.item_ids();
+    if !outdated {
+        if !snapshot.may_lack_user_data() {
+            return true;
+        }
+        let missing = page.missing_user_data();
+        for (index, id) in page_ids.iter_mut().enumerate() {
+            if missing.binary_search(&index).is_err() {
+                *id = None;
+            }
+        }
+    }
     let mut user_data = HashMap::new();
     let ids = {
         let known = snapshot
