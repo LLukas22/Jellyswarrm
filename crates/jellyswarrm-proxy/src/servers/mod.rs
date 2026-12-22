@@ -25,7 +25,8 @@ pub(crate) fn compare_routes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{config::MediaStreamingMode, domain::ids::ServerId, servers::url::ServerUrl};
+    use crate::{config::MediaStreamingMode, servers::url::ServerUrl};
+    use jellyswarrm_media::ServerId;
 
     fn server(priority: i32, name: &str, id: i64) -> Server {
         Server {

@@ -12,7 +12,10 @@ use std::{sync::LazyLock, time::Duration};
 use crate::{
     servers::Server,
     translation::url_processor::{HlsLink, UrlProcessor},
-    upstream::headers::remove_hop_by_hop_headers,
+    upstream::{
+        delivery::{DeliveryBody, DeliveryResponse},
+        headers::{mime_type, remove_hop_by_hop_headers},
+    },
 };
 
 #[derive(thiserror::Error)]
@@ -31,11 +34,7 @@ pub(crate) enum HlsError {
     Translation(#[source] anyhow::Error),
 }
 
-impl std::fmt::Debug for HlsError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(self, f)
-    }
-}
+crate::domain::debug_as_display!(HlsError);
 
 /// Already-authorized dependencies for rewriting a selected backend's playlist.
 /// The caller resolves the server, credential and viewer; transport never looks
@@ -92,12 +91,6 @@ impl<'a> HlsContext<'a> {
     }
 }
 
-/// A rewritten playlist response; HTTP adapters own their framework body type.
-pub(crate) struct PlaylistResponse {
-    pub(crate) headers: hyper::HeaderMap,
-    pub(crate) body: String,
-}
-
 const MAX_PLAYLIST_BYTES: usize = 8 * 1024 * 1024;
 // Consume every quoted attribute, so a comma/URI= inside another quoted value
 // cannot be mistaken for a new attribute.
@@ -105,31 +98,23 @@ static QUOTED_ATTRIBUTE: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r#"(?:^|[:,])\s*([A-Z0-9-]+)="([^"]*)""#).unwrap());
 
 pub(crate) fn is_playlist_type(headers: &hyper::HeaderMap) -> bool {
-    headers
-        .get(hyper::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| {
-            matches!(
-                value
-                    .split(';')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_ascii_lowercase()
-                    .as_str(),
-                "application/vnd.apple.mpegurl"
-                    | "application/x-mpegurl"
-                    | "audio/mpegurl"
-                    | "audio/x-mpegurl"
-            )
-        })
+    mime_type(headers).is_some_and(|mime| {
+        matches!(
+            mime.as_str(),
+            "application/vnd.apple.mpegurl"
+                | "application/x-mpegurl"
+                | "audio/mpegurl"
+                | "audio/x-mpegurl"
+        )
+    })
 }
 
+/// Validate and rewrite a complete playlist into the response a player receives.
 pub(crate) async fn response(
     context: &HlsContext<'_>,
     upstream: reqwest::Response,
     head: bool,
-) -> Result<PlaylistResponse, HlsError> {
+) -> Result<DeliveryResponse, HlsError> {
     // Do not leak partial, cached, compressed, or error-page playlist bodies.
     if upstream.status() != StatusCode::OK {
         return Err(HlsError::Status(upstream.status()));
@@ -166,7 +151,7 @@ pub(crate) async fn response(
         hyper::header::HeaderValue::from_static("application/vnd.apple.mpegurl"),
     );
     let body = if head {
-        String::new()
+        DeliveryBody::Empty
     } else {
         let text = tokio::time::timeout(context.timeout, async {
             let mut bytes = Vec::new();
@@ -184,9 +169,13 @@ pub(crate) async fn response(
         })
         .await
         .map_err(HlsError::Deadline)??;
-        rewrite(context, &playlist, &text).await?
+        DeliveryBody::Playlist(rewrite(context, &playlist, &text).await?)
     };
-    Ok(PlaylistResponse { headers, body })
+    Ok(DeliveryResponse {
+        status: StatusCode::OK,
+        headers,
+        body,
+    })
 }
 
 async fn rewrite(
@@ -248,19 +237,27 @@ mod tests {
     use crate::{
         auth::service::UserAuthorizationService,
         config::{AppConfig, MediaStreamingMode},
-        domain::ids::ServerId,
         libraries::service::VirtualLibraryService,
         media::storage::MediaStorageService,
         persistence::MIGRATOR,
         playback::PlaybackRegistry,
         servers::storage::ServerStorageService,
-        servers::Server,
     };
 
     async fn dependencies() -> (UrlProcessor, Server) {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         MIGRATOR.run(&pool).await.unwrap();
         let servers = ServerStorageService::new(pool.clone());
+        let id = servers
+            .add_server(
+                "Backend",
+                "http://backend.example/base",
+                1,
+                MediaStreamingMode::Proxy,
+            )
+            .await
+            .unwrap();
+        let server = servers.get_server_by_id(id).await.unwrap().unwrap();
         let media = MediaStorageService::new(pool.clone());
         let libraries = VirtualLibraryService::new(pool.clone(), servers, media.clone());
         let processor = UrlProcessor::new(
@@ -272,15 +269,6 @@ mod tests {
                 AppConfig::default(),
             ))),
         );
-        let server = Server {
-            id: ServerId::new(1),
-            name: "Backend".into(),
-            url: crate::servers::url::ServerUrl::parse("http://backend.example/base").unwrap(),
-            priority: 1,
-            media_streaming_mode: MediaStreamingMode::Proxy,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
-        };
         (processor, server)
     }
 
@@ -414,6 +402,41 @@ mod tests {
         assert!(output.contains(
             "\n  /Videos/item/hls1/main/0.ts?Tag=a%26b&Signature=x+y&ApiKey=proxy-token  \r\n"
         ));
+    }
+
+    #[tokio::test]
+    async fn proxied_links_translate_every_query_field_once() {
+        let (processor, server) = dependencies().await;
+        let playlist = "http://backend.example/base/Videos/item/main.m3u8"
+            .parse()
+            .unwrap();
+        let source = "0123456789abcdef0123456789abcdef";
+        let reference = format!(
+            "next.m3u8?api_key=old&Token=old&MediaSourceId={source}&LiveStreamId=live&Tag=a%26b&Tag=2"
+        );
+        let link = async |key, viewer| {
+            let context = HlsContext::new(&processor, &server, key, viewer, 5);
+            let link = context.translate(&playlist, &reference, HlsLink::Proxy);
+            let url = url::Url::parse("http://proxy.example").unwrap();
+            let url = url.join(&link.await.unwrap()).unwrap();
+            assert_eq!(url.path(), "/Videos/item/next.m3u8");
+            url.query_pairs().into_owned().collect::<Vec<_>>()
+        };
+        let named = link(Some("proxy-token"), Some("viewer")).await;
+        let names: Vec<_> = named.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["api_key", "MediaSourceId", "LiveStreamId", "Tag", "Tag"]
+        );
+        assert_eq!(named[0].1, "proxy-token");
+        assert_ne!(named[1].1, source);
+        assert_ne!(named[2].1, "live");
+        assert_eq!((&*named[3].1, &*named[4].1), ("a&b", "2"));
+        // The same references resolve to the same proxy identities, and an
+        // unidentified caller gets neither a credential nor a live alias.
+        assert_eq!(link(Some("proxy-token"), Some("viewer")).await, named);
+        let anonymous = link(None, None).await;
+        assert_eq!(anonymous, [&named[1..2], &named[3..]].concat());
     }
 
     #[tokio::test]

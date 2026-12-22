@@ -2,10 +2,11 @@
 //! Ordinary StartItemId requests retain their inclusive, forward-only semantics.
 use super::{
     fetch::{fetch_catalog, FetchMode},
-    finalize_items_response,
     library_resolution::CatalogFetchTarget,
-    postprocessing::{FederatedItems, ResponseShape},
+    postprocessing::FederatedItems,
+    request_policy::CatalogRequestPolicy,
 };
+use crate::protocol::url::remove_query;
 use crate::{
     application::{
         details::get_item_detail,
@@ -13,12 +14,10 @@ use crate::{
         media_services::MediaServices,
         request::{context::Principal, input::OperationRequest},
     },
-    domain::ids::VirtualItemId,
-    media::{
-        presentation::ItemNamePolicy,
-        scope::{MediaCatalogScope, MediaScopeKind},
-    },
+    media::scope::{MediaCatalogScope, MediaScopeKind},
 };
+use jellyswarrm_catalog::{CatalogQuery, ResponseShape};
+use jellyswarrm_media::VirtualItemId;
 use serde_json::Value;
 
 const QUEUE_LIMIT: usize = 100;
@@ -30,7 +29,7 @@ pub(super) struct WebEpisodeQueue {
 }
 
 impl WebEpisodeQueue {
-    pub(super) fn from_request(input: &OperationRequest) -> Option<Self> {
+    pub(super) fn from_request(input: &OperationRequest, query: &CatalogQuery) -> Option<Self> {
         if input.context.principal() != Principal::ProxyUser
             || !input
                 .context
@@ -40,47 +39,24 @@ impl WebEpisodeQueue {
         {
             return None;
         }
-        let url = input.original_request.url();
-        if !super::has_query_key(url, &["StartItemId"]) {
+        let anchor = query.episode_start_id()?;
+        if query.pagination.start_index != 0 || query.pagination.limit != Some(QUEUE_LIMIT) {
             return None;
         }
-        let policy = input.catalog_query().policy();
-        let anchor = policy.episode_start_id?;
-        if policy.pagination.start_index != 0 || policy.pagination.limit != Some(QUEUE_LIMIT) {
-            return None;
-        }
-        let pairs = url.query_pairs().collect::<Vec<_>>();
-        let is_false = |name: &str| {
-            pairs.iter().any(|(key, value)| {
-                key.eq_ignore_ascii_case(name) && value.eq_ignore_ascii_case("false")
-            })
-        };
-        let has_field = |field: &str| {
-            pairs
-                .iter()
-                .filter(|(key, _)| key.eq_ignore_ascii_case("Fields"))
-                .any(|(_, fields)| {
-                    fields
-                        .split(',')
-                        .any(|value| value.trim().eq_ignore_ascii_case(field))
-                })
-        };
         // Recognize the stock web playback request, not season browsing,
         // explicitly sorted queries, or another client's anchored pagination.
-        if !is_false("IsMissing")
-            || !is_false("IsVirtualUnaired")
+        if !query.has_value("IsMissing", "false")
+            || !query.has_value("IsVirtualUnaired", "false")
             || !["Chapters", "MediaSources", "Trickplay"]
-                .into_iter()
-                .all(has_field)
-            || pairs.iter().any(|(key, _)| {
-                ["SeasonId", "SortBy", "SortOrder"]
-                    .iter()
-                    .any(|name| key.eq_ignore_ascii_case(name))
-            })
+                .iter()
+                .all(|field| query.has_value("Fields", field))
+            || ["SeasonId", "SortBy", "SortOrder"]
+                .iter()
+                .any(|name| query.has(name))
         {
             return None;
         }
-        let series = crate::protocol::url::contains_id(url, "Shows")?;
+        let series = crate::protocol::url::contains_id(input.original_request.url(), "Shows")?;
         let viewer = input.context.access_scope()?.user_id().to_string();
         let scope = MediaCatalogScope {
             kind: MediaScopeKind::Aggregate,
@@ -96,16 +72,7 @@ impl WebEpisodeQueue {
     }
 
     pub(super) fn prepare(&self, url: &mut url::Url) {
-        let pairs = url
-            .query_pairs()
-            .filter(|(key, _)| {
-                !["StartItemId", "StartIndex", "Limit"]
-                    .iter()
-                    .any(|name| key.eq_ignore_ascii_case(name))
-            })
-            .map(|(key, value)| (key.into_owned(), value.into_owned()))
-            .collect::<Vec<_>>();
-        url.query_pairs_mut().clear().extend_pairs(pairs);
+        remove_query(url, &["StartItemId", "StartIndex", "Limit"]);
     }
 
     pub(super) async fn apply(
@@ -190,6 +157,7 @@ impl WebEpisodeQueue {
 pub(super) async fn single_show_children(
     state: &MediaServices,
     input: OperationRequest,
+    query: &CatalogQuery,
     scan_queue: bool,
 ) -> Result<Value, ApplicationError> {
     if !scan_queue {
@@ -201,7 +169,7 @@ pub(super) async fn single_show_children(
         .session()
         .cloned()
         .ok_or(ApplicationError::UnavailableOwner)?;
-    let policy = input.catalog_query().policy();
+    let policy = CatalogRequestPolicy::from_query(query);
     let fetched = fetch_catalog(
         state,
         &input.original_request,
@@ -215,20 +183,11 @@ pub(super) async fn single_show_children(
         0,
     )
     .await?;
-    let items = FederatedItems::from_servers(
-        fetched
-            .server_items
-            .into_iter()
-            .map(|source| source.server_items)
-            .collect(),
-        ItemNamePolicy::Preserve,
-    );
-    finalize_items_response(
-        state,
-        &input.original_request,
-        items,
-        &policy,
-        ResponseShape::Counted,
-    )
-    .await
+    let items = fetched
+        .server_items
+        .into_iter()
+        .flat_map(|source| source.server_items.response.into_items())
+        .map(Into::into)
+        .collect();
+    FederatedItems::from_merged_items(items).into_json(&policy, ResponseShape::Counted)
 }

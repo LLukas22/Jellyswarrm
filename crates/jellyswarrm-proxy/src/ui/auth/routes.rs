@@ -10,9 +10,9 @@ use axum::{
 use serde::Deserialize;
 use tower_sessions::Session;
 
-use crate::{
-    http::state::{AdapterPaths, AppState},
-    ui::auth::{AuthSession, Credentials},
+use crate::ui::{
+    auth::{AuthSession, Credentials},
+    state::ManagementState,
 };
 
 const FLASH: &str = "login.flash";
@@ -32,7 +32,7 @@ pub(crate) struct NextUrl {
     next: Option<String>,
 }
 
-pub(crate) fn router() -> axum::Router<AppState> {
+pub(crate) fn router() -> axum::Router<ManagementState> {
     Router::new()
         .route("/login", post(self::post::login))
         .route("/login", get(self::get::login))
@@ -46,7 +46,7 @@ mod post {
     use super::*;
 
     pub(crate) async fn login(
-        State(state): axum::extract::State<AdapterPaths>,
+        State(state): axum::extract::State<ManagementState>,
         auth_session: AuthSession,
         session: Session,
         Form(creds): Form<Credentials>,
@@ -56,11 +56,11 @@ mod post {
             Ok(None) => {
                 session.insert(FLASH, "Invalid credentials").await.ok();
 
-                let mut login_url = format!("/{}/login", state.ui_route());
+                let mut login_url = format!("/{}/login", state.paths.ui_route());
                 if let Some(next) = creds.next {
                     login_url = format!("{login_url}?next={next}");
                 } else {
-                    login_url = format!("{login_url}?next=/{}", state.ui_route());
+                    login_url = format!("{login_url}?next=/{}", state.paths.ui_route());
                 }
 
                 return Redirect::to(&login_url).into_response();
@@ -83,7 +83,7 @@ mod post {
         if let Some(ref next) = creds.next {
             Redirect::to(next)
         } else {
-            Redirect::to(&format!("/{}", state.ui_route()))
+            Redirect::to(&format!("/{}", state.paths.ui_route()))
         }
         .into_response()
     }
@@ -96,16 +96,16 @@ mod get {
     use super::*;
 
     pub(crate) async fn login(
-        State(state): axum::extract::State<AdapterPaths>,
+        State(state): axum::extract::State<ManagementState>,
         session: Session,
         Query(NextUrl { next }): Query<NextUrl>,
     ) -> Html<String> {
-        info!("Rendering login page, base={:?}", state.ui_route());
+        info!("Rendering login page, base={:?}", state.paths.ui_route());
         Html(
             LoginTemplate {
                 message: session.remove(FLASH).await.unwrap_or_default(),
                 next,
-                ui_route: state.ui_route(),
+                ui_route: state.paths.ui_route(),
             }
             .render()
             .unwrap(),
@@ -113,11 +113,11 @@ mod get {
     }
 
     pub(crate) async fn logout(
-        State(state): axum::extract::State<AdapterPaths>,
+        State(state): axum::extract::State<ManagementState>,
         auth_session: AuthSession,
     ) -> impl IntoResponse {
         match auth_session.logout().await {
-            Ok(_) => Redirect::to(&format!("/{}/login", state.ui_route())).into_response(),
+            Ok(_) => Redirect::to(&format!("/{}/login", state.paths.ui_route())).into_response(),
             Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         }
     }

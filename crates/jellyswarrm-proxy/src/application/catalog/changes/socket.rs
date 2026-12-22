@@ -1,7 +1,7 @@
 //! One demand-driven Jellyfin connection per active backend account.
 use super::CatalogFetchTarget;
-use crate::domain::ids::ServerId;
 use futures_util::{SinkExt, StreamExt};
+use jellyswarrm_media::ServerId;
 use std::{
     collections::HashMap,
     sync::{
@@ -420,7 +420,7 @@ mod tests {
                 per_source: 0,
                 client: reqwest::Client::new(),
             };
-            plan.record(0, 1);
+            plan.record(0, 1, None);
             plan
         };
         let disconnected = make_plan(Duration::ZERO);
@@ -461,7 +461,7 @@ mod tests {
         ws.send(Message::text(r#"{"MessageType":"UserDataChanged"}"#))
             .await
             .unwrap();
-        wait_until(|| plan.playback() > 0).await;
+        wait_until(|| signal.playback_revision() > 0).await;
         assert!(!old.claim_change());
         ws.send(Message::text(
             r#"{"MessageType":"LibraryChanged","Data":{"ItemsRemoved":["id"]}}"#,

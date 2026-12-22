@@ -3,23 +3,23 @@ use askama::Template;
 use axum::{
     extract::{Path, State},
     http::{header::HeaderValue, StatusCode},
-    response::{Html, IntoResponse, Response},
+    response::{IntoResponse, Response},
     Form,
 };
-use jellyfin_api::JellyfinClient;
+use jellyfin_api::error::Error as BackendError;
 use serde::Deserialize;
 use std::collections::HashMap;
 use tracing::{error, info};
 
 use crate::{
-    application::admin::users::DiscoveredBackendUser,
+    application::{admin::users::DiscoveredBackendUser, server_mappings::ServerMappingError},
     auth::federation::ServerSyncResult,
     auth::service::{LocalUser, LoginScreenError, ServerMapping},
-    domain::ids::ServerId,
     domain::security::Password,
-    http::state::ManagementState,
     servers::storage::Server,
+    ui::{render, state::ManagementState, UiError, UiResult},
 };
+use jellyswarrm_media::ServerId;
 
 #[derive(Template)]
 #[template(path = "admin/users.html")]
@@ -155,58 +155,27 @@ pub(crate) async fn create_user_with_mappings(
 }
 
 /// Main users page
-pub(crate) async fn users_page(State(state): State<ManagementState>) -> impl IntoResponse {
-    let servers = match state.server_storage.list_servers().await {
-        Ok(servers) => servers,
-        Err(e) => {
-            error!(
-                error = &e as &dyn std::error::Error,
-                "Failed to list servers for account discovery"
-            );
-            return (StatusCode::INTERNAL_SERVER_ERROR, "Database error").into_response();
-        }
-    };
+pub(crate) async fn users_page(State(state): State<ManagementState>) -> UiResult {
+    let servers = state.server_storage.list_servers().await?;
     let configured = discovery_servers(&state).await;
-    let template = UsersPageTemplate {
+    Ok(render(UsersPageTemplate {
         can_browse_accounts: servers.iter().any(|server| configured.contains(&server.id)),
         servers,
         ui_route: state.paths.ui_route(),
-    };
-    crate::ui::render(template)
+    }))
 }
 
-pub(crate) async fn get_user_item(state: &ManagementState, user_id: &str) -> impl IntoResponse {
-    let servers = match state.server_storage.list_servers().await {
-        Ok(s) => s,
-        Err(e) => {
-            error!("Failed to list servers: {}", e);
-            return (StatusCode::INTERNAL_SERVER_ERROR, "Database error").into_response();
-        }
-    };
+const USER_NOT_FOUND: &str = "User not found";
 
-    let user = match state.user_authorization.get_user_by_id(user_id).await {
-        Ok(Some(u)) => u,
-        Ok(None) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Html("<div class=\"alert alert-error\">User not found</div>"),
-            )
-                .into_response();
-        }
-        Err(e) => {
-            error!("Failed to fetch user by id {}: {}", user_id, e);
-            return (StatusCode::INTERNAL_SERVER_ERROR, "Database error").into_response();
-        }
-    };
-
-    // Build UserWithMappings and render single item template
+pub(crate) async fn get_user_item(state: &ManagementState, user_id: &str) -> UiResult {
+    let servers = state.server_storage.list_servers().await?;
+    let user = state.user_authorization.get_user_by_id(user_id).await?;
+    let user = user.ok_or(UiError::not_found(USER_NOT_FOUND))?;
     let configured = discovery_servers(state).await;
-    let uwm = create_user_with_mappings(state, user, &servers, &configured).await;
-    let template = UserItemTemplate {
-        uwm,
+    Ok(render(UserItemTemplate {
+        uwm: create_user_with_mappings(state, user, &servers, &configured).await,
         ui_route: state.paths.ui_route(),
-    };
-    crate::ui::render(template)
+    }))
 }
 
 fn with_popup(mut response: Response, message: String) -> Response {
@@ -229,49 +198,27 @@ fn with_popup(mut response: Response, message: String) -> Response {
     response
 }
 
-async fn user_item_with_popup(state: &ManagementState, user_id: &str, message: String) -> Response {
-    let response = get_user_item(state, user_id).await.into_response();
-    with_popup(response, message)
-}
-
-async fn get_user_list_impl(
+async fn user_list(
     state: &ManagementState,
-    report: Option<Vec<ServerSyncResult>>,
-) -> impl IntoResponse {
+    sync_report: Option<Vec<ServerSyncResult>>,
+) -> UiResult {
     // Fetch servers once for mapping lookup
-    let servers = match state.server_storage.list_servers().await {
-        Ok(s) => s,
-        Err(e) => {
-            error!("Failed to list servers: {}", e);
-            return (StatusCode::INTERNAL_SERVER_ERROR, "Database error").into_response();
-        }
-    };
-
-    match state.user_authorization.list_users().await {
-        Ok(users) => {
-            let configured = discovery_servers(state).await;
-            let mut result = Vec::new();
-            for user in users {
-                result.push(create_user_with_mappings(state, user, &servers, &configured).await);
-            }
-
-            let template = UserListTemplate {
-                users: result,
-                ui_route: state.paths.ui_route(),
-                sync_report: report,
-            };
-            crate::ui::render(template)
-        }
-        Err(e) => {
-            error!("Failed to list users: {}", e);
-            (StatusCode::INTERNAL_SERVER_ERROR, "Database error").into_response()
-        }
+    let servers = state.server_storage.list_servers().await?;
+    let configured = discovery_servers(state).await;
+    let mut users = Vec::new();
+    for user in state.user_authorization.list_users().await? {
+        users.push(create_user_with_mappings(state, user, &servers, &configured).await);
     }
+    Ok(render(UserListTemplate {
+        users,
+        ui_route: state.paths.ui_route(),
+        sync_report,
+    }))
 }
 
 /// List users with mappings
-pub(crate) async fn get_user_list(State(state): State<ManagementState>) -> impl IntoResponse {
-    get_user_list_impl(&state, None).await
+pub(crate) async fn get_user_list(State(state): State<ManagementState>) -> UiResult {
+    user_list(&state, None).await
 }
 
 pub(crate) async fn get_discovered_users(
@@ -281,7 +228,7 @@ pub(crate) async fn get_discovered_users(
     let result = state.user_administration.discover_backend_users(id).await;
     (
         [("Cache-Control", "no-store")],
-        crate::ui::render(DiscoveredUsersTemplate { result }),
+        render(DiscoveredUsersTemplate { result }),
     )
 }
 
@@ -289,50 +236,30 @@ pub(crate) async fn get_discovered_users(
 pub(crate) async fn add_user(
     State(state): State<ManagementState>,
     Form(form): Form<AddUserForm>,
-) -> Response {
+) -> UiResult {
     if form.username.trim().is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Html("<div class=\"alert alert-error\">Username required</div>"),
-        )
-            .into_response();
+        return Err(UiError::invalid("Username required"));
     }
-    match state
+    let user = state
         .user_authorization
         .create_user(&form.username, &form.password)
         .await
-    {
-        Ok(user) => {
-            info!("Created user {}", form.username);
-
-            // Sync to all servers if enabled
-            let report = if form.enable_federation {
-                Some(
-                    state
-                        .federated_users
-                        .sync_user_to_all_servers(&form.username, &form.password, &user.id)
-                        .await,
-                )
-            } else {
-                None
-            };
-
-            get_user_list_impl(&state, report).await.into_response()
-        }
-        Err(sqlx::Error::Database(db_err)) if db_err.is_unique_violation() => (
-            StatusCode::CONFLICT,
-            Html("<div class=\"alert alert-error\">User already exists</div>"),
-        )
-            .into_response(),
-        Err(e) => {
-            error!("Failed to create user: {}", e);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Html("<div class=\"alert alert-error\">Failed to create user</div>"),
-            )
-                .into_response()
-        }
+        .map_err(|error| match error {
+            sqlx::Error::Database(error) if error.is_unique_violation() => {
+                UiError::new(StatusCode::CONFLICT, "User already exists")
+            }
+            error => UiError::failed("Failed to create user")(error),
+        })?;
+    info!("Created user {}", form.username);
+    let mut report = None;
+    if form.enable_federation {
+        let synced = state
+            .federated_users
+            .sync_user_to_all_servers(&form.username, &form.password, &user.id)
+            .await;
+        report = Some(synced);
     }
+    user_list(&state, report).await
 }
 
 #[derive(Deserialize)]
@@ -346,223 +273,82 @@ pub(crate) async fn delete_user(
     State(state): State<ManagementState>,
     Path(user_id): Path<String>,
     Form(form): Form<DeleteUserForm>,
-) -> Response {
-    // 1. Get user to get username for remote deletion
-    let username = match state.user_authorization.get_user_by_id(&user_id).await {
-        Ok(Some(u)) => u.original_username,
-        Ok(None) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Html("<div class=\"alert alert-error\">User not found</div>"),
-            )
-                .into_response()
-        }
-        Err(e) => {
-            error!("Failed to fetch user by id {}: {}", user_id, e);
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Html("<div class=\"alert alert-error\">Database error</div>"),
-            )
-                .into_response();
-        }
-    };
-
-    // 2. Delete from federated servers if requested
-    let report = if form.delete_federated {
-        Some(
-            state
-                .federated_users
-                .delete_user_from_all_servers(&username)
-                .await,
-        )
-    } else {
-        None
-    };
-
-    // 3. Delete locally
-    match state.user_authorization.delete_user(&user_id).await {
-        Ok(true) => {
-            state.sessions.end_user_sessions(&user_id).await;
-            get_user_list_impl(&state, report).await.into_response()
-        }
-        Ok(false) => (
-            StatusCode::NOT_FOUND,
-            Html("<div class=\"alert alert-error\">User not found</div>"),
-        )
-            .into_response(),
-        Err(e) => {
-            error!("Delete user error: {}", e);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Html("<div class=\"alert alert-error\">Failed to delete user</div>"),
-            )
-                .into_response()
-        }
+) -> UiResult {
+    let user = state.user_authorization.get_user_by_id(&user_id).await?;
+    let user = user.ok_or(UiError::not_found(USER_NOT_FOUND))?;
+    let mut report = None;
+    if form.delete_federated {
+        let deleted = state
+            .federated_users
+            .delete_user_from_all_servers(&user.original_username)
+            .await;
+        report = Some(deleted);
     }
+    let deleted = state.user_authorization.delete_user(&user_id).await;
+    let deleted = deleted.map_err(UiError::failed("Failed to delete user"))?;
+    UiError::ensure_found(deleted, USER_NOT_FOUND)?;
+    state.sessions.end_user_sessions(&user_id).await;
+    user_list(&state, report).await
 }
 
 /// Add mapping
 pub(crate) async fn add_mapping(
     State(state): State<ManagementState>,
     Form(form): Form<AddMappingForm>,
-) -> Response {
-    if form.mapped_username.trim().is_empty() {
-        return user_item_with_popup(
-            &state,
-            &form.user_id,
-            "Mapping username is required.".to_string(),
-        )
-        .await;
-    }
-
-    info!(
-        "Validating mapping credentials for local user '{}' on '{}' as mapped user '{}'.",
-        form.user_id, form.server_id, form.mapped_username
-    );
-
-    let all_servers = match state.server_storage.list_servers().await {
-        Ok(servers) => servers,
-        Err(e) => {
-            error!("Failed to list servers while adding mapping: {}", e);
-            return user_item_with_popup(
-                &state,
+) -> UiResult {
+    let popup = if form.mapped_username.trim().is_empty() {
+        Some("Mapping username is required.".to_string())
+    } else {
+        let connected = state
+            .server_mappings
+            .connect(
                 &form.user_id,
-                "Could not load servers while validating this mapping.".to_string(),
+                form.server_id,
+                &form.mapped_username,
+                &form.mapped_password,
+                &(&state.credentials.password()).into(),
             )
             .await;
+        match connected {
+            Ok(server) => {
+                info!(
+                    "Mapped local user '{}' to '{}' on server '{}'",
+                    form.user_id, form.mapped_username, server.name
+                );
+                None
+            }
+            Err(ServerMappingError::MissingServer) => {
+                Some("Selected server was not found. Please refresh and try again.".into())
+            }
+            Err(ServerMappingError::Backend(BackendError::AuthenticationFailed(_))) => {
+                Some("Validation failed: username or password is incorrect.".into())
+            }
+            Err(ServerMappingError::Backend(error)) => {
+                error!("Failed to validate mapping credentials: {error}");
+                Some(format!("Could not validate these credentials: {error}"))
+            }
+            Err(error) => return Err(UiError::failed("Failed to add mapping")(error)),
         }
     };
-
-    let server = match all_servers.into_iter().find(|s| s.id == form.server_id) {
-        Some(server) => server,
-        None => {
-            return user_item_with_popup(
-                &state,
-                &form.user_id,
-                "Selected server was not found. Please refresh and try again.".to_string(),
-            )
-            .await;
-        }
-    };
-
-    let client = match JellyfinClient::new(server.url.as_str(), crate::config::CLIENT_INFO.clone())
-    {
-        Ok(client) => client,
-        Err(e) => {
-            error!(
-                "Failed to create jellyfin client for {}: {}",
-                server.name, e
-            );
-            return user_item_with_popup(
-                &state,
-                &form.user_id,
-                format!("Failed to connect to selected server '{}'.", server.name),
-            )
-            .await;
-        }
-    };
-
-    match client
-        .authenticate_by_name(&form.mapped_username, form.mapped_password.as_str())
-        .await
-    {
-        Ok(_) => {
-            info!(
-                "Mapping credentials validated for local user '{}' on server '{}' as mapped user '{}'.",
-                form.user_id, server.name, form.mapped_username
-            );
-        }
-        Err(jellyfin_api::error::Error::AuthenticationFailed(_)) => {
-            info!(
-                "Mapping validation failed for local user '{}' on server '{}' as mapped user '{}': invalid credentials.",
-                form.user_id, server.name, form.mapped_username
-            );
-            return user_item_with_popup(
-                &state,
-                &form.user_id,
-                format!(
-                    "Validation failed on server '{}': username or password is incorrect.",
-                    server.name
-                ),
-            )
-            .await;
-        }
-        Err(e) => {
-            error!(
-                "Failed to validate mapping credentials for user '{}' on server '{}': {}",
-                form.user_id, server.name, e
-            );
-            return user_item_with_popup(
-                &state,
-                &form.user_id,
-                format!(
-                    "Could not validate credentials on server '{}': {}",
-                    server.name, e
-                ),
-            )
-            .await;
-        }
-    }
-
-    let admin_password = { (&state.credentials.password()).into() };
-
-    match state
-        .user_authorization
-        .add_server_mapping(
-            &form.user_id,
-            &server,
-            &form.mapped_username,
-            &form.mapped_password,
-            Some(&admin_password),
-        )
-        .await
-    {
-        Ok(mapping_id) => {
-            info!(
-                "Saved mapping {} for local user '{}' to server '{}' as mapped user '{}'.",
-                mapping_id, form.user_id, server.name, form.mapped_username
-            );
-            get_user_item(&state, &form.user_id).await.into_response()
-        }
-        Err(e) => {
-            error!(
-                "Failed to save mapping for local user '{}' to server '{}': {}",
-                form.user_id, server.name, e
-            );
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Html("<div class=\"alert alert-error\">Failed to add mapping</div>"),
-            )
-                .into_response()
-        }
-    }
+    let item = get_user_item(&state, &form.user_id).await?;
+    Ok(match popup {
+        Some(message) => with_popup(item, message),
+        None => item,
+    })
 }
 
 /// Delete mapping
 pub(crate) async fn delete_mapping(
     State(state): State<ManagementState>,
     Path((user_id, mapping_id)): Path<(String, i64)>,
-) -> Response {
-    match state
+) -> UiResult {
+    let deleted = state
         .user_authorization
         .delete_server_mapping(mapping_id)
         .await
-    {
-        Ok(true) => get_user_item(&state, &user_id).await.into_response(),
-        Ok(false) => (
-            StatusCode::NOT_FOUND,
-            Html("<div class=\"alert alert-error\">Mapping not found</div>"),
-        )
-            .into_response(),
-        Err(e) => {
-            error!("Delete mapping error: {}", e);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Html("<div class=\"alert alert-error\">Failed to delete mapping</div>"),
-            )
-                .into_response()
-        }
-    }
+        .map_err(UiError::failed("Failed to delete mapping"))?;
+    UiError::ensure_found(deleted, "Mapping not found")?;
+    get_user_item(&state, &user_id).await
 }
 
 #[derive(Deserialize)]
@@ -577,58 +363,37 @@ pub(crate) async fn set_login_screen_visibility(
     State(state): State<ManagementState>,
     Path(user_id): Path<String>,
     Form(form): Form<LoginScreenForm>,
-) -> Response {
-    match state
+) -> UiResult {
+    let known = state
         .user_authorization
         .set_shown_on_login_screen(&user_id, form.show_on_login_screen)
         .await
-    {
-        // The switch itself shows the new state, so no popup is needed.
-        Ok(true) => get_user_item(&state, &user_id).await.into_response(),
-        Ok(false) => (
-            StatusCode::NOT_FOUND,
-            Html("<div class=\"alert alert-error\">User not found</div>"),
-        )
-            .into_response(),
-        Err(LoginScreenError::UnsafeName) => (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "This username cannot be displayed safely on client login screens",
-        )
-            .into_response(),
-        Err(LoginScreenError::Database(e)) => {
-            error!("Failed to update login screen visibility: {}", e);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Html("<div class=\"alert alert-error\">Failed to update login screen visibility</div>"),
-            )
-                .into_response()
-        }
-    }
+        .map_err(|error| match error {
+            LoginScreenError::UnsafeName => UiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "This username cannot be displayed safely on client login screens",
+            ),
+            LoginScreenError::Database(error) => {
+                UiError::failed("Failed to update login screen visibility")(error)
+            }
+        })?;
+    UiError::ensure_found(known, USER_NOT_FOUND)?;
+    // The switch itself shows the new state, so no popup is needed.
+    get_user_item(&state, &user_id).await
 }
 
 /// Delete sessions
 pub(crate) async fn delete_sessions(
     State(state): State<ManagementState>,
     Path(user_id): Path<String>,
-) -> Response {
-    match state
+) -> UiResult {
+    state
         .user_authorization
         .delete_all_sessions_for_user(&user_id)
         .await
-    {
-        Ok(_) => {
-            state.sessions.end_user_sessions(&user_id).await;
-            get_user_item(&state, &user_id).await.into_response()
-        }
-        Err(e) => {
-            error!("Delete user error: {}", e);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Html("<div class=\"alert alert-error\">Failed to delete usersessions</div>"),
-            )
-                .into_response()
-        }
-    }
+        .map_err(UiError::failed("Failed to delete user sessions"))?;
+    state.sessions.end_user_sessions(&user_id).await;
+    get_user_item(&state, &user_id).await
 }
 
 #[cfg(test)]

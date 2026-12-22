@@ -8,11 +8,11 @@ use crate::{
     auth::service::AuthorizationSession,
     config::{AppConfig, MediaStreamingMode},
     libraries::service::VirtualLibraryAccessScope,
-    media::identity::{MediaAlias, MediaKind, MediaObservation, MediaProvider},
     media::storage::MediaCatalogSnapshot,
     persistence::MIGRATOR,
     protocol::device::Device,
 };
+use jellyswarrm_media::{MediaAlias, MediaKind, MediaObservation, MediaProvider};
 use serde_json::json;
 use wiremock::{
     matchers::{method, path},

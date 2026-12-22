@@ -1,7 +1,7 @@
 //! Optional merge inputs. These stay under the viewer's exact snapshot key,
 //! in memory only. Limit the compressed output while encoding, so an oversized
 //! source falls back to a normal fetch without allocating another full listing.
-use crate::protocol::models::ItemsResponseVariants;
+use jellyswarrm_media::ItemsResponseVariants;
 use std::{
     io::{self, Write},
     sync::Arc,
@@ -20,7 +20,7 @@ impl Source {
     /// Keep the backends' own names. Reuse presents the items again, which
     /// would add a second server label.
     pub(super) fn encode_listing(
-        listing: &super::super::item_store::StoredListing,
+        listing: &jellyswarrm_catalog::StoredListing,
         limit: usize,
         counted: bool,
     ) -> Option<Self> {

@@ -24,11 +24,7 @@ pub(crate) enum MappingAuthenticationError {
     #[error("Mapping storage failed")]
     Storage(#[from] sqlx::Error),
 }
-impl std::fmt::Debug for MappingAuthenticationError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(self, f)
-    }
-}
+crate::domain::debug_as_display!(MappingAuthenticationError);
 
 pub(crate) struct MappingLogin {
     pub(crate) response: crate::protocol::models::AuthenticateResponse,
@@ -152,23 +148,16 @@ impl MappingAuthenticator {
                 .ok_or(MappingAuthenticationError::MissingServer)?;
             self.validate_owner(user, &server, &mapping)?;
             let password = self.mapped_password(user, &mapping, Some(verified_password))?;
-            let client = JellyfinClient::new_with_client(
-                server.url.as_str(),
-                ClientInfo {
-                    device_id: format!("jellyswarrm-validation-{}", uuid::Uuid::new_v4()),
-                    ..crate::config::CLIENT_INFO.clone()
-                },
-                self.transport.clone(),
-            )?;
-            client
-                .authenticate_by_name(mapping.auth.username(), password.as_str())
-                .await?;
-            if let Err(error) = client.logout().await {
-                tracing::debug!(
-                    error = &error as &dyn std::error::Error,
-                    "Could not close temporary credential-validation session"
-                );
-            }
+            crate::auth::temporary_login::TemporaryLogin::open(
+                &self.transport,
+                &server,
+                "validation",
+                mapping.auth.username(),
+                &password,
+            )
+            .await?
+            .close()
+            .await;
             self.authorization
                 .upgrade_validated_password_mapping(&mapping, &password)
                 .await?;
@@ -358,7 +347,7 @@ impl MappingAuthenticator {
         servers: &crate::servers::ServerStorageService,
         library_request: bool,
     ) -> Result<(), sqlx::Error> {
-        use crate::domain::ids::ServerId;
+        use jellyswarrm_media::ServerId;
         let bindings = self
             .authorization
             .session_bindings(&user.id, login_id)

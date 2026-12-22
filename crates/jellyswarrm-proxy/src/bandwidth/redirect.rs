@@ -10,13 +10,11 @@ use super::{BandwidthService, Signal};
 use crate::{
     auth::service::AuthorizationSession,
     config::MediaStreamingMode,
-    domain::{
-        ids::{normalize_media_id, PlaybackSessionId, ServerId},
-        user_id::UserId,
-    },
-    protocol::{models::MediaSource, routes::PlaybackSessionAction},
+    domain::{ids::PlaybackSessionId, user_id::UserId},
+    protocol::routes::PlaybackSessionAction,
     servers::Server,
 };
+use jellyswarrm_media::{normalize_media_id, MediaSource, ServerId};
 use moka::sync::Cache;
 use serde_json::Value;
 use std::{

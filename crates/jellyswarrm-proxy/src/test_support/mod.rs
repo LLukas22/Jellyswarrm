@@ -3,13 +3,13 @@
 use std::sync::Arc;
 pub(crate) mod adapters;
 pub(crate) mod alloc;
+pub(crate) mod catalog;
 use crate::{
     application::{self, media_services::MediaServices},
     auth::UserAuthorizationService,
     bandwidth::BandwidthService,
     client_sessions::{connections::ConnectionHub, ClientSessionService},
     config::{AppConfig, SettingsView},
-    domain::ids::ServerId,
     libraries::VirtualLibraryService,
     media::MediaStorageService,
     playback::{
@@ -19,10 +19,11 @@ use crate::{
     statistics::StatisticsService,
     syncplay::SyncPlayService,
     translation::{
-        request_analyzer::RequestAnalyzer, request_processor::RequestProcessor,
-        response_processor::ResponseProcessor, url_processor::UrlProcessor, ProxyProcessors,
+        request_processor::RequestProcessor, response_processor::ResponseProcessor,
+        url_processor::UrlProcessor, ProxyProcessors,
     },
 };
+use jellyswarrm_media::ServerId;
 
 /// Media services plus the writable configuration behind `services.config`.
 #[derive(Clone)]
@@ -64,23 +65,23 @@ impl MediaFixture {
         );
         let config = Arc::new(tokio::sync::RwLock::new(config));
         let settings = SettingsView::new(config.clone());
-        let translation = Arc::new(ProxyProcessors::new(
-            RequestProcessor::new(media_storage.clone(), user_authorization.clone()),
-            RequestAnalyzer::new(
+        let translation = Arc::new(ProxyProcessors {
+            request_processor: RequestProcessor::new(
                 media_storage.clone(),
-                server_storage.clone(),
-                playback_registry.clone(),
                 user_authorization.clone(),
             ),
-            ResponseProcessor::new(media_storage.clone(), user_authorization.clone()),
-            UrlProcessor::new(
+            response_processor: ResponseProcessor::new(
+                media_storage.clone(),
+                user_authorization.clone(),
+            ),
+            url_processor: UrlProcessor::new(
                 media_storage.clone(),
                 virtual_library_service.clone(),
                 playback_registry.clone(),
                 user_authorization.clone(),
                 settings.clone(),
             ),
-        ));
+        });
         let url_selection = application::request::selection::UrlSelection::new(
             media_storage.clone(),
             server_storage.clone(),

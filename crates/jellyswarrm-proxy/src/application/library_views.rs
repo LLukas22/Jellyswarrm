@@ -7,7 +7,6 @@ use crate::{
         service::{MappingAuth, ServerMapping},
         UserAuthorizationService,
     },
-    domain::ids::ServerId,
     libraries::{
         service::{normalize_library_id, DiscoveredLibrary},
         VirtualLibraryService,
@@ -16,6 +15,7 @@ use crate::{
 };
 use futures_util::{stream, StreamExt};
 use jellyfin_api::models::{IncludeItemTypes, ItemsResponse, MediaFolder};
+use jellyswarrm_media::ServerId;
 use moka::future::Cache;
 use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::Duration};

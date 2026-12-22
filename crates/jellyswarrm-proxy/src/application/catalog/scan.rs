@@ -1,6 +1,6 @@
 //! Completeness tracking for catalog scans.
 use crate::application::error::ApplicationError;
-use crate::protocol::models::ItemsResponseVariants;
+use jellyswarrm_media::ItemsResponseVariants;
 
 pub(super) const MAX_SCAN_ITEMS: usize = 100_000;
 pub(super) const MAX_SCAN_PAGES: usize = 10_000;
@@ -26,7 +26,7 @@ pub(crate) enum FetchOutcome {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SourceOutcome {
-    pub(crate) server_id: crate::domain::ids::ServerId,
+    pub(crate) server_id: jellyswarrm_media::ServerId,
     pub(crate) parent_id: Option<crate::domain::ids::BackendItemId>,
     pub(crate) outcome: FetchOutcome,
 }
@@ -50,7 +50,7 @@ impl CatalogReport {
     pub(crate) fn outcomes(&self) -> &[SourceOutcome] {
         &self.outcomes
     }
-    pub(super) fn incomplete_source(&mut self, server: crate::domain::ids::ServerId) {
+    pub(super) fn incomplete_source(&mut self, server: jellyswarrm_media::ServerId) {
         for source in &mut self.outcomes {
             if source.server_id == server {
                 source.outcome = FetchOutcome::Partial(PartialReason::Failed);
@@ -251,7 +251,7 @@ mod tests {
     #[test]
     fn report_derives_completeness_without_losing_unavailable_targets() {
         let source = |outcome| SourceOutcome {
-            server_id: crate::domain::ids::ServerId::new(1),
+            server_id: jellyswarrm_media::ServerId::new(1),
             parent_id: Some("opaque-library".into()),
             outcome,
         };
@@ -347,12 +347,11 @@ mod tests {
         );
         // Large, counted libraries must remain browsable past the defensive
         // limits intended for sources that provide no completion evidence.
-        let counted =
-            ItemsResponseVariants::WithCount(crate::protocol::models::ItemsResponseWithCount {
-                total_record_count: oversized.len() as i32,
-                start_index: 0,
-                items: oversized.into_items(),
-            });
+        let counted = ItemsResponseVariants::WithCount(jellyswarrm_media::ItemsResponseWithCount {
+            total_record_count: oversized.len() as i32,
+            start_index: 0,
+            items: oversized.into_items(),
+        });
         let mut progress = ScanProgress {
             pages: MAX_SCAN_PAGES,
             ..Default::default()

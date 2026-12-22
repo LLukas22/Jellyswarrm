@@ -1,4 +1,4 @@
-//! Serve covered detail fields locally. Otherwise select the owner and reconcile sources.
+//! Select the item's owner, fetch its full document and reconcile sources.
 //! Entry point: `get_item_detail`. Source-merging logic lives in `sources`.
 pub(crate) mod sources;
 
@@ -13,7 +13,7 @@ use crate::{
     application::error::ApplicationError,
     application::request::{context::TargetError, input::OperationRequest},
     libraries::service::VirtualLibraryResolution,
-    protocol::url::{contains_id, ensure_query_list_value},
+    protocol::url::{contains_id, ensure_query_list_values},
 };
 
 /// Fetch item JSON, applying the established fallback and optional source merge.
@@ -22,11 +22,6 @@ pub(crate) async fn get_item_detail(
     input: OperationRequest,
     merge_media_versions: bool,
 ) -> Result<serde_json::Value, ApplicationError> {
-    if merge_media_versions {
-        if let Some(result) = crate::application::catalog::derived::try_read(state, &input).await? {
-            return Ok(result);
-        }
-    }
     let mut target = input.resolve_target(state).await?.target;
     let virtual_library = input
         .original_request
@@ -79,7 +74,7 @@ pub(crate) async fn get_item_detail(
         .map(str::to_string);
 
     if merge_media_versions {
-        ensure_query_list_value(normalized_request.url_mut(), "Fields", "MediaSources");
+        ensure_query_list_values(normalized_request.url_mut(), "Fields", &["MediaSources"]);
     }
     let builder = state.request_builder();
     let request = builder.build(&target, &normalized_request).await?;

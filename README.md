@@ -174,7 +174,7 @@ just http-test-merged   # Merged libraries with deduplicated media
 
 The suite follows movies, episodes and audio from library discovery through
 media details, playback negotiation, and direct/HLS delivery in proxy and
-redirect modes. See the [HTTP test guide](crates/jellyswarrm-proxy/src/http_tests/README.md)
+redirect modes. See the [HTTP test guide](crates/jellyswarrm-proxy/tests/http/README.md)
 for coverage and fixture details. These mock-backed tests are separate from
 `just integration-test` and the browser integration commands, which use real
 Jellyfin servers and media.

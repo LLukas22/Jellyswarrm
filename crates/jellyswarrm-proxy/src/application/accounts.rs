@@ -8,8 +8,8 @@ use std::{sync::Arc, time::Duration};
 
 use crate::{
     application::media_services::MediaServices,
-    application::request::input::OperationRequest,
     application::request::response::execute_json_request,
+    application::request::{context::AuthorizedTarget, input::OperationRequest},
     auth::{
         mapping_authentication::{BackendLogin, MappingAuthenticator},
         service::{CallerCredential, LocalCredential, LocalUser},
@@ -18,7 +18,7 @@ use crate::{
     client_sessions::ClientSessionService,
     config::SettingsView,
     domain::security::Password,
-    protocol::models::{AuthenticateRequest, AuthenticateResponse, SyncPlayUserAccessType},
+    protocol::models::{AuthenticateRequest, AuthenticateResponse, SyncPlayUserAccessType, User},
     protocol::{
         authorization::Authorization,
         caller::{request_device, JellyfinAuthorization},
@@ -67,18 +67,6 @@ pub(crate) async fn resolve_identity(
     })
 }
 
-async fn process_user(
-    mut server_user: crate::protocol::models::User,
-    user: &crate::auth::service::LocalUser,
-    state: &MediaServices,
-) -> crate::protocol::models::User {
-    server_user.id = user.id.to_string();
-    server_user.name = user.original_username.clone();
-    server_user.policy.is_administrator = false;
-    server_user.server_id = state.config.read().await.server_id.clone();
-    server_user
-}
-
 /// Users shown as profile tiles on client login screens. Every user is hidden
 /// unless an administrator opts them in; hidden users still use manual login.
 pub(crate) async fn public_users(
@@ -106,22 +94,16 @@ pub(crate) async fn public_users(
 pub(crate) async fn get_me(
     state: &MediaServices,
     input: OperationRequest,
-) -> Result<crate::protocol::models::User, ApplicationError> {
+) -> Result<User, ApplicationError> {
     // Preserve routing failures before the legacy RequireUser rejection.
     let resolved = input.resolve_target(state).await?;
-    let user = input.context.user().ok_or_else(unauthenticated)?;
-    let request = input.build_for(state, &resolved.target).await?;
-    // Execute request and parse JSON response
-    let server_user: crate::protocol::models::User =
-        execute_json_request(&state.reqwest_client, request).await?;
-
-    Ok(process_user(server_user, user, state).await)
+    caller_profile(state, &input, &resolved.target).await
 }
 
 pub(crate) async fn get_user_by_id(
     state: &MediaServices,
     mut input: OperationRequest,
-) -> Result<crate::protocol::models::User, ApplicationError> {
+) -> Result<User, ApplicationError> {
     let resolved = input.resolve_target(state).await?;
     let user = input.context.user().ok_or_else(unauthenticated)?;
     resolved.target.session().ok_or_else(unauthenticated)?;
@@ -129,13 +111,23 @@ pub(crate) async fn get_user_by_id(
     // Normalize virtual input before translation; the old URL replacement also
     // deliberately discarded the incoming query.
     normalize_user_path(&mut input.original_request, &user.id);
-    let request = input.build_for(state, &resolved.target).await?;
+    caller_profile(state, &input, &resolved.target).await
+}
 
-    // Execute request and parse JSON response
-    let server_user: crate::protocol::models::User =
-        execute_json_request(&state.reqwest_client, request).await?;
-
-    Ok(process_user(server_user, user, state).await)
+/// The caller's user on `target`, presented as the proxy's own user.
+async fn caller_profile(
+    state: &MediaServices,
+    input: &OperationRequest,
+    target: &AuthorizedTarget,
+) -> Result<User, ApplicationError> {
+    let user = input.context.user().ok_or_else(unauthenticated)?;
+    let request = input.build_for(state, target).await?;
+    let mut profile: User = execute_json_request(&state.reqwest_client, request).await?;
+    profile.id = user.id.to_string();
+    profile.name = user.original_username.clone();
+    profile.policy.is_administrator = false;
+    profile.server_id = state.config.read().await.server_id.clone();
+    Ok(profile)
 }
 
 fn normalize_user_path(request: &mut reqwest::Request, user_id: &str) {

@@ -4,16 +4,18 @@ use askama::Template;
 use axum::{
     body::Body,
     extract::{Path, Query, State},
-    http::{header, StatusCode},
-    response::{IntoResponse, Response},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::IntoResponse,
 };
-use tracing::error;
 
-use crate::{
-    domain::ids::ServerId,
-    http::state::ManagementState,
-    ui::{auth::AuthenticatedUser, render, user::authenticate_user_on_server},
+use crate::ui::{
+    auth::AuthenticatedUser,
+    render,
+    state::ManagementState,
+    user::{authenticate_user_on_server, require_server},
+    UiError, UiResult,
 };
+use jellyswarrm_media::ServerId;
 
 pub(crate) struct ServerSummary {
     pub(crate) id: ServerId,
@@ -54,61 +56,49 @@ pub(crate) struct Pagination {
 pub(crate) async fn get_user_media(
     State(state): State<ManagementState>,
     AuthenticatedUser(user): AuthenticatedUser,
-) -> impl IntoResponse {
-    let servers = match state.user_authorization.get_mapped_servers(&user.id).await {
-        Ok(s) => s,
-        Err(e) => {
-            error!("Failed to list mapped servers: {}", e);
-            return (StatusCode::INTERNAL_SERVER_ERROR, "Database error").into_response();
-        }
-    };
-
+) -> UiResult {
+    let servers = state
+        .user_authorization
+        .get_mapped_servers(&user.id)
+        .await?;
     state.library_views.watch(&user.id).await;
     let mut cached = state.library_views.cached_folders(&user.id, &servers).await;
-    let server_infos = servers
+    let servers = servers
         .into_iter()
-        .map(|s| ServerSummary {
-            id: s.id,
-            name: s.name,
-            libraries: cached.remove(&s.id),
+        .map(|server| ServerSummary {
+            id: server.id,
+            name: server.name,
+            libraries: cached.remove(&server.id),
         })
         .collect();
-
-    let template = UserMediaTemplate {
-        servers: server_infos,
+    Ok(render(UserMediaTemplate {
+        servers,
         ui_route: state.paths.ui_route(),
-    };
-    render(template)
+    }))
+}
+
+impl From<ViewError> for UiError {
+    fn from(error: ViewError) -> Self {
+        let (status, message) = match error {
+            ViewError::Access => (StatusCode::UNAUTHORIZED, "Failed to authenticate"),
+            ViewError::Storage => (StatusCode::INTERNAL_SERVER_ERROR, "Database error"),
+            ViewError::Upstream => (StatusCode::BAD_GATEWAY, "Failed to fetch media"),
+        };
+        Self::new(status, message)
+    }
 }
 
 pub(crate) async fn get_server_libraries(
     State(state): State<ManagementState>,
     AuthenticatedUser(user): AuthenticatedUser,
     Path(server_id): Path<ServerId>,
-) -> impl IntoResponse {
-    let server = match state.server_storage.get_server_by_id(server_id).await {
-        Ok(Some(s)) => s,
-        _ => return StatusCode::NOT_FOUND.into_response(),
-    };
-
-    let libraries = match state.library_views.folders(&user.id, &server).await {
-        Ok(folders) => folders,
-        Err(error) => return view_error(error),
-    };
-    render(ServerLibrariesTemplate {
+) -> UiResult {
+    let server = require_server(&state, server_id).await?;
+    Ok(render(ServerLibrariesTemplate {
         server_id,
-        libraries,
+        libraries: state.library_views.folders(&user.id, &server).await?,
         ui_route: state.paths.ui_route(),
-    })
-}
-
-fn view_error(error: ViewError) -> Response {
-    match error {
-        ViewError::Access => (StatusCode::UNAUTHORIZED, "Failed to authenticate"),
-        ViewError::Storage => (StatusCode::INTERNAL_SERVER_ERROR, "Database error"),
-        ViewError::Upstream => (StatusCode::BAD_GATEWAY, "Failed to fetch media"),
-    }
-    .into_response()
+    }))
 }
 
 pub(crate) async fn get_library_items(
@@ -116,68 +106,54 @@ pub(crate) async fn get_library_items(
     AuthenticatedUser(user): AuthenticatedUser,
     Path((server_id, library_id)): Path<(ServerId, String)>,
     Query(pagination): Query<Pagination>,
-) -> impl IntoResponse {
-    let server = match state.server_storage.get_server_by_id(server_id).await {
-        Ok(Some(s)) => s,
-        _ => return StatusCode::NOT_FOUND.into_response(),
-    };
-
+) -> UiResult {
+    let server = require_server(&state, server_id).await?;
     let page = pagination.page.unwrap_or(0);
-    let Some(offset) = page.checked_mul(PAGE_SIZE).filter(|n| *n >= 0) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    let response = match state
+    let offset = page
+        .checked_mul(PAGE_SIZE)
+        .filter(|offset| *offset >= 0)
+        .ok_or(UiError::invalid("Invalid page"))?;
+    let response = state
         .library_views
         .page(&user.id, &server, &library_id, offset)
-        .await
-    {
-        Ok(response) => response,
-        Err(error) => return view_error(error),
-    };
+        .await?;
     let next_page =
         (offset.saturating_add(PAGE_SIZE) < response.total_record_count).then_some(page + 1);
-    render(LibraryItemsTemplate {
+    Ok(render(LibraryItemsTemplate {
         server_id,
         library_id,
         items: response.items,
         next_page,
         ui_route: state.paths.ui_route(),
-    })
+    }))
 }
 
 pub(crate) async fn proxy_media_image(
     State(state): State<ManagementState>,
     AuthenticatedUser(user): AuthenticatedUser,
     Path((server_id, item_id)): Path<(ServerId, String)>,
-) -> impl IntoResponse {
-    let server = match state.server_storage.get_server_by_id(server_id).await {
-        Ok(Some(s)) => s,
-        _ => return StatusCode::NOT_FOUND.into_response(),
-    };
-
-    let authenticated = match authenticate_user_on_server(&state, &user, &server).await {
-        Ok(res) => res,
-        Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
-    };
-
-    let response = match authenticated.client.primary_image(&item_id).await {
-        Ok(resp) => {
-            let mut response = Response::builder()
-                .status(resp.status())
-                .header(header::CACHE_CONTROL, "private, max-age=3600")
-                .header(header::VARY, "Cookie");
-            if let Some(ct) = resp.headers().get(header::CONTENT_TYPE) {
-                response = response.header(header::CONTENT_TYPE, ct);
-            }
-            match resp.bytes().await {
-                Ok(bytes) => response
-                    .body(Body::from(bytes))
-                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-                Err(_) => StatusCode::BAD_GATEWAY.into_response(),
-            }
+) -> UiResult {
+    let server = require_server(&state, server_id).await?;
+    let authenticated = authenticate_user_on_server(&state, &user, &server)
+        .await
+        .map_err(|_| ViewError::Access)?;
+    let image = async {
+        let image = authenticated.client.primary_image(&item_id).await.ok()?;
+        let status = image.status();
+        let mut headers = HeaderMap::from_iter([
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, max-age=3600"),
+            ),
+            (header::VARY, HeaderValue::from_static("Cookie")),
+        ]);
+        if let Some(kind) = image.headers().get(header::CONTENT_TYPE) {
+            headers.insert(header::CONTENT_TYPE, kind.clone());
         }
-        Err(_) => StatusCode::BAD_GATEWAY.into_response(),
-    };
+        let bytes = image.bytes().await.ok()?;
+        Some((status, headers, Body::from(bytes)).into_response())
+    }
+    .await;
     authenticated.close().await;
-    response
+    Ok(image.ok_or(ViewError::Upstream)?)
 }

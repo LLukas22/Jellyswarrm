@@ -1,16 +1,13 @@
 //! Jellyfin's speed test for clients.
-use super::extractors::OperationInput;
+use super::extractors::SignedInInput;
 use crate::{
-    application::{
-        error::ApplicationError, forwarding, media_services::MediaServices,
-        request::context::Principal,
-    },
+    application::{error::ApplicationError, forwarding, media_services::MediaServices},
     translation::response_processor::ResponseProcessingProfile,
 };
 use axum::{
     body::Body,
     extract::State,
-    http::{header, Method, StatusCode},
+    http::{header, Method},
     response::{IntoResponse, Response},
 };
 
@@ -19,11 +16,8 @@ use axum::{
 /// bitrates it cannot deliver. Only the reply to the client is timed here.
 pub(crate) async fn bitrate_test(
     State(state): State<MediaServices>,
-    OperationInput(input): OperationInput,
+    SignedInInput(input): SignedInInput,
 ) -> Result<Response, ApplicationError> {
-    if input.context.principal() != Principal::ProxyUser {
-        return Ok(StatusCode::UNAUTHORIZED.into_response());
-    }
     let request = &input.original_request;
     let get = request.method() == Method::GET;
     let size = request
@@ -43,13 +37,8 @@ pub(crate) async fn bitrate_test(
     if let Some(session) = &session {
         state.bandwidth.test_requested(session, size);
     }
-    let response = forwarding::forward(
-        &state,
-        input,
-        None,
-        ResponseProcessingProfile::BestEffortMedia,
-    )
-    .await?;
+    let response =
+        forwarding::forward(&state, input, None, ResponseProcessingProfile::Media).await?;
     let Some(session) = session.filter(|_| get && response.status().is_success()) else {
         return Ok(response.map(Body::from).into_response());
     };

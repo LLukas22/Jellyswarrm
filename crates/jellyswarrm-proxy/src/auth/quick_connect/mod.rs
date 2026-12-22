@@ -84,7 +84,6 @@ impl Sessions {
 
 #[derive(Clone, Default)]
 pub(crate) struct QuickConnectStorage {
-    pub(crate) pending: pending::PendingConnects,
     sessions: Arc<Mutex<Sessions>>,
 }
 

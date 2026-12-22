@@ -36,11 +36,7 @@ pub(crate) enum SessionOperationError {
     Remote(#[from] RemoteCommandError),
 }
 
-impl std::fmt::Debug for SessionOperationError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(self, f)
-    }
-}
+crate::domain::debug_as_display!(SessionOperationError);
 
 /// Owned handles, built once at startup; clones share the same services.
 #[derive(Clone)]
@@ -351,14 +347,8 @@ pub(crate) async fn decorate_authentication(
     auth: &Authorization,
     response: &mut crate::protocol::models::AuthenticateResponse,
 ) {
-    let device = Device {
-        client: auth.client.clone(),
-        device: auth.device.clone(),
-        device_id: auth.device_id.clone(),
-        version: auth.version.clone(),
-    };
     let id = sessions
-        .ensure(user, &response.access_token, Some(&device))
+        .ensure(user, &response.access_token, Some(&auth.device()))
         .await;
     if let Some(session) = sessions.get(&id).await {
         response.session_info =

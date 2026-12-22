@@ -74,7 +74,7 @@ mod tests {
 
     #[test]
     fn processed_payload_failure_names_the_field_but_not_its_value() {
-        use crate::protocol::models::ItemsResponseWithCount;
+        use jellyswarrm_media::ItemsResponseWithCount;
         for (item, expected) in [
             (
                 serde_json::json!({"Id": "a", "Type": "Movie", "MediaSources": [{"Name": "x"}]}),

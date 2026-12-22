@@ -1,23 +1,25 @@
 //! Translate backend IDs, permissions, and embedded delivery URLs in JSON responses.
-use async_trait::async_trait;
 use serde_json::Value;
-use std::sync::Arc;
-use tracing::debug;
-
-use crate::{
-    auth::UserAuthorizationService,
-    media::MediaStorageService,
-    servers::storage::Server,
-    translation::{
-        delivery_urls::DeliveryUrlTranslator,
-        field_matcher::{
-            DELIVERY_URL_FIELDS, DISABLED_BOOL_FIELDS, MEDIA_ID_ARRAY_FIELDS,
-            MEDIA_ID_LIST_PARENT_FIELDS, MEDIA_ID_MAP_KEY_FIELDS, MEDIA_ID_MAP_VALUE_FIELDS,
-            MEDIA_ID_NESTED_MAP_KEY_FIELDS, RESPONSE_MEDIA_ID_FIELDS, SERVER_ID_FIELDS,
-        },
-        json_processor::{JsonProcessingContext, JsonProcessingResult, JsonProcessor},
-    },
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
 };
+
+use super::{
+    delivery_urls::DeliveryUrlTranslator,
+    field_matcher::{
+        DELIVERY_URL_FIELDS, DISABLED_BOOL_FIELDS, ID_FIELDS, MEDIA_ID_ARRAY_FIELDS,
+        MEDIA_ID_LIST_PARENT_FIELDS, MEDIA_ID_MAP_KEY_FIELDS, MEDIA_ID_MAP_VALUE_FIELDS,
+        MEDIA_ID_NESTED_MAP_KEY_FIELDS, RESPONSE_MEDIA_ID_FIELDS, SERVER_ID_FIELDS,
+    },
+    json_processor::{walk, Field, ProcessingErrors},
+    ProcessingError,
+};
+use crate::{
+    auth::UserAuthorizationService, media::MediaStorageService,
+    protocol::routes::matches_case_insensitive, servers::storage::Server,
+};
+use jellyswarrm_media::normalize_media_id;
 
 #[derive(Clone)]
 pub(crate) struct ResponseProcessor {
@@ -48,39 +50,86 @@ impl ResponseProcessor {
         }
     }
 
-    /// The virtual ID for a backend media ID, or, while collecting, the ID
-    /// itself after recording it.
-    async fn media_id(
+    /// Translate `payload` for the client. Reads the document first, so that
+    /// all of its media IDs are mapped with one lookup.
+    pub(crate) async fn translate(
         &self,
-        id: &str,
+        payload: &mut Value,
         context: &ResponseProcessingContext,
-    ) -> anyhow::Result<String> {
-        if let Some(known) = &context.known_media_ids {
-            if let Some(virtual_id) = known.get(&crate::domain::ids::normalize_media_id(id)) {
-                return Ok(virtual_id.clone());
+    ) -> Result<Translated, ProcessingError> {
+        let mut modified = false;
+        if context.profile == ResponseProcessingProfile::PlaylistPermissions {
+            modified = self
+                .remap_playlist_users(payload, &context.server)
+                .await
+                .map_err(ProcessingError::Playlist)?;
+        }
+        let failed = |errors: ProcessingErrors| ProcessingError::Response(errors.into());
+        let mut ids = BTreeSet::new();
+        let mut urls = HashMap::new();
+        walk(payload, |field, value| {
+            match (Rewrite::of(field), value.as_str(), field.key()) {
+                (Some(Rewrite::MediaKey), _, Some(id)) | (Some(Rewrite::MediaId), Some(id), _) => {
+                    ids.insert(normalize_media_id(id));
+                }
+                (Some(Rewrite::DeliveryUrl), Some(url), _) => {
+                    urls.insert(url.to_owned(), None);
+                }
+                _ => {}
+            }
+            Ok(None)
+        })
+        .map_err(failed)?;
+
+        let ids = self
+            .media_storage
+            .virtual_media_ids(ids, &context.server)
+            .await
+            .map_err(|error| ProcessingError::Response(error.into()))?;
+        let mut causes = Vec::new();
+        for (url, translated) in &mut urls {
+            let token = context.proxy_api_key.as_deref();
+            match self.delivery.translate(url, &context.server, token).await {
+                Ok(url) => *translated = url,
+                Err(error) => causes.push(error),
             }
         }
-        if let Some(collected) = &context.collected_media_ids {
-            collected
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(id.to_owned());
-            return Ok(id.to_owned());
-        }
-        self.virtual_media_id(id, &context.server).await
-    }
+        ProcessingErrors::check(causes).map_err(failed)?;
 
-    async fn virtual_media_id(&self, id: &str, server: &Server) -> anyhow::Result<String> {
-        self.media_storage
-            .get_or_create_media_mapping(&id.into(), server)
-            .await
-            .map(|mapping| mapping.virtual_media_id.into_string())
-            .map_err(anyhow::Error::from)
+        walk(payload, |field, value| {
+            let replacement = match Rewrite::of(field) {
+                Some(Rewrite::MediaKey) => {
+                    modified = true;
+                    return Ok(field.key().and_then(|id| ids.get(id)).map(str::to_owned));
+                }
+                Some(Rewrite::MediaId) => value.as_str().and_then(|id| ids.get(id)),
+                Some(Rewrite::DeliveryUrl) => {
+                    value.as_str().and_then(|url| urls.get(url)?.as_deref())
+                }
+                Some(Rewrite::ServerId) if value.is_string() => Some(&*context.proxy_server_id),
+                Some(Rewrite::Denied) if value.is_boolean() => {
+                    modified = true;
+                    *value = Value::Bool(false);
+                    None
+                }
+                _ => None,
+            };
+            if let Some(replacement) = replacement {
+                modified = true;
+                *value = Value::String(replacement.to_owned());
+            }
+            Ok(None)
+        })
+        .map_err(failed)?;
+        Ok(Translated {
+            modified,
+            discovered: ids.created,
+        })
     }
 
     // Never return a partial permission list that a client could save back as
     // a replacement. Either every recipient is translated or the read fails.
-    pub(crate) async fn remap_playlist_users(
+    async fn remap_playlist_users(
         &self,
         payload: &mut Value,
         server: &Server,
@@ -153,16 +202,14 @@ impl ResponseProcessor {
         *value = Value::String(virtual_id);
         Ok(true)
     }
+}
 
-    async fn remap_delivery_url(
-        &self,
-        value: &str,
-        context: &ResponseProcessingContext,
-    ) -> anyhow::Result<Option<String>> {
-        self.delivery
-            .translate(value, &context.server, context.proxy_api_key.as_deref())
-            .await
-    }
+/// What translating a response did.
+#[derive(Debug)]
+pub(crate) struct Translated {
+    pub(crate) modified: bool,
+    /// Backend IDs, normalized, that had no virtual ID before.
+    pub(crate) discovered: BTreeSet<String>,
 }
 
 pub(crate) struct ResponseProcessingContext {
@@ -170,21 +217,13 @@ pub(crate) struct ResponseProcessingContext {
     pub(crate) proxy_server_id: String,
     pub(crate) proxy_api_key: Option<String>,
     pub(crate) profile: ResponseProcessingProfile,
-    /// Collect the backend media IDs the translation maps instead of mapping
-    /// them, so their mappings can be created in one batch first.
-    pub(crate) collected_media_ids:
-        Option<std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>>,
-    /// Mappings already looked up for this response, by normalized backend
-    /// ID. Consulted before the shared cache, which a large scan outgrows.
-    pub(crate) known_media_ids: Option<std::sync::Arc<crate::media::storage::PageMappings>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResponseProcessingProfile {
     Media,
-    BestEffortMedia,
+    /// Playlist sharing: every recipient is translated or the read fails.
     PlaylistPermissions,
-    Disabled,
 }
 
 impl ResponseProcessingProfile {
@@ -200,7 +239,7 @@ impl ResponseProcessingProfile {
         if method == hyper::Method::GET && permission_read {
             Self::PlaylistPermissions
         } else {
-            Self::BestEffortMedia
+            Self::Media
         }
     }
 
@@ -209,181 +248,53 @@ impl ResponseProcessingProfile {
     }
 }
 
-impl ResponseProcessingContext {
-    fn rewrites_media_fields(&self) -> bool {
-        matches!(
-            self.profile,
-            ResponseProcessingProfile::Media
-                | ResponseProcessingProfile::BestEffortMedia
-                | ResponseProcessingProfile::PlaylistPermissions
-        )
-    }
+/// How a field of a response changes for the client.
+enum Rewrite {
+    MediaId,
+    /// The field's name is a media ID.
+    MediaKey,
+    DeliveryUrl,
+    ServerId,
+    /// A permission the proxy never grants.
+    Denied,
 }
 
-#[async_trait]
-impl JsonProcessor<ResponseProcessingContext> for ResponseProcessor {
-    async fn process(
-        &self,
-        json_context: &JsonProcessingContext,
-        value: &mut Value,
-        context: &ResponseProcessingContext,
-    ) -> JsonProcessingResult {
-        let mut result = JsonProcessingResult::new();
-
-        if context.profile == ResponseProcessingProfile::Disabled {
-            return result;
-        }
-
-        if context.rewrites_media_fields()
-            && json_context.is_array_item
-            && (MEDIA_ID_ARRAY_FIELDS.contains(last_segment(&json_context.parent_path))
-                || MEDIA_ID_LIST_PARENT_FIELDS.contains(last_segment(&json_context.parent_path)))
+impl Rewrite {
+    fn of(field: &Field<'_>) -> Option<Self> {
+        if field.is_item_of(MEDIA_ID_ARRAY_FIELDS)
+            || field.is_item_of(MEDIA_ID_LIST_PARENT_FIELDS)
+            || field.is_directly_in(MEDIA_ID_MAP_VALUE_FIELDS)
         {
-            if let Some(id) = value.as_str().map(str::to_string) {
-                match self.media_id(&id, context).await {
-                    Ok(virtual_id) => {
-                        debug!("Replacing response array media ID {} -> {}", id, virtual_id);
-                        *value = Value::String(virtual_id);
-                        result = result.mark_modified();
-                    }
-                    Err(e) => result = result.add_cause(e),
-                }
-            }
-            return result;
+            return Some(Self::MediaId);
         }
-
-        if context.rewrites_media_fields() && should_remap_map_value(&json_context.parent_path) {
-            if let Some(id) = value.as_str().map(str::to_string) {
-                match self.media_id(&id, context).await {
-                    Ok(virtual_id) => {
-                        debug!("Replacing response map media ID {} -> {}", id, virtual_id);
-                        *value = Value::String(virtual_id);
-                        result = result.mark_modified();
-                    }
-                    Err(e) => result = result.add_cause(e),
-                }
-            }
-            return result;
-        }
-
-        if context.rewrites_media_fields() && should_remap_map_key(&json_context.parent_path) {
-            match self.media_id(&json_context.key, context).await {
-                Ok(virtual_id) => {
-                    debug!(
-                        "Replacing response map key media ID {} -> {}",
-                        json_context.key, virtual_id
-                    );
-                    result = result.rename_key(virtual_id);
-                }
-                Err(e) => result = result.add_cause(e),
-            }
-            return result;
-        }
-
-        if context.rewrites_media_fields()
-            && RESPONSE_MEDIA_ID_FIELDS.contains(&json_context.key)
-            && !is_legacy_unmapped_media_id_field(json_context)
+        let key = field.key()?;
+        // `ImageBlurHashes` maps an image type to a map keyed by media ID.
+        if field.is_directly_in(MEDIA_ID_MAP_KEY_FIELDS)
+            || field
+                .enclosing()
+                .skip(1)
+                .any(|name| matches_case_insensitive(name, MEDIA_ID_NESTED_MAP_KEY_FIELDS))
         {
-            if let Some(id) = value.as_str().map(str::to_string) {
-                match self.media_id(&id, context).await {
-                    Ok(virtual_id) => {
-                        debug!(
-                            "Replacing response media ID {} -> {} for field {}",
-                            id, virtual_id, json_context.key
-                        );
-                        *value = Value::String(virtual_id);
-                        result = result.mark_modified();
-                    }
-                    Err(e) => result = result.add_cause(e),
-                }
-            }
-        } else if DELIVERY_URL_FIELDS.contains(&json_context.key) {
-            if let Some(delivery_url) = value.as_str().map(str::to_string) {
-                match self.remap_delivery_url(&delivery_url, context).await {
-                    Ok(Some(remapped)) => {
-                        *value = Value::String(remapped);
-                        result = result.mark_modified();
-                    }
-                    Ok(None) => {}
-                    Err(e) => result = result.add_cause(e),
-                }
-            }
-        } else if context.rewrites_media_fields()
-            && DISABLED_BOOL_FIELDS.contains(&json_context.key)
-        {
-            let is_playlist = json_context
-                .parent_object
-                .as_ref()
-                .and_then(|object| object.get("Type"))
-                .and_then(Value::as_str)
-                .is_some_and(|kind| kind.eq_ignore_ascii_case("Playlist"));
-            if value.is_boolean()
-                && !(json_context.key.eq_ignore_ascii_case("CanDelete") && is_playlist)
-            {
-                *value = Value::Bool(false);
-                result = result.mark_modified();
-            }
-        } else if context.rewrites_media_fields()
-            && SERVER_ID_FIELDS.contains(&json_context.key)
-            && value.is_string()
-        {
-            *value = Value::String(context.proxy_server_id.clone());
-            result = result.mark_modified();
+            return Some(Self::MediaKey);
         }
-
-        result
-    }
-}
-
-fn should_remap_map_value(parent_path: &str) -> bool {
-    MEDIA_ID_MAP_VALUE_FIELDS.contains(last_segment(parent_path))
-}
-
-fn should_remap_map_key(parent_path: &str) -> bool {
-    MEDIA_ID_MAP_KEY_FIELDS.contains(last_segment(parent_path))
-        || parent_contains_nested_map_key_field(parent_path)
-}
-
-fn parent_contains_nested_map_key_field(parent_path: &str) -> bool {
-    let mut seen_nested_map = false;
-    for segment in path_segments(parent_path) {
-        if MEDIA_ID_NESTED_MAP_KEY_FIELDS.contains(segment) {
-            seen_nested_map = true;
-            continue;
-        }
-
-        if seen_nested_map {
-            return true;
+        let within = |name: &str| {
+            field
+                .enclosing()
+                .any(|part| part.eq_ignore_ascii_case(name))
+        };
+        if field.is_named(ID_FIELDS) || field.is_named(RESPONSE_MEDIA_ID_FIELDS) {
+            let unmapped = (key.eq_ignore_ascii_case("ItemId") && within("UserData"))
+                || (key.eq_ignore_ascii_case("Etag") && within("MediaSources"));
+            (!unmapped).then_some(Self::MediaId)
+        } else if field.is_named(DELIVERY_URL_FIELDS) {
+            Some(Self::DeliveryUrl)
+        } else if field.is_named(DISABLED_BOOL_FIELDS) {
+            let deletable = field.in_playlist && key.eq_ignore_ascii_case("CanDelete");
+            (!deletable).then_some(Self::Denied)
+        } else {
+            field.is_named(SERVER_ID_FIELDS).then_some(Self::ServerId)
         }
     }
-
-    false
-}
-
-fn is_legacy_unmapped_media_id_field(json_context: &JsonProcessingContext) -> bool {
-    let is_user_data_item_id = json_context.key.eq_ignore_ascii_case("ItemId")
-        && path_segments(&json_context.parent_path)
-            .any(|segment| segment.eq_ignore_ascii_case("UserData"));
-    let is_media_source_etag = json_context.key.eq_ignore_ascii_case("Etag")
-        && path_segments(&json_context.parent_path)
-            .any(|segment| segment.eq_ignore_ascii_case("MediaSources"));
-
-    is_user_data_item_id || is_media_source_etag
-}
-
-fn last_segment(path: &str) -> &str {
-    path.rsplit('.')
-        .next()
-        .map(strip_array_index)
-        .unwrap_or(path)
-}
-
-fn path_segments(path: &str) -> impl Iterator<Item = &str> {
-    path.split('.').map(strip_array_index)
-}
-
-fn strip_array_index(segment: &str) -> &str {
-    segment.split('[').next().unwrap_or(segment)
 }
 
 #[cfg(test)]
@@ -409,7 +320,7 @@ mod tests {
             (hyper::Method::GET, "/Collections/id"),
         ] {
             let profile = ResponseProcessingProfile::for_proxy_request(&method, path);
-            assert_eq!(profile, ResponseProcessingProfile::BestEffortMedia);
+            assert_eq!(profile, ResponseProcessingProfile::Media);
             assert!(!profile.requires_json());
         }
     }

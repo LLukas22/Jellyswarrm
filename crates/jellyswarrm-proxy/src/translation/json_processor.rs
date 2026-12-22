@@ -1,62 +1,153 @@
-//! Walk JSON recursively and apply field analyzers or request/response transformations.
-use anyhow::Result;
-use async_trait::async_trait;
-use serde_json::{Map, Value};
-use std::{boxed::Box, sync::Arc};
+//! One synchronous walk over the fields of a JSON document. Translation walks
+//! twice: first to collect the IDs a document names, then to replace them with
+//! what a single batched lookup found.
+use serde_json::Value;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-/// Context provided to the processor/analyzer for each JSON field. Paths and
-/// the parent projection are shared between the fields of one object rather
-/// than copied for each, which dominated translating large listings.
-pub(crate) struct JsonProcessingContext {
-    pub(crate) path: Arc<str>,
-    pub(crate) key: String,
-    pub(crate) parent_path: Arc<str>,
-    pub(crate) depth: usize,
-    pub(crate) is_array_item: bool,
-    pub(crate) parent_object: Option<Arc<Map<String, Value>>>, // Access to parent for conditional logic
+use crate::protocol::routes::matches_case_insensitive;
+
+#[derive(Debug, Clone, Copy)]
+enum Step<'a> {
+    Key(&'a str),
+    Index(usize),
 }
 
-fn field_path(parent_path: &str, key: &str) -> Arc<str> {
-    if parent_path.is_empty() {
-        Arc::from(key)
-    } else {
-        Arc::from(format!("{parent_path}.{key}"))
-    }
+/// Where a value sits. Fields link to the one enclosing them, so a walk over a
+/// large listing builds no paths.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Field<'a> {
+    step: Step<'a>,
+    parent: Option<&'a Field<'a>>,
+    /// Whether the nearest object that states its type is a playlist.
+    pub(crate) in_playlist: bool,
 }
 
-#[derive(Debug)]
-/// Result of processing a single JSON field
-pub(crate) struct JsonProcessingResult {
-    pub(crate) new_key: Option<String>,
-    pub(crate) modified: bool,
-    pub(crate) errors: Vec<anyhow::Error>,
-}
-
-impl JsonProcessingResult {
-    pub(crate) fn new() -> Self {
-        Self {
-            new_key: None,
-            modified: false,
-            errors: Vec::new(),
+impl<'a> Field<'a> {
+    /// `None` for the items of an array.
+    pub(crate) fn key(&self) -> Option<&'a str> {
+        match self.step {
+            Step::Key(key) => Some(key),
+            Step::Index(_) => None,
         }
     }
 
-    pub(crate) fn rename_key(mut self, new_key: String) -> Self {
-        self.new_key = Some(new_key);
-        self.modified = true;
-        self
+    pub(crate) fn is_named(&self, names: &[&str]) -> bool {
+        self.key()
+            .is_some_and(|key| matches_case_insensitive(key, names))
     }
 
-    pub(crate) fn mark_modified(mut self) -> Self {
-        self.modified = true;
-        self
+    pub(crate) fn is_top_level(&self) -> bool {
+        self.parent.is_none()
     }
 
-    pub(crate) fn add_cause(mut self, error: anyhow::Error) -> Self {
-        self.errors.push(error);
-        self
+    /// Names of the enclosing fields, nearest first.
+    pub(crate) fn enclosing(&self) -> impl Iterator<Item = &'a str> {
+        std::iter::successors(self.parent, |field| field.parent).filter_map(Field::key)
     }
+
+    /// Whether this is an item of an array named in `names`.
+    pub(crate) fn is_item_of(&self, names: &[&str]) -> bool {
+        self.key().is_none() && self.is_directly_in(names)
+    }
+
+    /// Whether the nearest enclosing field is named in `names`.
+    pub(crate) fn is_directly_in(&self, names: &[&str]) -> bool {
+        self.enclosing()
+            .next()
+            .is_some_and(|parent| matches_case_insensitive(parent, names))
+    }
+}
+
+/// The path for error messages, such as `Items[0].Id`.
+impl std::fmt::Display for Field<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(parent) = self.parent {
+            write!(f, "{parent}")?;
+        }
+        match (self.step, self.parent) {
+            (Step::Index(index), _) => write!(f, "[{index}]"),
+            (Step::Key(key), None) => f.write_str(key),
+            (Step::Key(key), Some(_)) => write!(f, ".{key}"),
+        }
+    }
+}
+
+/// Visit every object field, after the values inside it, and every scalar array
+/// item. A returned key renames the field. All failures are collected.
+pub(crate) fn walk(
+    document: &mut Value,
+    mut visit: impl FnMut(&Field<'_>, &mut Value) -> anyhow::Result<Option<String>>,
+) -> Result<(), ProcessingErrors> {
+    let mut causes = Vec::new();
+    walk_value(document, None, false, &mut visit, &mut causes);
+    ProcessingErrors::check(causes)
+}
+
+fn walk_value(
+    value: &mut Value,
+    parent: Option<&Field<'_>>,
+    in_playlist: bool,
+    visit: &mut impl FnMut(&Field<'_>, &mut Value) -> anyhow::Result<Option<String>>,
+    causes: &mut Vec<anyhow::Error>,
+) {
+    match value {
+        Value::Object(fields) => {
+            let in_playlist = states_playlist(fields).unwrap_or(in_playlist);
+            // Renaming is rare (maps keyed by media ID), so the map is changed
+            // in place rather than rebuilt for every object.
+            let mut renames = Vec::new();
+            for (key, value) in fields.iter_mut() {
+                let field = Field {
+                    step: Step::Key(key),
+                    parent,
+                    in_playlist,
+                };
+                walk_value(value, Some(&field), in_playlist, visit, causes);
+                match visit(&field, value) {
+                    Ok(Some(renamed)) => renames.push((key.clone(), renamed)),
+                    Ok(None) => {}
+                    Err(error) => causes.push(error),
+                }
+            }
+            for (key, renamed) in renames {
+                if let Some(value) = fields.remove(&key) {
+                    fields.insert(renamed, value);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for (index, item) in items.iter_mut().enumerate() {
+                let field = Field {
+                    step: Step::Index(index),
+                    parent,
+                    in_playlist,
+                };
+                if item.is_object() || item.is_array() {
+                    walk_value(item, Some(&field), in_playlist, visit, causes);
+                } else if let Err(error) = visit(&field, item) {
+                    causes.push(error);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `None` if the object does not state what it is.
+fn states_playlist(fields: &serde_json::Map<String, Value>) -> Option<bool> {
+    let mut stated = None;
+    for (key, value) in fields {
+        if key.eq_ignore_ascii_case("Type") {
+            return Some(
+                value
+                    .as_str()
+                    .is_some_and(|kind| kind.eq_ignore_ascii_case("Playlist")),
+            );
+        }
+        if key.eq_ignore_ascii_case("CollectionType") {
+            stated = Some(false);
+        }
+    }
+    stated
 }
 
 /// Retain every field failure. The standard error chain exposes the first
@@ -89,6 +180,14 @@ impl std::error::Error for ProcessingErrors {
 /// Inspect all aggregated field failures, including nested aggregates and
 /// context wrappers. `Error::source` alone only visits the first sibling.
 impl ProcessingErrors {
+    pub(super) fn check(causes: Vec<anyhow::Error>) -> Result<(), Self> {
+        if causes.is_empty() {
+            Ok(())
+        } else {
+            Err(Self { causes })
+        }
+    }
+
     pub(crate) fn contains_cause<E: std::error::Error + 'static>(
         error: &(dyn std::error::Error + 'static),
     ) -> bool {
@@ -115,500 +214,87 @@ impl ProcessingErrors {
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct ProcessingResponse {
-    pub(crate) was_modified: bool,
-}
-
-#[async_trait]
-pub(crate) trait JsonProcessor<C>: Send + Sync {
-    async fn process(
-        &self,
-        json_context: &JsonProcessingContext,
-        value: &mut Value,
-        context: &C,
-    ) -> JsonProcessingResult;
-}
-
-#[async_trait]
-/// Read-only counterpart of JsonProcessor, under the same traversal contract.
-pub(crate) trait JsonAnalyzer<C, A>: Send + Sync {
-    async fn analyze(
-        &self,
-        json_context: &JsonProcessingContext,
-        value: &Value,
-        context: &C,
-        accumulator: &mut A,
-    ) -> Result<()>;
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn _process_json<'a, P, C>(
-    map: &'a mut Map<String, Value>,
-    processor: &'a P,
-    context: &'a C,
-    parent_path: &'a Arc<str>,
-    depth: usize,
-    parent_object: Option<&'a Arc<Map<String, Value>>>,
-    errors: &'a mut Vec<anyhow::Error>,
-) -> Result<bool>
-where
-    P: JsonProcessor<C> + Send + Sync,
-    C: Send + Sync,
-{
-    let mut was_modified = false;
-    // Taken from the original fields, before any of them is processed.
-    let own_context = parent_context_object(map).map(Arc::new);
-    let parent_context_object = own_context.as_ref().or(parent_object);
-    let mut renames = Vec::new();
-
-    for (key, val) in map.iter_mut() {
-        let current_path = field_path(parent_path, key);
-
-        // Process nested structures
-        match val {
-            Value::Object(nested) => {
-                was_modified |= Box::pin(_process_json(
-                    nested,
-                    processor,
-                    context,
-                    &current_path,
-                    depth + 1,
-                    parent_context_object,
-                    errors,
-                ))
-                .await?;
-            }
-            Value::Array(_) => {
-                was_modified |= Box::pin(_process_array_items(
-                    val,
-                    processor,
-                    context,
-                    &current_path,
-                    depth + 1,
-                    parent_context_object,
-                    errors,
-                ))
-                .await?;
-            }
-            _ => {}
-        }
-
-        // Process current field
-        let json_context = JsonProcessingContext {
-            path: current_path,
-            key: key.clone(),
-            parent_path: Arc::clone(parent_path),
-            depth,
-            is_array_item: false,
-            parent_object: parent_context_object.cloned(),
-        };
-        let result = processor.process(&json_context, val, context).await;
-        errors.extend(result.errors);
-        was_modified |= result.modified;
-        if let Some(new_key) = result.new_key {
-            was_modified = true;
-            renames.push((json_context.key, new_key));
-        }
-    }
-
-    // Renaming is rare (maps keyed by media ID), so the map is changed in
-    // place rather than rebuilt for every object.
-    for (old_key, new_key) in renames {
-        if let Some(value) = map.remove(&old_key) {
-            map.insert(new_key, value);
-        }
-    }
-
-    Ok(was_modified)
-}
-
-fn parent_context_object(map: &Map<String, Value>) -> Option<Map<String, Value>> {
-    let mut context = Map::new();
-
-    if let Some((key, value)) = map
-        .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case("CollectionType"))
-    {
-        context.insert(key.clone(), value.clone());
-    }
-
-    if let Some((_, value)) = map.iter().find(|(key, _)| key.eq_ignore_ascii_case("Type")) {
-        context.insert("Type".to_string(), value.clone());
-    }
-    (!context.is_empty()).then_some(context)
-}
-
-async fn _process_array_items<'a, P, C>(
-    value: &'a mut Value,
-    processor: &'a P,
-    context: &'a C,
-    parent_path: &'a Arc<str>,
-    depth: usize,
-    parent_object: Option<&'a Arc<Map<String, Value>>>,
-    errors: &'a mut Vec<anyhow::Error>,
-) -> Result<bool>
-where
-    P: JsonProcessor<C> + Send + Sync,
-    C: Send + Sync,
-{
-    let mut was_modified = false;
-
-    let Value::Array(arr) = value else {
-        return Ok(false);
-    };
-
-    for (index, item) in arr.iter_mut().enumerate() {
-        let array_path: Arc<str> = Arc::from(format!("{parent_path}[{index}]"));
-
-        match item {
-            Value::Object(map) => {
-                was_modified |= Box::pin(_process_json(
-                    map,
-                    processor,
-                    context,
-                    &array_path,
-                    depth,
-                    parent_object,
-                    errors,
-                ))
-                .await?;
-                continue;
-            }
-            Value::Array(_) => {
-                was_modified |= Box::pin(_process_array_items(
-                    item,
-                    processor,
-                    context,
-                    &array_path,
-                    depth + 1,
-                    parent_object,
-                    errors,
-                ))
-                .await?;
-                continue;
-            }
-            _ => {}
-        }
-
-        let json_context = JsonProcessingContext {
-            path: array_path,
-            key: index.to_string(),
-            parent_path: Arc::clone(parent_path),
-            depth,
-            is_array_item: true,
-            parent_object: parent_object.cloned(),
-        };
-
-        let result = processor.process(&json_context, item, context).await;
-        errors.extend(result.errors);
-        was_modified |= result.modified;
-    }
-
-    Ok(was_modified)
-}
-
-/// Mutate in place, returning metadata only. Both visitors walk object fields
-/// post-order (including container-valued fields), and scalar array elements.
-/// Container array elements are traversed, not separately visited. Root arrays
-/// and arbitrarily nested arrays use the same rule. Root fields have depth 0;
-/// entering an object/array adds one level except array-contained object fields,
-/// whose depth is the array element's depth. Parent context is the nearest
-/// original Type/CollectionType projection, never partially transformed data.
-/// Errors retain their causes; mutation may be partial on failure/cancellation.
-pub(crate) async fn process_json<P, C>(
-    data: &mut Value,
-    processor: &P,
-    context: &C,
-) -> Result<ProcessingResponse>
-where
-    P: JsonProcessor<C> + Send + Sync,
-    C: Send + Sync,
-{
-    let mut errors = Vec::new();
-
-    let root: Arc<str> = Arc::from("");
-    let was_modified = match data {
-        Value::Object(map) => {
-            _process_json(map, processor, context, &root, 0, None, &mut errors).await?
-        }
-        Value::Array(_) => {
-            _process_array_items(data, processor, context, &root, 0, None, &mut errors).await?
-        }
-        _ => false,
-    };
-
-    if errors.is_empty() {
-        Ok(ProcessingResponse { was_modified })
-    } else {
-        Err(ProcessingErrors { causes: errors }.into())
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn _analyze_json<'a, A, C, Acc>(
-    value: &'a Value,
-    analyzer: &'a A,
-    context: &'a C,
-    accumulator: &'a mut Acc,
-    parent_path: &'a Arc<str>,
-    depth: usize,
-    parent_object: Option<&'a Arc<Map<String, Value>>>,
-    errors: &'a mut Vec<anyhow::Error>,
-) -> Result<()>
-where
-    A: JsonAnalyzer<C, Acc> + Send + Sync,
-    C: Send + Sync,
-    Acc: Send + Sync,
-{
-    if let Value::Object(map) = value {
-        let own_context = parent_context_object(map).map(Arc::new);
-        let parent_context = own_context.as_ref().or(parent_object);
-        for (key, val) in map.iter() {
-            let current_path = field_path(parent_path, key);
-
-            // Recursively analyze nested structures
-            match val {
-                Value::Object(_) => {
-                    Box::pin(_analyze_json(
-                        val,
-                        analyzer,
-                        context,
-                        accumulator,
-                        &current_path,
-                        depth + 1,
-                        parent_context,
-                        errors,
-                    ))
-                    .await?;
-                }
-                Value::Array(_) => {
-                    Box::pin(_analyze_array(
-                        val,
-                        analyzer,
-                        context,
-                        accumulator,
-                        &current_path,
-                        depth + 1,
-                        parent_context,
-                        errors,
-                    ))
-                    .await?;
-                }
-                _ => {}
-            }
-            let json_context = JsonProcessingContext {
-                path: current_path,
-                key: key.clone(),
-                parent_path: Arc::clone(parent_path),
-                depth,
-                is_array_item: false,
-                parent_object: parent_context.cloned(),
-            };
-            if let Err(error) = analyzer
-                .analyze(&json_context, val, context, accumulator)
-                .await
-            {
-                errors.push(error);
-            }
-        }
-    }
-
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn _analyze_array<A, C, Acc>(
-    value: &Value,
-    analyzer: &A,
-    context: &C,
-    accumulator: &mut Acc,
-    parent_path: &Arc<str>,
-    depth: usize,
-    parent_object: Option<&Arc<Map<String, Value>>>,
-    errors: &mut Vec<anyhow::Error>,
-) -> Result<()>
-where
-    A: JsonAnalyzer<C, Acc> + Send + Sync,
-    C: Send + Sync,
-    Acc: Send + Sync,
-{
-    let Value::Array(items) = value else {
-        return Ok(());
-    };
-    for (index, item) in items.iter().enumerate() {
-        let path: Arc<str> = Arc::from(format!("{parent_path}[{index}]"));
-        match item {
-            Value::Object(_) => {
-                Box::pin(_analyze_json(
-                    item,
-                    analyzer,
-                    context,
-                    accumulator,
-                    &path,
-                    depth,
-                    parent_object,
-                    errors,
-                ))
-                .await?
-            }
-            Value::Array(_) => {
-                Box::pin(_analyze_array(
-                    item,
-                    analyzer,
-                    context,
-                    accumulator,
-                    &path,
-                    depth + 1,
-                    parent_object,
-                    errors,
-                ))
-                .await?
-            }
-            _ => {
-                let field = JsonProcessingContext {
-                    path,
-                    key: index.to_string(),
-                    parent_path: Arc::clone(parent_path),
-                    depth,
-                    is_array_item: true,
-                    parent_object: parent_object.cloned(),
-                };
-                if let Err(error) = analyzer.analyze(&field, item, context, accumulator).await {
-                    errors.push(error);
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Analyze a JSON Value using the provided JsonAnalyzer and context, accumulates the results into the provided accumulator.
-pub(crate) async fn analyze_json<A, C, Acc>(
-    data: &Value,
-    analyzer: &A,
-    context: &C,
-    mut accumulator: Acc,
-) -> Result<Acc>
-where
-    A: JsonAnalyzer<C, Acc> + Send + Sync,
-    C: Send + Sync,
-    Acc: Send + Sync,
-{
-    let mut errors = Vec::new();
-    let root: Arc<str> = Arc::from("");
-
-    if let Value::Object(_) = data {
-        _analyze_json(
-            data,
-            analyzer,
-            context,
-            &mut accumulator,
-            &root,
-            0,
-            None,
-            &mut errors,
-        )
-        .await?;
-    } else if data.is_array() {
-        _analyze_array(
-            data,
-            analyzer,
-            context,
-            &mut accumulator,
-            &root,
-            0,
-            None,
-            &mut errors,
-        )
-        .await?;
-    }
-
-    if errors.is_empty() {
-        Ok(accumulator)
-    } else {
-        Err(ProcessingErrors { causes: errors }.into())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-    struct Record(Mutex<Vec<JsonProcessingContext>>);
-    #[async_trait]
-    impl JsonProcessor<()> for Record {
-        async fn process(
-            &self,
-            field: &JsonProcessingContext,
-            _: &mut Value,
-            _: &(),
-        ) -> JsonProcessingResult {
-            self.0.lock().unwrap().push(field.clone());
-            JsonProcessingResult::new()
-        }
-    }
-    #[async_trait]
-    impl JsonAnalyzer<(), Vec<JsonProcessingContext>> for Record {
-        async fn analyze(
-            &self,
-            field: &JsonProcessingContext,
-            _: &Value,
-            _: &(),
-            seen: &mut Vec<JsonProcessingContext>,
-        ) -> Result<()> {
-            seen.push(field.clone());
-            Ok(())
-        }
+    use serde_json::json;
+
+    fn visited(mut document: Value) -> Vec<String> {
+        let mut seen = Vec::new();
+        walk(&mut document, |field, _| {
+            seen.push(field.to_string());
+            Ok(None)
+        })
+        .unwrap();
+        seen
     }
 
-    #[tokio::test]
-    async fn analyzers_and_transformers_share_order_context_and_nested_array_contract() {
-        for payload in [
-            serde_json::json!({"Type":"Playlist", "Items":[{"Id":"first", "Children":[["nested"]]}, ["scalar"]]}),
-            serde_json::json!([[{"Type":"Movie", "Id":"second"}], ["third", ["fourth"]]]),
-            serde_json::json!("root scalar"),
-        ] {
-            let recorder = Record(Mutex::new(Vec::new()));
-            let analyzed = analyze_json(&payload, &recorder, &(), Vec::new())
-                .await
-                .unwrap();
-            let mut transformed = payload.clone();
-            assert!(
-                !process_json(&mut transformed, &recorder, &())
-                    .await
-                    .unwrap()
-                    .was_modified
-            );
-            assert_eq!(transformed, payload);
-            assert_eq!(*recorder.0.lock().unwrap(), analyzed);
-            if payload.is_array() {
-                assert!(analyzed.iter().any(|field| &*field.path == "[1][1][0]"));
+    #[test]
+    fn fields_follow_their_contents_and_nested_arrays_are_walked() {
+        assert_eq!(
+            visited(json!({"Items": [{"Id": "a", "Children": [["nested"]]}, ["scalar"]]})),
+            [
+                "Items[0].Children[0][0]",
+                "Items[0].Children",
+                "Items[0].Id",
+                "Items[1][0]",
+                "Items",
+            ]
+        );
+        assert_eq!(
+            visited(json!([[{"Id": "a"}], ["b", ["c"]]])),
+            ["[0][0].Id", "[1][0]", "[1][1][0]"]
+        );
+        assert!(visited(json!("root scalar")).is_empty());
+    }
+
+    #[test]
+    fn fields_know_their_position_and_the_playlist_they_describe() {
+        let mut document = json!({
+            "Type": "Playlist", "CanDelete": true, "Ids": ["a"],
+            "Item": {"Type": "Movie", "CanDelete": true},
+            "Plain": {"CanDelete": true},
+        });
+        let mut playlists = Vec::new();
+        walk(&mut document, |field, _| {
+            if field.is_named(&["candelete"]) {
+                playlists.push((field.to_string(), field.in_playlist));
             }
-        }
+            if field.is_item_of(&["ids"]) {
+                assert!(!field.is_top_level() && field.key().is_none());
+                assert_eq!(field.enclosing().collect::<Vec<_>>(), ["Ids"]);
+            }
+            Ok(None)
+        })
+        .unwrap();
+        playlists.sort();
+        assert_eq!(
+            playlists,
+            [
+                ("CanDelete".to_owned(), true),
+                ("Item.CanDelete".to_owned(), false),
+                ("Plain.CanDelete".to_owned(), true),
+            ]
+        );
     }
 
-    struct FailingAnalyzer;
-    #[async_trait]
-    impl JsonAnalyzer<(), ()> for FailingAnalyzer {
-        async fn analyze(
-            &self,
-            _: &JsonProcessingContext,
-            _: &Value,
-            _: &(),
-            _: &mut (),
-        ) -> Result<()> {
+    #[test]
+    fn renames_keep_values_and_every_failure_is_reported() {
+        let mut document = json!({"Trickplay": {"a": {"Width": 320}}});
+        walk(&mut document, |field, _| {
+            Ok(field.is_directly_in(&["Trickplay"]).then(|| "b".to_owned()))
+        })
+        .unwrap();
+        assert_eq!(document, json!({"Trickplay": {"b": {"Width": 320}}}));
+
+        let errors = walk(&mut json!([1, 2]), |_, _| {
             Err(std::io::Error::other("original cause").into())
-        }
-    }
-
-    #[tokio::test]
-    async fn analysis_preserves_all_error_causes_without_string_flattening() {
-        let error = analyze_json(&serde_json::json!([1, 2]), &FailingAnalyzer, &(), ())
-            .await
-            .unwrap_err();
-        let causes = &error.downcast_ref::<ProcessingErrors>().unwrap().causes;
-        assert_eq!(causes.len(), 2);
-        assert!(causes.iter().all(|cause| cause.is::<std::io::Error>()));
+        })
+        .unwrap_err();
+        assert_eq!(errors.causes.len(), 2);
+        assert!(errors
+            .causes
+            .iter()
+            .all(|cause| cause.is::<std::io::Error>()));
     }
 }

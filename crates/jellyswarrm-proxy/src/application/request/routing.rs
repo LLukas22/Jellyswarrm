@@ -30,14 +30,14 @@ impl From<RoutingError> for ApplicationError {
 
 use crate::application::media_services::MediaServices;
 use crate::application::playback::reports;
+use crate::application::request::input::{BodyAnalysis, BodyKind};
 use crate::auth::service::AuthorizationSession;
 use crate::libraries::service::VirtualLibraryAccessScope;
 use crate::servers::storage::Server;
-use crate::translation::request_analyzer::RequestBodyAnalysisResult;
 
 pub(crate) async fn resolve_server(
     sessions: &Option<Vec<(AuthorizationSession, Server)>>,
-    request_body_result: &Option<RequestBodyAnalysisResult>,
+    request_body_result: Option<&BodyAnalysis>,
     state: &MediaServices,
     request: &reqwest::Request,
     access_scope: Option<&VirtualLibraryAccessScope>,
@@ -55,27 +55,6 @@ pub(crate) async fn resolve_server(
     {
         return Ok((target.server, Some(target.session), true));
     }
-    if let Some(play_session) = request_body_result
-        .as_ref()
-        .and_then(|result| result.authoritative_play_session.as_ref())
-        .map(|binding| binding.session())
-    {
-        let server = state
-            .server_storage
-            .get_server_by_id(play_session.server_id)
-            .await?
-            .ok_or(RoutingError::UnavailableOwner)?;
-        let (session, _) = sessions
-            .as_ref()
-            .and_then(|sessions| {
-                sessions
-                    .iter()
-                    .find(|(_session, candidate)| candidate.id == server.id)
-            })
-            .ok_or(RoutingError::UnavailableOwner)?;
-        return Ok((server, Some(session.clone()), true));
-    }
-
     if access_scope.is_some_and(|scope| !scope.server_ids().is_empty())
         && sessions.as_ref().is_none_or(|sessions| sessions.is_empty())
     {
@@ -99,17 +78,18 @@ pub(crate) async fn resolve_server(
     if let (Some(scope), Some(analysis)) = (access_scope, request_body_result) {
         state
             .url_selection
-            .validate_body_ids(&analysis.found_ids, scope)
+            .validate_body_ids(&analysis.claims.found_ids, scope)
             .await?;
     }
 
     if request_server.is_none() {
-        if let Some(request_body_result) = request_body_result {
-            if let Some(found_server) = request_body_result.get_server() {
-                if access_scope.is_none_or(|scope| scope.allows(found_server.id)) {
-                    debug!(server_id = %found_server.id, selection_reason = "body", "Selected backend");
-                    request_server = Some(found_server);
-                }
+        if let Some(BodyKind::Other {
+            server: Some(found_server),
+        }) = request_body_result.map(|analysis| &analysis.kind)
+        {
+            if access_scope.is_none_or(|scope| scope.allows(found_server.id)) {
+                debug!(server_id = %found_server.id, selection_reason = "body", "Selected backend");
+                request_server = Some(found_server.clone());
             }
         }
     }
@@ -117,7 +97,7 @@ pub(crate) async fn resolve_server(
     if request_server.is_none() {
         request_server = server_from_body_media_aggregate_ids(
             state,
-            request_body_result.as_ref(),
+            request_body_result,
             routing_scope.as_ref(),
         )
         .await?;
@@ -158,13 +138,13 @@ pub(crate) async fn resolve_server(
 
 async fn server_from_body_media_aggregate_ids(
     state: &MediaServices,
-    analysis: Option<&RequestBodyAnalysisResult>,
+    analysis: Option<&BodyAnalysis>,
     access_scope: Option<&VirtualLibraryAccessScope>,
 ) -> Result<Option<Server>> {
     let Some(analysis) = analysis else {
         return Ok(None);
     };
-    for media_id in &analysis.found_ids {
+    for media_id in &analysis.claims.found_ids {
         if let Some(member) = state
             .url_selection
             .media_version_member(&media_id.as_str().into(), access_scope, None)
@@ -184,7 +164,7 @@ mod tests {
 
     #[tokio::test]
     async fn storage_failure_is_not_an_invalid_selection_or_a_missing_mapping() {
-        let (state, pool, _, _) = crate::application::catalog::tests::setup().await;
+        let (state, pool, _, _) = crate::test_support::catalog::setup().await;
         let unknown = "0123456789abcdef0123456789abcdef";
         assert!(state
             .url_selection
@@ -209,7 +189,7 @@ mod tests {
                 .parse()
                 .unwrap(),
         );
-        let error = resolve_server(&None, &None, &state.services, &request, None)
+        let error = resolve_server(&None, None, &state.services, &request, None)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -223,14 +203,14 @@ mod tests {
 
     #[tokio::test]
     async fn conflicting_selections_remain_invalid_input() {
-        let (state, _, _, _) = crate::application::catalog::tests::setup().await;
+        let (state, _, _, _) = crate::test_support::catalog::setup().await;
         let request = reqwest::Request::new(
             reqwest::Method::GET,
             "http://proxy.example/Items?MediaSourceId=one&MediaSourceId=two"
                 .parse()
                 .unwrap(),
         );
-        let error = resolve_server(&None, &None, &state.services, &request, None)
+        let error = resolve_server(&None, None, &state.services, &request, None)
             .await
             .unwrap_err();
         assert!(matches!(error, RoutingError::InvalidSelection(_)));

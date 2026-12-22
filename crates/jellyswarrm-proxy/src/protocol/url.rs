@@ -1,4 +1,6 @@
 //! Jellyfin URL conventions for ID lookup/replacement and URL composition.
+use super::routes::matches_case_insensitive;
+use std::borrow::Cow;
 use url::Url;
 use uuid::Uuid;
 
@@ -90,34 +92,74 @@ pub(crate) fn replace_path_id(url: &Url, path_tag: &str, replacement: &str) -> O
     Some(replace_id(url.clone(), &original, replacement))
 }
 
-/// Consolidates repeated/comma-separated values into one query parameter,
-/// ensuring the requested value is present and preserving unrelated parameters.
-pub(crate) fn ensure_query_list_value(url: &mut Url, expected_key: &str, value: &str) {
-    let mut pairs = url
-        .query_pairs()
-        .map(|(key, entry)| (key.into_owned(), entry.into_owned()))
-        .collect::<Vec<_>>();
+pub(crate) fn has_query_key(url: &Url, names: &[&str]) -> bool {
+    url.query_pairs()
+        .any(|(key, _)| matches_case_insensitive(&key, names))
+}
 
-    let mut values = Vec::<String>::new();
-    for entry in pairs
-        .iter()
-        .filter(|(key, _)| key.eq_ignore_ascii_case(expected_key))
-        .flat_map(|(_, entries)| entries.split(','))
-        .chain(std::iter::once(value))
-        .map(str::trim)
-        .filter(|entry| !entry.is_empty())
-    {
-        if !values
+/// Every value of one parameter, in order.
+pub(crate) fn query_values<'a>(
+    url: &'a Url,
+    name: &'a str,
+) -> impl Iterator<Item = Cow<'a, str>> + 'a {
+    url.query_pairs()
+        .filter(move |(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value)
+}
+
+/// The entries of a repeated or comma-separated parameter.
+pub(crate) fn query_list(url: &Url, name: &str) -> Vec<String> {
+    let mut entries = Vec::new();
+    for value in query_values(url, name) {
+        let values = value.split(',').map(str::trim);
+        entries.extend(values.filter(|entry| !entry.is_empty()).map(str::to_owned));
+    }
+    entries
+}
+
+/// Replace the value of each parameter in place; `None` drops the parameter.
+pub(crate) fn rewrite_query(
+    url: &mut Url,
+    mut rewrite: impl FnMut(&str, String) -> Option<String>,
+) {
+    let pairs = url
+        .query_pairs()
+        .filter_map(|(key, value)| Some((rewrite(&key, value.into_owned())?, key.into_owned())))
+        .collect::<Vec<_>>();
+    url.set_query(None);
+    if !pairs.is_empty() {
+        url.query_pairs_mut()
+            .extend_pairs(pairs.iter().map(|(value, key)| (key, value)));
+    }
+}
+
+pub(crate) fn remove_query(url: &mut Url, names: &[&str]) {
+    rewrite_query(url, |key, value| {
+        (!matches_case_insensitive(key, names)).then_some(value)
+    });
+}
+
+/// Consolidates repeated/comma-separated values into one query parameter,
+/// ensuring the required values are present and preserving unrelated parameters.
+pub(crate) fn ensure_query_list_values(url: &mut Url, expected_key: &str, required: &[&str]) {
+    if required.is_empty() {
+        return;
+    }
+    let mut values = query_list(url, expected_key);
+    values.extend(required.iter().map(ToString::to_string));
+    let mut unique = Vec::<String>::new();
+    for entry in values {
+        if !unique
             .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(entry))
+            .any(|existing| existing.eq_ignore_ascii_case(&entry))
         {
-            values.push(entry.to_string());
+            unique.push(entry);
         }
     }
     // Jellyfin only splits comma-delimited collections when there is one value.
-    pairs.retain(|(key, _)| !key.eq_ignore_ascii_case(expected_key));
-    pairs.push((expected_key.to_string(), values.join(",")));
-    url.query_pairs_mut().clear().extend_pairs(pairs);
+    remove_query(url, &[expected_key]);
+    url.query_pairs_mut()
+        .append_pair(expected_key, &unique.join(","));
 }
 
 #[cfg(test)]
@@ -238,8 +280,7 @@ mod tests {
     #[test]
     fn query_list_consolidates_sdk_repeated_fields_without_losing_values() {
         let mut url = Url::parse("https://example.com/Items/Latest?fields=PrimaryImageAspectRatio&fields=Path&FIELDS=path,%20ProviderIds,,&enableImageTypes=Primary&enableImageTypes=Backdrop&limit=16").unwrap();
-        ensure_query_list_value(&mut url, "Fields", "DateCreated");
-        ensure_query_list_value(&mut url, "Fields", "ProviderIds");
+        ensure_query_list_values(&mut url, "Fields", &["DateCreated", "ProviderIds"]);
         assert_eq!(
             url.query_pairs().collect::<Vec<_>>(),
             vec![
@@ -253,7 +294,7 @@ mod tests {
             ]
         );
         let normalized = url.clone();
-        ensure_query_list_value(&mut url, "Fields", "providerids");
+        ensure_query_list_values(&mut url, "Fields", &["providerids", "DATECREATED"]);
         assert_eq!(url, normalized);
     }
 
@@ -261,8 +302,8 @@ mod tests {
     fn query_list_value_is_added_once() {
         let mut url = Url::parse("https://example.com/Items/id?Fields=Overview").unwrap();
 
-        ensure_query_list_value(&mut url, "Fields", "MediaSources");
-        ensure_query_list_value(&mut url, "fields", "mediasources");
+        ensure_query_list_values(&mut url, "Fields", &["MediaSources", "mediasources"]);
+        ensure_query_list_values(&mut url, "fields", &["mediasources"]);
 
         assert_eq!(
             url.query_pairs()
@@ -270,5 +311,14 @@ mod tests {
                 .map(|(_, value)| value.into_owned()),
             Some("Overview,MediaSources".to_string())
         );
+    }
+
+    #[test]
+    fn requiring_no_values_leaves_the_client_query_unchanged() {
+        let original =
+            Url::parse("https://example.com/Items?fields=Path&fields=Genres&Limit=1").unwrap();
+        let mut url = original.clone();
+        ensure_query_list_values(&mut url, "Fields", &[]);
+        assert_eq!(url, original);
     }
 }

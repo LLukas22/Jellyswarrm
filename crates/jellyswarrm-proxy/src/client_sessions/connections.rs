@@ -19,11 +19,7 @@ pub(crate) enum SendError {
     Backpressure,
 }
 
-impl std::fmt::Debug for SendError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(self, f)
-    }
-}
+crate::domain::debug_as_display!(SendError);
 
 #[derive(Clone, Default)]
 pub(crate) struct ConnectionHub(Arc<Mutex<HashMap<String, Connection>>>);

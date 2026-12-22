@@ -32,8 +32,8 @@ fn tmdb_movie_observation(virtual_media_id: &str, provider_id: &str) -> MediaObs
         virtual_media_id: virtual_media_id.into(),
         kind: MediaKind::Movie,
         aliases: BTreeSet::from([MediaAlias {
-            provider: crate::media::identity::MediaProvider::Tmdb,
-            kind: crate::media::identity::MediaKind::Movie,
+            provider: jellyswarrm_media::MediaProvider::Tmdb,
+            kind: jellyswarrm_media::MediaKind::Movie,
             provider_id: provider_id.to_string(),
         }]),
     }
@@ -669,8 +669,8 @@ async fn parent_navigation_accepts_filtered_subsets_but_rejects_incomparable_gro
                 virtual_media_id: mapping.virtual_media_id,
                 kind: MediaKind::Series,
                 aliases: BTreeSet::from([MediaAlias {
-                    provider: crate::media::identity::MediaProvider::Tmdb,
-                    kind: crate::media::identity::MediaKind::Series,
+                    provider: jellyswarrm_media::MediaProvider::Tmdb,
+                    kind: jellyswarrm_media::MediaKind::Series,
                     provider_id: "42".into(),
                 }]),
             }],
@@ -744,6 +744,30 @@ async fn test_media_storage_service() {
         retrieved_mapping.original_media_id.as_str(),
         "original-media-123"
     );
+}
+
+#[tokio::test]
+async fn stored_virtual_ids_are_read_back_verbatim() {
+    // Dashed and uppercase: reading a row must not normalize the ID it holds.
+    const RAW: &str = "550E8400-E29B-41D4-A716-446655440000";
+    let (pool, service) = migrated_service().await;
+    let server = create_test_server_with_url(&pool, "http://verbatim:8096").await;
+    let original = "original".into();
+    service
+        .get_or_create_media_mapping(&original, &server)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE media_mappings SET virtual_media_id = ?")
+        .bind(RAW)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mapping = service
+        .get_media_mapping_by_original(&original, server.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(mapping.virtual_media_id.as_str(), RAW);
 }
 
 #[tokio::test]
@@ -1681,8 +1705,8 @@ async fn rebuilding_one_scope_does_not_move_another_scopes_source_routes() {
     let split_generation = service.begin_media_reconciliation().await.unwrap();
     let mut split_snapshots = snapshots();
     split_snapshots[1].observations[0].aliases = BTreeSet::from([MediaAlias {
-        provider: crate::media::identity::MediaProvider::Tmdb,
-        kind: crate::media::identity::MediaKind::Movie,
+        provider: jellyswarrm_media::MediaProvider::Tmdb,
+        kind: jellyswarrm_media::MediaKind::Movie,
         provider_id: "99".to_string(),
     }]);
     service
@@ -1717,32 +1741,23 @@ async fn batched_mappings_match_single_mappings_and_skip_existing_ones() {
         "00000000000000000000000000000002",
         "00000000000000000000000000000003",
     ];
-    let missing = service.prefetch_media_mappings(ids, &server).await.unwrap();
+    let wanted = || ids.map(jellyswarrm_media::normalize_media_id).into();
+    let found = service.virtual_media_ids(wanted(), &server).await.unwrap();
     assert_eq!(
-        missing.into_iter().collect::<Vec<_>>(),
+        found.created.iter().collect::<Vec<_>>(),
         [
             "00000000000000000000000000000002",
             "00000000000000000000000000000003"
         ]
     );
-    let missing = service.prefetch_media_mappings(ids, &server).await.unwrap();
-    service
-        .create_media_mappings(&missing, &server)
-        .await
-        .unwrap();
-    assert!(service
-        .prefetch_media_mappings(ids, &server)
-        .await
-        .unwrap()
-        .is_empty());
-    // Reading and creating scan pages must not populate the full-row cache.
-    service.original_mapping_cache.run_pending_tasks().await;
-    assert_eq!(service.original_mapping_cache.entry_count(), 1);
-    // Created again concurrently: the first mapping stays.
-    service
-        .create_media_mappings(&missing, &server)
-        .await
-        .unwrap();
+    assert_eq!(found.get(ids[0]), Some(existing.virtual_media_id.as_str()));
+    // Another process sees the same mappings.
+    let other = MediaStorageService::new(pool.clone());
+    let again = other.virtual_media_ids(wanted(), &server).await.unwrap();
+    assert!(again.created.is_empty());
+    for id in ids {
+        assert_eq!(again.get(id), found.get(id));
+    }
     for id in ids {
         let cached = service
             .get_or_create_media_mapping(&id.into(), &server)
@@ -1768,6 +1783,11 @@ async fn batched_mappings_match_single_mappings_and_skip_existing_ones() {
         .await
         .unwrap();
     assert_eq!(count, 3);
+    // A page of a scan must not displace the IDs clients ask for.
+    let page = (0..=500).map(|id| format!("scan-{id}")).collect();
+    other.virtual_media_ids(page, &server).await.unwrap();
+    other.virtual_ids.run_pending_tasks().await;
+    assert_eq!(other.virtual_ids.entry_count(), 3);
 }
 
 #[tokio::test]
@@ -2064,7 +2084,7 @@ async fn returning_backend_joins_existing_groups_across_batches() {
     for obs in &mut second.observations {
         obs.virtual_media_id = format!("other{}", obs.virtual_media_id.as_str()).into();
         let mut alias = obs.aliases.first().unwrap().clone();
-        alias.provider = crate::media::identity::MediaProvider::Imdb;
+        alias.provider = jellyswarrm_media::MediaProvider::Imdb;
         obs.aliases.insert(alias);
     }
     let generation = service.begin_media_reconciliation().await.unwrap();

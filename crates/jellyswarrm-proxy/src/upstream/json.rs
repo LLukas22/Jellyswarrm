@@ -15,12 +15,7 @@ pub(crate) enum JsonTransportError {
     RequestBody(#[from] JsonBodyError),
 }
 
-// Never render authenticated URLs, body excerpts, or underlying diagnostics.
-impl std::fmt::Debug for JsonTransportError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(self, f)
-    }
-}
+crate::domain::debug_as_display!(JsonTransportError);
 
 /// Keep the document intact until decoding, including duplicate DTO fields.
 /// Typed decoding and workflow failure policy belong to the application.

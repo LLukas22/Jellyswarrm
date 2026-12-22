@@ -6,15 +6,14 @@ use std::{
 };
 
 use sqlx::{sqlite::SqliteRow, Row, SqlitePool};
-use tracing::{debug, trace};
+use tracing::debug;
 
-use crate::domain::ids::{BackendItemId, ServerId, VirtualItemId};
+use crate::domain::ids::BackendItemId;
 use crate::persistence::epochs::EpochCache;
 use crate::servers::storage::Server;
-use crate::{
-    domain::security::generate_token,
-    media::identity::{MediaAlias, MediaKind, MediaObservation, StableMediaGroup},
-    media::scope::MediaCatalogScope,
+use crate::{domain::security::generate_token, media::scope::MediaCatalogScope};
+use jellyswarrm_media::{
+    MediaAlias, MediaKind, MediaObservation, ServerId, StableMediaGroup, VirtualItemId,
 };
 use moka::future::Cache;
 
@@ -37,11 +36,8 @@ struct ActiveMediaMember {
 #[derive(Debug, Clone)]
 pub(crate) struct MediaStorageService {
     pool: SqlitePool,
-    // Hot individual lookups only. Bulk scans keep their own page mappings.
-    original_mapping_cache: Cache<String, MediaMapping>,
-    /// ID-shaped strings translation does not map, such as server IDs, so a
-    /// page that contains them is not taken for one with new items.
-    unmapped_ids: Cache<String, ()>,
+    /// Virtual IDs by backend ID and server, for the documents clients ask for.
+    virtual_ids: Cache<String, String>,
     media_version_reconciliation: Arc<tokio::sync::Mutex<()>>,
     /// Reconciliation generations handed out from a block reserved in the
     /// persistent clock, so starting a scan does not write.
@@ -76,18 +72,13 @@ const VERSION_DOMAINS: &[&crate::persistence::epochs::Epoch] = &[
 
 mod inventory;
 mod mappings;
-pub(crate) use mappings::PageMappings;
 mod versions;
 
 impl MediaStorageService {
     pub(crate) fn new(pool: SqlitePool) -> Self {
         Self {
             pool,
-            original_mapping_cache: Cache::builder()
-                .time_to_live(Duration::from_secs(60 * 30))
-                .max_capacity(4096)
-                .build(),
-            unmapped_ids: Cache::builder()
+            virtual_ids: Cache::builder()
                 .time_to_live(Duration::from_secs(60 * 30))
                 .max_capacity(4096)
                 .build(),
@@ -110,26 +101,6 @@ impl MediaStorageService {
 }
 
 const IDLE: Duration = Duration::from_secs(60 * 30);
-
-fn find_index(parents: &mut [usize], index: usize) -> usize {
-    if parents[index] != index {
-        parents[index] = find_index(parents, parents[index]);
-    }
-    parents[index]
-}
-
-fn union_indexes(parents: &mut [usize], left: usize, right: usize) {
-    let left = find_index(parents, left);
-    let right = find_index(parents, right);
-    if left != right {
-        let (root, child) = if left < right {
-            (left, right)
-        } else {
-            (right, left)
-        };
-        parents[child] = root;
-    }
-}
 
 #[cfg(test)]
 mod tests;

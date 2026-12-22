@@ -13,10 +13,10 @@ use uuid::Uuid;
 
 use crate::persistence::epochs::EpochCache;
 use crate::{
-    domain::ids::ServerId,
     media::storage::{MappedMember, MediaStorageService},
     servers::storage::ServerStorageService,
 };
+use jellyswarrm_media::ServerId;
 
 pub(crate) fn normalize_library_id(id: &str) -> String {
     match Uuid::parse_str(id) {

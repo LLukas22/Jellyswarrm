@@ -1,110 +1,62 @@
-//! Centralize JSON/URL field names and matching rules used by translation.
-use std::{collections::HashSet, sync::LazyLock};
+//! JSON field names that carry IDs, URLs or permissions. Matched in any case.
 
-/// A struct for case-insensitive field name matching
-pub(crate) struct FieldMatcher {
-    fields: HashSet<String>,
-}
+pub(super) const ID_FIELDS: &[&str] = &[
+    "Id",
+    "AlbumId",
+    "ItemId",
+    "ParentId",
+    "SeriesId",
+    "ChannelId",
+    "ProgramId",
+    "TimerId",
+    "SeriesTimerId",
+    "SeasonId",
+    "MediaSourceId",
+    "PlaylistItemId",
+];
 
-impl FieldMatcher {
-    /// Create a new FieldMatcher with the given field names
-    pub(crate) fn new(fields: &[&str]) -> Self {
-        Self {
-            fields: fields.iter().map(|s| s.to_string()).collect(),
-        }
-    }
+pub(super) const SESSION_FIELDS: &[&str] = &["SessionId", "PlaySessionId"];
 
-    /// Check if a field name matches any of the stored fields (case-insensitive)
-    pub(crate) fn contains(&self, field_name: &str) -> bool {
-        self.fields
-            .iter()
-            .any(|field| field.eq_ignore_ascii_case(field_name))
-    }
-}
+pub(super) const USER_FIELDS: &[&str] = &["UserId"];
 
-// Static field matchers for different field types
-pub(crate) static ID_FIELDS: LazyLock<FieldMatcher> = LazyLock::new(|| {
-    FieldMatcher::new(&[
-        "Id",
-        "AlbumId",
-        "ItemId",
-        "ParentId",
-        "SeriesId",
-        "ChannelId",
-        "ProgramId",
-        "TimerId",
-        "SeriesTimerId",
-        "SeasonId",
-        "MediaSourceId",
-        "PlaylistItemId",
-    ])
-});
+/// Media IDs only responses carry, besides [`ID_FIELDS`].
+pub(super) const RESPONSE_MEDIA_ID_FIELDS: &[&str] = &[
+    "Etag",
+    "DisplayPreferencesId",
+    "ParentLogoItemId",
+    "ParentBackdropItemId",
+    "ParentLogoImageTag",
+    "ParentPrimaryImageItemId",
+    "ParentPrimaryImageTag",
+    "ParentThumbItemId",
+    "ParentThumbImageTag",
+    "SeriesPrimaryImageTag",
+    "ImageTag",
+];
 
-pub(crate) static SESSION_FIELDS: LazyLock<FieldMatcher> =
-    LazyLock::new(|| FieldMatcher::new(&["SessionId", "PlaySessionId"]));
+pub(super) const DELIVERY_URL_FIELDS: &[&str] = &["DeliveryUrl", "TranscodingUrl", "StreamUrl"];
 
-pub(crate) static USER_FIELDS: LazyLock<FieldMatcher> =
-    LazyLock::new(|| FieldMatcher::new(&["UserId"]));
+pub(super) const DISABLED_BOOL_FIELDS: &[&str] = &["CanDelete", "CanDownload"];
 
-pub(crate) static RESPONSE_MEDIA_ID_FIELDS: LazyLock<FieldMatcher> = LazyLock::new(|| {
-    FieldMatcher::new(&[
-        "Id",
-        "AlbumId",
-        "ItemId",
-        "ParentId",
-        "SeriesId",
-        "ChannelId",
-        "ProgramId",
-        "TimerId",
-        "SeriesTimerId",
-        "SeasonId",
-        "MediaSourceId",
-        "PlaylistItemId",
-        "Etag",
-        "DisplayPreferencesId",
-        "ParentLogoItemId",
-        "ParentBackdropItemId",
-        "ParentLogoImageTag",
-        "ParentPrimaryImageItemId",
-        "ParentPrimaryImageTag",
-        "ParentThumbItemId",
-        "ParentThumbImageTag",
-        "SeriesPrimaryImageTag",
-        "ImageTag",
-    ])
-});
+pub(super) const SERVER_ID_FIELDS: &[&str] = &["ServerId"];
 
-pub(crate) static DELIVERY_URL_FIELDS: LazyLock<FieldMatcher> =
-    LazyLock::new(|| FieldMatcher::new(&["DeliveryUrl", "TranscodingUrl", "StreamUrl"]));
-
-pub(crate) static DISABLED_BOOL_FIELDS: LazyLock<FieldMatcher> =
-    LazyLock::new(|| FieldMatcher::new(&["CanDelete", "CanDownload"]));
-
-pub(crate) static SERVER_ID_FIELDS: LazyLock<FieldMatcher> =
-    LazyLock::new(|| FieldMatcher::new(&["ServerId"]));
-
-pub(crate) static MEDIA_ID_ARRAY_FIELDS: LazyLock<FieldMatcher> = LazyLock::new(|| {
-    FieldMatcher::new(&[
-        "BackdropImageTags",
-        "ParentBackdropImageTags",
-        // KodiSyncQueue returns bare item IDs, not BaseItemDto objects.
-        "ItemsAdded",
-        "ItemsUpdated",
-        "ItemsRemoved",
-    ])
-});
+pub(super) const MEDIA_ID_ARRAY_FIELDS: &[&str] = &[
+    "BackdropImageTags",
+    "ParentBackdropImageTags",
+    // KodiSyncQueue returns bare item IDs, not BaseItemDto objects.
+    "ItemsAdded",
+    "ItemsUpdated",
+    "ItemsRemoved",
+];
 
 /// JSON array parents whose string items are media IDs (e.g.
 /// `CreatePlaylistDto { Ids: [...] }`). Array items carry the index as key,
-/// so they cannot be matched via `ID_FIELDS` and need parent-path matching.
-pub(crate) static MEDIA_ID_LIST_PARENT_FIELDS: LazyLock<FieldMatcher> =
-    LazyLock::new(|| FieldMatcher::new(&["Ids", "ItemIds", "EntryIds", "PlaylistItemIds"]));
+/// so the name of the array decides.
+pub(super) const MEDIA_ID_LIST_PARENT_FIELDS: &[&str] =
+    &["Ids", "ItemIds", "EntryIds", "PlaylistItemIds"];
 
-pub(crate) static MEDIA_ID_MAP_VALUE_FIELDS: LazyLock<FieldMatcher> =
-    LazyLock::new(|| FieldMatcher::new(&["ImageTags"]));
+pub(super) const MEDIA_ID_MAP_VALUE_FIELDS: &[&str] = &["ImageTags"];
 
-pub(crate) static MEDIA_ID_MAP_KEY_FIELDS: LazyLock<FieldMatcher> =
-    LazyLock::new(|| FieldMatcher::new(&["Trickplay"]));
+pub(super) const MEDIA_ID_MAP_KEY_FIELDS: &[&str] = &["Trickplay"];
 
-pub(crate) static MEDIA_ID_NESTED_MAP_KEY_FIELDS: LazyLock<FieldMatcher> =
-    LazyLock::new(|| FieldMatcher::new(&["ImageBlurHashes"]));
+pub(super) const MEDIA_ID_NESTED_MAP_KEY_FIELDS: &[&str] = &["ImageBlurHashes"];

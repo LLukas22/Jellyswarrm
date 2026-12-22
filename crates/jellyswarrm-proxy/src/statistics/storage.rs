@@ -4,10 +4,8 @@ use super::{
     rankings::rank,
     HostReport, Statistics, Totals,
 };
-use crate::{
-    domain::ids::ServerId,
-    persistence::epochs::{self, EpochCache},
-};
+use crate::persistence::epochs::{self, EpochCache};
+use jellyswarrm_media::ServerId;
 use sqlx::{types::Json, SqlitePool};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
@@ -214,10 +212,8 @@ async fn blocking<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        config::MediaStreamingMode, persistence::MIGRATOR, protocol::models::MediaItem,
-        servers::ServerStorageService,
-    };
+    use crate::{config::MediaStreamingMode, persistence::MIGRATOR, servers::ServerStorageService};
+    use jellyswarrm_media::MediaItem;
     use serde_json::json;
 
     async fn service(names: &[&str]) -> (StatisticsService, Vec<ServerId>) {

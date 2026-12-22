@@ -1,6 +1,6 @@
 //! Translate request/response JSON fields, identifiers and URLs between the virtual
 //! server and a selected backend. JSON body framing lives in `protocol::body`.
-mod delivery_urls;
+pub(crate) mod delivery_urls;
 pub(crate) mod field_matcher;
 mod json_processor;
 pub(crate) mod request_analyzer;
@@ -10,11 +10,14 @@ pub(crate) mod url_processor;
 mod user_ids;
 
 pub(crate) use json_processor::ProcessingErrors;
-pub(crate) use json_processor::{analyze_json, process_json};
 pub(crate) use user_ids::UserIdError;
 
-mod pipeline;
-pub(crate) use pipeline::ProxyProcessors;
+/// Translation in every direction, shared by all workflows.
+pub(crate) struct ProxyProcessors {
+    pub(crate) request_processor: request_processor::RequestProcessor,
+    pub(crate) response_processor: response_processor::ResponseProcessor,
+    pub(crate) url_processor: url_processor::UrlProcessor,
+}
 
 /// A selection the target backend cannot serve because part of it lives on
 /// another backend. The message is safe and actionable for clients.
@@ -47,8 +50,4 @@ pub(crate) enum ProcessingError {
     JsonBody(#[from] crate::protocol::body::JsonBodyError),
 }
 
-impl std::fmt::Debug for ProcessingError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(self, f)
-    }
-}
+crate::domain::debug_as_display!(ProcessingError);

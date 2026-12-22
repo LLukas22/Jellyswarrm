@@ -12,7 +12,7 @@ use tokio::task;
 use tracing::info;
 
 use crate::{
-    auth::service::{LocalCredential, UserAuthorizationService},
+    auth::service::{LocalCredential, LocalUser, UserAuthorizationService},
     config::AdminCredentials,
 };
 
@@ -50,6 +50,17 @@ where
         match auth_session.user().await {
             Some(user) => Ok(AuthenticatedUser(user)),
             None => Err(StatusCode::UNAUTHORIZED),
+        }
+    }
+}
+
+impl From<LocalUser> for UiUser {
+    fn from(user: LocalUser) -> Self {
+        Self {
+            id: user.id,
+            username: user.original_username,
+            local_credential: user.local_credential,
+            role: UserRole::User,
         }
     }
 }
@@ -104,6 +115,15 @@ impl Backend {
             user_auth,
         }
     }
+
+    fn administrator(&self, username: String) -> UiUser {
+        UiUser {
+            id: "admin".into(),
+            username,
+            local_credential: LocalCredential::Password(self.credentials.password().into()),
+            role: UserRole::Admin,
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -128,14 +148,7 @@ impl AuthnBackend for Backend {
         if creds.username == self.credentials.username() && password == self.credentials.password()
         {
             info!("Admin authentication successful");
-            // If the password is correct, we return the default user.
-            let user = UiUser {
-                id: "admin".into(),
-                username: creds.username,
-                local_credential: LocalCredential::Password(self.credentials.password().into()),
-                role: UserRole::Admin,
-            };
-            return Ok(Some(user));
+            return Ok(Some(self.administrator(creds.username)));
         }
 
         if let Some(user) = self
@@ -144,13 +157,7 @@ impl AuthnBackend for Backend {
             .await?
         {
             info!("User authentication successful: {}", user.original_username);
-            let user = UiUser {
-                id: user.id,
-                username: user.original_username,
-                local_credential: user.local_credential,
-                role: UserRole::User,
-            };
-            return Ok(Some(user));
+            return Ok(Some(user.into()));
         }
 
         info!("Authentication failed for user: {}", creds.username);
@@ -162,25 +169,12 @@ impl AuthnBackend for Backend {
         user_id: &AuthUserId<Self>,
     ) -> Result<Option<Self::User>, Self::Error> {
         if user_id.as_str() == "admin" {
-            return Ok(Some(UiUser {
-                id: "admin".into(),
-                username: self.credentials.username().to_owned(),
-                local_credential: LocalCredential::Password(self.credentials.password().into()),
-                role: UserRole::Admin,
-            }));
+            let username = self.credentials.username().to_owned();
+            return Ok(Some(self.administrator(username)));
         }
 
-        if let Some(user) = self.user_auth.get_user_by_id(user_id).await? {
-            let user = UiUser {
-                id: user.id,
-                username: user.original_username,
-                local_credential: user.local_credential,
-                role: UserRole::User,
-            };
-            return Ok(Some(user));
-        }
-
-        Ok(None)
+        let user = self.user_auth.get_user_by_id(user_id).await?;
+        Ok(user.map(UiUser::from))
     }
 }
 

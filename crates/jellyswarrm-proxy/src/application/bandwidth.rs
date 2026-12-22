@@ -4,10 +4,11 @@
 use crate::{
     auth::UserAuthorizationService,
     bandwidth::{BandwidthService, DeviceSpeeds, Estimate},
-    domain::{ids::ServerId, user_id::UserId},
+    domain::user_id::UserId,
     protocol::url::join_server_url,
     servers::Server,
 };
+use jellyswarrm_media::ServerId;
 use moka::sync::Cache;
 use reqwest::header::AUTHORIZATION;
 use std::{

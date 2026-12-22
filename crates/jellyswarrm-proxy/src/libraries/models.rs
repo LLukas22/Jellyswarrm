@@ -1,6 +1,7 @@
 //! Virtual library records, assignment errors, grouping modes, and access-scoped resolution results.
 
-use crate::{domain::ids::ServerId, media::storage::MappedMember};
+use crate::media::storage::MappedMember;
+use jellyswarrm_media::ServerId;
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub(crate) struct AutomaticVirtualLibrary {

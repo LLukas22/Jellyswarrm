@@ -1,10 +1,8 @@
 //! Rank movies and series by how many hosts have them. Several editions on one
 //! host count once.
-use crate::media::{
-    grouping::MediaDedupPlan,
-    identity::{MediaAlias, MediaKind},
-};
+use crate::media::grouping::MediaDedupPlan;
 use jellyfin_api::models::BaseItem;
+use jellyswarrm_media::{MediaAlias, MediaKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -125,7 +123,7 @@ pub(super) fn rank(copies: Vec<HostedTitle>) -> Vec<RankedTitle> {
         (copy, aliases, fallback)
     });
     let mut titles = Vec::new();
-    for mut group in MediaDedupPlan::group(entries, false).into_groups() {
+    for mut group in MediaDedupPlan::group(entries).into_groups() {
         let title = &group.members[0].title;
         let mut row = RankedTitle {
             series: title.series,

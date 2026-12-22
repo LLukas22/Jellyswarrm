@@ -1,4 +1,4 @@
-//! Production adapter composition: route table, session/auth layers, URL-prefix
+//! Production adapter composition: route table, management mount, URL-prefix
 //! wrapping, and root monitoring endpoints. No listeners or background tasks.
 use super::{
     assets::index_handler, auth_keys, branding, client_sessions, forwarding, quick_connect,
@@ -11,54 +11,37 @@ use axum::{
     routing::{any, get, post},
     Router,
 };
-use axum_login::{
-    tower_sessions::{Expiry, SessionManagerLayer},
-    AuthManagerLayerBuilder,
-};
 use jellyswarrm_macros::lowercase_routes;
-use std::net::SocketAddr;
+use std::{net::SocketAddr, sync::Arc};
 use tower::ServiceBuilder;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
-use tower_sessions::cookie::Key;
-use tower_sessions_sqlx_store::SqliteStore;
 use tracing::info;
 
-use crate::{config::StartupConfig, ui::Backend};
+use crate::{auth::UserAuthorizationService, config::StartupConfig};
 
 /// Callers prepare/migrate storage and own task lifetimes. Tests and startup use
-/// the same routes, middleware order, session policy, prefix and health wiring.
+/// the same routes, middleware order, prefix and health wiring. `management`
+/// brings its own state and cookie sessions, so client API traffic avoids both.
 pub(crate) fn build_router(
     state: AppState,
+    management: Router,
     startup: &StartupConfig,
     pool: sqlx::SqlitePool,
-    session_store: SqliteStore,
     addr: SocketAddr,
 ) -> Router {
-    let session_layer = SessionManagerLayer::new(session_store)
-        .with_secure(false)
-        .with_same_site(tower_sessions::cookie::SameSite::Lax)
-        .with_expiry(Expiry::OnInactivity(time::Duration::days(1)))
-        .with_signed(Key::from(startup.session_key.as_slice()));
-    let management = super::state::ManagementState::from_ref(&state);
-    let backend = Backend::new(management.credentials, management.user_authorization);
-    let auth_layer = AuthManagerLayerBuilder::new(backend, session_layer).build();
-
-    // Only the management UI uses cookies, sessions and flash messages. Keeping
-    // their layers off the client API spares every media request their work
-    // (and a session-store read when a browser also holds a UI cookie).
-    let ui = crate::ui::ui_routes().layer(auth_layer);
+    let api_keys = Arc::<UserAuthorizationService>::from_ref(&state);
     let app = routes()
-        .nest(&format!("/{}", startup.ui_route), ui)
+        .with_state(state)
+        .nest(&format!("/{}", startup.ui_route), management)
         .layer(
             ServiceBuilder::new()
                 .layer(TraceLayer::new_for_http())
                 .layer(CorsLayer::permissive()),
         )
         .layer(middleware::from_fn_with_state(
-            std::sync::Arc::<crate::auth::UserAuthorizationService>::from_ref(&state),
+            api_keys,
             super::middleware::enforce_read_only_api_keys,
         ))
-        .with_state(state)
         .route("/GetUTCTime", get(syncplay::get_utc_time));
 
     wrap(

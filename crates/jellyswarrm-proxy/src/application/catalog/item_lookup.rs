@@ -1,5 +1,6 @@
 //! `Ids` is a lookup of client-facing identities, not a new deduplication scope.
 //! In particular, playback queues must not expand an aggregate into its copies.
+use crate::protocol::url::remove_query;
 use std::collections::{HashMap, HashSet};
 
 use crate::application::error::{ApplicationError, FailureStage};
@@ -10,12 +11,14 @@ use crate::{
     media::grouping::{merge_media_group, TaggedMediaItem},
     media::storage::{MediaMapping, MediaStorageService},
 };
+use jellyswarrm_catalog::{CatalogQuery, Pagination, ResponseShape, SortPolicy};
 
 use super::{
     fetch::{fetch_catalog, FetchMode},
-    finalize_items_response,
-    library_resolution::unique_targets,
-    postprocessing::{FederatedItems, ResponseShape, SortPolicy},
+    library_resolution::{unavailable_source_count, unique_targets},
+    postprocessing::FederatedItems,
+    read::{Sources, LOOKUP},
+    request_policy::CatalogRequestPolicy,
 };
 
 struct RequestedItem {
@@ -31,10 +34,11 @@ impl RequestedItems {
     pub(crate) async fn resolve(
         state: &MediaServices,
         request: &OperationRequest,
+        query: &CatalogQuery,
     ) -> Result<Option<Self>, ApplicationError> {
-        let url = request.original_request.url();
-        let ids = url
-            .query_pairs()
+        let ids = query
+            .parameters()
+            .iter()
             .filter(|(key, _)| key.eq_ignore_ascii_case("Ids"))
             .flat_map(|(_, value)| {
                 value
@@ -42,7 +46,6 @@ impl RequestedItems {
                     .map(str::trim)
                     .filter(|id| !id.is_empty())
                     .map(MediaStorageService::normalize_uuid)
-                    .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
         let mut seen = HashSet::new();
@@ -115,8 +118,8 @@ impl RequestedItems {
     pub(super) async fn read(
         mut self,
         state: &MediaServices,
-        mut request: OperationRequest,
-        query: super::query::CatalogQuery,
+        request: OperationRequest,
+        mut query: CatalogQuery,
     ) -> Result<serde_json::Value, ApplicationError> {
         if !state.catalog_snapshots.caching_enabled()
             || request.context.access_scope().is_none()
@@ -132,34 +135,21 @@ impl RequestedItems {
                 }
             })
         {
-            return self.fetch(state, request).await;
+            return self.fetch(state, request, &query).await;
         }
-        let Some(mut original_request) = request.original_request.try_clone() else {
-            return self.fetch(state, request).await;
-        };
-        let pairs = original_request
-            .url()
-            .query_pairs()
-            .filter(|(k, _)| {
-                !["ids", "recursive", "startindex", "limit"]
-                    .iter()
-                    .any(|name| k.eq_ignore_ascii_case(name))
+        let mut parameters = query
+            .parameters()
+            .iter()
+            .filter(|(key, _)| {
+                !key.eq_ignore_ascii_case("Ids") && !key.eq_ignore_ascii_case("Recursive")
             })
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .cloned()
             .collect::<Vec<_>>();
-        original_request
-            .url_mut()
-            .query_pairs_mut()
-            .clear()
-            .extend_pairs(pairs)
-            .append_pair("Recursive", "true");
-        let probe = OperationRequest {
-            original_request,
-            context: request.context.clone(),
-            body_analysis: None,
-        };
+        parameters.push(("Recursive".into(), "true".into()));
+        let inventory =
+            CatalogQuery::new(query.path().to_owned(), parameters, Pagination::unbounded());
         let targets = unique_targets(
-            probe
+            request
                 .context
                 .backends()
                 .sessions
@@ -167,24 +157,23 @@ impl RequestedItems {
                 .unwrap_or_default(),
         )
         .collect::<Vec<_>>();
-        let (snapshot, _) = super::snapshots::SnapshotRequest::prepare(
+        let index = Sources::new(
             state,
-            &probe,
-            probe.catalog_query(),
+            &request,
             &targets,
-            super::library_resolution::unavailable_source_count(&probe, &targets),
-            "lookup",
+            unavailable_source_count(&request, &targets),
         )
-        .await;
+        .await
+        .index(inventory, LOOKUP);
         let ids = self
             .0
             .iter()
             .filter(|entry| !entry.members.is_empty())
             .map(|entry| entry.id.clone())
             .collect::<Vec<_>>();
-        let mut indexed = snapshot.indexed_items(state, &ids).await;
+        let mut indexed = index.items(state, &ids).await;
         if indexed.is_empty() {
-            return self.fetch(state, request).await;
+            return self.fetch(state, request, &query).await;
         }
         self.0
             .retain(|entry| !indexed.contains_key(&entry.id) && !entry.members.is_empty());
@@ -193,24 +182,10 @@ impl RequestedItems {
             .authorization()
             .and_then(|a| a.token_ref())
             .map(str::to_owned);
+        // Apply the client's window once, after restoring mixed hits and misses.
+        let page = std::mem::replace(&mut query.pagination, Pagination::unbounded());
         if !self.0.is_empty() {
-            // Apply the client's window once, after restoring mixed hits and misses.
-            let pairs = request
-                .original_request
-                .url()
-                .query_pairs()
-                .filter(|(k, _)| {
-                    !k.eq_ignore_ascii_case("StartIndex") && !k.eq_ignore_ascii_case("Limit")
-                })
-                .map(|(k, v)| (k.into_owned(), v.into_owned()))
-                .collect::<Vec<_>>();
-            request
-                .original_request
-                .url_mut()
-                .query_pairs_mut()
-                .clear()
-                .extend_pairs(pairs);
-            match self.fetch(state, request).await {
+            match self.fetch(state, request, &query).await {
                 Ok(mut result) => {
                     for item in result["Items"].as_array_mut().into_iter().flatten() {
                         if let Some(id) = item["Id"].as_str() {
@@ -223,7 +198,6 @@ impl RequestedItems {
             }
         }
         let total = indexed.len();
-        let page = query.pagination;
         let items = ids
             .iter()
             .filter_map(|id| indexed.remove(id))
@@ -245,14 +219,10 @@ impl RequestedItems {
         self,
         state: &MediaServices,
         request: OperationRequest,
+        query: &CatalogQuery,
     ) -> Result<serde_json::Value, ApplicationError> {
-        let mut policy = request.catalog_query().policy();
-        if !request
-            .original_request
-            .url()
-            .query_pairs()
-            .any(|(key, _)| key.eq_ignore_ascii_case("SortBy"))
-        {
+        let mut policy = CatalogRequestPolicy::from_query(query);
+        if !query.has("SortBy") {
             policy.sort = SortPolicy::PreserveUpstream;
         }
         let sessions = request
@@ -287,17 +257,10 @@ impl RequestedItems {
                 .original_request
                 .try_clone()
                 .ok_or(ApplicationError::MissingIdentity("cloneable batch request"))?;
-            let pairs = upstream_request
-                .url()
-                .query_pairs()
-                .filter(|(key, _)| !key.eq_ignore_ascii_case("Ids"))
-                .map(|(key, value)| (key.into_owned(), value.into_owned()))
-                .collect::<Vec<_>>();
+            remove_query(upstream_request.url_mut(), &["Ids"]);
             upstream_request
                 .url_mut()
                 .query_pairs_mut()
-                .clear()
-                .extend_pairs(pairs)
                 .append_pair("Ids", &ids.join(","));
             let policy = &policy;
             fetches.push(async move {
@@ -344,7 +307,7 @@ impl RequestedItems {
         if had_targets && !successful {
             return Err(ApplicationError::SourcesFailed(failures));
         }
-        let mut items: Vec<crate::media::presentation::CatalogItem> = Vec::new();
+        let mut items: Vec<jellyswarrm_catalog::CatalogItem> = Vec::new();
         for entry in self.0 {
             let mut members = entry
                 .members
@@ -394,14 +357,8 @@ impl RequestedItems {
             )
             .await?;
         }
-        let response = finalize_items_response(
-            state,
-            &request.original_request,
-            FederatedItems::from_merged_items(items),
-            &policy,
-            ResponseShape::Counted,
-        )
-        .await?;
+        let response =
+            FederatedItems::from_merged_items(items).into_json(&policy, ResponseShape::Counted)?;
         if let Some(token) = request
             .context
             .authorization()

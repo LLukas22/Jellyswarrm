@@ -2,13 +2,13 @@
 use std::{collections::HashMap, sync::Arc};
 
 use crate::{
-    auth::UserAuthorizationService,
-    domain::{
-        ids::ServerId,
-        security::{decrypt_password, HashedPassword},
+    auth::{
+        temporary_login::{AdminLoginError, AdminLogins},
+        UserAuthorizationService,
     },
-    servers::{storage::ServerAdmin, Server, ServerStorageService},
+    servers::{Server, ServerStorageService},
 };
+use jellyswarrm_media::ServerId;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DiscoveredBackendUser {
@@ -21,22 +21,19 @@ pub(crate) struct DiscoveredBackendUser {
 pub(crate) struct UserAdministration {
     servers: Arc<ServerStorageService>,
     users: Arc<UserAuthorizationService>,
-    admin_key: HashedPassword,
-    transport: reqwest::Client,
+    admins: AdminLogins,
 }
 
 impl UserAdministration {
     pub(crate) fn new(
         servers: Arc<ServerStorageService>,
         users: Arc<UserAuthorizationService>,
-        admin_key: HashedPassword,
-        transport: reqwest::Client,
+        admins: AdminLogins,
     ) -> Self {
         Self {
             servers,
             users,
-            admin_key,
-            transport,
+            admins,
         }
     }
 
@@ -51,13 +48,7 @@ impl UserAdministration {
             .await
             .map_err(|_| "Could not load server settings.")?
             .ok_or("Server removed. Reload the Users page.")?;
-        let admin = self
-            .servers
-            .get_server_admin(id)
-            .await
-            .map_err(|_| "Could not load admin credentials.")?
-            .ok_or("Set up admin credentials in Servers to browse these accounts.")?;
-        let remote = self.fetch_server_users(&server, &admin).await?;
+        let remote = self.fetch_server_users(&server).await?;
         let mut links = HashMap::<String, Vec<String>>::new();
         for (mapped, local) in self
             .users
@@ -89,43 +80,28 @@ impl UserAdministration {
     async fn fetch_server_users(
         &self,
         server: &Server,
-        admin: &ServerAdmin,
     ) -> Result<Vec<jellyfin_api::models::User>, &'static str> {
-        let password = decrypt_password(&admin.password, &self.admin_key)
-            .map_err(|_| "Could not decrypt server admin credentials.")?;
-        let client = jellyfin_api::JellyfinClient::new_with_client(
-            server.url.as_str(),
-            jellyfin_api::ClientInfo {
-                device_id: format!("jellyswarrm-discovery-{}", uuid::Uuid::new_v4()),
-                ..crate::config::CLIENT_INFO.clone()
-            },
-            self.transport.clone(),
-        )
-        .map_err(|_| "Check the server URL in Servers.")?;
-
-        let signed_in = client
-            .authenticate_by_name(&admin.username, password.as_str())
+        let login = self
+            .admins
+            .open(server, "discovery")
             .await
-            .map_err(|_| "Could not sign in. Check server availability and admin credentials.")?;
-
-        let users = if signed_in
-            .policy
-            .is_some_and(|policy| policy.is_administrator)
-        {
-            client
-                .get_users()
-                .await
-                .map_err(|_| "Could not load accounts. Check admin permissions.")
+            .map_err(|error| match error {
+                AdminLoginError::Storage(_) => "Could not load admin credentials.",
+                AdminLoginError::NotConfigured => {
+                    "Set up admin credentials in Servers to browse these accounts."
+                }
+                AdminLoginError::Decryption(_) => "Could not decrypt server admin credentials.",
+                AdminLoginError::Backend(_) => {
+                    "Could not sign in. Check server availability and admin credentials."
+                }
+            })?;
+        let users = if login.is_administrator() {
+            let users = login.client.get_users().await;
+            users.map_err(|_| "Could not load accounts. Check admin permissions.")
         } else {
             Err("The saved account needs administrator access.")
         };
-
-        if let Err(error) = client.logout().await {
-            tracing::debug!(
-                error = &error as &dyn std::error::Error,
-                "Could not close account discovery session"
-            );
-        }
+        login.close().await;
         users
     }
 }
@@ -135,7 +111,7 @@ mod tests {
     use super::*;
     use crate::{
         config::MediaStreamingMode,
-        domain::security::{encrypt_password, Password},
+        domain::security::{encrypt_password, HashedPassword, Password},
         persistence::MIGRATOR,
     };
     use wiremock::{
@@ -258,7 +234,11 @@ mod tests {
                 .mount(server)
                 .await;
         }
-        let admin = UserAdministration::new(servers, users, admin_key, reqwest::Client::new());
+        let admin = UserAdministration::new(
+            servers.clone(),
+            users,
+            AdminLogins::new(servers, admin_key, reqwest::Client::new()),
+        );
         let a = admin.discover_backend_users(s1_id).await.unwrap();
         let b = admin.discover_backend_users(s2_id).await.unwrap();
         assert_eq!(a.len(), 2);

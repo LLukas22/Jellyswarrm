@@ -2,14 +2,14 @@
 //! callers commit only after upstream success and response construction.
 use crate::{
     application::{details::sources::version_name, error::ApplicationError},
-    domain::ids::{BackendItemId, PlaybackSessionId, ServerId, ViewerId, VirtualItemId},
+    domain::ids::{BackendItemId, PlaybackSessionId, ViewerId},
     media::storage::{MediaStorageService, MediaVersionSourceObservation},
     playback::{PlaybackRegistry, PlaybackSession, PreparedLiveStream, RevisionedPlaybackSession},
-    protocol::models::MediaSource,
     protocol::routes::PlaybackSessionAction,
     servers::storage::Server,
-    translation::request_analyzer::RequestBodyAnalysisResult,
+    translation::request_analyzer::BodyClaims,
 };
+use jellyswarrm_media::{MediaSource, ServerId, VirtualItemId};
 
 /// The sole application owner of local binding writes. Call only at the
 /// operation's documented commit point, never during target planning.
@@ -166,27 +166,23 @@ mod reservation_tests {
 
 impl PendingPlaybackSessionUpdate {
     pub(crate) fn plan(
-        action: Option<PlaybackSessionAction>,
-        analysis: Option<&RequestBodyAnalysisResult>,
+        action: PlaybackSessionAction,
+        claims: &BodyClaims,
+        play_session: Option<&RevisionedPlaybackSession>,
         user_id: Option<&str>,
         server_id: ServerId,
         original_item_id: Option<&BackendItemId>,
     ) -> Option<Self> {
-        let result = analysis?;
-        match action? {
+        match action {
             PlaybackSessionAction::Start => Some(Self::Start(PlaybackSession {
-                session_id: result.requested_play_session_id.clone()?,
-                item_id: result.requested_play_item_id.clone()?,
+                session_id: claims.requested_play_session_id.clone()?,
+                item_id: claims.requested_play_item_id.clone()?,
                 user_id: user_id?.into(),
                 server_id,
                 original_item_id: original_item_id.cloned(),
             })),
-            PlaybackSessionAction::Refresh => {
-                Some(Self::Refresh(result.authoritative_play_session.clone()?))
-            }
-            PlaybackSessionAction::Remove => {
-                Some(Self::Remove(result.authoritative_play_session.clone()?))
-            }
+            PlaybackSessionAction::Refresh => Some(Self::Refresh(play_session?.clone())),
+            PlaybackSessionAction::Remove => Some(Self::Remove(play_session?.clone())),
         }
     }
 
@@ -289,7 +285,7 @@ mod tests {
     #[tokio::test]
     async fn refresh_and_remove_require_a_revisioned_lookup_and_commit_current_binding() {
         let storage = PlaybackRegistry::new();
-        let mut analysis = RequestBodyAnalysisResult {
+        let claims = BodyClaims {
             requested_play_session_id: Some("player".into()),
             requested_play_item_id: Some("item".into()),
             ..Default::default()
@@ -299,8 +295,9 @@ mod tests {
             PlaybackSessionAction::Remove,
         ] {
             assert!(PendingPlaybackSessionUpdate::plan(
-                Some(action),
-                Some(&analysis),
+                action,
+                &claims,
+                None,
                 Some("viewer"),
                 ServerId::new(1),
                 None
@@ -308,18 +305,15 @@ mod tests {
             .is_none());
         }
         storage.add_session(session("item")).await;
-        analysis.authoritative_play_session = storage
+        let play_session = storage
             .resolve_report_session("player", "viewer")
             .await
             .unwrap();
-        let before = analysis
-            .authoritative_play_session
-            .as_ref()
-            .unwrap()
-            .revision();
+        let before = play_session.as_ref().unwrap().revision();
         let refresh = PendingPlaybackSessionUpdate::plan(
-            Some(PlaybackSessionAction::Refresh),
-            Some(&analysis),
+            PlaybackSessionAction::Refresh,
+            &claims,
+            play_session.as_ref(),
             Some("viewer"),
             ServerId::new(1),
             None,
@@ -337,8 +331,9 @@ mod tests {
             before
         );
         let remove = PendingPlaybackSessionUpdate::plan(
-            Some(PlaybackSessionAction::Remove),
-            Some(&analysis),
+            PlaybackSessionAction::Remove,
+            &claims,
+            play_session.as_ref(),
             Some("viewer"),
             ServerId::new(1),
             None,
@@ -363,13 +358,10 @@ mod tests {
             .unwrap()
             .unwrap();
         let revision = old.revision();
-        let analysis = RequestBodyAnalysisResult {
-            authoritative_play_session: Some(old),
-            ..Default::default()
-        };
         let pending = PendingPlaybackSessionUpdate::plan(
-            Some(PlaybackSessionAction::Remove),
-            Some(&analysis),
+            PlaybackSessionAction::Remove,
+            &BodyClaims::default(),
+            Some(&old),
             Some("viewer"),
             ServerId::new(1),
             None,
@@ -422,14 +414,15 @@ mod tests {
     #[tokio::test]
     async fn planning_start_does_not_publish_binding_before_commit() {
         let storage = PlaybackRegistry::new();
-        let analysis = RequestBodyAnalysisResult {
+        let claims = BodyClaims {
             requested_play_session_id: Some("player".into()),
             requested_play_item_id: Some("item".into()),
             ..Default::default()
         };
         let pending = PendingPlaybackSessionUpdate::plan(
-            Some(PlaybackSessionAction::Start),
-            Some(&analysis),
+            PlaybackSessionAction::Start,
+            &claims,
+            None,
             Some("viewer"),
             ServerId::new(1),
             Some(&"upstream-item".into()),

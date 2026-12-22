@@ -1,4 +1,5 @@
 //! Parse and render Jellyfin authorization headers and their client/device metadata.
+use super::device::Device;
 use percent_encoding::percent_decode_str;
 use std::fmt;
 
@@ -13,6 +14,15 @@ pub(crate) struct Authorization {
 }
 
 impl Authorization {
+    pub(crate) fn device(&self) -> Device {
+        Device {
+            client: self.client.clone(),
+            device: self.device.clone(),
+            device_id: self.device_id.clone(),
+            version: self.version.clone(),
+        }
+    }
+
     /// Parse authorization header with support for MediaBrowser and Emby prefixes
     pub(crate) fn parse(header_value: &str) -> Result<Self, String> {
         Self::parse_with_legacy(header_value, false)
@@ -45,28 +55,6 @@ impl Authorization {
             })
     }
 
-    /// The caller's proxy token: credential headers first, then bare token headers.
-    pub(crate) fn token_from_headers(headers: &http::HeaderMap) -> Option<String> {
-        let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
-        let token = |name: &str, legacy| {
-            Self::parse_request_header(header(name)?, legacy)
-                .ok()?
-                .token
-        };
-        token("authorization", false)
-            .or_else(|| token("x-emby-authorization", true))
-            .or_else(|| {
-                header("x-mediabrowser-token")
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-            })
-            .or_else(|| {
-                header("x-emby-token")
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-            })
-    }
-
     fn parse_internal(
         header_value: &str,
         enable_legacy: bool,
@@ -94,13 +82,7 @@ impl Authorization {
                 "Device" => device = percent_decode_str(&value).decode_utf8_lossy().to_string(),
                 "DeviceId" => device_id = value,
                 "Version" => version = value,
-                "Token" => {
-                    if value.is_empty() {
-                        token = None;
-                    } else {
-                        token = Some(value);
-                    }
-                }
+                "Token" => token = Some(value).filter(|token| !token.is_empty()),
                 _ => {} // Ignore unknown parameters
             }
         }
@@ -125,29 +107,22 @@ impl Authorization {
 
     /// Convert to MediaBrowser authorization header string
     pub(crate) fn to_header_value(&self) -> String {
-        let mut result = format!(
-            "MediaBrowser Client=\"{}\", Device=\"{}\", DeviceId=\"{}\", Version=\"{}\"",
-            self.client, self.device, self.device_id, self.version
-        );
-
-        if let Some(token) = &self.token {
-            result.push_str(&format!(", Token=\"{token}\""));
-        }
-
-        result
+        self.header_value(self.token.as_deref())
     }
 
     /// Convert to a log-safe authorization header string with secrets redacted.
     pub(crate) fn to_redacted_header_value(&self) -> String {
+        self.header_value(self.token.as_ref().map(|_| "<redacted>"))
+    }
+
+    fn header_value(&self, token: Option<&str>) -> String {
         let mut result = format!(
             "MediaBrowser Client=\"{}\", Device=\"{}\", DeviceId=\"{}\", Version=\"{}\"",
             self.client, self.device, self.device_id, self.version
         );
-
-        if self.token.is_some() {
-            result.push_str(", Token=\"<redacted>\"");
+        if let Some(token) = token {
+            result.push_str(&format!(", Token=\"{token}\""));
         }
-
         result
     }
 
@@ -230,6 +205,7 @@ impl fmt::Display for Authorization {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::caller::JellyfinAuthorization;
 
     #[test]
     fn partial_headers_are_only_accepted_for_authenticated_requests() {
@@ -456,14 +432,14 @@ mod tests {
             ),
         );
         assert_eq!(
-            Authorization::token_from_headers(&headers).as_deref(),
+            JellyfinAuthorization::token_from_headers(&headers).as_deref(),
             Some("token-1")
         );
 
         let mut x_emby_token = http::HeaderMap::new();
         x_emby_token.insert("x-emby-token", http::HeaderValue::from_static("token-2"));
         assert_eq!(
-            Authorization::token_from_headers(&x_emby_token).as_deref(),
+            JellyfinAuthorization::token_from_headers(&x_emby_token).as_deref(),
             Some("token-2")
         );
 
@@ -473,7 +449,7 @@ mod tests {
             http::HeaderValue::from_static("token-3"),
         );
         assert_eq!(
-            Authorization::token_from_headers(&media_browser_token).as_deref(),
+            JellyfinAuthorization::token_from_headers(&media_browser_token).as_deref(),
             Some("token-3")
         );
     }

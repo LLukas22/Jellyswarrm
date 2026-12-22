@@ -1,5 +1,6 @@
 //! Incoming request identity, body translation, authorization, and playback-report regressions.
 use super::*;
+use crate::application::request::input::BodyKind;
 use crate::auth::service::LocalUser;
 use crate::http::incoming::{collect_operation as extract_request_infos, resolve_request_identity};
 use crate::protocol::authorization::Authorization;
@@ -7,6 +8,7 @@ use crate::protocol::caller::JellyfinAuthorization;
 use crate::protocol::device::Device;
 use crate::protocol::routes::{matches_case_insensitive, MEDIA_ID_PATH_TAGS, MEDIA_ID_QUERY_TAGS};
 use crate::protocol::url::contains_id;
+use crate::translation::request_analyzer::BodyClaims;
 use axum::{
     extract::{OriginalUri, Request},
     http,
@@ -38,12 +40,18 @@ async fn apply_to_request(
 // update another copy's playback state. Only top-level item/source fields route them.
 async fn resolve_playback_report_server(
     sessions: &Option<Vec<(AuthorizationSession, Server)>>,
-    analysis: &RequestBodyAnalysisResult,
+    claims: &BodyClaims,
+    binding: Option<&PlaybackSession>,
     state: &MediaServices,
 ) -> Result<(Server, Option<AuthorizationSession>, bool)> {
-    crate::application::playback::reports::resolve_server(sessions, analysis, &state.media_storage)
-        .await
-        .map(|target| (target.server, Some(target.session), true))
+    crate::application::playback::reports::resolve_server(
+        sessions,
+        claims,
+        binding,
+        &state.media_storage,
+    )
+    .await
+    .map(|target| (target.server, Some(target.session), true))
 }
 
 #[test]
@@ -77,10 +85,10 @@ fn media_id_tags_cover_audio_paths_and_item_id_queries() {
     ));
 }
 
-use crate::domain::ids::ServerId;
 use crate::playback::PlaybackSession;
 use crate::test_support::adapters::AdapterFixture;
 use crate::{config::AppConfig, persistence::MIGRATOR};
+use jellyswarrm_media::ServerId;
 use sqlx::SqlitePool;
 use wiremock::{
     matchers::{header, method, path, query_param},
@@ -595,13 +603,13 @@ async fn playback_reports_route_without_cached_session_authority() {
                 "{path}: {case}"
             );
             let analysis = request.body_analysis.expect(case);
-            assert!(
-                analysis.authoritative_play_session.is_none(),
-                "{path}: {case}"
-            );
+            let BodyKind::Report { play_session, .. } = &analysis.kind else {
+                panic!("{path}: {case}: not a report");
+            };
+            assert!(play_session.is_none(), "{path}: {case}");
             if source_id.trim().is_empty() {
                 assert!(
-                    analysis.requested_play_source_id.is_none(),
+                    analysis.claims.requested_play_source_id.is_none(),
                     "{path}: {case}"
                 );
             }
@@ -611,13 +619,16 @@ async fn playback_reports_route_without_cached_session_authority() {
                 .is_some_and(|id| id.trim().is_empty())
             {
                 assert!(
-                    analysis.requested_play_session_id.is_none(),
+                    analysis.claims.requested_play_session_id.is_none(),
                     "{path}: {case}"
                 );
-                assert!(analysis.found_session_ids.is_empty(), "{path}: {case}");
+                assert!(
+                    analysis.claims.found_session_ids.is_empty(),
+                    "{path}: {case}"
+                );
             }
             let (selected, auth, matched) =
-                resolve_playback_report_server(&sessions, &analysis, &state)
+                resolve_playback_report_server(&sessions, &analysis.claims, None, &state)
                     .await
                     .unwrap_or_else(|error| panic!("{path}: {case}: {error}"));
             assert_eq!(selected.id, server.id, "{path}: {case}");
@@ -638,12 +649,12 @@ async fn playback_report_rejects_unavailable_or_conflicting_routes() {
         .await
         .unwrap();
     let sessions = Some(vec![(authorization_session(&caller), server.clone())]);
-    let analysis = RequestBodyAnalysisResult {
+    let claims = BodyClaims {
         requested_play_item_id: Some(item.virtual_media_id.clone()),
         ..Default::default()
     };
     assert_eq!(
-        resolve_playback_report_server(&sessions, &analysis, &state)
+        resolve_playback_report_server(&sessions, &claims, None, &state)
             .await
             .unwrap()
             .0
@@ -652,48 +663,41 @@ async fn playback_report_rejects_unavailable_or_conflicting_routes() {
         "item-only route"
     );
     assert!(
-        resolve_playback_report_server(&None, &analysis, &state)
+        resolve_playback_report_server(&None, &claims, None, &state)
             .await
             .is_err(),
         "missing authorization sessions"
     );
 
-    for (case, analysis) in [
-        (
-            "conflicting session authority",
-            RequestBodyAnalysisResult {
-                authoritative_play_session: Some(
-                    PlaybackSession {
-                        session_id: "known-session".into(),
-                        item_id: item.virtual_media_id.clone(),
-                        user_id: caller.id.clone(),
-                        server_id: ServerId::new(server.id.as_i64() + 1),
-                        original_item_id: None,
-                    }
-                    .into(),
-                ),
-                requested_play_item_id: Some(item.virtual_media_id.clone()),
-                ..Default::default()
-            },
-        ),
+    let conflicting = PlaybackSession {
+        session_id: "known-session".into(),
+        item_id: item.virtual_media_id.clone(),
+        user_id: caller.id.clone(),
+        server_id: ServerId::new(server.id.as_i64() + 1),
+        original_item_id: None,
+    };
+    for (case, claims, binding) in [
+        ("conflicting session authority", claims, Some(&conflicting)),
         (
             "unknown source",
-            RequestBodyAnalysisResult {
+            BodyClaims {
                 requested_play_source_id: Some("unknown-source".into()),
                 requested_play_item_id: Some(item.virtual_media_id.clone()),
                 ..Default::default()
             },
+            None,
         ),
         (
             "unknown item",
-            RequestBodyAnalysisResult {
+            BodyClaims {
                 requested_play_item_id: Some("unknown-item".into()),
-                ..analysis
+                ..Default::default()
             },
+            None,
         ),
     ] {
         assert!(
-            resolve_playback_report_server(&sessions, &analysis, &state)
+            resolve_playback_report_server(&sessions, &claims, binding, &state)
                 .await
                 .is_err(),
             "{case}"
@@ -703,8 +707,8 @@ async fn playback_report_rejects_unavailable_or_conflicting_routes() {
 
 #[tokio::test]
 async fn playback_report_rejects_ambiguous_aggregate_without_session_or_source() {
-    use crate::media::identity::{MediaAlias, MediaKind, MediaObservation, MediaProvider};
     use crate::media::storage::{MediaCatalogSnapshot, MediaVersionSourceObservation};
+    use jellyswarrm_media::{MediaAlias, MediaKind, MediaObservation, MediaProvider};
     use std::collections::BTreeSet;
 
     let state = media_fixture().await;
@@ -797,26 +801,30 @@ async fn playback_report_rejects_ambiguous_aggregate_without_session_or_source()
         .await
         .unwrap();
     let sessions = Some(sessions);
-    let mut analysis = RequestBodyAnalysisResult {
+    let mut claims = BodyClaims {
         requested_play_item_id: Some(aggregate_id),
         ..Default::default()
     };
-    assert!(resolve_playback_report_server(&sessions, &analysis, &state)
-        .await
-        .is_err());
-    analysis.requested_play_source_id = Some(source.virtual_media_id.clone());
+    assert!(
+        resolve_playback_report_server(&sessions, &claims, None, &state)
+            .await
+            .is_err()
+    );
+    claims.requested_play_source_id = Some(source.virtual_media_id.clone());
     assert_eq!(
-        resolve_playback_report_server(&sessions, &analysis, &state)
+        resolve_playback_report_server(&sessions, &claims, None, &state)
             .await
             .unwrap()
             .0
             .id,
         mappings[1].server_id
     );
-    analysis.requested_play_item_id = Some(mappings[0].virtual_media_id.clone());
-    assert!(resolve_playback_report_server(&sessions, &analysis, &state)
-        .await
-        .is_err());
+    claims.requested_play_item_id = Some(mappings[0].virtual_media_id.clone());
+    assert!(
+        resolve_playback_report_server(&sessions, &claims, None, &state)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -895,22 +903,20 @@ async fn blank_session_alias_does_not_clear_known_authority() {
             .unwrap();
         assert_eq!(
             analysis
+                .claims
                 .requested_play_session_id
                 .as_ref()
                 .map(|id| id.as_str()),
             Some("known-session")
         );
-        assert_eq!(
-            analysis
-                .authoritative_play_session
-                .as_ref()
-                .unwrap()
-                .session()
-                .session_id
-                .as_str(),
-            "known-session"
-        );
-        assert!(analysis.authoritative_play_session.is_some());
+        let BodyKind::Report {
+            play_session: Some(binding),
+            ..
+        } = &analysis.kind
+        else {
+            panic!("report without its session binding");
+        };
+        assert_eq!(binding.session().session_id.as_str(), "known-session");
     }
 }
 
@@ -940,4 +946,72 @@ async fn progress_rejects_a_session_owned_by_another_user() {
     let result = extract_request_infos(request, &state, Some(PlaybackSessionAction::Refresh)).await;
 
     assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn body_owner_is_resolved_unless_the_request_reports_playback() {
+    let state = media_fixture().await;
+    let caller = test_user(&state, "caller").await;
+    let server = playback_server(&state).await;
+    let item = state
+        .media_storage
+        .get_or_create_media_mapping(&"item".into(), &server)
+        .await
+        .unwrap()
+        .virtual_media_id
+        .into_string();
+    let body = serde_json::json!({
+        "ItemId": item, "Ids": [item, "unknown"], "NowPlayingQueue": [{"Id": item}]
+    });
+    for (path, action, owner) in [
+        ("/Playlists", None, Some(server.id)),
+        (
+            "/Sessions/Playing/Progress",
+            Some(PlaybackSessionAction::Refresh),
+            None,
+        ),
+    ] {
+        let request = json_post(path, &caller.fixture_token, body.clone());
+        let analysis = extract_request_infos(request, &state, action)
+            .await
+            .unwrap()
+            .body_analysis
+            .unwrap();
+        // Access validation still sees every claimed ID.
+        assert_eq!(analysis.claims.found_ids.len(), 4, "{path}");
+        match analysis.kind {
+            BodyKind::Report { json, .. } => {
+                assert!(action.is_some(), "{path}");
+                assert_eq!(json, body, "{path}");
+            }
+            BodyKind::Other { server } => {
+                assert!(action.is_none(), "{path}");
+                assert_eq!(server.map(|server| server.id), owner, "{path}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn unauthenticated_body_user_is_metadata_not_identity() {
+    let state = media_fixture().await;
+    let user = test_user(&state, "named").await;
+    let mut request = json_post(
+        "/ClientLog",
+        "unused",
+        serde_json::json!({"userid": user.id}),
+    );
+    request.headers_mut().remove("X-MediaBrowser-Token");
+
+    let request = extract_request_infos(request, &state, None).await.unwrap();
+
+    assert_eq!(request.context.user().unwrap().id, user.id);
+    assert!(request.context.authorization().is_none());
+    assert!(request.context.backends().sessions.is_none());
+    assert!(request
+        .context
+        .access_scope()
+        .unwrap()
+        .server_ids()
+        .is_empty());
 }

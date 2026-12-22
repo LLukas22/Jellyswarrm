@@ -1,5 +1,6 @@
 //! Reconcile complete or partial catalog evidence and rebuild stable media groups atomically.
 use super::*;
+use crate::media::disjoint::DisjointSets;
 
 /// Rows per batched statement: at most five bound values each, well under
 /// SQLite's variable limit.
@@ -674,7 +675,9 @@ impl MediaStorageService {
                     member: ActiveMediaMember {
                         mapping_id,
                         group_id: row.try_get("group_id")?,
-                        virtual_media_id: row.try_get("virtual_media_id")?,
+                        virtual_media_id: VirtualItemId::from(
+                            row.try_get::<String, _>("virtual_media_id")?,
+                        ),
                         server_id: ServerId::new(row.try_get("server_id")?),
                         aliases: BTreeSet::new(),
                     },
@@ -793,7 +796,7 @@ impl MediaStorageService {
             stored_groups.insert(
                 row.get::<i64, _>(0),
                 StableMediaGroup {
-                    virtual_media_id: row.get(1),
+                    virtual_media_id: VirtualItemId::from(row.get::<String, _>(1)),
                     active_member_count: 0,
                     ambiguous: row.get(2),
                     published: row.get(3),
@@ -817,20 +820,19 @@ impl MediaStorageService {
                 plan.clear.push(entry.member.mapping_id);
             }
         }
-        let mut parents = (0..members.len()).collect::<Vec<_>>();
+        let mut sets = DisjointSets::new(members.len());
         let mut alias_owners = HashMap::new();
         for (index, member) in members.iter().enumerate() {
             for alias in &member.aliases {
                 if let Some(owner) = alias_owners.insert(alias, index) {
-                    union_indexes(&mut parents, owner, index);
+                    sets.union(owner, index);
                 }
             }
         }
         drop(alias_owners);
         let mut components = HashMap::<usize, Vec<usize>>::new();
         for index in 0..members.len() {
-            let root = find_index(&mut parents, index);
-            components.entry(root).or_default().push(index);
+            components.entry(sets.find(index)).or_default().push(index);
         }
         let mut components = components.into_values().collect::<Vec<_>>();
         components.sort_by_cached_key(|component| {
@@ -889,8 +891,8 @@ impl MediaStorageService {
             // member has the exact same numbered, provider-matched series identity.
             let numbered_episode = component_aliases.len() == 1
                 && component_aliases.iter().next().is_some_and(|alias| {
-                    alias.kind == crate::media::identity::MediaKind::Episode
-                        && alias.provider == crate::media::identity::MediaProvider::SeriesGroup
+                    alias.kind == jellyswarrm_media::MediaKind::Episode
+                        && alias.provider == jellyswarrm_media::MediaProvider::SeriesGroup
                 });
             let server_count = component
                 .iter()

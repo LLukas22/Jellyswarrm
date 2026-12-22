@@ -1,9 +1,8 @@
 //! Show what every host holds, rank its titles and follow running scans.
 use crate::{
     application::admin::statistics::progress::{HostProgress, HostStage},
-    domain::ids::ServerId,
-    http::state::ManagementState,
     statistics::{rankings::RankedTitle, HostReport, Statistics, KINDS},
+    ui::state::ManagementState,
 };
 use askama::Template;
 use axum::{
@@ -11,6 +10,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use jellyswarrm_media::ServerId;
 use std::collections::{BTreeMap, HashMap};
 
 #[derive(Template)]

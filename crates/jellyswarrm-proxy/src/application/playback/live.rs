@@ -5,6 +5,7 @@
 use super::target::MediaTargetResolver;
 use crate::application::error::FailureStage;
 use crate::application::media_services::MediaServices;
+use crate::protocol::url::{query_values, remove_query};
 use hyper::StatusCode;
 use serde_json::Value;
 
@@ -16,38 +17,29 @@ use crate::{
         playback::{lifecycle::record_playback_sources, response::track_play_session},
         request::input::OperationRequest,
     },
+    libraries::service::VirtualLibraryAccessScope,
     protocol::body::set_json_body,
-    protocol::models::MediaSource,
     translation::{response_processor::ResponseProcessingProfile, url_processor::play_session_id},
 };
+use jellyswarrm_media::MediaSource;
 
 /// Virtualize opaque live IDs and their delivery URL references together.
 pub(crate) async fn prepare_live_source(
     state: &crate::playback::PlaybackRegistry,
-    source: &mut MediaSource,
+    source: &mut Value,
     user: &str,
     server: &crate::servers::storage::Server,
-) -> Result<Option<Arc<crate::playback::PreparedLiveStream>>, ApplicationError> {
-    let mut value = serde_json::to_value(&*source).map_err(ApplicationError::Serialization)?;
-    let Some(original) = value
-        .as_object()
-        .and_then(|object| {
-            object
-                .iter()
-                .find(|(key, _)| key.eq_ignore_ascii_case("LiveStreamId"))
-        })
-        .and_then(|(_, value)| value.as_str())
-        .filter(|id| !id.is_empty())
-        .map(str::to_string)
-    else {
-        return Ok(None);
-    };
+) -> Option<Arc<crate::playback::PreparedLiveStream>> {
+    let (_, original) = source
+        .as_object()?
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("LiveStreamId"))?;
+    let original = original.as_str().filter(|id| !id.is_empty())?;
     let plan = state
-        .prepare_live_binding(&original.as_str().into(), &user.into(), server.id)
+        .prepare_live_binding(&original.into(), &user.into(), server.id)
         .await;
-    rewrite_live_id(&mut value, plan.virtual_id());
-    *source = serde_json::from_value(value).map_err(ApplicationError::InvalidUpstreamJson)?;
-    Ok(Some(plan))
+    rewrite_live_id(source, plan.virtual_id());
+    Some(plan)
 }
 
 fn rewrite_live_id(value: &mut Value, id: &str) {
@@ -114,19 +106,14 @@ fn field(
     body: &Value,
     name: &str,
 ) -> Result<Option<String>, ApplicationError> {
-    let values = request
-        .url()
-        .query_pairs()
-        .filter(|(key, _)| key.eq_ignore_ascii_case(name))
-        .map(|(_, value)| value.into_owned())
-        .collect::<Vec<_>>();
-    if let Some(first) = values.first() {
-        if values.iter().any(|value| value != first) {
+    let mut values = query_values(request.url(), name);
+    if let Some(first) = values.next() {
+        if values.any(|value| value != first) {
             return Err(ApplicationError::InvalidInput(
                 "conflicting live query fields",
             ));
         }
-        return Ok(Some(first.clone()));
+        return Ok(Some(first.into_owned()));
     }
     let object = body.as_object().ok_or(ApplicationError::InvalidInput(
         "live body must be an object",
@@ -152,15 +139,39 @@ fn field(
     Ok(result)
 }
 
+/// Name upstream identities in the body, replacing every spelling of a field.
+fn set_fields(body: &mut Value, fields: &[(&str, &str)]) -> Result<(), ApplicationError> {
+    let object = body.as_object_mut().ok_or(ApplicationError::InvalidInput(
+        "live body must be an object",
+    ))?;
+    object.retain(|key, _| {
+        !fields
+            .iter()
+            .any(|(name, _)| key.eq_ignore_ascii_case(name))
+    });
+    object.extend(
+        fields
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), Value::String((*value).to_owned()))),
+    );
+    Ok(())
+}
+
+fn viewer_scope(
+    request: &OperationRequest,
+) -> Result<&VirtualLibraryAccessScope, ApplicationError> {
+    request.context.access_scope().ok_or_else(|| {
+        ApplicationError::MissingIdentity("live viewer scope")
+            .at(FailureStage::CallerAuthentication)
+    })
+}
+
 /// Execute a caller-owned live refresh or close against its bound owner.
 pub(crate) async fn post_live_stream_action(
     state: &MediaServices,
     preprocessed: OperationRequest,
 ) -> Result<LiveStreamActionResult, ApplicationError> {
-    let scope = preprocessed.context.access_scope().ok_or_else(|| {
-        ApplicationError::MissingIdentity("live viewer scope")
-            .at(FailureStage::CallerAuthentication)
-    })?;
+    let scope = viewer_scope(&preprocessed)?;
     let mut payload = body(&preprocessed.original_request)?;
     let id = field(&preprocessed.original_request, &payload, "LiveStreamId")?
         .ok_or(ApplicationError::InvalidInput("missing live identity"))?;
@@ -185,28 +196,15 @@ pub(crate) async fn post_live_stream_action(
         .trim_end_matches('/')
         .to_ascii_lowercase()
         .ends_with("/close");
-    let pairs = request
-        .url()
-        .query_pairs()
-        .filter(|(key, _)| !key.eq_ignore_ascii_case("LiveStreamId"))
-        .map(|(key, value)| (key.into_owned(), value.into_owned()))
-        .collect::<Vec<_>>();
+    remove_query(request.url_mut(), &["LiveStreamId"]);
     request
         .url_mut()
         .query_pairs_mut()
-        .clear()
-        .extend_pairs(pairs)
         .append_pair("LiveStreamId", &id);
-    let object = payload
-        .as_object_mut()
-        .ok_or(ApplicationError::InvalidInput(
-            "live body must be an object",
-        ))?;
-    object.retain(|key, _| !key.eq_ignore_ascii_case("LiveStreamId"));
-    object.insert(
-        "LiveStreamId".into(),
-        Value::String(binding.original_id.as_str().to_owned()),
-    );
+    set_fields(
+        &mut payload,
+        &[("LiveStreamId", binding.original_id.as_str())],
+    )?;
     set_json_body(&mut request, &payload)?;
     let request = state.request_builder().build(&target, &request).await?;
     if close {
@@ -239,10 +237,7 @@ pub(crate) async fn post_livestream_open(
     state: &MediaServices,
     preprocessed: OperationRequest,
 ) -> Result<Value, ApplicationError> {
-    let scope = preprocessed.context.access_scope().ok_or_else(|| {
-        ApplicationError::MissingIdentity("live viewer scope")
-            .at(FailureStage::CallerAuthentication)
-    })?;
+    let scope = viewer_scope(&preprocessed)?;
     let mut payload = body(&preprocessed.original_request)?;
     let session_id = play_session_id(preprocessed.original_request.url())
         .map_err(ApplicationError::InvalidRouting)?
@@ -256,7 +251,7 @@ pub(crate) async fn post_livestream_open(
         ))?;
     let item_id = field(&preprocessed.original_request, &payload, "ItemId")?
         .ok_or(ApplicationError::InvalidInput("missing live item"))?;
-    let item_id = crate::domain::ids::VirtualItemId::from(item_id).normalized();
+    let item_id = jellyswarrm_media::VirtualItemId::from(item_id).normalized();
     let item_id = &item_id;
     let viewer = crate::domain::ids::ViewerId::from(scope.user_id());
     let play_session = crate::domain::ids::PlaybackSessionId::from(session_id.as_str());
@@ -310,42 +305,20 @@ pub(crate) async fn post_livestream_open(
         .original_request
         .try_clone()
         .ok_or(ApplicationError::MissingIdentity("cloneable live request"))?;
-    let pairs = request
-        .url()
-        .query_pairs()
-        .filter(|(key, _)| {
-            !["ItemId", "PlaySessionId", "SessionId"]
-                .iter()
-                .any(|field| key.eq_ignore_ascii_case(field))
-        })
-        .map(|(key, value)| (key.into_owned(), value.into_owned()))
-        .collect::<Vec<_>>();
+    remove_query(request.url_mut(), &["ItemId", "PlaySessionId", "SessionId"]);
     request
         .url_mut()
         .query_pairs_mut()
-        .clear()
-        .extend_pairs(pairs)
         .append_pair("ItemId", member.virtual_media_id.as_str())
         .append_pair("PlaySessionId", &session_id);
-    let object = payload
-        .as_object_mut()
-        .ok_or(ApplicationError::InvalidInput(
-            "live body must be an object",
-        ))?;
-    object.retain(|key, _| {
-        !["ItemId", "UserId", "PlaySessionId"]
-            .iter()
-            .any(|field| key.eq_ignore_ascii_case(field))
-    });
-    object.insert(
-        "ItemId".into(),
-        Value::String(original_item_id.as_str().into()),
-    );
-    object.insert(
-        "UserId".into(),
-        Value::String(session.original_user_id.clone()),
-    );
-    object.insert("PlaySessionId".into(), Value::String(session_id.clone()));
+    set_fields(
+        &mut payload,
+        &[
+            ("ItemId", original_item_id.as_str()),
+            ("UserId", &session.original_user_id),
+            ("PlaySessionId", &session_id),
+        ],
+    )?;
     set_json_body(&mut request, &payload)?;
     let request = state.request_builder().build(&target, &request).await?;
     let token = preprocessed
@@ -356,16 +329,19 @@ pub(crate) async fn post_livestream_open(
         .execute_processed_json(request, server, ResponseProcessingProfile::Media, token)
         .await?;
     // Jellyfin returns a singular MediaSource here, not a PlaybackResponse.
-    let mut source: MediaSource = serde_json::from_value(response["MediaSource"].clone())
-        .map_err(ApplicationError::InvalidUpstreamJson)?;
+    let mut source = response
+        .get_mut("MediaSource")
+        .map(Value::take)
+        .unwrap_or_default();
     let live_plan = prepare_live_source(
         &state.playback_registry,
         &mut source,
         scope.user_id(),
         server,
     )
-    .await?;
-    let mut sources = vec![source];
+    .await;
+    let mut sources: Vec<MediaSource> =
+        vec![serde_json::from_value(source).map_err(ApplicationError::InvalidUpstreamJson)?];
     record_playback_sources(
         &state.media_storage,
         item_id,
@@ -378,8 +354,7 @@ pub(crate) async fn post_livestream_open(
     let source = sources.first().ok_or(ApplicationError::UnavailableOwner)?;
     response["MediaSource"] =
         serde_json::to_value(source).map_err(ApplicationError::Serialization)?;
-    // Finish all fallible work before publishing either live or ordinary bindings.
-    serde_json::to_vec(&response).map_err(ApplicationError::Serialization)?;
+    // All fallible work is done. Publish the live binding, then the ordinary ones.
     super::lifecycle::PlaybackLifecycle::new(&state.playback_registry)
         .commit_live(&live_plan.into_iter().collect::<Vec<_>>())
         .await

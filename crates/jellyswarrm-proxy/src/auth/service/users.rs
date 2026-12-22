@@ -299,7 +299,7 @@ impl UserAuthorizationService {
     /// Only accounts with a mapping to this server can contribute sightings.
     pub(crate) async fn mapped_users(
         &self,
-        server: crate::domain::ids::ServerId,
+        server: jellyswarrm_media::ServerId,
     ) -> Result<Vec<LocalUser>, sqlx::Error> {
         sqlx::query_as("SELECT u.id, u.original_username, u.original_password_hash, u.local_credential_kind, u.created_at, u.updated_at
             FROM users u JOIN server_mappings m ON m.user_id = u.id

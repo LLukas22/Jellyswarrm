@@ -2,20 +2,17 @@
 //! client starts playback without naming a version. Explicit sources, playback
 //! bindings and episode continuity remain authoritative, and a version the
 //! viewer chose earlier wins over the best one.
-use crate::{
-    application::{
-        error::ApplicationError,
-        media_services::MediaServices,
-        request::context::{AuthorizedTarget, RequestContext},
-    },
-    domain::ids::{ServerId, VirtualItemId},
+use super::target::remembered_target;
+use crate::application::{
+    error::ApplicationError,
+    media_services::MediaServices,
+    request::context::{AuthorizedTarget, RequestContext},
 };
+use jellyswarrm_media::{ServerId, VirtualItemId};
 use tracing::warn;
 
 /// The server of the viewer's earlier choice, otherwise of the best version
-/// the last default detail response preselected. Falls back to normal routing
-/// (`None`) when neither is known, the server no longer hosts a member, it is
-/// unhealthy, or the caller has no session on it.
+/// the last default detail response preselected.
 pub(crate) async fn preferred_target(
     state: &MediaServices,
     context: &RequestContext,
@@ -41,16 +38,7 @@ pub(crate) async fn preferred_target(
         .get_media_version_members(group.id)
         .await
         .map_err(ApplicationError::Storage)?;
-    if !members.iter().any(|member| member.server.id == server_id)
-        || !state
-            .server_storage
-            .server_status(server_id)
-            .await
-            .is_healthy()
-    {
-        return Ok(None);
-    }
-    Ok(context.target(server_id).ok())
+    Ok(remembered_target(&state.server_storage, context, &members, server_id).await)
 }
 
 /// Remember the server of a version the viewer started by naming it, so a

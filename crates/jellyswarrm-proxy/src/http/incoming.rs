@@ -1,8 +1,9 @@
 //! Convert incoming Axum requests into the buffered request form the application
-//! workflows operate on. Caller identity and backend collection live in
-//! `application::request::collect`.
+//! workflows operate on. The caller is identified before the body is read; body
+//! claims and backend collection live in `application::request::collect`.
 use anyhow::{anyhow, Result};
 use axum::{
+    body::Body,
     extract::{OriginalUri, Request},
     http,
 };
@@ -33,23 +34,45 @@ pub(crate) async fn resolve_request_identity(
     Ok(accounts::resolve_identity(headers, &request_url(uri)?, state).await?)
 }
 
-/// Buffer the request and collect its caller context in one step.
+/// Identify the caller, buffer the body and collect the caller context.
 pub(crate) async fn collect_operation(
     req: Request,
     state: &MediaServices,
     playback_session_action: Option<PlaybackSessionAction>,
 ) -> Result<OperationRequest> {
-    collect::operation(
-        into_buffered_request(req).await?,
-        state,
-        playback_session_action,
-    )
-    .await
+    let identity =
+        resolve_request_identity(req.headers(), req.uri(), &state.user_authorization).await?;
+    collect_admitted(req, identity, state, playback_session_action).await
 }
 
-/// Buffer the body and restore the full original URI (including the URL prefix,
-/// which `Router::nest` strips from `req.uri()`) on a `localhost` base.
-pub(crate) async fn into_buffered_request(req: Request) -> Result<reqwest::Request> {
+/// For a route whose access rule already resolved `identity` from this
+/// request's headers and URL, and admitted it before the body was read.
+pub(crate) async fn collect_admitted(
+    req: Request,
+    identity: RequestIdentity,
+    state: &MediaServices,
+    playback_session_action: Option<PlaybackSessionAction>,
+) -> Result<OperationRequest> {
+    let (mut request, body) = split_body(req)?;
+    // Before the body: the caller can log out while it uploads, and must not get
+    // a client session back afterwards.
+    if let (Some(user), Some(token)) = (
+        identity.user.as_ref(),
+        identity.auth.as_ref().and_then(|auth| auth.token_ref()),
+    ) {
+        state
+            .client_sessions
+            .ensure(user, token, identity.device.as_ref())
+            .await;
+    }
+    *request.body_mut() = Some(body.collect().await?.to_bytes().into());
+    collect::operation(request, identity, state, playback_session_action).await
+}
+
+/// Separate a request from its unread body. Restores the full original URI
+/// (including the URL prefix, which `Router::nest` strips from `req.uri()`) on a
+/// `localhost` base.
+fn split_body(req: Request) -> Result<(reqwest::Request, Body)> {
     let original_uri = req
         .extensions()
         .get::<OriginalUri>()
@@ -61,14 +84,53 @@ pub(crate) async fn into_buffered_request(req: Request) -> Result<reqwest::Reque
     let uri_with_host = http::uri::Builder::new()
         .scheme("http")
         .authority("localhost")
-        .path_and_query(path_and_query.to_string())
+        .path_and_query(path_and_query.clone())
         .build()?;
 
     let (parts, body) = req.into_parts();
-    let body_bytes = body.collect().await?.to_bytes();
+    let mut head = http::Request::from_parts(parts, reqwest::Body::default());
+    *head.uri_mut() = uri_with_host;
 
-    let mut http_req = http::Request::from_parts(parts, reqwest::Body::from(body_bytes));
-    *http_req.uri_mut() = uri_with_host;
+    Ok((reqwest::Request::try_from(head)?, body))
+}
 
-    Ok(reqwest::Request::try_from(http_req)?)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_facts_are_read_without_the_body() {
+        let original: http::Uri = "/Proxy/users/U/ITEMS?Ids=b&ids=a&Ids=b&SortBy=%C3%A4+x"
+            .parse()
+            .unwrap();
+        let unread = Body::from_stream(futures_util::stream::poll_fn(
+            |_| -> std::task::Poll<Option<Result<String, std::io::Error>>> {
+                panic!("the body was read")
+            },
+        ));
+        let request = Request::builder()
+            .method("REPORT")
+            // What `Router::nest` leaves of the original.
+            .uri("/users/U/ITEMS?Ids=b&ids=a&Ids=b&SortBy=%C3%A4+x")
+            .header("Range", "bytes=0-1")
+            .header("If-None-Match", "\"one\"")
+            .header("If-None-Match", "\"two\"")
+            .extension(OriginalUri(original.clone()))
+            .body(unread)
+            .unwrap();
+
+        let (request, _body) = split_body(request).unwrap();
+
+        assert_eq!(request.method(), "REPORT");
+        assert_eq!(
+            &request.url()[url::Position::BeforePath..],
+            original.to_string()
+        );
+        assert_eq!(request.headers()["range"], "bytes=0-1");
+        let validators = request.headers().get_all("if-none-match");
+        assert_eq!(
+            validators.iter().collect::<Vec<_>>(),
+            ["\"one\"", "\"two\""]
+        );
+    }
 }

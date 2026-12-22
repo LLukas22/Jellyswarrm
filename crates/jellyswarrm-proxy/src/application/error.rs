@@ -174,6 +174,16 @@ impl From<crate::application::request::UpstreamBuildError> for ApplicationError 
     }
 }
 
+impl From<jellyswarrm_catalog::CatalogError> for ApplicationError {
+    fn from(error: jellyswarrm_catalog::CatalogError) -> Self {
+        use jellyswarrm_catalog::CatalogError;
+        match error {
+            CatalogError::Serialization(error) => Self::Serialization(error),
+            CatalogError::InvalidListing(_) => Self::Internal(error.into()),
+        }
+    }
+}
+
 impl From<JsonTransportError> for ApplicationError {
     fn from(error: JsonTransportError) -> Self {
         match error {
@@ -268,11 +278,7 @@ impl fmt::Display for ApplicationError {
     }
 }
 
-impl fmt::Debug for ApplicationError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self, f)
-    }
-}
+crate::domain::debug_as_display!(ApplicationError);
 
 impl Error for ApplicationError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {

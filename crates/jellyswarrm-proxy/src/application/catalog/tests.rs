@@ -5,137 +5,17 @@ use super::as_json::{
     get_virtual_library_items,
 };
 use super::*;
-use crate::application::catalog::library_resolution::ResolvedCatalogParent;
-use crate::{
-    auth::service::AuthorizationSession, config::AppConfig,
-    libraries::service::VirtualLibraryAccessScope, persistence::MIGRATOR, protocol::device::Device,
-    servers::storage::Server, test_support::MediaFixture,
+use crate::application::catalog::library_resolution::{
+    resolve_catalog_plan, CatalogFetchTarget, CatalogPlan, ResolvedCatalogParent,
 };
+use crate::{libraries::service::VirtualLibraryAccessScope, test_support::catalog::*};
+use fetch::{fetch_catalog, FetchMode};
+use request_policy::CatalogRequestPolicy;
 use serde_json::{json, Value};
 use wiremock::{
     matchers::{method, path, query_param},
-    Mock, MockServer, ResponseTemplate,
+    Mock, ResponseTemplate,
 };
-
-pub(crate) async fn setup() -> (
-    MediaFixture,
-    sqlx::SqlitePool,
-    Vec<(AuthorizationSession, Server)>,
-    Vec<MockServer>,
-) {
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .unwrap();
-    setup_with_pool(pool).await
-}
-
-/// [`setup`] on a given, empty database.
-pub(crate) async fn setup_with_pool(
-    pool: sqlx::SqlitePool,
-) -> (
-    MediaFixture,
-    sqlx::SqlitePool,
-    Vec<(AuthorizationSession, Server)>,
-    Vec<MockServer>,
-) {
-    setup_servers(pool, 2).await
-}
-
-pub(super) async fn setup_servers(
-    pool: sqlx::SqlitePool,
-    count: usize,
-) -> (
-    MediaFixture,
-    sqlx::SqlitePool,
-    Vec<(AuthorizationSession, Server)>,
-    Vec<MockServer>,
-) {
-    MIGRATOR.run(&pool).await.unwrap();
-    let state = MediaFixture::new(
-        pool.clone(),
-        AppConfig {
-            deduplicate_media: true,
-            merge_libraries: false,
-            ..AppConfig::default()
-        },
-    );
-    let mut sessions = Vec::new();
-    let mut upstreams = Vec::new();
-    for index in 0..count {
-        let upstream = MockServer::start().await;
-        let row = sqlx::query("INSERT INTO servers (name, url, priority, created_at, updated_at) VALUES (?, ?, 100, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) RETURNING *")
-            .bind(format!("Server {index}"))
-            .bind(upstream.uri())
-            .fetch_one(&pool).await.unwrap();
-        let server = Server::from_row(row).unwrap();
-        sessions.push((
-            AuthorizationSession {
-                user_id: "viewer".into(),
-                device: Device {
-                    client: "test".into(),
-                    device: "test".into(),
-                    device_id: "test".into(),
-                    version: "1".into(),
-                },
-                upstream_device_id: None,
-                jellyfin_token: "upstream-token".into(),
-                original_user_id: "backend-user".into(),
-            },
-            server,
-        ));
-        upstreams.push(upstream);
-    }
-    (state, pool, sessions, upstreams)
-}
-
-pub(crate) async fn fixture_member_parent_ids(
-    state: &MediaFixture,
-    sessions: &[(AuthorizationSession, Server)],
-    original_parent_id: &str,
-) -> std::collections::HashMap<crate::domain::ids::ServerId, String> {
-    let mut ids = std::collections::HashMap::new();
-    for (_, server) in sessions {
-        let mapping = state
-            .media_storage
-            .get_or_create_media_mapping(&original_parent_id.into(), server)
-            .await
-            .unwrap();
-        ids.insert(server.id, mapping.virtual_media_id.into_string());
-    }
-    ids
-}
-
-pub(crate) fn request(path: &str, sessions: &[(AuthorizationSession, Server)]) -> OperationRequest {
-    outage_request(path, sessions, sessions.len())
-}
-
-pub(super) fn outage_request(
-    path: &str,
-    sessions: &[(AuthorizationSession, Server)],
-    usable: usize,
-) -> OperationRequest {
-    let original_request = reqwest::Request::new(
-        reqwest::Method::GET,
-        url::Url::parse(&format!("http://localhost{path}")).unwrap(),
-    );
-    let context = crate::application::request::context::RequestContext::new(
-        &original_request,
-        None,
-        None,
-        Some(sessions[..usable].to_vec()),
-        Some(VirtualLibraryAccessScope::new(
-            "viewer",
-            sessions.iter().map(|(_, server)| server.id),
-        )),
-    );
-    OperationRequest {
-        original_request,
-        context,
-        body_analysis: None,
-    }
-}
 
 #[tokio::test]
 async fn paged_library_preserves_colliding_parent_ids_and_members_across_partial_refresh() {
@@ -228,7 +108,7 @@ async fn paged_library_preserves_colliding_parent_ids_and_members_across_partial
 #[tokio::test]
 async fn catalog_service_boundaries_preserve_source_and_storage_causes() {
     use crate::application::{
-        catalog::{as_json::get_catalog, filters::get_filters},
+        catalog::{as_json::get_catalog, get_filters},
         request::input::OperationRequest,
     };
     let (state, pool, sessions, upstreams) = setup().await;
@@ -304,8 +184,7 @@ async fn catalog_query_is_always_derived_from_the_authoritative_wire_request() {
         .unwrap();
     assert_eq!(
         input.catalog_query().identity(),
-        crate::application::catalog::query::CatalogQuery::from_url(input.original_request.url())
-            .identity()
+        jellyswarrm_catalog::CatalogQuery::from_url(input.original_request.url()).identity()
     );
     assert!(input.catalog_query().identity().contains("ParentId=after"));
     assert!(!input.catalog_query().identity().contains("before"));
@@ -317,17 +196,6 @@ fn latest_items() -> Value {
         {"Id":"series", "Name":"Show", "Type":"Series", "ProviderIds":{"Tmdb":"42"}, "DateCreated":"2026-02-01T00:00:00Z"},
         {"Id":"unknown", "Name":"Unidentified", "Type":"Movie", "DateCreated":"2025-01-01T00:00:00Z"}
     ])
-}
-
-pub(crate) fn library_items(count: usize) -> Vec<Value> {
-    (0..count)
-        .map(|index| {
-            json!({
-                "Id": format!("library-{index}"), "Name": format!("Library {index}"),
-                "Type": "CollectionFolder", "CollectionType": "movies"
-            })
-        })
-        .collect()
 }
 
 #[tokio::test]
@@ -2241,7 +2109,7 @@ async fn local_sort_reorders_before_paging_and_filter_reads_follow_access_change
         }
         let mut input = request("/Items/Filters2?includeItemTypes=Movie", &sessions);
         *input.original_request.body_mut() = Some(reqwest::Body::from(""));
-        let filters = super::filters::get_filters(&state, input).await.unwrap();
+        let filters = super::get_filters(&state, input).await.unwrap();
         assert_eq!(filters["Years"], json!([2000, 2025]));
     }
 }
@@ -2337,18 +2205,86 @@ async fn mixed_batch_fetches_only_missing_ids_and_keeps_request_order() {
         .await
         .unwrap()
         .virtual_media_id;
+    let batch = format!("/Items?Ids={},{}", missing.as_str(), indexed);
+    let page = get_catalog(&state, request(&batch, &sessions))
+        .await
+        .unwrap();
+    assert_eq!(page["TotalRecordCount"], 2);
+    assert_eq!(page["Items"][0]["Id"], missing.as_str());
+    assert_eq!(page["Items"][1]["Id"], indexed);
+
+    // The client's window applies once, to the restored batch.
+    backend.reset().await;
+    Mock::given(path("/Items"))
+        .and(query_param("Ids", "missing"))
+        .and(query_param("StartIndex", "0"))
+        .respond_with(response("missing"))
+        .expect(1)
+        .mount(backend)
+        .await;
     let page = get_catalog(
         &state,
-        request(
-            &format!("/Items?Ids={},{}", missing.as_str(), indexed),
-            &sessions,
-        ),
+        request(&format!("{batch}&StartIndex=1&Limit=1"), &sessions),
     )
     .await
     .unwrap();
     assert_eq!(page["TotalRecordCount"], 2);
-    assert_eq!(page["Items"][0]["Id"], missing.as_str());
-    assert_eq!(page["Items"][1]["Id"], indexed);
+    assert_eq!(page["StartIndex"], 1);
+    assert_eq!(page["Items"].as_array().unwrap().len(), 1);
+    assert_eq!(page["Items"][0]["Id"], indexed);
+}
+
+#[tokio::test]
+async fn a_miss_sends_the_backend_the_clients_own_query() {
+    let (state, _, mut sessions, servers) = setup().await;
+    sessions.truncate(1);
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "Items":[{"Id":"movie","Type":"Movie","Name":"Movie"}],
+            "TotalRecordCount":1,"StartIndex":0
+        })))
+        .mount(&servers[0])
+        .await;
+    get_catalog(&state, request("/Items?Recursive=true", &sessions))
+        .await
+        .unwrap();
+    let extensions = [("X-Future", "a"), ("x-future", "b")];
+    for (route, client) in [
+        (
+            "/Items/Latest?X-Future=a&GroupItems=false&x-future=b",
+            vec![("GroupItems", "false")],
+        ),
+        (
+            "/Shows/NextUp?X-Future=a&EnableRewatching=false&x-future=b",
+            vec![("EnableRewatching", "false")],
+        ),
+        (
+            "/Items?Recursive=true&X-Future=a&sortBy=AlbumArtist&SortBy=DateCreated,SortName&x-future=b&sortOrder=Ascending&SortOrder=Descending,Ascending",
+            vec![
+                ("sortBy", "AlbumArtist"),
+                ("SortBy", "DateCreated,SortName"),
+                ("sortOrder", "Ascending"),
+                ("SortOrder", "Descending,Ascending"),
+            ],
+        ),
+    ] {
+        get_catalog(&state, request(route, &sessions)).await.unwrap();
+        let sent = servers[0].received_requests().await.unwrap().pop().unwrap();
+        assert_eq!(sent.url.path(), route.split_once('?').unwrap().0);
+        for expected in [&extensions[..], &client] {
+            let names = expected
+                .iter()
+                .map(|(key, _)| key.to_ascii_lowercase())
+                .collect::<Vec<_>>();
+            let pairs = sent
+                .url
+                .query_pairs()
+                .filter(|(key, _)| names.contains(&key.to_ascii_lowercase()))
+                .collect::<Vec<_>>();
+            let pairs = pairs.iter().map(|(k, v)| (&**k, &**v)).collect::<Vec<_>>();
+            assert_eq!(pairs, expected, "{route}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -2468,10 +2404,12 @@ async fn home_windows_follow_playback_and_keep_filters_and_offsets_separate() {
         );
     }
     state.catalog_snapshots.user_data_changed("viewer");
-    assert!(derived::read(
+    let resume = request(resume, &sessions);
+    assert!(read::read_projection(
         &state,
-        &request(resume, &sessions),
-        derived::Projection::Resume
+        &resume,
+        &resume.catalog_query(),
+        jellyswarrm_catalog::Projection::Resume
     )
     .await
     .is_none());
@@ -2513,6 +2451,88 @@ async fn indexed_merge_keeps_singletons_and_routes_only_matched_children_to_the_
             named(&format!("Child {i}"))["SeriesId"],
             named(&format!("Local {i}"))["Id"]
         );
+    }
+}
+
+/// Compact, merged and typed builds each reach the index on their own path.
+#[tokio::test]
+async fn every_listing_build_resolves_ids_and_parents_to_its_rendered_rows() {
+    for (build, in_library, deduplicate_media, rows) in [
+        ("compact", false, false, 8),
+        ("merged", true, true, 6),
+        ("typed", true, false, 8),
+    ] {
+        let (state, _, sessions, servers) = setup().await;
+        state.config.write().await.deduplicate_media = deduplicate_media;
+        let library = state
+            .virtual_library_service
+            .create_group("Shows")
+            .await
+            .unwrap();
+        for (i, backend) in servers.iter().enumerate() {
+            state
+                .virtual_library_service
+                .add_member(
+                    &library.virtual_id,
+                    sessions[i].1.id,
+                    "parent",
+                    "Shows",
+                    "tvshows",
+                )
+                .await
+                .unwrap();
+            let items = json!([
+                {"Id":"child","Type":"Episode","Name":format!("B child {i}"),"SeriesId":"local","ParentIndexNumber":1,"IndexNumber":1},
+                {"Id":"shared","Type":"Series","Name":"D shared","ProviderIds":{"Tvdb":"42"}},
+                {"Id":"local","Type":"Series","Name":format!("C local {i}")},
+                {"Id":"pilot","Type":"Episode","Name":"A pilot","SeriesId":"shared","ParentIndexNumber":1,"IndexNumber":1}
+            ]);
+            Mock::given(path("/Items"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "Items":items, "TotalRecordCount":4, "StartIndex":0
+                })))
+                .expect(1)
+                .mount(backend)
+                .await;
+        }
+        let mut url = "/Items?Recursive=true&SortBy=SortName&SortOrder=Descending".to_string();
+        if in_library {
+            url.push_str(&format!("&ParentId={}", library.virtual_id));
+        }
+        let page = get_catalog(&state, request(&url, &sessions)).await.unwrap();
+        let items = page["Items"].as_array().unwrap();
+        assert_eq!(items.len(), rows, "{build}");
+        // Equal titles tie on their ID, before server labels are added.
+        let initials = items.iter().map(|row| &row["Name"].as_str().unwrap()[..1]);
+        assert!(initials.is_sorted_by(|a, b| a >= b));
+
+        let snapshots = state.catalog_snapshots.cached_snapshots();
+        let [snapshot] = snapshots.as_slice() else {
+            panic!("expected one listing")
+        };
+        let index = snapshot.listing.index().unwrap();
+        // Only the compact build references records a later scan can replace.
+        assert_eq!(index.store_revision.is_some(), build == "compact");
+        for (position, row) in items.iter().enumerate() {
+            let id = row["Id"].as_str().unwrap();
+            assert_eq!(index.position(id), Some(position), "{build}");
+            let batch = get_catalog(&state, request(&format!("/Items?Ids={id}"), &sessions))
+                .await
+                .unwrap();
+            assert_eq!(batch["Items"], json!([row]));
+            if row["Type"] == "Series" {
+                let url = format!("/Shows/{id}/Episodes");
+                let children = get_show_children(&state, request(&url, &sessions))
+                    .await
+                    .unwrap();
+                let expected = items
+                    .iter()
+                    .filter(|child| child["SeriesId"] == *id)
+                    .collect::<Vec<_>>();
+                assert_eq!(expected.len(), 1, "{build}");
+                assert_eq!(children["Items"], json!(expected));
+            }
+        }
     }
 }
 

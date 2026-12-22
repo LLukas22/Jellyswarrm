@@ -1,10 +1,10 @@
 //! Local users, API keys, backend mappings, authorization sessions, and normalized device records.
 use sqlx::{sqlite::SqliteRow, FromRow, Row};
 
-use crate::domain::ids::ServerId;
 use crate::domain::security::EncryptedPassword;
 use crate::domain::user_id::UserId;
 use crate::protocol::authorization::Authorization;
+use jellyswarrm_media::ServerId;
 
 use super::credentials::LocalCredential;
 use crate::protocol::device::Device;

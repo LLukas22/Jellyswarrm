@@ -3,35 +3,37 @@ use std::{future::Future, sync::Arc, time::Duration};
 
 use crate::application::error::{ApplicationError, FailureStage};
 use tokio::task::JoinSet;
-use tracing::{debug, error, trace, warn};
+use tracing::{debug, error, warn};
 
 use crate::application::media_services::MediaServices;
 use crate::{
-    application::request::response::response_json_to_payload,
+    application::{offload, request::response::response_json_to_payload},
     auth::service::AuthorizationSession,
-    domain::ids::{ServerId, VirtualItemId},
     libraries::service::DiscoveredLibrary,
     protocol::caller::JellyfinAuthorization,
-    protocol::models::{ItemsResponseVariants, ItemsResponseWithCount},
     servers::storage::Server,
     statistics::inventory::IndexedItem,
     translation::response_processor::ResponseProcessingProfile,
 };
+use jellyswarrm_catalog::{
+    Assembled, CatalogEndpoint, CatalogQuery, Identity, PageRecords, Pagination, ResponseShape,
+    StoredListing,
+};
+use jellyswarrm_media::{ItemsResponseVariants, ItemsResponseWithCount, ServerId, VirtualItemId};
 
 use super::{
-    item_store::StoredListing,
     library_resolution::{is_library_folder, library_metadata, CatalogFetchTarget},
-    postprocessing::{Pagination, ResponseShape, ServerItems, SortKey, SortPolicy},
-    query::CatalogEndpoint,
+    merge::{RowReader, Source},
+    postprocessing::ServerItems,
     request_policy::{
         complete_library_listing, narrows_library, normalize_upstream_pagination,
         replace_aggregate_parent_id, set_upstream_page, CatalogRequestPolicy, UPSTREAM_PAGE_SIZE,
         UPSTREAM_SCAN_CONCURRENCY,
     },
     scan::{CatalogReport, FetchOutcome, PartialReason, ScanProgress, SourceOutcome},
-    shared_items::{Assembled, PageRecords, SharedScan},
+    shared_items::SharedScan,
 };
-use crate::protocol::url::replace_path_id;
+use crate::protocol::url::{has_query_key, query_values, replace_path_id, rewrite_query};
 
 pub(crate) struct FetchedCatalog<T = ServerItems> {
     pub(crate) server_items: Vec<FetchedServerItems<T>>,
@@ -68,6 +70,7 @@ pub(super) struct RawServerItems {
 pub(crate) struct FetchedServerItems<T = ServerItems> {
     pub(crate) server_items: T,
     pub(crate) outcome: FetchOutcome,
+    shape: ResponseShape,
     pub(crate) source_parent_id: Option<crate::domain::ids::BackendItemId>,
 }
 
@@ -76,11 +79,9 @@ async fn show_seasons(
     state: &MediaServices,
     original_request: &reqwest::Request,
 ) -> Result<Option<Vec<crate::media::storage::MediaMapping>>, ApplicationError> {
-    let Some(id) = original_request
-        .url()
-        .query_pairs()
-        .find(|(key, _)| key.eq_ignore_ascii_case("SeasonId"))
-        .map(|(_, id)| VirtualItemId::from(id.as_ref()))
+    let Some(id) = query_values(original_request.url(), "SeasonId")
+        .next()
+        .map(|id| VirtualItemId::from(id.as_ref()))
     else {
         return Ok(None);
     };
@@ -130,7 +131,16 @@ pub(crate) async fn fetch_catalog(
         targets,
         mode,
         failures,
-        fetch_server_items,
+        |source| async move {
+            let server = source.target.server.clone();
+            let (response, outcome) = fetch_items(source).await?;
+            Ok(FetchedServerItems {
+                shape: ResponseShape::from_responses([&response]),
+                server_items: ServerItems { response, server },
+                outcome,
+                source_parent_id: None,
+            })
+        },
     )
     .await
 }
@@ -147,297 +157,116 @@ struct SourceRequest {
     keep_as: Option<String>,
 }
 
-/// Raw folders and translated media use the same per-source decision. Keep
-/// their types separate at the boundary where they enter the merge.
-async fn fetch_merge_input<T, F>(
+/// The translated items of one source: its first items in one request for a
+/// bounded feed, else a complete scan.
+async fn fetch_items(
     source: SourceRequest,
-    fetch: impl FnOnce(SourceRequest) -> F,
-    wrap: impl FnOnce(Server, ItemsResponseVariants) -> T,
-) -> Result<(FetchedServerItems<T>, ResponseShape), ApplicationError>
-where
-    F: Future<Output = Result<(ItemsResponseVariants, FetchOutcome), ApplicationError>>,
-{
-    let index = source.index;
-    let server = source.target.server.clone();
-    let changes = source.changes.clone();
-    let cached = match &changes {
-        Some(plan) => plan.restore(index).await,
-        None => None,
-    };
-    let (response, outcome) = if let Some(response) = cached {
-        (response, FetchOutcome::Reused)
-    } else {
-        let (response, outcome) = fetch(source).await?;
-        let response = match changes {
-            Some(plan) => plan.capture(index, response).await?,
-            None => response,
-        };
-        (response, outcome)
-    };
-    let shape = ResponseShape::from_responses([&response]);
-    Ok((
-        FetchedServerItems {
-            server_items: wrap(server, response),
-            outcome,
-            source_parent_id: None,
-        },
-        shape,
-    ))
-}
-
-async fn fetch_server_items(
-    source: SourceRequest,
-) -> Result<(FetchedServerItems, ResponseShape), ApplicationError> {
-    fetch_merge_input(
-        source,
-        |source| async move {
-            let SourceRequest {
-                index,
-                state,
-                request,
-                target,
-                pagination,
-                upstream_limited,
-                keep_as,
-                ..
-            } = source;
-            if upstream_limited {
-                let snapshots = Arc::clone(&state.catalog_snapshots);
-                let items = fetch_items_from_server(
-                    index,
-                    state,
-                    request,
-                    target.session,
-                    target.server,
-                    pagination,
-                );
-                let response = async { Ok(items.await?.response) };
-                let response = match keep_as {
-                    Some(key) => snapshots
-                        .feed_sources
-                        .try_get_with(key, response)
-                        .await
-                        .map_err(ApplicationError::Shared)?,
-                    None => response.await?,
-                };
-                Ok((response, FetchOutcome::BoundedFeed))
-            } else {
-                let response = scan_items(
-                    index,
-                    &state,
-                    request,
-                    &target.session,
-                    &target.server,
-                    ScanPolicy::Items,
-                )
-                .await?;
-                Ok((response, FetchOutcome::Complete))
-            }
-        },
-        |server, response| ServerItems { response, server },
-    )
-    .await
-}
-
-pub(super) async fn fetch_indexed(
-    state: &MediaServices,
-    request: &reqwest::Request,
-    policy: &CatalogRequestPolicy,
-    targets: Vec<CatalogFetchTarget>,
-    failures: usize,
-) -> Result<FetchedCatalog<super::streaming::Source>, ApplicationError> {
-    let sort = Arc::new(policy.sort.clone());
-    fetch_catalog_operation(
-        state,
-        request,
-        policy,
-        targets,
-        FetchMode::VirtualLibrary,
-        failures,
-        move |source| {
-            let sort = sort.clone();
-            async move {
-                let SourceRequest {
-                    changes,
-                    index,
-                    state,
-                    request,
-                    target,
-                    ..
-                } = source;
-                let store = state.catalog_snapshots.item_store();
-                let mut source =
-                    super::streaming::Source::new(target.server, StoredListing::new(store.clone()));
-                let prepare = move |page: ItemsResponseVariants, _: Option<PageRecords>| {
-                    let mut items = page.into_items();
-                    let metadata = super::streaming::Metadata::from_page(&mut items, &sort);
-                    let records = store.prepare(items, None, |_| Default::default())?;
-                    Ok((metadata, records))
-                };
-                let cached = match &changes {
-                    Some(plan) => plan.restore(index).await,
-                    None => None,
-                };
-                let (shape, outcome) = if let Some(response) = cached {
-                    let shape = ResponseShape::from_responses([&response]);
-                    source.extend(prepare(response, None)?);
-                    (shape, FetchOutcome::Reused)
-                } else {
-                    let server = source.server.clone();
-                    let shape = scan_pages(
-                        index,
-                        &state,
-                        request,
-                        &target.session,
-                        &server,
-                        ScanPolicy::Items,
-                        Box::new(prepare),
-                        |page| {
-                            source.extend(page);
-                            Ok(())
-                        },
-                    )
-                    .await?;
-                    if let Some(plan) = changes {
-                        let counted = shape == ResponseShape::Counted;
-                        source = tokio::task::spawn_blocking(move || {
-                            plan.capture_listing(index, &source.listing, counted);
-                            source
-                        })
-                        .await
-                        .map_err(|e| ApplicationError::Internal(e.into()))?;
-                    }
-                    (shape, FetchOutcome::Complete)
-                };
-                Ok((
-                    FetchedServerItems {
-                        server_items: source,
-                        outcome,
-                        source_parent_id: None,
-                    },
-                    shape,
-                ))
-            }
-        },
-    )
-    .await
-}
-
-pub(super) struct CompactSource {
-    pub(super) listing: StoredListing,
-    pub(super) keys: Vec<SortKey>,
-}
-
-pub(super) async fn fetch_compact_catalog(
-    state: &MediaServices,
-    request: &reqwest::Request,
-    policy: &CatalogRequestPolicy,
-    targets: Vec<CatalogFetchTarget>,
-    failures: usize,
-    name_policy: crate::media::presentation::ItemNamePolicy,
-) -> Result<FetchedCatalog<CompactSource>, ApplicationError> {
-    let sort = Arc::new(policy.sort.clone());
-    let searchable = policy.search.is_some();
-    fetch_catalog_operation(
-        state,
-        request,
-        policy,
-        targets,
-        FetchMode::Listing,
-        failures,
-        move |source| fetch_compact_source(source, sort.clone(), name_policy, searchable),
-    )
-    .await
-}
-
-async fn fetch_compact_source(
-    source: SourceRequest,
-    sort: Arc<SortPolicy>,
-    name_policy: crate::media::presentation::ItemNamePolicy,
-    searchable: bool,
-) -> Result<(FetchedServerItems<CompactSource>, ResponseShape), ApplicationError> {
+) -> Result<(ItemsResponseVariants, FetchOutcome), ApplicationError> {
     let SourceRequest {
-        changes,
-        index,
         state,
         request,
         target,
+        pagination,
+        upstream_limited,
+        keep_as,
         ..
     } = source;
-    let store = state.catalog_snapshots.item_store();
-    let mut listing = StoredListing::new(Arc::clone(&store));
-    let mut keys = Vec::new();
-    let server_name = target.server.name.clone();
-    // Sort keys and records are made on each page's task; the scan only
-    // adds them in order. Names this listing presents differently go to its
-    // overlay, so shared records keep the backend's names.
-    let prepare = move |page: ItemsResponseVariants, records: Option<PageRecords>| {
-        let items = page.into_items();
-        let keys = items
-            .iter()
-            .map(|item| {
-                let mut key = sort.key(item);
-                key.title = searchable.then(|| super::search::PendingTitle::new(item, None));
-                key
-            })
-            .collect::<Vec<_>>();
-        store
-            .prepare(items, records, |item| {
-                name_policy.renamed(item, &server_name)
-            })
-            .map(|items| (keys, items))
+    let CatalogFetchTarget {
+        session, server, ..
+    } = target;
+    if !upstream_limited {
+        let response = scan_items(&state, request, &session, &server, ScanPolicy::Items).await?;
+        return Ok((response, FetchOutcome::Complete));
+    }
+    let snapshots = Arc::clone(&state.catalog_snapshots);
+    let response = fetch_page(&state, request, session, server, pagination);
+    let response = match keep_as {
+        Some(key) => snapshots
+            .feed_sources
+            .try_get_with(key, response)
+            .await
+            .map_err(ApplicationError::Shared)?,
+        None => response.await?,
     };
+    Ok((response, FetchOutcome::BoundedFeed))
+}
+
+/// Fetch sources as rows of a stored listing, page by page. A source that a
+/// change check found untouched is read back instead.
+pub(super) async fn fetch_rows(
+    state: &MediaServices,
+    request: &reqwest::Request,
+    targets: Vec<CatalogFetchTarget>,
+    mode: FetchMode,
+    failures: usize,
+    reader: &Arc<RowReader>,
+) -> Result<FetchedCatalog<Source>, ApplicationError> {
+    fetch_catalog_operation(
+        state,
+        request,
+        &reader.policy,
+        targets,
+        mode,
+        failures,
+        |source| fetch_source_rows(source, Arc::clone(reader)),
+    )
+    .await
+}
+
+async fn fetch_source_rows(
+    source: SourceRequest,
+    reader: Arc<RowReader>,
+) -> Result<FetchedServerItems<Source>, ApplicationError> {
+    let index = source.index;
+    let changes = source.changes.clone();
+    let store = source.state.catalog_snapshots.item_store();
+    let server = source.target.server.clone();
+    let merged = reader.merging.is_some();
+    let mut rows = Source::new(server.clone(), StoredListing::new(Arc::clone(&store)));
+    let name = server.name.clone();
+    let read = move |page, records| reader.read(&store, &name, page, records);
     let cached = match &changes {
         Some(plan) => plan.restore(index).await,
         None => None,
     };
     let (shape, outcome) = if let Some(response) = cached {
         let shape = ResponseShape::from_responses([&response]);
-        let (cached_keys, items) = tokio::task::spawn_blocking(move || prepare(response, None))
-            .await
-            .map_err(|e| ApplicationError::Internal(e.into()))??;
-        keys = cached_keys;
-        listing.extend_prepared(items);
+        let large = response.len() > UPSTREAM_PAGE_SIZE;
+        rows.extend(offload(large, move || read(response, None)).await??);
         (shape, FetchOutcome::Reused)
     } else {
-        let shape = scan_pages(
-            index,
-            &state,
-            request,
-            &target.session,
-            &target.server,
-            ScanPolicy::Items,
-            Box::new(prepare),
-            |(page_keys, items)| {
-                keys.extend(page_keys);
-                listing.extend_prepared(items);
-                Ok(())
-            },
-        )
-        .await?;
-        let counted = shape == ResponseShape::Counted;
-        match changes {
-            Some(plan) if plan.keeps_directory(index) => {
-                listing = tokio::task::spawn_blocking(move || {
-                    plan.capture_listing(index, &listing, counted);
-                    listing
-                })
-                .await
-                .map_err(|e| ApplicationError::Internal(e.into()))?;
-            }
-            Some(plan) if counted => plan.record(index, keys.len()),
-            _ => {}
+        let (shape, outcome) = if source.upstream_limited {
+            let (response, outcome) = fetch_items(source).await?;
+            let shape = ResponseShape::from_responses([&response]);
+            rows.extend(read(response, None)?);
+            (shape, outcome)
+        } else {
+            let shape = scan_pages(
+                &source.state,
+                source.request,
+                &source.target.session,
+                &server,
+                ScanPolicy::Items,
+                Box::new(read),
+                |page| rows.extend(page),
+            )
+            .await?;
+            (shape, FetchOutcome::Complete)
+        };
+        if let Some(plan) = changes {
+            let counted = shape == ResponseShape::Counted;
+            rows.listing = plan
+                .capture_listing(index, rows.listing, counted, merged)
+                .await?;
         }
-        (shape, FetchOutcome::Complete)
+        (shape, outcome)
     };
-    Ok((
-        FetchedServerItems {
-            server_items: CompactSource { listing, keys },
-            outcome,
-            source_parent_id: None,
-        },
+    Ok(FetchedServerItems {
+        server_items: rows,
+        outcome,
         shape,
-    ))
+        source_parent_id: None,
+    })
 }
 
 async fn fetch_catalog_operation<T, F, Fut>(
@@ -452,9 +281,7 @@ async fn fetch_catalog_operation<T, F, Fut>(
 where
     T: Send + 'static,
     F: Fn(SourceRequest) -> Fut,
-    Fut: Future<Output = Result<(FetchedServerItems<T>, ResponseShape), ApplicationError>>
-        + Send
-        + 'static,
+    Fut: Future<Output = Result<FetchedServerItems<T>, ApplicationError>> + Send + 'static,
 {
     let unavailable_targets = failures;
     let mut join_set = JoinSet::new();
@@ -479,23 +306,13 @@ where
             else {
                 continue;
             };
-            let pairs = request
-                .url()
-                .query_pairs()
-                .map(|(key, value)| {
-                    let value = if key.eq_ignore_ascii_case("SeasonId") {
-                        mapping.virtual_media_id.as_str().to_owned()
-                    } else {
-                        value.into_owned()
-                    };
-                    (key.into_owned(), value)
+            rewrite_query(request.url_mut(), |key, value| {
+                Some(if key.eq_ignore_ascii_case("SeasonId") {
+                    mapping.virtual_media_id.as_str().to_owned()
+                } else {
+                    value
                 })
-                .collect::<Vec<_>>();
-            request
-                .url_mut()
-                .query_pairs_mut()
-                .clear()
-                .extend_pairs(pairs);
+            });
         }
         // UserViews discovery consumes the raw, unmodified folder request.
         if !matches!(mode, FetchMode::Root) {
@@ -540,9 +357,9 @@ where
                 .map(|feed| format!("{feed}|{index}")),
         });
         join_set.spawn(async move {
-            let result = fetch.await.map(|(mut fetched, shape)| {
-                fetched.source_parent_id = source_parent_id;
-                (fetched, shape)
+            let result = fetch.await.map(|fetched| FetchedServerItems {
+                source_parent_id,
+                ..fetched
             });
             (index, result)
         });
@@ -555,7 +372,7 @@ where
             report: CatalogReport::new(outcomes, unavailable_targets),
         });
     }
-    let (indexed_results, _) = collect_federated_results(
+    let indexed_results = collect_federated_results(
         join_set,
         failures,
         &mut outcomes,
@@ -563,23 +380,16 @@ where
             .cold_feed
             .is_some()
             .then_some(super::snapshots::FEED_WAIT),
-        |(items, _)| items.outcome,
     )
     .await?;
-    let mut response_shape = ResponseShape::Bare;
-    let server_items = indexed_results
-        .into_iter()
-        .map(|(_, (items, shape))| {
-            if shape == ResponseShape::Counted {
-                response_shape = shape;
-            }
-            items
-        })
-        .collect();
-
+    let counted = |source: &FetchedServerItems<T>| source.shape == ResponseShape::Counted;
     Ok(FetchedCatalog {
-        server_items,
-        response_shape,
+        response_shape: if indexed_results.iter().any(counted) {
+            ResponseShape::Counted
+        } else {
+            ResponseShape::Bare
+        },
+        server_items: indexed_results,
         report: CatalogReport::new(outcomes, unavailable_targets),
     })
 }
@@ -587,12 +397,11 @@ where
 /// After `patience`, sources that have not answered count as failed if another
 /// one has. Their requests go on.
 async fn collect_federated_results<T: Send + 'static>(
-    mut join_set: JoinSet<(usize, Result<T, ApplicationError>)>,
+    mut join_set: JoinSet<(usize, Result<FetchedServerItems<T>, ApplicationError>)>,
     mut failures: usize,
     outcomes: &mut [SourceOutcome],
     patience: Option<Duration>,
-    outcome: impl Fn(&T) -> FetchOutcome,
-) -> Result<(Vec<(usize, T)>, usize), ApplicationError> {
+) -> Result<Vec<FetchedServerItems<T>>, ApplicationError> {
     let mut indexed_results = Vec::new();
     let mut causes = Vec::new();
     let deadline = tokio::time::sleep(patience.unwrap_or_default());
@@ -612,13 +421,8 @@ async fn collect_federated_results<T: Send + 'static>(
         };
         match result {
             Ok((index, Ok(items))) => {
-                let result = outcome(&items);
-                outcomes[index].outcome = result;
-                if matches!(result, FetchOutcome::Partial(_)) {
-                    failures += 1;
-                } else {
-                    indexed_results.push((index, items));
-                }
+                outcomes[index].outcome = items.outcome;
+                indexed_results.push((index, items));
             }
             Ok((index, Err(e))) => {
                 failures += 1;
@@ -648,12 +452,15 @@ async fn collect_federated_results<T: Send + 'static>(
     }
 
     indexed_results.sort_by_key(|(index, _)| *index);
-    Ok((indexed_results, failures))
+    Ok(indexed_results
+        .into_iter()
+        .map(|(_, items)| items)
+        .collect())
 }
 
 pub(super) async fn fetch_inventory(
     state: &MediaServices,
-    request: &super::OperationRequest,
+    request: &crate::application::request::input::OperationRequest,
     policy: &CatalogRequestPolicy,
     targets: Vec<CatalogFetchTarget>,
 ) -> Result<FetchedCatalog<RawServerItems>, ApplicationError> {
@@ -665,49 +472,54 @@ pub(super) async fn fetch_inventory(
         targets,
         FetchMode::Root,
         skipped,
-        |source| {
-            fetch_merge_input(source, fetch_library_inventory, |server, response| {
-                RawServerItems { server, response }
+        |source| async move {
+            let index = source.index;
+            let changes = source.changes.clone();
+            let server = source.target.server.clone();
+            let cached = match &changes {
+                Some(plan) => plan.restore(index).await,
+                None => None,
+            };
+            let (response, outcome) = match (cached, changes) {
+                (Some(response), _) => (response, FetchOutcome::Reused),
+                (None, changes) => {
+                    let mut response = fetch_library_inventory(source).await?;
+                    if let Some(plan) = changes {
+                        response = plan.capture(index, response).await?;
+                    }
+                    (response, FetchOutcome::Complete)
+                }
+            };
+            Ok(FetchedServerItems {
+                shape: ResponseShape::from_responses([&response]),
+                server_items: RawServerItems { response, server },
+                outcome,
+                source_parent_id: None,
             })
         },
     )
     .await
 }
 
-pub(super) async fn fetch_items_from_server(
-    index: usize,
-    state: MediaServices,
-    request: reqwest::Request,
+/// One request for the first items of a source, translated.
+pub(super) async fn fetch_page(
+    state: &MediaServices,
+    mut request: reqwest::Request,
     session: AuthorizationSession,
     server: Server,
     pagination: Pagination,
-) -> Result<ServerItems, ApplicationError> {
-    let proxy_api_key = JellyfinAuthorization::from_headers_url(request.headers(), request.url())
-        .and_then(|auth| auth.token_ref().map(str::to_string));
-    let mut request = request;
+) -> Result<ItemsResponseVariants, ApplicationError> {
+    let proxy_api_key = JellyfinAuthorization::token_from_request(&request);
     normalize_upstream_pagination(request.url_mut(), pagination);
-    let request = prepare_backend_request(request, &state, &session, &server).await?;
-    let mut response = execute_raw_items_request(index, &state, request, &server).await?;
-    track_discovered_libraries(&state, &server, &response).await;
-    process_items_response_json(&mut response, &state, &server, proxy_api_key.as_deref()).await?;
-
-    debug!(
-        "Successfully retrieved {} items from server: {}",
-        response.len(),
-        server.name
-    );
-    trace!(
-        "Items from server '{}' at index {}: {}",
-        server.name,
-        index,
-        serde_json::to_string(&response).unwrap_or_default()
-    );
-
-    Ok(ServerItems { response, server })
+    let request = prepare_backend_request(request, state, &session, &server).await?;
+    let mut response = execute_raw_items_request(state, request, &server).await?;
+    let libraries = discovered_libraries_from_response(server.id, &response);
+    track_libraries(state, &server, &libraries).await;
+    process_items_response_json(&mut response, state, &server, proxy_api_key.as_deref()).await?;
+    Ok(response)
 }
 
 async fn scan_items(
-    index: usize,
     state: &MediaServices,
     request: reqwest::Request,
     session: &AuthorizationSession,
@@ -716,17 +528,13 @@ async fn scan_items(
 ) -> Result<ItemsResponseVariants, ApplicationError> {
     let mut items = Vec::new();
     let shape = scan_pages(
-        index,
         state,
         request,
         session,
         server,
         policy,
         Box::new(|page, _| Ok(page)),
-        |page: ItemsResponseVariants| {
-            items.extend(page.into_items());
-            Ok(())
-        },
+        |page: ItemsResponseVariants| items.extend(page.into_items()),
     )
     .await?;
     let count = items.len();
@@ -743,23 +551,19 @@ async fn scan_items(
 /// ones are consumed. Each page is fetched, parsed and translated on its own
 /// task, so pages are processed in parallel and the backend never waits for
 /// the proxy. Library inventories and uncounted listings stay sequential.
-#[allow(clippy::too_many_arguments)]
 async fn scan_pages<P: Send + 'static>(
-    index: usize,
     state: &MediaServices,
     request: reqwest::Request,
     session: &AuthorizationSession,
     server: &Server,
     policy: ScanPolicy,
     prepare: Box<PreparePage<P>>,
-    mut accept_page: impl FnMut(P) -> Result<(), ApplicationError>,
+    mut accept_page: impl FnMut(P),
 ) -> Result<ResponseShape, ApplicationError> {
-    let proxy_api_key = JellyfinAuthorization::from_headers_url(request.headers(), request.url())
-        .and_then(|auth| auth.token_ref().map(str::to_string));
+    let proxy_api_key = JellyfinAuthorization::token_from_request(&request);
     let mut request = prepare_backend_request(request, state, session, server).await?;
-    let types = super::query::CatalogQuery::from_url(request.url())
-        .policy()
-        .inventory_types;
+    let types =
+        CatalogRequestPolicy::from_query(&CatalogQuery::from_url(request.url())).inventory_types;
     let inventory = matches!(policy, ScanPolicy::Items) && !types.is_empty();
     // The admin statistics follow every account's complete library.
     let whole_library = inventory
@@ -805,7 +609,6 @@ async fn scan_pages<P: Send + 'static>(
     // keeps the full page size.
     let mut short_page: Option<usize> = None;
     let job = Arc::new(PageJob {
-        index,
         state: state.clone(),
         server: server.clone(),
         proxy_api_key,
@@ -870,7 +673,7 @@ async fn scan_pages<P: Send + 'static>(
         let received = meta.len();
         let step = progress.accept_meta(&meta)?;
         libraries.extend(discovered);
-        accept_page(processed?)?;
+        accept_page(processed?);
         indexed.extend(page_index);
         if step == super::scan::ScanStep::Complete || bare_inventory {
             break;
@@ -991,7 +794,6 @@ struct PageRequest {
 
 /// Everything a page task needs, owned, so pages run on their own tasks.
 struct PageJob<P> {
-    index: usize,
     state: MediaServices,
     server: Server,
     proxy_api_key: Option<String>,
@@ -1072,7 +874,7 @@ impl<P: Send + 'static> PageJob<P> {
     async fn fetch(&self, request: reqwest::Request) -> Result<ItemsResponseVariants, PageError> {
         // Waiting for a backend slot does not consume the request timeout.
         let _permit = self.permits.acquire().await;
-        let page = execute_raw_items_request(self.index, &self.state, request, &self.server);
+        let page = execute_raw_items_request(&self.state, request, &self.server);
         tokio::time::timeout(self.page_timeout, page)
             .await
             .map_err(PageError::Elapsed)?
@@ -1095,7 +897,7 @@ impl<P: Send + 'static> PageJob<P> {
             start,
             limit,
         } = page;
-        let identities = scan.identify(page_items(&mut page));
+        let identities = scan.records.identify(page_items(&mut page));
         if !lean {
             return self.translate_full(scan, page, identities).await;
         }
@@ -1117,7 +919,7 @@ impl<P: Send + 'static> PageJob<P> {
                     return Ok((page, Some(records)));
                 }
             }
-            Assembled::Incomplete => {}
+            Assembled::Unknown | Assembled::Incomplete => {}
         }
         let mut request = scan
             .full_request()
@@ -1136,7 +938,7 @@ impl<P: Send + 'static> PageJob<P> {
                 cause: None,
             });
         }
-        let identities = scan.identify(page_items(&mut full));
+        let identities = scan.records.identify(page_items(&mut full));
         self.translate_full(scan, full, identities).await
     }
 
@@ -1146,17 +948,12 @@ impl<P: Send + 'static> PageJob<P> {
     async fn repair(
         &self,
         scan: &SharedScan,
-        items: &mut [crate::protocol::models::MediaItem],
+        items: &mut [jellyswarrm_media::MediaItem],
         records: &PageRecords,
         missing: &[usize],
     ) -> Option<()> {
         let mut request = scan.full_request().try_clone()?;
-        if request.method() != reqwest::Method::GET
-            || request
-                .url()
-                .query_pairs()
-                .any(|(key, _)| key.eq_ignore_ascii_case("Ids"))
-        {
+        if request.method() != reqwest::Method::GET || has_query_key(request.url(), &["Ids"]) {
             return None;
         }
         let ids = missing
@@ -1183,7 +980,7 @@ impl<P: Send + 'static> PageJob<P> {
             let at = fetched[index..].iter().position(|item| item.id == *id)?;
             fetched.swap(index, index + at);
         }
-        let identities = scan.identify(fetched);
+        let identities = scan.records.identify(fetched);
         if !missing
             .iter()
             .zip(&identities)
@@ -1212,7 +1009,7 @@ impl<P: Send + 'static> PageJob<P> {
         &self,
         scan: &SharedScan,
         page: ItemsResponseVariants,
-        identities: Vec<Option<super::shared_items::Identity>>,
+        identities: Vec<Option<Identity>>,
     ) -> Result<(ItemsResponseVariants, Option<PageRecords>), ApplicationError> {
         let translated = translate_page(
             page,
@@ -1223,7 +1020,8 @@ impl<P: Send + 'static> PageJob<P> {
         .await?;
         // Translation keeps every item in place; anything else must not
         // attach identities to the wrong items.
-        let records = (translated.len() == identities.len()).then(|| scan.records(identities));
+        let records =
+            (translated.len() == identities.len()).then(|| scan.records.records(identities));
         Ok((translated, records))
     }
 }
@@ -1256,7 +1054,7 @@ struct SharedPage {
     limit: usize,
 }
 
-fn page_items(page: &mut ItemsResponseVariants) -> &mut Vec<crate::protocol::models::MediaItem> {
+fn page_items(page: &mut ItemsResponseVariants) -> &mut Vec<jellyswarrm_media::MediaItem> {
     match page {
         ItemsResponseVariants::WithCount(counted) => &mut counted.items,
         ItemsResponseVariants::Bare(items) => items,
@@ -1265,9 +1063,8 @@ fn page_items(page: &mut ItemsResponseVariants) -> &mut Vec<crate::protocol::mod
 
 async fn fetch_library_inventory(
     source: SourceRequest,
-) -> Result<(ItemsResponseVariants, FetchOutcome), ApplicationError> {
+) -> Result<ItemsResponseVariants, ApplicationError> {
     let SourceRequest {
-        index,
         state,
         mut request,
         target,
@@ -1290,10 +1087,9 @@ async fn fetch_library_inventory(
     } else {
         None
     };
-    let unfiltered = super::query::has_only_presentation_parameters(request.url());
+    let unfiltered = jellyswarrm_catalog::has_only_presentation_parameters(request.url());
     normalize_upstream_pagination(request.url_mut(), Pagination::unbounded());
     let response = scan_items(
-        index,
         &state,
         request,
         &session,
@@ -1328,7 +1124,7 @@ async fn fetch_library_inventory(
     } else {
         track_libraries(&state, &server, &libraries).await;
     }
-    Ok((response, FetchOutcome::Complete))
+    Ok(response)
 }
 
 async fn prepare_backend_request(
@@ -1355,7 +1151,6 @@ async fn prepare_backend_request(
 }
 
 async fn execute_raw_items_request(
-    index: usize,
     state: &MediaServices,
     request: reqwest::Request,
     server: &Server,
@@ -1369,22 +1164,12 @@ async fn execute_raw_items_request(
         error!("Failed to get items from server '{}': {:?}", server.name, e);
     })?;
     debug!(
-        "Fetched {} raw items from server '{}' at index {}",
+        "Fetched {} raw items from server '{}'",
         items_response.len(),
-        server.name,
-        index
+        server.name
     );
 
     Ok(items_response)
-}
-
-async fn track_discovered_libraries(
-    state: &MediaServices,
-    server: &Server,
-    response: &ItemsResponseVariants,
-) {
-    let libraries = discovered_libraries_from_response(server.id, response);
-    track_libraries(state, server, &libraries).await;
 }
 
 async fn track_libraries(state: &MediaServices, server: &Server, libraries: &[DiscoveredLibrary]) {
@@ -1473,38 +1258,16 @@ async fn translate_page(
     // holds the JSON page and waits for database batches.
     let mut media_ids = Vec::with_capacity(page.len());
     for item in page.into_items() {
-        if crate::media::identity::MediaKind::from_item_kind(&item.item_type).is_some() {
+        if jellyswarrm_media::MediaKind::from_item_kind(&item.item_type).is_some() {
             media_ids.push(item.id);
         }
     }
-    // Resolve the page's media IDs in batches. If that fails, translation
-    // still maps each ID on its own.
-    let known = match state.prepare_media_mappings(&page_json, server).await {
-        Ok((known, mut inserted)) => {
-            // Exclude nested IDs, folders and mappings committed by a concurrent scan.
-            if !inserted.is_empty() {
-                let count = media_ids
-                    .iter()
-                    .filter(|id| inserted.remove(&crate::domain::ids::normalize_media_id(id)))
-                    .count();
-                if count > 0 {
-                    tracing::info!(server = %server.name, server_id = %server.id, count, "Discovered new media in catalog page");
-                }
-            }
-            Some(Arc::new(known))
-        }
-        Err(error) => {
-            warn!("Batched media ID mapping failed, mapping one by one: {error:?}");
-            None
-        }
-    };
-    state
-        .process_response_json_with(
+    let mut discovered = state
+        .process_response_json(
             &mut page_json,
             server,
             ResponseProcessingProfile::Media,
             proxy_api_key,
-            known,
         )
         .await
         .inspect_err(|error| {
@@ -1512,16 +1275,27 @@ async fn translate_page(
                 "Failed to process media items from server '{}': {error:?}",
                 server.name
             )
-        })?;
+        })?
+        .discovered;
+    // Exclude nested IDs, folders and mappings committed by a concurrent scan.
+    if !discovered.is_empty() {
+        let count = media_ids
+            .iter()
+            .filter(|id| discovered.remove(&jellyswarrm_media::normalize_media_id(id)))
+            .count();
+        if count > 0 {
+            tracing::info!(server = %server.name, server_id = %server.id, count, "Discovered new media in catalog page");
+        }
+    }
     response_json_to_payload(page_json)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::models::MediaItem;
     use crate::test_support::MediaFixture;
     use hyper::StatusCode;
+    use jellyswarrm_media::MediaItem;
     use serde_json::json;
 
     async fn collision_fixture() -> (
@@ -1773,8 +1547,22 @@ mod tests {
     #[tokio::test]
     async fn collection_retains_scan_reason_while_discarding_partial_items() {
         let mut tasks = JoinSet::new();
-        tasks.spawn(async { (0, Ok(FetchOutcome::Complete)) });
-        tasks.spawn(async { (1, Ok(FetchOutcome::Partial(PartialReason::Changed))) });
+        tasks.spawn(async {
+            let complete = FetchedServerItems {
+                server_items: "complete",
+                outcome: FetchOutcome::Complete,
+                shape: ResponseShape::Bare,
+                source_parent_id: None,
+            };
+            (0, Ok(complete))
+        });
+        tasks.spawn(async {
+            let changed = ApplicationError::IncompleteCatalog {
+                reason: PartialReason::Changed,
+                cause: None,
+            };
+            (1, Err(changed))
+        });
         tasks.spawn(async {
             (
                 2,
@@ -1788,12 +1576,12 @@ mod tests {
                 outcome: FetchOutcome::Partial(PartialReason::Failed),
             })
             .collect::<Vec<_>>();
-        let (visible, failures) =
-            collect_federated_results(tasks, 0, &mut outcomes, None, |outcome| *outcome)
-                .await
-                .unwrap();
-        assert_eq!(visible, vec![(0, FetchOutcome::Complete)]);
-        assert_eq!(failures, 2);
+        let visible = collect_federated_results(tasks, 0, &mut outcomes, None)
+            .await
+            .unwrap();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].server_items, "complete");
+        assert_eq!(outcomes[0].outcome, FetchOutcome::Complete);
         assert_eq!(
             outcomes[1].outcome,
             FetchOutcome::Partial(PartialReason::Changed)

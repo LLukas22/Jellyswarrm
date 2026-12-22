@@ -2,7 +2,6 @@
 //! server availability.
 use super::routing::RoutingError;
 use crate::{
-    domain::ids::{ServerId, VirtualItemId},
     libraries::service::{VirtualLibraryAccessScope, VirtualLibraryService},
     media::storage::{MappedMember, MediaMapping, MediaStorageService},
     protocol::routes::{matches_case_insensitive, MEDIA_ID_PATH_TAGS, MEDIA_ID_QUERY_TAGS},
@@ -10,6 +9,7 @@ use crate::{
     servers::{Server, ServerStorageService},
     translation::url_processor::selected_media_source,
 };
+use jellyswarrm_media::{ServerId, VirtualItemId};
 type Result<T> = std::result::Result<T, RoutingError>;
 use std::sync::Arc;
 

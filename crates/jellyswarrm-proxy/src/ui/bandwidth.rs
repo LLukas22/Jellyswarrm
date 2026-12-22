@@ -4,9 +4,8 @@ use crate::{
     bandwidth::{DeviceSpeeds, Estimate, Signal},
     config::MediaStreamingMode,
     domain::user_id::UserId,
-    http::state::ManagementState,
     servers::Server,
-    ui::auth::AuthenticatedUser,
+    ui::{auth::AuthenticatedUser, state::ManagementState},
 };
 use askama::Template;
 use axum::{

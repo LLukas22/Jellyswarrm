@@ -9,7 +9,6 @@ use crate::{
     auth::service::AuthorizationSession,
     config::{AppConfig, MediaStreamingMode},
     libraries::service::VirtualLibraryAccessScope,
-    media::identity::{MediaAlias, MediaKind, MediaObservation, MediaProvider},
     media::storage::{MediaCatalogSnapshot, MediaVersionSourceObservation},
     persistence::MIGRATOR,
     protocol::caller::JellyfinAuthorization,
@@ -17,6 +16,7 @@ use crate::{
     servers::storage::{Server, ServerStorageService},
 };
 use hyper::StatusCode;
+use jellyswarrm_media::{MediaAlias, MediaKind, MediaObservation, MediaProvider};
 use serde_json::json;
 use wiremock::{
     matchers::{method, path},
@@ -756,6 +756,41 @@ async fn selection_plan_distinguishes_invalid_source_and_unavailable_owner() {
             .unwrap()
             .iter()
             .any(|request| request.method == "POST"));
+    }
+}
+
+#[tokio::test]
+async fn invalid_successful_negotiation_does_not_commit_playback_binding() {
+    use crate::application::error::ApplicationError;
+    let fixture = fixture().await;
+    let source = json!({"Id": format!("{:032x}", 1102), "LiveStreamId": "live"});
+    for (document, malformed) in [
+        (json!({"MediaSources": [source.clone()]}), false),
+        (
+            json!({"PlaySessionId": "invalid", "MediaSources": [source, {"Name": "No ID"}]}),
+            true,
+        ),
+    ] {
+        Mock::given(method("POST"))
+            .and(path(format!("/Items/{:032x}/PlaybackInfo", 102)))
+            .respond_with(ResponseTemplate::new(200).set_body_json(document))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&fixture.upstreams[1])
+            .await;
+        let input = operation(&fixture, "", json!({"MediaSourceId":fixture.sources[2]}));
+        let error = playback_info(&fixture.state, input).await.unwrap_err();
+        assert!(match error {
+            ApplicationError::InvalidUpstreamJson(_) => malformed,
+            ApplicationError::InvalidUpstreamPayload(_) => !malformed,
+            _ => false,
+        });
+        assert!(fixture
+            .state
+            .playback_registry
+            .sessions_for_user(&"viewer".into())
+            .await
+            .is_empty());
     }
 }
 

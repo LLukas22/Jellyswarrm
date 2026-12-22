@@ -25,11 +25,7 @@ pub(crate) enum RemoteCommandError {
     Delivery(#[from] SendError),
 }
 
-impl std::fmt::Debug for RemoteCommandError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(self, f)
-    }
-}
+crate::domain::debug_as_display!(RemoteCommandError);
 
 use super::models::{
     GroupInfoDto, GroupParticipant, GroupStateType, GroupStateUpdate, GroupUpdateEnvelope,

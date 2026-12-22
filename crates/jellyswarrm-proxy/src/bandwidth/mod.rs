@@ -8,11 +8,10 @@ mod meter;
 mod redirect;
 
 use crate::{
-    auth::service::AuthorizationSession,
-    domain::{ids::ServerId, user_id::UserId},
-    protocol::device::Device,
+    auth::service::AuthorizationSession, domain::user_id::UserId, protocol::device::Device,
     servers::Server,
 };
+use jellyswarrm_media::ServerId;
 use sqlx::{query::Query, sqlite::SqliteArguments, FromRow, Sqlite, SqlitePool};
 use std::collections::{BTreeMap, HashMap};
 use tokio::task::JoinHandle;

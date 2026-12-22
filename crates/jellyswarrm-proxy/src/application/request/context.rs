@@ -3,12 +3,12 @@
 //! Credentials deliberately have no derived Debug/Serialize implementation.
 use crate::{
     auth::service::{AuthorizationSession, LocalUser},
-    domain::ids::ServerId,
     libraries::service::VirtualLibraryAccessScope,
     protocol::caller::{request_device, JellyfinAuthorization},
     protocol::device::Device,
     servers::storage::Server,
 };
+use jellyswarrm_media::ServerId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Principal {
@@ -54,6 +54,17 @@ impl RequestContext {
         access_scope: Option<VirtualLibraryAccessScope>,
     ) -> Self {
         let device = request_device(request.headers(), request.url(), auth.as_ref());
+        Self::with_device(device, auth, user, sessions, access_scope)
+    }
+
+    /// For a caller whose device was already read from the request.
+    pub(crate) fn with_device(
+        device: Option<Device>,
+        auth: Option<JellyfinAuthorization>,
+        user: Option<LocalUser>,
+        sessions: Option<Vec<(AuthorizationSession, Server)>>,
+        access_scope: Option<VirtualLibraryAccessScope>,
+    ) -> Self {
         let (identity, legacy_user) = match (auth, user) {
             (Some(authorization), Some(user)) => (
                 CallerIdentity::ProxyUser {
@@ -103,6 +114,11 @@ impl RequestContext {
 
     pub(crate) fn device(&self) -> Option<&Device> {
         self.device.as_ref()
+    }
+    /// Names the viewer in persisted catalog scopes and routes.
+    pub(crate) fn viewer_key(&self) -> &str {
+        self.access_scope()
+            .map_or("anonymous", |scope| scope.user_id())
     }
     pub(crate) fn access_scope(&self) -> Option<&VirtualLibraryAccessScope> {
         self.access_scope.as_ref()

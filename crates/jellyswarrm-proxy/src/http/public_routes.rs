@@ -10,7 +10,7 @@
 //!
 //! Operators can extend the list with `JELLYSWARRM_EXTRA_PUBLIC_ROUTES`, a
 //! comma-separated list of patterns in the same syntax as [`DEFAULT_PUBLIC_ROUTES`].
-use crate::auth::UserAuthorizationService;
+use crate::application::accounts::RequestIdentity;
 use crate::protocol::caller::JellyfinAuthorization;
 use percent_encoding::percent_decode_str;
 use std::sync::LazyLock;
@@ -155,19 +155,6 @@ pub(crate) fn is_public_path(path: &str, patterns: &[RoutePattern]) -> bool {
     path_segments(path).is_some_and(|segments| patterns.iter().any(|p| p.matches(&segments)))
 }
 
-/// The Jellyfin access token on the request, in any supported form
-/// (`Authorization`/`X-Emby-Authorization` with `Token=`, `X-Emby-Token`,
-/// `X-MediaBrowser-Token`, or the `api_key`/`ApiKey` query parameter).
-fn request_token(uri: &http::Uri, headers: &http::HeaderMap) -> Option<String> {
-    let url = super::incoming::request_url(uri).ok()?;
-    JellyfinAuthorization::from_headers_url(headers, &url)
-        .as_ref()
-        .and_then(JellyfinAuthorization::token_ref)
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-        .map(str::to_owned)
-}
-
 /// What the catch-all should do with a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Gate {
@@ -180,30 +167,25 @@ pub(crate) enum Gate {
     Unauthorized,
 }
 
-/// Whether the catch-all may forward this request to a backend.
+/// Whether the catch-all may forward this caller's request to a backend.
 ///
-/// Public paths are checked first so anonymous endpoints cost no database
-/// lookup. Otherwise the token must resolve to a login token or API key the
-/// proxy issued; merely carrying a `Token=` value is not enough, or a scanner
-/// could send any string and still reach the upstream servers.
-///
-/// Takes the URI and headers rather than the `Request`: the body is not `Sync`,
-/// so holding `&Request` across the lookup would make the handler `!Send`.
-pub(crate) async fn gate(
-    uri: &http::Uri,
-    headers: &http::HeaderMap,
-    authorization: &UserAuthorizationService,
-) -> Result<Gate, sqlx::Error> {
-    if is_public_path(uri.path(), &PUBLIC_ROUTES) {
-        return Ok(Gate::Forward);
+/// Outside the public paths, the token must have resolved to a login token or
+/// API key the proxy issued; merely carrying a `Token=` value is not enough, or
+/// a scanner could send any string and still reach the upstream servers.
+pub(crate) fn gate(path: &str, caller: &RequestIdentity) -> Gate {
+    if caller.user.is_some() || is_public_path(path, &PUBLIC_ROUTES) {
+        return Gate::Forward;
     }
-    let Some(token) = request_token(uri, headers) else {
-        return Ok(Gate::NotFound);
-    };
-    Ok(match authorization.resolve_credential(&token).await? {
-        Some(_) => Gate::Forward,
-        None => Gate::Unauthorized,
-    })
+    let has_token = caller
+        .auth
+        .as_ref()
+        .and_then(JellyfinAuthorization::token_ref)
+        .is_some_and(|token| !token.trim().is_empty());
+    if has_token {
+        Gate::Unauthorized
+    } else {
+        Gate::NotFound
+    }
 }
 
 #[cfg(test)]
@@ -218,8 +200,16 @@ mod tests {
             .collect()
     }
 
-    fn token(req: &Request) -> Option<String> {
-        request_token(req.uri(), req.headers())
+    /// The decision for a request whose token, if any, the proxy did not issue.
+    fn stranger(req: &Request) -> Gate {
+        let url = crate::http::incoming::request_url(req.uri()).unwrap();
+        let caller = RequestIdentity {
+            credential: None,
+            auth: JellyfinAuthorization::from_headers_url(req.headers(), &url),
+            user: None,
+            device: None,
+        };
+        gate(req.uri().path(), &caller)
     }
 
     fn request(uri: &str, headers: &[(&str, &str)]) -> Request {
@@ -338,66 +328,67 @@ mod tests {
     #[test]
     fn token_detection_covers_all_supported_forms() {
         assert_eq!(
-            token(&request(
+            stranger(&request(
                 "/anything",
                 &[(
                     "Authorization",
                     r#"MediaBrowser Client="x", Device="y", DeviceId="z", Version="1", Token="abc""#
                 )]
-            ))
-            .as_deref(),
-            Some("abc")
+            )),
+            Gate::Unauthorized
         );
         assert_eq!(
-            token(&request(
+            stranger(&request(
                 "/anything",
                 &[(
                     "X-Emby-Authorization",
                     r#"MediaBrowser Client="x", Device="y", DeviceId="z", Version="1", Token="abc""#
                 )]
-            ))
-            .as_deref(),
-            Some("abc")
+            )),
+            Gate::Unauthorized
         );
         assert_eq!(
-            token(&request("/anything", &[("X-Emby-Token", "abc")])).as_deref(),
-            Some("abc")
+            stranger(&request("/anything", &[("X-Emby-Token", "abc")])),
+            Gate::Unauthorized
         );
         assert_eq!(
-            token(&request("/anything?api_key=abc", &[])).as_deref(),
-            Some("abc")
+            stranger(&request("/anything?api_key=abc", &[])),
+            Gate::Unauthorized
         );
     }
 
     #[test]
     fn requests_without_a_token_are_anonymous() {
-        assert_eq!(token(&request("/config.php", &[])), None);
+        assert_eq!(stranger(&request("/config.php", &[])), Gate::NotFound);
         assert_eq!(
-            token(&request(
+            stranger(&request(
                 "/config.php",
                 &[("User-Agent", "Go-http-client/2.0")]
             )),
-            None
+            Gate::NotFound
         );
         // A MediaBrowser header without Token= is how clients log in; it is not a credential.
         assert_eq!(
-            token(&request(
+            stranger(&request(
                 "/config.php",
                 &[(
                     "Authorization",
                     r#"MediaBrowser Client="x", Device="y", DeviceId="z", Version="1""#
                 )]
             )),
-            None
+            Gate::NotFound
         );
     }
 
     #[test]
     fn blank_tokens_are_ignored() {
         assert_eq!(
-            token(&request("/config.php", &[("X-Emby-Token", "  ")])),
-            None
+            stranger(&request("/config.php", &[("X-Emby-Token", "  ")])),
+            Gate::NotFound
         );
-        assert_eq!(token(&request("/config.php?api_key=", &[])), None);
+        assert_eq!(
+            stranger(&request("/config.php?api_key=", &[])),
+            Gate::NotFound
+        );
     }
 }

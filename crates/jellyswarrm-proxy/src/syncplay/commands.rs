@@ -1,5 +1,8 @@
 //! Named transitions with synchronization and ordered publication owned by SyncPlay.
-use super::{models::*, service::SyncPlayService};
+use super::{
+    models::*,
+    service::{SyncPlayService, SyncPlayState},
+};
 use crate::client_sessions::SessionCaller;
 use chrono::{DateTime, Utc};
 use std::collections::HashSet;
@@ -20,6 +23,13 @@ pub(crate) enum QueueOutcome {
     AccessChanged,
 }
 
+fn queue_entries(item_ids: Vec<String>) -> impl Iterator<Item = SyncPlayQueueItem> {
+    item_ids.into_iter().map(|item_id| SyncPlayQueueItem {
+        item_id,
+        playlist_item_id: Uuid::new_v4(),
+    })
+}
+
 impl SyncPlayGroup {
     pub(crate) fn queue_access_snapshot(&self) -> QueueAccessSnapshot {
         QueueAccessSnapshot {
@@ -34,14 +44,7 @@ impl SyncPlayGroup {
     }
 
     fn replace_queue(&mut self, payload: PlayRequestDto, now: DateTime<Utc>) {
-        self.playlist = payload
-            .playing_queue
-            .into_iter()
-            .map(|item_id| SyncPlayQueueItem {
-                item_id,
-                playlist_item_id: Uuid::new_v4(),
-            })
-            .collect();
+        self.playlist = queue_entries(payload.playing_queue).collect();
         self.playing_item_index = if self.playlist.is_empty() {
             None
         } else {
@@ -69,51 +72,26 @@ impl SyncPlayService {
         payload: QueueRequestDto,
         expected: Option<QueueAccessSnapshot>,
     ) -> QueueOutcome {
-        let mut outcome = QueueOutcome::NotInGroup;
-        self.with_group_for_session(session, |group, state| {
-            if !expected
-                .as_ref()
-                .is_some_and(|expected| expected.matches(group))
-            {
-                state.notify_session_for_group(
-                    &session.session_id,
-                    group.group_id,
-                    GroupUpdateType::LibraryAccessDenied,
-                );
-                outcome = QueueOutcome::AccessChanged;
-                return;
-            }
-            let mode = payload.mode;
-            let mut items: Vec<_> = payload
-                .item_ids
-                .into_iter()
-                .map(|item_id| SyncPlayQueueItem {
-                    item_id,
-                    playlist_item_id: Uuid::new_v4(),
-                })
-                .collect();
-            match mode {
-                GroupQueueMode::Queue => group.playlist.append(&mut items),
-                GroupQueueMode::QueueNext => {
-                    let index = group.playing_item_index.map(|index| index + 1).unwrap_or(0);
-                    group.playlist.splice(index..index, items);
+        self.change_queue(session, expected, |group, state| {
+            let items = queue_entries(payload.item_ids);
+            let reason = match payload.mode {
+                GroupQueueMode::Queue => {
+                    group.playlist.extend(items);
+                    PlayQueueUpdateReason::Queue
                 }
-            }
+                GroupQueueMode::QueueNext => {
+                    let index = group.playing_item_index.map_or(0, |index| index + 1);
+                    group.playlist.splice(index..index, items);
+                    PlayQueueUpdateReason::QueueNext
+                }
+            };
             if group.playing_item_index.is_none() && !group.playlist.is_empty() {
                 group.playing_item_index = Some(0);
             }
             group.touch();
-            state.broadcast_queue_update(
-                group,
-                match mode {
-                    GroupQueueMode::Queue => PlayQueueUpdateReason::Queue,
-                    GroupQueueMode::QueueNext => PlayQueueUpdateReason::QueueNext,
-                },
-            );
-            outcome = QueueOutcome::Applied;
+            state.broadcast_queue_update(group, reason);
         })
-        .await;
-        outcome
+        .await
     }
 
     pub(crate) async fn set_queue(
@@ -123,20 +101,7 @@ impl SyncPlayService {
         expected: Option<QueueAccessSnapshot>,
         now: DateTime<Utc>,
     ) -> QueueOutcome {
-        let mut outcome = QueueOutcome::NotInGroup;
-        self.with_group_for_session(session, |group, state| {
-            if !expected
-                .as_ref()
-                .is_some_and(|expected| expected.matches(group))
-            {
-                state.notify_session_for_group(
-                    &session.session_id,
-                    group.group_id,
-                    GroupUpdateType::LibraryAccessDenied,
-                );
-                outcome = QueueOutcome::AccessChanged;
-                return;
-            }
+        self.change_queue(session, expected, |group, state| {
             group.replace_queue(payload, now);
             state.broadcast_queue_update(group, PlayQueueUpdateReason::NewPlaylist);
             if group.playlist.is_empty() {
@@ -146,6 +111,29 @@ impl SyncPlayService {
                 state.broadcast_state_update(group, "Play");
                 state.resolve_waiting(group, "Ready");
             }
+        })
+        .await
+    }
+
+    /// Change the queue only if the group is still the one whose access was checked.
+    async fn change_queue(
+        &self,
+        session: &SessionCaller,
+        expected: Option<QueueAccessSnapshot>,
+        change: impl FnOnce(&mut SyncPlayGroup, &SyncPlayState),
+    ) -> QueueOutcome {
+        let mut outcome = QueueOutcome::NotInGroup;
+        self.with_group_for_session(session, |group, state| {
+            if !expected.is_some_and(|expected| expected.matches(group)) {
+                state.notify_session_for_group(
+                    &session.session_id,
+                    group.group_id,
+                    GroupUpdateType::LibraryAccessDenied,
+                );
+                outcome = QueueOutcome::AccessChanged;
+                return;
+            }
+            change(group, state);
             outcome = QueueOutcome::Applied;
         })
         .await;

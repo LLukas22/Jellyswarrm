@@ -13,9 +13,9 @@ use jellyfin_api::{
 };
 
 use crate::config::MediaStreamingMode;
-use crate::domain::ids::ServerId;
 use crate::domain::security::EncryptedPassword;
 use crate::servers::url::ServerUrl;
+use jellyswarrm_media::ServerId;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq, Hash)]
 pub(crate) struct Server {
@@ -34,32 +34,37 @@ impl Server {
     }
 
     pub(crate) fn from_row_ref(row: &SqliteRow) -> Result<Self, sqlx::Error> {
-        Ok(Server {
-            id: ServerId::new(row.try_get("id")?),
-            name: row.try_get("name")?,
-            url: parse_server_url_column("url", row.try_get("url")?)?,
-            priority: row.try_get("priority")?,
-            media_streaming_mode: row
-                .try_get::<String, _>("media_streaming_mode")?
-                .parse()
-                .unwrap_or(MediaStreamingMode::Redirect),
-            created_at: row.try_get("created_at")?,
-            updated_at: row.try_get("updated_at")?,
-        })
+        Self::from_columns(row, ["id", "name", "url", "created_at", "updated_at"])
     }
 
     pub(crate) fn from_session_join_row(row: &SqliteRow) -> Result<Self, sqlx::Error> {
+        Self::from_columns(
+            row,
+            [
+                "server_id",
+                "server_name",
+                "server_url_full",
+                "server_created_at",
+                "server_updated_at",
+            ],
+        )
+    }
+
+    fn from_columns(
+        row: &SqliteRow,
+        [id, name, url, created_at, updated_at]: [&'static str; 5],
+    ) -> Result<Self, sqlx::Error> {
         Ok(Server {
-            id: ServerId::new(row.try_get("server_id")?),
-            name: row.try_get("server_name")?,
-            url: parse_server_url_column("server_url_full", row.try_get("server_url_full")?)?,
+            id: ServerId::new(row.try_get(id)?),
+            name: row.try_get(name)?,
+            url: parse_server_url_column(url, row.try_get(url)?)?,
             priority: row.try_get("priority")?,
             media_streaming_mode: row
                 .try_get::<String, _>("media_streaming_mode")?
                 .parse()
                 .unwrap_or(MediaStreamingMode::Redirect),
-            created_at: row.try_get("server_created_at")?,
-            updated_at: row.try_get("server_updated_at")?,
+            created_at: row.try_get(created_at)?,
+            updated_at: row.try_get(updated_at)?,
         })
     }
 }
@@ -284,23 +289,13 @@ impl ServerStorageService {
         server_id: ServerId,
         new_priority: i32,
     ) -> Result<bool, sqlx::Error> {
-        let now = chrono::Utc::now();
-
-        let result = sqlx::query(
-            r#"
-            UPDATE servers 
-            SET priority = ?, updated_at = ?
-            WHERE id = ?
-            "#,
+        self.write(
+            sqlx::query("UPDATE servers SET priority = ?, updated_at = ? WHERE id = ?")
+                .bind(new_priority)
+                .bind(chrono::Utc::now())
+                .bind(server_id.as_i64()),
         )
-        .bind(new_priority)
-        .bind(now)
-        .bind(server_id.as_i64())
-        .execute(&self.pool)
-        .await?;
-        crate::persistence::epochs::SERVERS.bump();
-
-        Ok(result.rows_affected() > 0)
+        .await
     }
 
     pub(crate) async fn update_server_media_streaming_mode(
@@ -308,39 +303,29 @@ impl ServerStorageService {
         server_id: ServerId,
         media_streaming_mode: MediaStreamingMode,
     ) -> Result<bool, sqlx::Error> {
-        let now = chrono::Utc::now();
-
-        let result = sqlx::query(
-            r#"
-            UPDATE servers
-            SET media_streaming_mode = ?, updated_at = ?
-            WHERE id = ?
-            "#,
+        self.write(
+            sqlx::query("UPDATE servers SET media_streaming_mode = ?, updated_at = ? WHERE id = ?")
+                .bind(media_streaming_mode.to_string())
+                .bind(chrono::Utc::now())
+                .bind(server_id.as_i64()),
         )
-        .bind(media_streaming_mode.to_string())
-        .bind(now)
-        .bind(server_id.as_i64())
-        .execute(&self.pool)
-        .await?;
-        crate::persistence::epochs::SERVERS.bump();
-
-        Ok(result.rows_affected() > 0)
+        .await
     }
 
     pub(crate) async fn delete_server(&self, server_id: ServerId) -> Result<bool, sqlx::Error> {
-        let result = sqlx::query(
-            r#"
-            DELETE FROM servers 
-            WHERE id = ?
-            "#,
-        )
-        .bind(server_id.as_i64())
-        .execute(&self.pool)
-        .await?;
-        crate::persistence::epochs::SERVERS.bump();
-
+        let query = sqlx::query("DELETE FROM servers WHERE id = ?").bind(server_id.as_i64());
+        let deleted = self.write(query).await?;
         self.health_status.write().await.remove(&server_id);
+        Ok(deleted)
+    }
 
+    /// Change the registry and drop its cached copy. `false` means no such server.
+    async fn write(
+        &self,
+        query: sqlx::query::Query<'_, sqlx::Sqlite, sqlx::sqlite::SqliteArguments>,
+    ) -> Result<bool, sqlx::Error> {
+        let result = query.execute(&self.pool).await?;
+        crate::persistence::epochs::SERVERS.bump();
         Ok(result.rows_affected() > 0)
     }
 

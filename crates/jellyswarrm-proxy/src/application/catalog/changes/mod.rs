@@ -3,15 +3,17 @@
 //! inputs for presentation, but cannot establish inventory evidence.
 mod retained;
 mod socket;
-use crate::protocol::models::ItemsResponseVariants;
+use jellyswarrm_media::ItemsResponseVariants;
 use retained::Source;
 
-use super::{library_resolution::CatalogFetchTarget, query::CatalogQuery};
+use super::{library_resolution::CatalogFetchTarget, request_policy::UPSTREAM_PAGE_SIZE};
 use crate::application::request::response::execute_json_request;
+use crate::application::{error::ApplicationError, offload};
 use chrono::{DateTime, Utc};
 use futures_util::future::join_all;
+use jellyswarrm_catalog::{CatalogQuery, StoredListing};
 pub(super) use socket::Monitors;
-use socket::Signal;
+pub(super) use socket::Signal;
 use std::{
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -114,22 +116,21 @@ pub(super) struct Plan {
 }
 
 impl Plan {
+    /// `signals` are those of `targets`, in the same order.
     pub(super) fn new(
-        monitors: &Monitors,
+        signals: &[Arc<Signal>],
         client: &reqwest::Client,
         targets: &[CatalogFetchTarget],
         query: &CatalogQuery,
         tracking: Tracking,
         budget: u64,
     ) -> Arc<Self> {
-        let has_parent = query
-            .parameters()
-            .iter()
-            .any(|(k, _)| k.eq_ignore_ascii_case("ParentId"));
+        let has_parent = query.has("ParentId");
         let inputs = targets
             .iter()
-            .map(|target| {
-                let signal = monitors.watch(target);
+            .zip(signals)
+            .map(|(target, signal)| {
+                let signal = Arc::clone(signal);
                 let epoch = signal.read();
                 let resolved = !has_parent || target.parent.is_some();
                 let check = match tracking {
@@ -162,89 +163,74 @@ impl Plan {
         })
     }
 
-    pub(super) fn playback(&self) -> u64 {
-        self.inputs
-            .iter()
-            .map(|i| i.signal.playback.load(Ordering::Acquire))
-            .max()
-            .unwrap_or_default()
-    }
-
-    /// Whether a directory source is kept so that another server's change
-    /// does not scan it again.
-    pub(super) fn keeps_directory(&self, index: usize) -> bool {
-        matches!(self.inputs[index].check, Check::Stream)
-    }
-
-    pub(super) fn record(&self, index: usize, count: usize) {
-        let _ = self.inputs[index].scanned.set(Scan {
-            count,
-            started: self.started,
-            source: None,
-        });
-    }
-
-    pub(super) fn capture_listing(
+    /// Note what a scan found, and keep its items so that another server's
+    /// change does not scan this one again. A plain inventory (`merged` is
+    /// false) is only counted: it is too large to hold a second time.
+    pub(super) async fn capture_listing(
         &self,
         index: usize,
-        listing: &super::item_store::StoredListing,
+        listing: StoredListing,
         counted: bool,
-    ) {
-        let input = &self.inputs[index];
-        if matches!(input.check, Check::AlwaysFetch)
-            || (!counted && matches!(input.check, Check::Inventory(_)))
-        {
-            return;
+        merged: bool,
+    ) -> Result<StoredListing, ApplicationError> {
+        let count = listing.len();
+        if !self.captures(index, counted) {
+            return Ok(listing);
         }
-        let _ = input.scanned.set(Scan {
-            started: self.started,
-            count: listing.len(),
-            source: Source::encode_listing(listing, self.per_source, counted),
-        });
+        let keep = merged || !matches!(self.inputs[index].check, Check::Inventory(_));
+        let limit = if keep { self.per_source } else { 0 };
+        let encode = move || {
+            let source = Source::encode_listing(&listing, limit, counted);
+            (source, listing)
+        };
+        let (source, listing) = offload(limit > 0 && count > UPSTREAM_PAGE_SIZE, encode).await?;
+        self.record(index, count, source);
+        Ok(listing)
     }
 
     pub(super) async fn capture(
         &self,
         index: usize,
         response: ItemsResponseVariants,
-    ) -> Result<ItemsResponseVariants, crate::application::error::ApplicationError> {
-        let input = &self.inputs[index];
-        match input.check {
-            Check::AlwaysFetch => return Ok(response),
-            Check::Inventory(_) if matches!(response, ItemsResponseVariants::Bare(_)) => {
-                return Ok(response)
-            }
-            _ => {}
+    ) -> Result<ItemsResponseVariants, ApplicationError> {
+        let count = response.len();
+        if !self.captures(
+            index,
+            matches!(response, ItemsResponseVariants::WithCount(_)),
+        ) {
+            return Ok(response);
         }
         let limit = self.per_source;
-        let count = response.len();
         let encode = move || (Source::encode(&response, limit), response);
-        let (source, response) = if limit > 0 && count > super::request_policy::UPSTREAM_PAGE_SIZE {
-            tokio::task::spawn_blocking(encode)
-                .await
-                .map_err(|e| crate::application::error::ApplicationError::Internal(e.into()))?
-        } else {
-            encode()
-        };
-        let _ = input.scanned.set(Scan {
+        let (source, response) = offload(limit > 0 && count > UPSTREAM_PAGE_SIZE, encode).await?;
+        self.record(index, count, source);
+        Ok(response)
+    }
+
+    /// Whether a later check could use this scan. An inventory probe compares
+    /// totals, which an uncounted scan does not prove.
+    fn captures(&self, index: usize, counted: bool) -> bool {
+        match self.inputs[index].check {
+            Check::AlwaysFetch => false,
+            Check::Inventory(_) => counted,
+            Check::Events | Check::Stream => true,
+        }
+    }
+
+    fn record(&self, index: usize, count: usize, source: Option<Source>) {
+        let _ = self.inputs[index].scanned.set(Scan {
             started: self.started,
             count,
             source,
         });
-        Ok(response)
     }
 
     pub(super) async fn restore(&self, index: usize) -> Option<ItemsResponseVariants> {
         let input = &self.inputs[index];
         let scan = input.reuse.get()?;
         let source = scan.source.clone()?;
-        let response = if scan.count > super::request_policy::UPSTREAM_PAGE_SIZE {
-            tokio::task::spawn_blocking(move || source.decode())
-                .await
-                .ok()??
-        } else {
-            source.decode()?
-        };
+        let large = scan.count > UPSTREAM_PAGE_SIZE;
+        let response = offload(large, move || source.decode()).await.ok()??;
         if input.signal.read() != input.epoch {
             return None;
         }

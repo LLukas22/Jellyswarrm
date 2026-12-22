@@ -17,9 +17,9 @@
 //! Set `SCALE_DEDUPLICATE=1` to reconcile the inventory. Add `SCALE_PAIRED=1`
 //! to give adjacent servers matched series and episodes.
 use super::as_json::get_catalog;
-use super::tests::request;
 use super::*;
 use crate::test_support::alloc;
+use crate::test_support::catalog::request;
 use serde_json::json;
 use std::time::Instant;
 use wiremock::{
@@ -202,7 +202,8 @@ async fn scale_listing_memory() {
         )
         .await
         .unwrap();
-    let (mut state, _, sessions, upstreams) = super::tests::setup_with_pool(pool).await;
+    let (mut state, _, sessions, upstreams) =
+        crate::test_support::catalog::setup_with_pool(pool).await;
     // A budget large enough that every measured listing stays cached.
     state.services.catalog_snapshots = std::sync::Arc::new(snapshots::CatalogSnapshots::new(
         crate::config::CatalogCacheSettings {
@@ -582,7 +583,8 @@ async fn scale_home_rows() {
         )
         .await
         .unwrap();
-    let (mut state, _, sessions, servers) = super::tests::setup_servers(pool, SERVERS).await;
+    let (mut state, _, sessions, servers) =
+        crate::test_support::catalog::setup_servers(pool, SERVERS).await;
     let reconcile = std::env::var("SCALE_DEDUPLICATE").as_deref() == Ok("1");
     {
         let mut config = state.config.write().await;

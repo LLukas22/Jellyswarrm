@@ -1,8 +1,9 @@
 //! Initialize configured debug users and backend mappings in debug builds only.
 use crate::{
-    auth::service::UserAuthorizationService, config::DebugUser, domain::ids::ServerId,
+    auth::service::UserAuthorizationService, config::DebugUser,
     servers::storage::ServerStorageService,
 };
+use jellyswarrm_media::ServerId;
 
 pub(crate) async fn initialize_debug_user(
     config: &DebugUser,
@@ -50,7 +51,7 @@ mod tests {
     async fn setup() -> (
         UserAuthorizationService,
         ServerStorageService,
-        Vec<crate::domain::ids::ServerId>,
+        Vec<jellyswarrm_media::ServerId>,
     ) {
         let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
         MIGRATOR.run(&pool).await.unwrap();

@@ -5,12 +5,12 @@ use tracing::error;
 
 use crate::{
     application::{
-        error::ApplicationError,
+        error::{ApplicationError, FailureStage},
         media_services::MediaServices,
         request::input::{routing_error, OperationRequest},
     },
     auth::service::LocalUser,
-    http::incoming::{collect_operation, resolve_request_identity},
+    http::incoming::{collect_admitted, collect_operation, resolve_request_identity},
 };
 
 pub(crate) struct RequirePrimaryUser(pub(crate) LocalUser);
@@ -83,6 +83,32 @@ where
     }
 }
 
+/// An operation of a user the proxy knows. Everyone else gets a 401 from the
+/// headers alone, before the body is read.
+pub(crate) struct SignedInInput(pub(crate) OperationRequest);
+
+impl<S: Send + Sync> FromRequest<S> for SignedInInput
+where
+    MediaServices: FromRef<S>,
+{
+    type Rejection = ApplicationError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let state = MediaServices::from_ref(state);
+        let caller = resolve_request_identity(req.headers(), req.uri(), &state.user_authorization)
+            .await
+            .map_err(routing_error)?;
+        if caller.user.is_none() {
+            return Err(ApplicationError::MissingIdentity("signed-in caller")
+                .at(FailureStage::CallerAuthentication));
+        }
+        collect_admitted(req, caller, &state, None)
+            .await
+            .map(Self)
+            .map_err(routing_error)
+    }
+}
+
 /// A live-stream operation whose selected media and backend availability were validated.
 pub(crate) struct LiveInput(pub(crate) OperationRequest);
 
@@ -93,8 +119,8 @@ where
     type Rejection = ApplicationError;
 
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let SignedInInput(request) = SignedInInput::from_request(req, state).await?;
         let state = MediaServices::from_ref(state);
-        let request = collect(req, &state).await?;
         request
             .validate_access(request.original_request.url(), &state.url_selection)
             .await?;

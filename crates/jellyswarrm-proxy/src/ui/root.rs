@@ -4,11 +4,11 @@ use axum::{extract::State, response::IntoResponse};
 use tracing::info;
 
 use crate::{
-    http::{
-        assets::{JellyfinUiVersion, JELLYFIN_UI_VERSION},
-        state::AdapterPaths,
+    http::assets::JellyfinUiVersion,
+    ui::{
+        auth::{AuthenticatedUser, UserRole},
+        state::ManagementState,
     },
-    ui::auth::{AuthenticatedUser, UserRole},
 };
 
 /// Short commit hash set by `build.rs`; absent when built without git metadata.
@@ -36,16 +36,16 @@ pub(crate) struct AdminIndexTemplate {
 
 /// Root/home page
 pub(crate) async fn index(
-    State(state): State<AdapterPaths>,
+    State(state): State<ManagementState>,
     AuthenticatedUser(user): AuthenticatedUser,
 ) -> impl IntoResponse {
     if user.role == UserRole::User {
         let template = UserIndexTemplate {
             version: Some(env!("CARGO_PKG_VERSION").to_string()),
             build_hash: BUILD_HASH,
-            ui_route: state.ui_route(),
-            root: state.url_prefix(),
-            jellyfin_ui_version: JELLYFIN_UI_VERSION.clone(),
+            ui_route: state.paths.ui_route(),
+            root: state.paths.url_prefix(),
+            jellyfin_ui_version: state.jellyfin_ui_version,
         };
 
         crate::ui::render(template)
@@ -54,9 +54,9 @@ pub(crate) async fn index(
         let template = AdminIndexTemplate {
             version: Some(env!("CARGO_PKG_VERSION").to_string()),
             build_hash: BUILD_HASH,
-            ui_route: state.ui_route(),
-            root: state.url_prefix(),
-            jellyfin_ui_version: JELLYFIN_UI_VERSION.clone(),
+            ui_route: state.paths.ui_route(),
+            root: state.paths.url_prefix(),
+            jellyfin_ui_version: state.jellyfin_ui_version,
         };
 
         crate::ui::render(template)

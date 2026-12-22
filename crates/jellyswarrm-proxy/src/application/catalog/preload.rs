@@ -1,8 +1,9 @@
 //! Prepare the same viewer-scoped snapshots used by ordinary catalog requests.
 //! Keep only temporary backend credentials here. The catalog owns all item data.
-use super::{get_catalog, snapshots::SHARED_TOKEN, MediaServices, OperationRequest};
+use super::{get_catalog, snapshots::SHARED_TOKEN};
+use crate::application::{media_services::MediaServices, request::input::OperationRequest};
 use crate::{
-    application::request::context::RequestContext,
+    application::{details::get_item_detail, request::context::RequestContext},
     auth::{
         mapping_authentication::UncommittedLogin,
         service::{AuthorizationSession, LocalUser, MappingAuth},
@@ -227,7 +228,7 @@ impl Indexer {
             ));
             let query = inventory.catalog_query();
             if let Err(error) =
-                super::get_listing(state, inventory, query, path.starts_with("Items?")).await
+                super::read::get_listing(state, inventory, query, path.starts_with("Items?")).await
             {
                 tracing::warn!(
                     error = &error as &dyn std::error::Error,
@@ -278,7 +279,7 @@ impl Indexer {
                 }
             }
             let folder = request(&format!("Items/{id}?userId={}", user.id));
-            if let Err(error) = super::get_item_detail(state, folder, true).await {
+            if let Err(error) = get_item_detail(state, folder, true).await {
                 tracing::warn!(
                     error = &error as &dyn std::error::Error,
                     kind,
@@ -287,7 +288,7 @@ impl Indexer {
             }
             for endpoint in ["Filters", "Filters2"] {
                 let input = request(&format!("Items/{endpoint}?{params}"));
-                if let Err(error) = super::filters::get_filters(state, input).await {
+                if let Err(error) = super::get_filters(state, input).await {
                     tracing::warn!(
                         error = &error as &dyn std::error::Error,
                         kind,
@@ -309,7 +310,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_refreshed_root_warms_new_folders_in_the_same_pass() {
-        let (state, _, mut sessions, servers) = super::super::tests::setup().await;
+        let (state, _, mut sessions, servers) = crate::test_support::catalog::setup().await;
         sessions.truncate(1);
         let user = state
             .user_authorization
@@ -353,7 +354,7 @@ mod tests {
 
     #[tokio::test]
     async fn saved_mappings_prime_local_search_without_a_client_login() {
-        let (state, pool, servers, upstreams) = super::super::tests::setup().await;
+        let (state, pool, servers, upstreams) = crate::test_support::catalog::setup().await;
         // The global search projection is deduplicated even when the viewer
         // keeps individual libraries separate.
         state.config.write().await.merge_libraries = false;
@@ -495,7 +496,7 @@ mod tests {
         sessions: &[(AuthorizationSession, crate::servers::Server)],
         scope: &VirtualLibraryAccessScope,
     ) -> OperationRequest {
-        let mut input = super::super::tests::request(path, sessions);
+        let mut input = crate::test_support::catalog::request(path, sessions);
         input.context = RequestContext::new(
             &input.original_request,
             Some(JellyfinAuthorization::XEmbyToken("client".into())),
@@ -517,7 +518,7 @@ mod tests {
     ) -> Vec<Vec<Vec<String>>> {
         use axum::{extract::ws::WebSocketUpgrade, http::StatusCode, routing::get, Json, Router};
         use std::sync::{Arc, Mutex};
-        let (mut state, _, mut sessions, _mocks) = super::super::tests::setup().await;
+        let (mut state, _, mut sessions, _mocks) = crate::test_support::catalog::setup().await;
         state.services.catalog_snapshots =
             Arc::new(super::super::snapshots::CatalogSnapshots::default().with_change_tracking());
         state.config.write().await.include_server_name_in_media = true;

@@ -145,7 +145,7 @@ pub(crate) async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let app_state = super::composition::adapter_state(
+    let (app_state, management) = super::composition::adapter_state(
         super::composition::HttpClients {
             api: reqwest_client,
             hls: hls_client,
@@ -186,7 +186,8 @@ pub(crate) async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    let app = crate::http::router::build_router(app_state, &startup, pool, session_store, addr);
+    let management = crate::ui::router(management, &startup, session_store);
+    let app = crate::http::router::build_router(app_state, management, &startup, pool, addr);
 
     // Start the server
     let listener = match tokio::net::TcpListener::bind(addr).await {

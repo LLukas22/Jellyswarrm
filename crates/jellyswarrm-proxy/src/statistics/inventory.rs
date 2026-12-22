@@ -4,8 +4,8 @@ use super::{
     rankings::{Formats, HostedTitle, Title},
     Totals, KINDS,
 };
-use crate::{domain::ids::normalize_media_id, protocol::models::MediaItem};
 use jellyfin_api::models::BaseItem;
+use jellyswarrm_media::{normalize_media_id, MediaItem};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 

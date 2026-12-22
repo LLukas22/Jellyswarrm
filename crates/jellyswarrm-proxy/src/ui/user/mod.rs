@@ -3,7 +3,19 @@ pub(crate) mod media;
 pub(crate) mod profile;
 pub(crate) mod servers;
 
-use crate::{http::state::ManagementState, servers::storage::Server};
+use crate::{
+    servers::storage::Server,
+    ui::{state::ManagementState, UiError},
+};
+use jellyswarrm_media::ServerId;
+
+pub(crate) async fn require_server(
+    state: &ManagementState,
+    server_id: ServerId,
+) -> Result<Server, UiError> {
+    let server = state.server_storage.get_server_by_id(server_id).await?;
+    server.ok_or(UiError::not_found("Server not found"))
+}
 
 /// Authenticate the caller's saved mapping on one server, for pages that query it live.
 pub(crate) async fn authenticate_user_on_server(

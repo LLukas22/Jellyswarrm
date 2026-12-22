@@ -6,7 +6,6 @@ use anyhow::Result;
 
 use crate::{
     auth::service::AuthorizationSession,
-    domain::ids::ServerId,
     libraries::service::VirtualLibraryAccessScope,
     protocol::routes::{
         matches_case_insensitive, MEDIA_ID_PATH_TAGS, MEDIA_ID_QUERY_TAGS, USER_ID_QUERY_TAGS,
@@ -14,6 +13,7 @@ use crate::{
     protocol::url::{contains_id, decoded_path_segments},
     translation::{url_processor::UrlProcessor, MixedServerSelection},
 };
+use jellyswarrm_media::ServerId;
 
 pub(crate) async fn validate(
     urls: &UrlProcessor,

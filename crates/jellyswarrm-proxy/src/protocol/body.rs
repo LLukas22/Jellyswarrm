@@ -13,11 +13,7 @@ pub(crate) enum JsonBodyError {
     Header(#[source] reqwest::header::InvalidHeaderValue),
 }
 
-impl std::fmt::Debug for JsonBodyError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(self, f)
-    }
-}
+crate::domain::debug_as_display!(JsonBodyError);
 
 pub(crate) fn payload_from_request<T: serde::de::DeserializeOwned>(
     request: &reqwest::Request,
@@ -28,6 +24,25 @@ pub(crate) fn payload_from_request<T: serde::de::DeserializeOwned>(
         .as_bytes()
         .ok_or(JsonBodyError::InvalidInput("unbuffered JSON body"))?;
     serde_json::from_slice(bytes).map_err(JsonBodyError::Decode)
+}
+
+/// Parse a non-empty `application/json` body; anything else is opaque.
+pub(crate) fn json_body(request: &reqwest::Request) -> Option<serde_json::Value> {
+    let content_type = request
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)?
+        .to_str()
+        .ok()?;
+    if !content_type.contains("application/json") {
+        return None;
+    }
+    let bytes = request.body()?.as_bytes().unwrap_or_default();
+    if bytes.is_empty() {
+        return None;
+    }
+    serde_json::from_slice(bytes)
+        .inspect_err(|error| tracing::error!("Failed to parse JSON body: {error}"))
+        .ok()
 }
 
 pub(crate) fn set_json_body<T: serde::Serialize>(

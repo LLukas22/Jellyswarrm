@@ -1,14 +1,15 @@
 //! Soft, client-scoped server preference for successive episodes of one series.
 //! Explicit sources and playback bindings remain authoritative.
+use super::target::remembered_target;
 use crate::{
     application::{
         error::ApplicationError,
         request::context::{AuthorizedTarget, RequestContext},
     },
     client_sessions::ClientSessionService,
-    domain::ids::{ServerId, VirtualItemId},
     media::storage::MediaStorageService,
 };
+use jellyswarrm_media::{ServerId, VirtualItemId};
 
 pub(crate) struct EpisodeContinuity {
     client_session: String,
@@ -64,16 +65,7 @@ impl EpisodeContinuity {
             .get_media_version_members_by_virtual_id(item)
             .await
             .map_err(ApplicationError::Storage)?;
-        if !members.iter().any(|member| member.server.id == server_id)
-            || !state
-                .server_storage
-                .server_status(server_id)
-                .await
-                .is_healthy()
-        {
-            return Ok(None);
-        }
-        Ok(context.target(server_id).ok())
+        Ok(remembered_target(&state.server_storage, context, &members, server_id).await)
     }
 
     pub(crate) async fn remember(&self, clients: &ClientSessionService, server_id: ServerId) {

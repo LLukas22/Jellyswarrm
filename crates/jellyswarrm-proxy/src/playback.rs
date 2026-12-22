@@ -8,10 +8,10 @@ use tokio::sync::{RwLock, RwLockWriteGuard};
 
 use crate::auth::service::AuthorizationSession;
 use crate::domain::ids::{
-    BackendItemId, BackendLiveStreamId, PlaybackSessionId, ServerId, ViewerId, VirtualItemId,
-    VirtualLiveStreamId,
+    BackendItemId, BackendLiveStreamId, PlaybackSessionId, ViewerId, VirtualLiveStreamId,
 };
 use crate::domain::user_id::UserId;
+use jellyswarrm_media::{ServerId, VirtualItemId};
 
 const PLAYBACK_SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 
@@ -155,7 +155,7 @@ impl PlaybackRegistry {
         &self,
         session: &AuthorizationSession,
         member: &VirtualItemId,
-        data: &crate::protocol::models::UserData,
+        data: &jellyswarrm_media::UserData,
     ) -> Option<ResumePoint> {
         let ticks = data.playback_position_ticks;
         if ticks <= 0 {

@@ -15,10 +15,11 @@ use crate::{
         media_services::MediaServices,
         playback::{
             continuity::EpisodeContinuity, lifecycle::PendingPlaybackSessionUpdate, reports,
+            resources::refuse_segment_relay,
         },
         request::{
             context::AuthorizedTarget,
-            input::{routing_error, OperationRequest},
+            input::{routing_error, BodyAnalysis, BodyKind, OperationRequest},
         },
     },
     protocol::media::MediaResource,
@@ -41,33 +42,31 @@ struct PreparedForward {
 
 /// `POST /Sessions/Playing[/Progress|/Stopped]`: parsed once in `prepare`.
 struct PlaybackReport {
-    member: crate::domain::ids::VirtualItemId,
+    member: jellyswarrm_media::VirtualItemId,
     action: PlaybackSessionAction,
-    /// The body as the client sent it.
-    body: Value,
+    /// Position to remember once the backend accepted the report.
+    resume_ticks: Option<i64>,
     /// Binding change to commit once the backend accepted the report.
     pending_update: Option<PendingPlaybackSessionUpdate>,
 }
 
-impl PlaybackReport {
-    fn field(&self, name: &str) -> Option<&Value> {
-        self.body
-            .as_object()?
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v)
-    }
-
-    fn resume_ticks(&self) -> Option<i64> {
-        if self.field("Failed").and_then(Value::as_bool) == Some(true) {
-            return None;
-        }
-        let ticks = self.field("PositionTicks")?.as_i64()?;
-        (ticks > 0 || self.action == PlaybackSessionAction::Remove).then_some(ticks)
-    }
+fn report_field<'a>(body: &'a Value, name: &str) -> Option<&'a Value> {
+    body.as_object()?
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v)
 }
 
-/// Choose and authorize the backend. Sends nothing and changes no state.
+fn resume_ticks(body: &Value, action: PlaybackSessionAction) -> Option<i64> {
+    if report_field(body, "Failed").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let ticks = report_field(body, "PositionTicks")?.as_i64()?;
+    (ticks > 0 || action == PlaybackSessionAction::Remove).then_some(ticks)
+}
+
+/// Choose and authorize the backend. Sends nothing and commits no playback
+/// binding; a report records its bandwidth sample here.
 async fn prepare(
     state: &MediaServices,
     mut input: OperationRequest,
@@ -98,34 +97,34 @@ async fn prepare_report(
     input: &mut OperationRequest,
     action: PlaybackSessionAction,
 ) -> Result<(AuthorizedTarget, PlaybackReport), ApplicationError> {
-    let invalid = |reason: &str| ApplicationError::InvalidRouting(anyhow::anyhow!("{reason}"));
-    let analysis = input
-        .body_analysis
-        .as_ref()
-        .ok_or_else(|| invalid("missing playback report"))?;
+    let Some(BodyAnalysis {
+        claims,
+        kind: BodyKind::Report { json, play_session },
+    }) = input.body_analysis.as_deref()
+    else {
+        return Err(ApplicationError::InvalidRouting(anyhow::anyhow!(
+            "missing playback report"
+        )));
+    };
+    let binding = play_session.as_ref().map(|binding| binding.session());
     let owner = reports::resolve_server(
         &input.context.backends().sessions,
-        analysis,
+        claims,
+        binding,
         &state.media_storage,
     )
     .await
     .map_err(routing_error)?;
-    let member = reports::resolve_member(analysis, &state.media_storage, &owner.server)
+    let member = reports::resolve_member(claims, binding, &state.media_storage, &owner.server)
         .await
         .map_err(routing_error)?;
+    state
+        .bandwidth
+        .progress(&owner.session, &owner.server, action, json);
 
     // Point the report at the owner's member item. Body translation then maps
     // that member ID to the backend's own item ID.
-    let request = &mut input.original_request;
-    let body: Value = request
-        .body()
-        .and_then(|body| body.as_bytes())
-        .and_then(|bytes| serde_json::from_slice(bytes).ok())
-        .ok_or_else(|| invalid("missing playback body"))?;
-    state
-        .bandwidth
-        .progress(&owner.session, &owner.server, action, &body);
-    let mut rewritten = body.clone();
+    let mut rewritten = json.clone();
     if let Some(object) = rewritten.as_object_mut() {
         for (key, value) in object.iter_mut() {
             if key.eq_ignore_ascii_case("ItemId") {
@@ -133,31 +132,29 @@ async fn prepare_report(
             }
         }
     }
-    *request.body_mut() = Some(
+    *input.original_request.body_mut() = Some(
         serde_json::to_vec(&rewritten)
             .map_err(ApplicationError::Serialization)?
             .into(),
     );
 
-    let pending_update = PendingPlaybackSessionUpdate::plan(
-        Some(action),
-        Some(analysis),
-        input.context.user().map(|user| user.id.as_str()),
-        owner.server.id,
-        Some(&member.original_media_id),
-    );
+    let report = PlaybackReport {
+        resume_ticks: resume_ticks(json, action),
+        pending_update: PendingPlaybackSessionUpdate::plan(
+            action,
+            claims,
+            play_session.as_ref(),
+            input.context.user().map(|user| user.id.as_str()),
+            owner.server.id,
+            Some(&member.original_media_id),
+        ),
+        member: member.virtual_media_id,
+        action,
+    };
     let target = input
         .authorize_target(state, owner.server, Some(owner.session))
         .await?;
-    Ok((
-        target,
-        PlaybackReport {
-            member: member.virtual_media_id,
-            action,
-            body,
-            pending_update,
-        },
-    ))
+    Ok((target, report))
 }
 
 pub(crate) async fn forward(
@@ -175,22 +172,18 @@ async fn send(
     prepared: PreparedForward,
     profile: ResponseProcessingProfile,
 ) -> Result<Response<Bytes>, ApplicationError> {
-    if let Some(response) = update_aggregate(state, &prepared).await? {
-        let bytes = serde_json::to_vec(&response).map_err(ApplicationError::Serialization)?;
-        return Response::builder()
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(bytes.into())
-            .map_err(|error| ApplicationError::Internal(error.into()));
+    if let Some(data) = update_aggregate(state, &prepared).await? {
+        let bytes = serde_json::to_vec(&data).map_err(ApplicationError::Serialization)?;
+        let mut response = Response::new(bytes.into());
+        *response.headers_mut() = json_headers();
+        return Ok(response);
     }
 
     let upstream = build_upstream_request(state, &prepared).await?;
     let server = prepared.target.server();
     let direct = server.media_streaming_mode == crate::config::MediaStreamingMode::Redirect;
-    if direct && MediaResource::classify(&server.url, upstream.url()) == MediaResource::Segment {
-        return Err(
-            ApplicationError::InvalidInput("direct HLS segment required")
-                .at(FailureStage::ResourceLookup),
-        );
+    if direct {
+        refuse_segment_relay(MediaResource::classify(&server.url, upstream.url()))?;
     }
     let page = if prepared.input.can_reuse_read() && cacheable_page(&prepared.path) {
         state
@@ -201,14 +194,7 @@ async fn send(
     };
     let (status, mut headers, body, save) =
         match page.and_then(|key| state.catalog_snapshots.source_page(key)) {
-            Some(body) => {
-                let mut headers = HeaderMap::new();
-                headers.insert(
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static("application/json"),
-                );
-                (StatusCode::OK, headers, body, None)
-            }
+            Some(body) => (StatusCode::OK, json_headers(), body, None),
             None => {
                 let response = state
                     .reqwest_client
@@ -247,12 +233,11 @@ async fn send(
 
     if status.is_success() {
         if let Some(report) = prepared.report {
-            if let (Some(session), Some(ticks)) = (prepared.target.session(), report.resume_ticks())
-            {
+            if let (Some(session), Some(ticks)) = (prepared.target.session(), report.resume_ticks) {
                 let source = prepared
                     .input
                     .body_analysis
-                    .and_then(|a| a.requested_play_source_id);
+                    .and_then(|a| a.claims.requested_play_source_id);
                 state
                     .playback_registry
                     .remember_resume(session, &report.member, ticks, source)
@@ -264,6 +249,12 @@ async fn send(
         }
     }
     Ok(response)
+}
+
+/// For JSON the proxy answers itself. Forwarded responses keep the backend's headers.
+fn json_headers() -> HeaderMap {
+    let json = HeaderValue::from_static("application/json");
+    HeaderMap::from_iter([(header::CONTENT_TYPE, json)])
 }
 
 fn cacheable_page(path: &str) -> bool {
@@ -297,10 +288,10 @@ async fn build_upstream_request(
         server: target.server().clone(),
         session: target.session().cloned(),
     };
-    let url = request.url().clone();
     state
         .translation
-        .process_request_body(&mut request, &processing, &url)
+        .request_processor
+        .translate_request(&mut request, &processing)
         .await?;
     Ok(request)
 }
@@ -319,17 +310,23 @@ async fn translate_response(
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.contains("application/json"));
-    if status.is_success() && profile.requires_json() && (!is_json || body.is_empty()) {
-        return Err(ApplicationError::InvalidUpstreamPayload(
-            "required JSON response is empty or has wrong content type",
-        ));
-    }
+    // The endpoint's response contract applies to successful responses only.
+    let profile = if status.is_success() {
+        profile
+    } else {
+        ResponseProcessingProfile::Media
+    };
     if !is_json || body.is_empty() {
+        if profile.requires_json() {
+            return Err(ApplicationError::InvalidUpstreamPayload(
+                "required JSON response is empty or has wrong content type",
+            ));
+        }
         return Ok(body);
     }
     let mut value = match serde_json::from_slice::<Value>(&body) {
         Ok(value) => value,
-        Err(error) if status.is_success() && profile.requires_json() => {
+        Err(error) if profile.requires_json() => {
             return Err(ApplicationError::InvalidUpstreamJson(error));
         }
         Err(error) => {
@@ -355,19 +352,10 @@ async fn translate_response(
         .context
         .authorization()
         .and_then(|auth| auth.token_ref());
-    let modified = state
-        .process_response_json(
-            &mut value,
-            prepared.target.server(),
-            if status.is_success() {
-                profile
-            } else {
-                ResponseProcessingProfile::BestEffortMedia
-            },
-            token,
-        )
+    let translated = state
+        .process_response_json(&mut value, prepared.target.server(), profile, token)
         .await?;
-    if status.is_success() && profile != ResponseProcessingProfile::Disabled {
+    if status.is_success() {
         if let Some(token) = token {
             state
                 .client_sessions
@@ -375,16 +363,11 @@ async fn translate_response(
                 .await;
         }
     }
-    if !modified {
+    if !translated.modified {
         return Ok(body);
     }
     let processed = serde_json::to_vec(&value).map_err(ApplicationError::Serialization)?;
-    headers.remove(header::TRANSFER_ENCODING);
-    headers.insert(
-        header::CONTENT_LENGTH,
-        HeaderValue::from_str(&processed.len().to_string())
-            .map_err(|error| ApplicationError::Internal(error.into()))?,
-    );
+    headers.insert(header::CONTENT_LENGTH, processed.len().into());
     Ok(processed.into())
 }
 
@@ -410,15 +393,20 @@ async fn observe_success(state: &MediaServices, prepared: &PreparedForward) {
         Method::GET | Method::HEAD
     ) {
         if let Some(user) = context.user() {
-            if is_user_data_write(&prepared.path) {
-                state.catalog_snapshots.user_data_changed(&user.id);
-            } else if !is_write_without_catalog_effect(&prepared.path) {
-                state.catalog_snapshots.invalidate_viewer(&user.id);
+            match WriteEffect::of(&prepared.path) {
+                WriteEffect::None => {}
+                WriteEffect::UserData => state.catalog_snapshots.user_data_changed(&user.id),
+                WriteEffect::Inventory => state.catalog_snapshots.invalidate_viewer(&user.id),
             }
         }
     }
-    let (Some(report), Some(user), Some(token)) = (
+    let (Some(report), Some(BodyKind::Report { json: body, .. }), Some(user), Some(token)) = (
         prepared.report.as_ref(),
+        prepared
+            .input
+            .body_analysis
+            .as_deref()
+            .map(|analysis| &analysis.kind),
         context.user(),
         context.authorization().and_then(|auth| auth.token_ref()),
     ) else {
@@ -431,12 +419,12 @@ async fn observe_success(state: &MediaServices, prepared: &PreparedForward) {
     let stopped = report.action == PlaybackSessionAction::Remove;
     state
         .client_sessions
-        .report(&client_session, stopped, &report.body)
+        .report(&client_session, stopped, body)
         .await;
     if stopped {
         return;
     }
-    let Some(item) = report.field("ItemId").and_then(Value::as_str) else {
+    let Some(item) = report_field(body, "ItemId").and_then(Value::as_str) else {
         return;
     };
     match EpisodeContinuity::prepare(
@@ -457,63 +445,44 @@ async fn observe_success(state: &MediaServices, prepared: &PreparedForward) {
     }
 }
 
-/// Writes that cannot change any listing: client preferences, logs and
-/// playback negotiation. Clients send some of these on every start or view
-/// change, so treating them as inventory writes would discard every cached
-/// listing of the caller.
-fn is_write_without_catalog_effect(path: &str) -> bool {
-    let segments = decoded_path_segments(path);
-    let segments = segments.iter().map(String::as_str).collect::<Vec<_>>();
-    let is = |segment: &str, name: &str| segment.eq_ignore_ascii_case(name);
-    match segments.as_slice() {
-        [first, ..]
-            if [
-                "DisplayPreferences",
-                "ClientLog",
-                "Sessions",
-                "SyncPlay",
-                "QuickConnect",
-            ]
-            .iter()
-            .any(|name| is(first, name)) =>
-        {
-            true
-        }
-        [items, _, tag] if is(items, "Items") => is(tag, "PlaybackInfo"),
-        [videos, tag, ..] if is(videos, "Videos") => is(tag, "ActiveEncodings"),
-        _ => false,
-    }
+/// What a write can change in the caller's cached listings.
+#[derive(Debug, PartialEq, Eq)]
+enum WriteEffect {
+    /// Client preferences, logs and playback negotiation. Clients send some of
+    /// these on every start or view change, so treating them as inventory
+    /// writes would discard every cached listing of the caller.
+    None,
+    /// The watched, favorite, rating or progress state. Listings keep their
+    /// inventory and refresh this state per page.
+    UserData,
+    /// Everything else discards the caller's cached listings.
+    Inventory,
 }
 
-/// Writes that change only the caller's watched, favorite, rating or progress
-/// state. Cached listings keep their inventory and refresh this state per page.
-/// Every other write discards the caller's cached listings.
-fn is_user_data_write(path: &str) -> bool {
-    let segments = decoded_path_segments(path);
-    let segments = segments.iter().map(String::as_str).collect::<Vec<_>>();
-    let is = |segment: &str, name: &str| segment.eq_ignore_ascii_case(name);
-    match segments.as_slice() {
-        [sessions, playing] | [sessions, playing, _]
-            if is(sessions, "Sessions") && is(playing, "Playing") =>
-        {
-            true
+impl WriteEffect {
+    fn of(path: &str) -> Self {
+        let segments: Vec<_> = decoded_path_segments(path)
+            .into_iter()
+            .map(|segment| segment.to_ascii_lowercase())
+            .collect();
+        let segments: Vec<_> = segments.iter().map(String::as_str).collect();
+        match segments.as_slice() {
+            ["sessions", "playing"]
+            | ["sessions", "playing", _]
+            // Playback start, progress and stop reports by item.
+            | ["playingitems", _]
+            | ["playingitems", _, _]
+            | ["users", _, "playingitems", _]
+            | ["users", _, "playingitems", _, _]
+            | ["userplayeditems" | "userfavoriteitems", _]
+            | ["users", _, "playeditems" | "favoriteitems", _]
+            | ["users", _, "items", _, "rating" | "userdata"]
+            | ["useritems", _, "rating" | "userdata"] => Self::UserData,
+            ["displaypreferences" | "clientlog" | "sessions" | "syncplay" | "quickconnect", ..]
+            | ["items", _, "playbackinfo"]
+            | ["videos", "activeencodings", ..] => Self::None,
+            _ => Self::Inventory,
         }
-        // Playback start, progress and stop reports by item.
-        [playing, _] | [playing, _, _] if is(playing, "PlayingItems") => true,
-        [users, _, playing, _] | [users, _, playing, _, _]
-            if is(users, "Users") && is(playing, "PlayingItems") =>
-        {
-            true
-        }
-        [tag, _] if is(tag, "UserPlayedItems") || is(tag, "UserFavoriteItems") => true,
-        [users, _, tag, _] if is(users, "Users") => {
-            is(tag, "PlayedItems") || is(tag, "FavoriteItems")
-        }
-        [users, _, items, _, tag] if is(users, "Users") && is(items, "Items") => {
-            is(tag, "Rating") || is(tag, "UserData")
-        }
-        [items, _, tag] if is(items, "UserItems") => is(tag, "Rating") || is(tag, "UserData"),
-        _ => false,
     }
 }
 
@@ -642,7 +611,7 @@ mod tests {
             "/Users/u/PlayingItems/item",
             "/Users/u/PlayingItems/item/Progress",
         ] {
-            assert!(super::is_user_data_write(path), "{path}");
+            assert_eq!(WriteEffect::of(path), WriteEffect::UserData, "{path}");
         }
         for path in [
             "/Items/item",
@@ -652,7 +621,7 @@ mod tests {
             "/Library/Refresh",
             "/Users/u/Policy",
         ] {
-            assert!(!super::is_user_data_write(path), "{path}");
+            assert_ne!(WriteEffect::of(path), WriteEffect::UserData, "{path}");
         }
     }
 
@@ -666,7 +635,7 @@ mod tests {
             "/Videos/ActiveEncodings",
             "/SyncPlay/Join",
         ] {
-            assert!(super::is_write_without_catalog_effect(path), "{path}");
+            assert_eq!(WriteEffect::of(path), WriteEffect::None, "{path}");
         }
         for path in [
             "/Items/item",
@@ -675,7 +644,7 @@ mod tests {
             "/Playlists/list/Items",
             "/Collections",
         ] {
-            assert!(!super::is_write_without_catalog_effect(path), "{path}");
+            assert_ne!(WriteEffect::of(path), WriteEffect::None, "{path}");
         }
     }
 
@@ -690,7 +659,7 @@ mod tests {
         protocol::device::Device,
         servers::storage::ServerStorageService,
         test_support::MediaFixture,
-        translation::request_analyzer::RequestBodyAnalysisResult,
+        translation::request_analyzer::BodyClaims,
     };
     use hyper::StatusCode;
 
@@ -741,14 +710,11 @@ mod tests {
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
         );
-        *original.body_mut() = Some(
-            serde_json::to_vec(&serde_json::json!({
-                "ItemId": item.virtual_media_id.as_str(), "PlaySessionId": "report-session",
-                "Extension": {"opaque":true},
-            }))
-            .unwrap()
-            .into(),
-        );
+        let body = serde_json::json!({
+            "ItemId": item.virtual_media_id.as_str(), "PlaySessionId": "report-session",
+            "Extension": {"opaque":true},
+        });
+        *original.body_mut() = Some(serde_json::to_vec(&body).unwrap().into());
         let user = LocalUser {
             id: "viewer".into(),
             login_id: None,
@@ -780,12 +746,18 @@ mod tests {
         let input = OperationRequest {
             original_request: original,
             context,
-            body_analysis: Some(RequestBodyAnalysisResult {
-                found_ids: vec![item.virtual_media_id.as_str().to_owned()],
-                requested_play_item_id: Some(item.virtual_media_id),
-                requested_play_session_id: Some("report-session".into()),
-                ..Default::default()
-            }),
+            body_analysis: Some(Box::new(BodyAnalysis {
+                claims: BodyClaims {
+                    found_ids: vec![item.virtual_media_id.as_str().to_owned()],
+                    requested_play_item_id: Some(item.virtual_media_id),
+                    requested_play_session_id: Some("report-session".into()),
+                    ..Default::default()
+                },
+                kind: BodyKind::Report {
+                    json: body,
+                    play_session: None,
+                },
+            })),
         };
         (state, input, upstream)
     }
@@ -811,7 +783,7 @@ mod tests {
             .respond_with(wiremock::ResponseTemplate::new(503))
             .mount(&upstream)
             .await;
-        let response = send(&state, prepared, ResponseProcessingProfile::Disabled)
+        let response = send(&state, prepared, ResponseProcessingProfile::Media)
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -859,6 +831,7 @@ mod tests {
             .body_analysis
             .as_ref()
             .unwrap()
+            .claims
             .requested_play_item_id
             .clone()
             .unwrap();
@@ -872,7 +845,7 @@ mod tests {
         let prepared = prepare(&state, input, Some(PlaybackSessionAction::Start))
             .await
             .unwrap();
-        let response = send(&state, prepared, ResponseProcessingProfile::Disabled)
+        let response = send(&state, prepared, ResponseProcessingProfile::Media)
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);

@@ -7,6 +7,7 @@ mod config;
 mod domain;
 mod http;
 #[cfg(test)]
+#[path = "../tests/http/mod.rs"]
 mod http_tests;
 mod libraries;
 mod media;

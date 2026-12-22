@@ -2,11 +2,10 @@
 //! replace stored inventories; mapped-user sightings are additive, never pruning.
 use crate::{
     application::library_views::{discovered, LibraryViews, ViewError, WINDOW},
-    domain::ids::ServerId,
     persistence::epochs,
-    servers::storage::ServerAdmin,
 };
 use futures_util::{stream, StreamExt};
+use jellyswarrm_media::ServerId;
 use std::{sync::Arc, time::Instant};
 use tokio::sync::Mutex;
 
@@ -20,8 +19,11 @@ struct DiscoveryKey {
 type LastDiscovery = Arc<Mutex<Option<(DiscoveryKey, Instant)>>>;
 
 use crate::{
-    auth::{service::LocalUser, UserAuthorizationService},
-    domain::security::{decrypt_password, HashedPassword},
+    auth::{
+        service::LocalUser,
+        temporary_login::{AdminLoginError, AdminLogins},
+        UserAuthorizationService,
+    },
     libraries::VirtualLibraryService,
     servers::{Server, ServerStorageService},
 };
@@ -50,8 +52,7 @@ pub(crate) struct LibraryAdministration {
     users: Arc<UserAuthorizationService>,
     libraries: Arc<VirtualLibraryService>,
     views: LibraryViews,
-    admin_key: HashedPassword,
-    transport: reqwest::Client,
+    admins: AdminLogins,
     checks: moka::sync::Cache<ServerId, LastDiscovery>,
 }
 
@@ -61,16 +62,14 @@ impl LibraryAdministration {
         users: Arc<UserAuthorizationService>,
         libraries: Arc<VirtualLibraryService>,
         views: LibraryViews,
-        admin_key: HashedPassword,
-        transport: reqwest::Client,
+        admins: AdminLogins,
     ) -> Self {
         Self {
             servers,
             users,
             libraries,
             views,
-            admin_key,
-            transport,
+            admins,
             checks: moka::sync::Cache::new(1024),
         }
     }
@@ -144,8 +143,8 @@ impl LibraryAdministration {
             return Ok(());
         }
         *last = None;
-        if let Some(admin) = admin {
-            self.discover_admin(server, admin).await?;
+        if admin.is_some() {
+            self.discover_admin(server).await?;
         } else {
             let users = self
                 .users
@@ -160,25 +159,17 @@ impl LibraryAdministration {
         Ok(())
     }
 
-    async fn discover_admin(
-        &self,
-        server: &Server,
-        admin: ServerAdmin,
-    ) -> Result<(), DiscoveryStage> {
-        let password = decrypt_password(&admin.password, &self.admin_key)
-            .map_err(|_| DiscoveryStage::AdminCredentials)?;
-        let client = jellyfin_api::JellyfinClient::new_with_client(
-            server.url.as_str(),
-            crate::config::CLIENT_INFO.clone(),
-            self.transport.clone(),
-        )
-        .map_err(|_| DiscoveryStage::Authentication)?;
-        client
-            .authenticate_by_name(&admin.username, password.as_str())
+    async fn discover_admin(&self, server: &Server) -> Result<(), DiscoveryStage> {
+        let login = self
+            .admins
+            .open(server, "libraries")
             .await
-            .map_err(|_| DiscoveryStage::Authentication)?;
-        let folders = client.get_media_folders(None).await;
-        let _ = client.logout().await;
+            .map_err(|error| match error {
+                AdminLoginError::Backend(_) => DiscoveryStage::Authentication,
+                _ => DiscoveryStage::AdminCredentials,
+            })?;
+        let folders = login.client.get_media_folders(None).await;
+        login.close().await;
         let libraries = folders
             .map_err(|_| DiscoveryStage::Inventory)?
             .into_iter()
@@ -237,7 +228,7 @@ mod tests {
     use crate::libraries::service::DiscoveredLibrary;
     use crate::{
         config::MediaStreamingMode,
-        domain::security::{encrypt_password, Password},
+        domain::security::{encrypt_password, HashedPassword, Password},
         media::MediaStorageService,
         persistence::MIGRATOR,
     };
@@ -287,8 +278,11 @@ mod tests {
                     password,
                 ),
             ),
-            key.clone(),
-            reqwest::Client::new(),
+            AdminLogins::new(
+                Arc::new(registry.clone()),
+                key.clone(),
+                reqwest::Client::new(),
+            ),
         );
         assert!(operation.refresh().await.is_empty());
         assert_eq!(

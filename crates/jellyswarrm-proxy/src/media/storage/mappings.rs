@@ -1,131 +1,114 @@
 //! Create, look up, cache, and delete stable proxy-to-backend media mappings.
 use super::*;
+use std::collections::HashMap;
 
 /// IDs per batched mapping statement: five bound values each, well under
 /// SQLite's variable limit.
 const MAPPING_BATCH: usize = 500;
 
-/// Virtual IDs by normalized backend ID, for the IDs of one page.
-pub(crate) type PageMappings = std::collections::HashMap<String, String>;
+/// Virtual IDs of the backend media IDs in one document.
+#[derive(Debug, Default)]
+pub(crate) struct VirtualIds {
+    by_backend_id: HashMap<String, String>,
+    /// Normalized backend IDs that were mapped for the first time.
+    pub(crate) created: BTreeSet<String>,
+}
+
+impl VirtualIds {
+    pub(crate) fn get(&self, backend_id: &str) -> Option<&str> {
+        self.by_backend_id
+            .get(&jellyswarrm_media::normalize_media_id(backend_id))
+            .map(String::as_str)
+    }
+}
 
 fn mapping_cache_key(normalized_original_id: &str, server_id: ServerId) -> String {
     format!("{normalized_original_id}|{server_id}")
 }
 
 impl MediaStorageService {
-    /// Create or get a media mapping
+    /// The mapping of one backend item, created if needed.
     pub(crate) async fn get_or_create_media_mapping(
         &self,
         original_media_id: &BackendItemId,
         server: &Server,
     ) -> Result<MediaMapping, sqlx::Error> {
-        let original_media_id = original_media_id.normalized();
-        let key = mapping_cache_key(original_media_id.as_str(), server.id);
-        if let Some(cached) = self.original_mapping_cache.get(&key).await {
-            trace!("Cache hit for media mapping: {}", key);
-            return Ok(cached);
-        }
-        let mapping = self
-            ._get_or_create_media_mapping(&original_media_id, server)
+        self.virtual_media_id(original_media_id.as_str(), server)
             .await?;
-        self.original_mapping_cache
-            .insert(key, mapping.clone())
-            .await;
-        Ok(mapping)
-    }
-
-    pub(super) async fn _get_or_create_media_mapping(
-        &self,
-        original_media_id: &BackendItemId,
-        server: &Server,
-    ) -> Result<MediaMapping, sqlx::Error> {
-        let original_media_id = original_media_id.normalized();
-
-        // Try to find existing mapping
-        if let Some(mapping) = self
-            .get_media_mapping_by_original(&original_media_id, server.id)
+        self.get_media_mapping_by_original(original_media_id, server.id)
             .await?
-        {
-            return Ok(mapping);
-        }
-
-        // Create new mapping
-        let virtual_media_id = generate_token();
-        let now = chrono::Utc::now();
-
-        let inserted = sqlx::query_as::<_, MediaMapping>(
-            r#"
-            INSERT INTO media_mappings (virtual_media_id, original_media_id, server_id, server_url, created_at)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(original_media_id, server_id) DO NOTHING
-            RETURNING id, virtual_media_id, original_media_id, server_id, server_url, created_at
-            "#,
-        )
-        .bind(&virtual_media_id)
-        .bind(&original_media_id)
-        .bind(server.id.as_i64())
-        .bind(server.url.as_str())
-        .bind(now)
-        .fetch_optional(&self.pool)
-        .await?;
-
-        if let Some(row) = inserted {
-            debug!(
-                "Created new media mapping: {} -> {} ({})",
-                original_media_id.as_str(),
-                row.virtual_media_id.as_str(),
-                server.url.as_str()
-            );
-            return Ok(row);
-        }
-
-        // Conflict path: fetch existing row. Happens if another process created it concurrently
-        if let Some(existing) = self
-            .get_media_mapping_by_original(&original_media_id, server.id)
-            .await?
-        {
-            return Ok(existing);
-        }
-
-        // If we reach here, something went very wrong
-        Err(sqlx::Error::RowNotFound)
+            .ok_or(sqlx::Error::RowNotFound)
     }
 
-    /// Look up the mappings of `ids` on `server`: from the cache, else with
-    /// one query per few hundred IDs. Returns the IDs that have no mapping.
-    /// Reads only: `ids` may include strings that are not media IDs.
-    #[cfg(test)]
-    pub(crate) async fn prefetch_media_mappings<'a>(
+    pub(crate) async fn virtual_media_id(
         &self,
-        ids: impl IntoIterator<Item = &'a str>,
+        backend_id: &str,
         server: &Server,
-    ) -> Result<BTreeSet<String>, sqlx::Error> {
-        self.lookup_media_mappings(ids, server, &mut PageMappings::new())
-            .await
+    ) -> Result<String, sqlx::Error> {
+        let backend_id = jellyswarrm_media::normalize_media_id(backend_id);
+        let mut ids = self
+            .virtual_media_ids(BTreeSet::from([backend_id.clone()]), server)
+            .await?;
+        ids.by_backend_id
+            .remove(&backend_id)
+            .ok_or(sqlx::Error::RowNotFound)
     }
 
-    /// Resolve page IDs in batches, adding every mapping found to `known`.
-    pub(crate) async fn lookup_media_mappings<'a>(
+    /// The virtual IDs of `ids`, given in normalized form: from the cache, else
+    /// with one query per few hundred. IDs without a mapping get one.
+    pub(crate) async fn virtual_media_ids(
         &self,
-        ids: impl IntoIterator<Item = &'a str>,
+        ids: BTreeSet<String>,
         server: &Server,
-        known: &mut PageMappings,
-    ) -> Result<BTreeSet<String>, sqlx::Error> {
-        let mut missing = BTreeSet::new();
+    ) -> Result<VirtualIds, sqlx::Error> {
+        let mut found = VirtualIds::default();
+        let mut wanted = Vec::new();
         for id in ids {
-            let id = crate::domain::ids::normalize_media_id(id);
-            if known.contains_key(&id) || missing.contains(&id) {
-                continue;
-            }
             let key = mapping_cache_key(&id, server.id);
-            if let Some(mapping) = self.original_mapping_cache.get(&key).await {
-                known.insert(id, mapping.virtual_media_id.into_string());
-            } else if !self.unmapped_ids.contains_key(&key) {
-                missing.insert(id);
+            match self.virtual_ids.get(&key).await {
+                Some(virtual_id) => {
+                    found.by_backend_id.insert(id, virtual_id);
+                }
+                None => wanted.push(id),
             }
         }
-        let wanted = missing.iter().cloned().collect::<Vec<_>>();
-        for chunk in wanted.chunks(MAPPING_BATCH) {
+        self.load_virtual_ids(&wanted, server, &mut found).await?;
+        let missing = wanted
+            .iter()
+            .filter(|id| !found.by_backend_id.contains_key(*id))
+            .cloned()
+            .collect::<Vec<_>>();
+        if !missing.is_empty() {
+            let created = self.create_virtual_ids(&missing, server).await?;
+            found.created = created.keys().cloned().collect();
+            found.by_backend_id.extend(created);
+            if found.created.len() < missing.len() {
+                // Mapped by a concurrent response in the meantime.
+                let mut mapped = missing;
+                mapped.retain(|id| !found.created.contains(id));
+                self.load_virtual_ids(&mapped, server, &mut found).await?;
+            }
+        }
+        // A page of a scan would displace the IDs that clients ask for.
+        if wanted.len() <= MAPPING_BATCH {
+            for id in wanted {
+                if let Some(virtual_id) = found.by_backend_id.get(&id) {
+                    self.virtual_ids
+                        .insert(mapping_cache_key(&id, server.id), virtual_id.clone())
+                        .await;
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    async fn load_virtual_ids(
+        &self,
+        ids: &[String],
+        server: &Server,
+        found: &mut VirtualIds,
+    ) -> Result<(), sqlx::Error> {
+        for chunk in ids.chunks(MAPPING_BATCH) {
             let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
                 "SELECT original_media_id, virtual_media_id FROM media_mappings WHERE server_id = ",
             );
@@ -136,66 +119,27 @@ impl MediaStorageService {
                 values.push_bind(id);
             }
             query.push(")");
-            // Keep scan results local to the page. Caching full rows here
-            // duplicates the catalog and displaces individual request lookups.
-            let rows = query
-                .build_query_as::<(String, String)>()
-                .persistent(chunk.len() == MAPPING_BATCH)
-                .fetch_all(&self.pool)
-                .await?;
-            for (original, virtual_id) in rows {
-                missing.remove(&original);
-                known.insert(original, virtual_id);
-            }
+            found.by_backend_id.extend(
+                query
+                    .build_query_as::<(String, String)>()
+                    .persistent(chunk.len() == MAPPING_BATCH)
+                    .fetch_all(&self.pool)
+                    .await?,
+            );
         }
-        Ok(missing)
+        Ok(())
     }
 
-    /// Remember that translation does not map `ids` on `server`, so later
-    /// prefetches do not report them as missing.
-    pub(crate) async fn remember_unmapped_ids(
+    /// Map `ids` in one transaction. Leaves out those mapped concurrently,
+    /// which keep their existing mapping.
+    async fn create_virtual_ids(
         &self,
-        ids: impl IntoIterator<Item = String>,
+        ids: &[String],
         server: &Server,
-    ) {
-        for id in ids {
-            self.unmapped_ids
-                .insert(mapping_cache_key(&id, server.id), ())
-                .await;
-        }
-    }
-
-    /// Create mappings for `ids` on `server` in one transaction. IDs mapped
-    /// concurrently keep their existing mapping. Callers pass only IDs that
-    /// translation maps anyway.
-    #[cfg(test)]
-    pub(crate) async fn create_media_mappings(
-        &self,
-        ids: &BTreeSet<String>,
-        server: &Server,
-    ) -> Result<(), sqlx::Error> {
-        self.create_media_mappings_into(ids, server, &mut PageMappings::new())
-            .await
-            .map(drop)
-    }
-
-    /// [`Self::create_media_mappings`], also adding the mappings to `known`.
-    pub(crate) async fn create_media_mappings_into(
-        &self,
-        ids: &BTreeSet<String>,
-        server: &Server,
-        known: &mut PageMappings,
-    ) -> Result<BTreeSet<String>, sqlx::Error> {
-        if ids.is_empty() {
-            return Ok(BTreeSet::new());
-        }
-        let ids = ids
-            .iter()
-            .map(|id| crate::domain::ids::normalize_media_id(id))
-            .collect::<Vec<_>>();
+    ) -> Result<HashMap<String, String>, sqlx::Error> {
         let now = chrono::Utc::now();
         let mut transaction = self.pool.begin().await?;
-        let mut created = PageMappings::new();
+        let mut created = HashMap::new();
         for chunk in ids.chunks(MAPPING_BATCH) {
             let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
                 "INSERT INTO media_mappings \
@@ -220,22 +164,13 @@ impl MediaStorageService {
             );
         }
         transaction.commit().await?;
-        debug!(
-            count = ids.len(),
-            server = %server.url,
-            "Created media mappings in one batch"
-        );
-        // RETURNING already supplied every new ID. Only conflicts need a lookup.
-        let inserted = created.keys().cloned().collect::<BTreeSet<_>>();
-        known.extend(created);
-        self.lookup_media_mappings(ids.iter().map(String::as_str), server, known)
-            .await?;
-        Ok(inserted)
+        debug!(count = ids.len(), server = %server.url, "Created media mappings");
+        Ok(created)
     }
 
     /// Canonical form of a wire ID that has not entered a typed namespace yet.
     pub(crate) fn normalize_uuid(s: &str) -> String {
-        crate::domain::ids::normalize_media_id(s)
+        jellyswarrm_media::normalize_media_id(s)
     }
 
     /// Get media mapping by virtual media ID. Misses are cached too: a
@@ -264,7 +199,7 @@ impl MediaStorageService {
             WHERE virtual_media_id = ?
             "#,
         )
-        .bind(virtual_media_id)
+        .bind(virtual_media_id.as_str())
         .fetch_optional(&self.pool)
         .await?;
 
@@ -337,14 +272,14 @@ impl MediaStorageService {
             WHERE m.virtual_media_id = ?
             "#,
         )
-        .bind(virtual_media_id)
+        .bind(virtual_media_id.as_str())
         .fetch_optional(&self.pool)
         .await?;
 
         if let Some(row) = row {
             let mapping = MediaMapping {
                 id: row.get("media_id"),
-                virtual_media_id: row.get("virtual_media_id"),
+                virtual_media_id: VirtualItemId::from(row.get::<String, _>("virtual_media_id")),
                 original_media_id: row.get("original_media_id"),
                 server_id: ServerId::new(row.get("media_server_id")),
                 server_url: row.get("media_server_url"),
@@ -370,7 +305,7 @@ impl MediaStorageService {
             DELETE FROM media_mappings WHERE virtual_media_id = ?
             "#,
         )
-        .bind(virtual_media_id)
+        .bind(virtual_media_id.as_str())
         .execute(&self.pool)
         .await?;
 
@@ -378,18 +313,7 @@ impl MediaStorageService {
             let key = virtual_media_id.normalized().into_string();
             self.by_virtual.invalidate(&key);
             self.with_server.invalidate(&key);
-            {
-                let id_to_invalidate = virtual_media_id.clone();
-                if let Err(e) =
-                    self.original_mapping_cache
-                        .invalidate_entries_if(move |_, value| {
-                            value.virtual_media_id == id_to_invalidate
-                        })
-                {
-                    tracing::error!("Failed to invalidate cache entry: {}", e);
-                    self.original_mapping_cache.invalidate_all();
-                }
-            }
+            self.virtual_ids.invalidate_all();
             tracing::info!("Deleted media mapping: {}", virtual_media_id.as_str());
             Ok(true)
         } else {

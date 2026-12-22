@@ -4,12 +4,13 @@ use std::sync::Arc;
 
 use crate::{
     application::catalog::snapshots::CatalogSnapshots,
+    auth::temporary_login::TemporaryLogin,
     config::MediaStreamingMode,
-    domain::ids::ServerId,
     domain::security::{encrypt_password, EncryptionError, HashedPassword, Password},
     playback::PlaybackRegistry,
     servers::ServerStorageService,
 };
+use jellyswarrm_media::ServerId;
 
 /// Narrow credential-administration workflow, independent of templates, incoming
 /// HTTP status policy, playback storage, and the global application container.
@@ -26,8 +27,6 @@ pub(crate) enum ServerCredentialError {
     NotFound,
     #[error("User is not an administrator on this server")]
     NotAdministrator,
-    #[error("Could not construct backend client")]
-    Client(#[source] jellyfin_api::error::Error),
     #[error("Backend authentication failed")]
     Authentication(#[source] jellyfin_api::error::Error),
     #[error("Credential encryption failed")]
@@ -60,28 +59,15 @@ impl ServerCredentials {
             .get_server_by_id(server_id)
             .await?
             .ok_or(ServerCredentialError::NotFound)?;
-        let client = jellyfin_api::JellyfinClient::new_with_client(
-            server.url.as_str(),
-            jellyfin_api::ClientInfo {
-                device_id: format!("jellyswarrm-admin-check-{}", uuid::Uuid::new_v4()),
-                ..crate::config::CLIENT_INFO.clone()
-            },
-            self.transport.clone(),
-        )
-        .map_err(ServerCredentialError::Client)?;
-        let user = client
-            .authenticate_by_name(username, password.as_str())
-            .await
-            .map_err(ServerCredentialError::Authentication)?;
+        let login =
+            TemporaryLogin::open(&self.transport, &server, "admin-check", username, password)
+                .await
+                .map_err(ServerCredentialError::Authentication)?;
         // This login is only proof of credentials/role, not a saved credential.
         // Close it on both role rejection and later encryption/storage failure.
-        if let Err(error) = client.logout().await {
-            tracing::debug!(
-                error = &error as &dyn std::error::Error,
-                "Could not close administrator verification session"
-            );
-        }
-        if !user.policy.is_some_and(|policy| policy.is_administrator) {
+        let is_administrator = login.is_administrator();
+        login.close().await;
+        if !is_administrator {
             return Err(ServerCredentialError::NotAdministrator);
         }
         let encrypted = encrypt_password(password, &self.encryption_key)?;

@@ -7,27 +7,48 @@ use axum::{
     routing::{get, post},
     Router,
 };
-use axum_login::login_required;
+use axum_login::{
+    login_required,
+    tower_sessions::{Expiry, SessionManagerLayer},
+    AuthManagerLayerBuilder,
+};
 use hyper::StatusCode;
 use rust_embed::RustEmbed;
+use tower_sessions::cookie::{Key, SameSite};
+use tower_sessions_sqlx_store::SqliteStore;
 
 use crate::{
-    http::state::AppState,
-    ui::auth::{AuthenticatedUser, UserRole},
+    config::StartupConfig,
+    ui::{
+        auth::{AuthenticatedUser, Backend, UserRole},
+        state::ManagementState,
+    },
 };
 
 pub(crate) mod admin;
 pub(crate) mod auth;
 pub(crate) mod bandwidth;
+pub(crate) mod error;
 pub(crate) mod release_status;
 pub(crate) mod root;
 pub(crate) mod server_status;
+pub(crate) mod state;
 pub(crate) mod user;
-pub(crate) use auth::Backend;
 
 #[derive(RustEmbed)]
 #[folder = "src/ui/resources/"]
 struct Resources;
+
+pub(crate) use error::UiError;
+
+/// What a handler that can fail returns.
+pub(crate) type UiResult = Result<Response, UiError>;
+
+/// Have htmx load the management start page.
+fn redirect_home(state: &ManagementState) -> Response {
+    let home = format!("/{}", state.paths.ui_route());
+    ([("HX-Redirect", home)], StatusCode::OK).into_response()
+}
 
 /// Standard HTML response for management pages and fragments.
 fn render<T: askama::Template>(template: T) -> Response {
@@ -68,7 +89,28 @@ async fn resource_handler(Path(path): Path<String>) -> impl IntoResponse {
     }
 }
 
-pub(crate) fn ui_routes() -> axum::Router<AppState> {
+/// The management pages, ready to mount at the configured UI route.
+///
+/// Only they use cookies, sessions and flash messages. Keeping those layers in
+/// here spares every media request their work (and a session-store read when a
+/// browser also holds a UI cookie).
+pub(crate) fn router(
+    state: ManagementState,
+    startup: &StartupConfig,
+    session_store: SqliteStore,
+) -> Router {
+    let sessions = SessionManagerLayer::new(session_store)
+        .with_secure(false)
+        .with_same_site(SameSite::Lax)
+        .with_expiry(Expiry::OnInactivity(time::Duration::days(1)))
+        .with_signed(Key::from(startup.session_key.as_slice()));
+    let backend = Backend::new(state.credentials.clone(), state.user_authorization.clone());
+    routes()
+        .layer(AuthManagerLayerBuilder::new(backend, sessions).build())
+        .with_state(state)
+}
+
+fn routes() -> Router<ManagementState> {
     let admin_routes = Router::new()
         // Users
         .route("/users", get(admin::users::users_page))

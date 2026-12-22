@@ -42,8 +42,8 @@ impl MediaStorageService {
             WHERE alias.provider = 'series-group:episode'
             "#,
         )
-        .bind(virtual_media_id.normalized())
-        .bind(virtual_media_id.normalized())
+        .bind(virtual_media_id.normalized().into_string())
+        .bind(virtual_media_id.normalized().into_string())
         .fetch_all(&self.pool)
         .await?;
         let mut series = BTreeSet::new();
@@ -91,7 +91,7 @@ impl MediaStorageService {
             WHERE group_id.virtual_media_id = ?
             "#,
         )
-        .bind(virtual_media_id.normalized())
+        .bind(virtual_media_id.normalized().into_string())
         .fetch_optional(&self.pool)
         .await?;
         row.as_ref()
@@ -148,8 +148,8 @@ impl MediaStorageService {
             ORDER BY group_row.id
             "#,
         )
-        .bind(virtual_media_id.normalized())
-        .bind(virtual_media_id.normalized())
+        .bind(virtual_media_id.normalized().into_string())
+        .bind(virtual_media_id.normalized().into_string())
         .fetch_all(&self.pool)
         .await?;
         let mut result: Option<(MediaVersionGroup, MediaMapping)> = None;
@@ -259,7 +259,9 @@ impl MediaStorageService {
                 if !MediaCatalogScope::belongs_to(key, viewer) {
                     continue;
                 }
-                let candidates = groups.entry(row.try_get("requested")?).or_default();
+                let candidates = groups
+                    .entry(VirtualItemId::from(row.try_get::<String, _>("requested")?))
+                    .or_default();
                 let group_id: i64 = row.try_get("id")?;
                 if candidates
                     .last()
@@ -267,7 +269,7 @@ impl MediaStorageService {
                 {
                     candidates.push(Candidate {
                         group_id,
-                        id: row.try_get("virtual_media_id")?,
+                        id: VirtualItemId::from(row.try_get::<String, _>("virtual_media_id")?),
                         preferred: Some(key) == preferred_scope,
                         requested_mapping: row.try_get("requested_mapping")?,
                         members: HashSet::new(),
@@ -358,7 +360,9 @@ impl MediaStorageService {
             .map(|row| {
                 let mapping = MediaMapping {
                     id: row.try_get("media_id")?,
-                    virtual_media_id: row.try_get("virtual_media_id")?,
+                    virtual_media_id: VirtualItemId::from(
+                        row.try_get::<String, _>("virtual_media_id")?,
+                    ),
                     original_media_id: row.try_get("original_media_id")?,
                     server_id: ServerId::new(row.try_get("media_server_id")?),
                     server_url: row.try_get("media_server_url")?,
@@ -370,6 +374,22 @@ impl MediaStorageService {
                 })
             })
             .collect()
+    }
+
+    /// The preferred copy of a merged item on one server.
+    pub(crate) async fn member_on_server(
+        &self,
+        merged_id: &VirtualItemId,
+        server_id: ServerId,
+    ) -> Result<Option<MediaMapping>, sqlx::Error> {
+        let members = self
+            .get_media_version_members_by_virtual_id(merged_id)
+            .await?;
+        Ok(members
+            .into_iter()
+            .filter(|member| member.server.id == server_id)
+            .max_by(MappedMember::compare_route)
+            .map(|member| member.mapping))
     }
 
     pub(crate) async fn get_media_version_members_by_virtual_id(
@@ -520,7 +540,7 @@ impl MediaStorageService {
             "#,
         )
         .bind(chrono::Utc::now())
-        .bind(source_virtual_id.normalized())
+        .bind(source_virtual_id.normalized().into_string())
         .bind(scope_id)
         .bind(group_id)
         .bind(member_mapping_id)
@@ -582,14 +602,16 @@ impl MediaStorageService {
             "#,
         )
         .bind(group_id)
-        .bind(source_virtual_id.normalized())
+        .bind(source_virtual_id.normalized().into_string())
         .fetch_optional(&self.pool)
         .await?;
 
         Ok(row.map(|row| MediaVersionSourceRoute {
             source_mapping: MediaMapping {
                 id: row.get("source_id"),
-                virtual_media_id: row.get("source_virtual_media_id"),
+                virtual_media_id: VirtualItemId::from(
+                    row.get::<String, _>("source_virtual_media_id"),
+                ),
                 original_media_id: row.get("source_original_media_id"),
                 server_id: ServerId::new(row.get("source_server_id")),
                 server_url: row.get("source_server_url"),
@@ -597,7 +619,9 @@ impl MediaStorageService {
             },
             member_mapping: MediaMapping {
                 id: row.get("member_id"),
-                virtual_media_id: row.get("member_virtual_media_id"),
+                virtual_media_id: VirtualItemId::from(
+                    row.get::<String, _>("member_virtual_media_id"),
+                ),
                 original_media_id: row.get("member_original_media_id"),
                 server_id: ServerId::new(row.get("member_server_id")),
                 server_url: row.get("member_server_url"),
@@ -611,7 +635,7 @@ impl MediaStorageService {
     ) -> Result<MediaVersionGroup, sqlx::Error> {
         Ok(MediaVersionGroup {
             id: row.try_get("id")?,
-            virtual_media_id: row.try_get("virtual_media_id")?,
+            virtual_media_id: VirtualItemId::from(row.try_get::<String, _>("virtual_media_id")?),
             scope_id: row.try_get("scope_id")?,
             published: row.try_get("published")?,
             ambiguous: row.try_get::<i64, _>("ambiguous")? != 0,

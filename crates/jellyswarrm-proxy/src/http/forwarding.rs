@@ -1,7 +1,11 @@
 //! Catch-all adapter. Check local catalog reads before preparing an upstream request.
 use crate::{
     application::{
-        self, error::ApplicationError, media_services::MediaServices, request::input::routing_error,
+        self,
+        catalog::read::{try_index, IndexRead},
+        error::ApplicationError,
+        media_services::MediaServices,
+        request::input::routing_error,
     },
     protocol::routes::{playback_session_action, PlaybackSessionAction},
     translation::response_processor::ResponseProcessingProfile,
@@ -27,16 +31,19 @@ pub(crate) async fn forward(
     if is_unhandled_session_route(path, action) {
         return Ok(StatusCode::NOT_IMPLEMENTED.into_response());
     }
-    let response_profile = ResponseProcessingProfile::for_proxy_request(req.method(), path);
     if let Some(response) = super::assets::serve(&req) {
         return Ok(response.unwrap_or_else(IntoResponse::into_response));
     }
     // Without a token only well-known anonymous endpoints may reach a backend;
     // anything else (scanner probes, unknown paths) is answered locally (#224).
-    match super::public_routes::gate(req.uri(), req.headers(), &state.user_authorization)
-        .await
-        .map_err(ApplicationError::Storage)?
-    {
+    let caller = super::incoming::resolve_request_identity(
+        req.headers(),
+        req.uri(),
+        &state.user_authorization,
+    )
+    .await
+    .map_err(routing_error)?;
+    match super::public_routes::gate(path, &caller) {
         super::public_routes::Gate::Forward => {}
         super::public_routes::Gate::NotFound => {
             debug!(
@@ -51,11 +58,15 @@ pub(crate) async fn forward(
         }
     }
 
-    let input = super::incoming::collect_operation(req, &state, action)
+    let response_profile = ResponseProcessingProfile::for_proxy_request(req.method(), path);
+    let index_read = IndexRead::from_path(path);
+    let input = super::incoming::collect_admitted(req, caller, &state, action)
         .await
         .map_err(routing_error)?;
-    if let Some(value) = application::catalog::derived::try_read(&state, &input).await? {
-        return Ok(Json(value).into_response());
+    if let Some(read) = index_read {
+        if let Some(value) = try_index(&state, &input, read).await? {
+            return Ok(Json(value).into_response());
+        }
     }
     let response =
         application::forwarding::forward(&state, input, action, response_profile).await?;

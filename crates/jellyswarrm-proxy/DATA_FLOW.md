@@ -30,8 +30,8 @@ flowchart TD
 
 After the first health check, the [preload worker](src/application/catalog/preload.rs)
 prepares the catalog for each mapped viewer. A client can browse before the
-worker finishes. Both paths use the same [catalog workflow](src/application/catalog/mod.rs)
-and can share a scan already in progress.
+worker finishes. Both paths use the same [catalog read](src/application/catalog/read.rs)
+and can share a [build](src/application/catalog/build.rs) already in progress.
 
 1. **Establish access.** The worker reuses active backend sessions or signs in
    with saved mappings. It can prepare a catalog before the viewer logs in.
@@ -52,13 +52,13 @@ A scan of an account's whole library also records which items that server has
 for the [admin statistics](src/statistics/mod.rs), before copies are grouped.
 
 The local catalog consists of **complete listings and their indexes**.
-The [item store](src/application/catalog/item_store.rs) holds translated
-metadata. The [index](src/application/catalog/search.rs) points into a listing
+The [item store](../jellyswarrm-catalog/src/item_store.rs) holds translated
+metadata. The [index](../jellyswarrm-catalog/src/search.rs) points into a listing
 by ID, searchable name and parent relationship. A series lookup can go
 straight to its children without scanning every title.
 
 Devices signed in as the same viewer can share listings. Different viewers
-can [share item metadata](src/application/catalog/shared_items.rs) while
+can [share item metadata](../jellyswarrm-catalog/src/shared_records.rs) while
 keeping separate visibility, progress, favorites and counts. The proxy adds
 the caller's token to delivery URLs when it serves the response.
 
@@ -71,7 +71,7 @@ alone never grants access.
 
 For a catalog read, the proxy checks whether a cached listing covers the
 requested library, item types, fields, filters and grouping rules. It can reuse a saved page for an
-identical request or [derive a new result](src/application/catalog/derived.rs)
+identical request or [derive a new result](src/application/catalog/read/index.rs)
 from a broader inventory. Filtering, grouping and sorting happen before
 pagination. Only the requested page needs to be rendered.
 
@@ -79,10 +79,10 @@ pagination. Only the requested page needs to be rendered.
 |---|---|
 | `/UserViews`, `/Library/MediaFolders` | Page through the viewer's grouped library roots. |
 | `/Items`, `/Items/Counts`, `/Trailers` | Search, filter or count visible rows. An `Ids` batch checks each ID, fetches missing items from their owners and restores request order. |
-| `/Shows/{id}/Seasons`, `/Shows/{id}/Episodes`, album tracks | Follow the [indexed parent links](src/application/catalog/search/relations.rs) and order children by season, episode, disc or track. |
+| `/Shows/{id}/Seasons`, `/Shows/{id}/Episodes`, album tracks | Follow the [indexed parent links](../jellyswarrm-catalog/src/search/relations.rs) and order children by season, episode, disc or track. |
 | `/Items/Latest`, `/Shows/Upcoming` | Latest uses creation dates and can group by show or album. Upcoming uses episode premiere dates starting at midnight UTC yesterday. |
 | `/UserItems/{id}/UserData`, `/UserItems/Resume`, `/Shows/NextUp` | Use current viewer progress. Rewatching, ambiguous episode history and requests to exclude active sessions need Jellyfin. |
-| `/Search/Hints` and named directory lookups | Combine enabled directories and media before paging. A [named lookup](src/application/catalog/derived/lookup.rs) needs one exact match before server labels are added. |
+| `/Search/Hints` and named directory lookups | Combine enabled directories and media before paging. A [named lookup](src/application/catalog/read/index.rs) needs one exact match before server labels are added. |
 | `/Items/Filters`, `/Items/Filters2` | Derive options from covered rows. Filters2 needs translated genre IDs and stream languages. The default preload omits streams, so this often needs a backend response. |
 
 ### When the index cannot answer
@@ -158,17 +158,21 @@ automatic preloading.
 ## Trace a request
 
 Start with the [route table](src/http/client_routes/mod.rs). Modern and
-legacy listing routes share `catalog_read`. The detail handler and the
-[HTTP catch-all](src/http/forwarding.rs) use [the same catalog lookup](src/application/catalog/derived/lookup.rs)
-before selecting a backend. On a hit, the proxy returns JSON immediately.
+legacy listing routes share `catalog_read`. The `/Items/Counts` handler and the
+[HTTP catch-all](src/http/forwarding.rs) name their operation, and
+[`read.rs`](src/application/catalog/read.rs) tries the index before the
+operation's own fallback. On a hit, the proxy returns JSON immediately.
+On a miss, a listing's [plan](src/application/catalog/read/plan.rs) names the
+snapshot that answers it and [`page.rs`](src/application/catalog/read/page.rs)
+serves the page, building the snapshot first when there is none.
 Conditional and ranged requests through the catch-all keep the backend's
 status and headers.
 
-The [snapshot code](src/application/catalog/snapshots.rs) logs
+The [index reads](src/application/catalog/read/index.rs) log
 `Served page from catalog index` for derived pages and `Indexed item lookup`
 for ID lookups at debug level.
 
-The [HTTP tests](src/http_tests/pipeline/virtual_libraries.rs) load a catalog
+The [HTTP tests](tests/http/pipeline/virtual_libraries.rs) load a catalog
 from two mock servers and check which later requests reach them. Run them
 with this command from the repository root.
 

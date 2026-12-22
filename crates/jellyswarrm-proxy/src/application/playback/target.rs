@@ -2,11 +2,12 @@
 //! availability/status policy; this module never falls back from an explicit owner.
 use crate::{
     application::request::context::{AuthorizedTarget, RequestContext, TargetError},
-    domain::ids::{PlaybackSessionId, ServerId, ViewerId, VirtualItemId},
-    media::storage::{MediaMapping, MediaStorageService},
+    domain::ids::{PlaybackSessionId, ViewerId},
+    media::storage::{MappedMember, MediaMapping, MediaStorageService},
     playback::{LiveStreamBinding, PlaybackRegistry, PlaybackSession, RevisionedPlaybackSession},
     servers::storage::ServerStorageService,
 };
+use jellyswarrm_media::{ServerId, VirtualItemId};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ResolutionError {
@@ -40,6 +41,22 @@ pub(crate) enum ResolutionError {
 pub(crate) struct ResolvedMediaTarget {
     pub(crate) backend: AuthorizedTarget,
     pub(crate) member: Option<MediaMapping>,
+}
+
+/// The server a preference remembers for a merged item. `None` leaves normal
+/// routing in charge: the server hosts no copy anymore, is unhealthy, or the
+/// caller has no session on it.
+pub(super) async fn remembered_target(
+    servers: &ServerStorageService,
+    context: &RequestContext,
+    copies: &[MappedMember],
+    server_id: ServerId,
+) -> Option<AuthorizedTarget> {
+    let hosted = copies.iter().any(|copy| copy.server.id == server_id);
+    if !hosted || !servers.server_status(server_id).await.is_healthy() {
+        return None;
+    }
+    context.target(server_id).ok()
 }
 
 #[derive(Clone, Copy)]
@@ -152,7 +169,7 @@ impl MediaTargetResolver<'_> {
                     .await?
                     .into_iter()
                     .filter(|member| member.server.id == backend.server().id)
-                    .max_by(crate::media::storage::MappedMember::compare_route)
+                    .max_by(MappedMember::compare_route)
                     .map(|member| member.mapping)
             } else {
                 None

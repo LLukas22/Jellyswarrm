@@ -11,7 +11,7 @@ use crate::{
     },
     domain::user_id::UserId,
     http::client_sessions::{authentication_response, AuthenticationResponse},
-    protocol::authorization::Authorization,
+    protocol::{authorization::Authorization, caller::JellyfinAuthorization},
 };
 use axum::{
     extract::{Query, State},
@@ -93,7 +93,7 @@ async fn resolve_authorize_user_id(
     headers: &HeaderMap,
     user_id: Option<UserId>,
 ) -> Result<UserId, StatusCode> {
-    let token = Authorization::token_from_headers(headers).ok_or_else(|| {
+    let token = JellyfinAuthorization::token_from_headers(headers).ok_or_else(|| {
         warn!("Quick Connect authorize called without a virtual token");
         StatusCode::BAD_REQUEST
     })?;

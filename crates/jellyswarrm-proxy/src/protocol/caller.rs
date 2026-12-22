@@ -8,7 +8,7 @@ pub(crate) fn request_device(
     url: &url::Url,
     auth: Option<&JellyfinAuthorization>,
 ) -> Option<Device> {
-    let mut device = auth.and_then(|a| a.get_device(headers));
+    let mut device = auth.and_then(|a| a.device(headers));
     let explicit_device = matches!(
         auth,
         Some(
@@ -72,11 +72,11 @@ impl fmt::Debug for JellyfinAuthorization {
 impl JellyfinAuthorization {
     pub(crate) fn token_ref(&self) -> Option<&str> {
         match self {
-            JellyfinAuthorization::Authorization(auth) => auth.token.as_deref(),
+            JellyfinAuthorization::Authorization(auth)
+            | JellyfinAuthorization::XEmbyAuthorization(auth) => auth.token.as_deref(),
             JellyfinAuthorization::XMediaBrowser(token)
             | JellyfinAuthorization::ApiKey(token)
             | JellyfinAuthorization::XEmbyToken(token) => Some(token),
-            JellyfinAuthorization::XEmbyAuthorization(auth) => auth.token.as_deref(),
         }
     }
 
@@ -84,41 +84,31 @@ impl JellyfinAuthorization {
         self.token_ref().map(str::to_string)
     }
 
-    pub(crate) fn get_device(&self, headers: &http::HeaderMap) -> Option<Device> {
+    fn device(&self, headers: &http::HeaderMap) -> Option<Device> {
         match self {
-            JellyfinAuthorization::Authorization(auth) => Some(Device {
-                client: auth.client.clone(),
-                device: auth.device.clone(),
-                device_id: auth.device_id.clone(),
-                version: auth.version.clone(),
-            }),
-            JellyfinAuthorization::XEmbyAuthorization(auth) => Some(Device {
-                client: auth.client.clone(),
-                device: auth.device.clone(),
-                device_id: auth.device_id.clone(),
-                version: auth.version.clone(),
-            }),
-            JellyfinAuthorization::XMediaBrowser(_) => None,
-            JellyfinAuthorization::ApiKey(_) => None,
+            JellyfinAuthorization::Authorization(auth)
+            | JellyfinAuthorization::XEmbyAuthorization(auth) => Some(auth.device()),
+            JellyfinAuthorization::XMediaBrowser(_) | JellyfinAuthorization::ApiKey(_) => None,
             JellyfinAuthorization::XEmbyToken(_) => {
-                // Try to get device info from User-Agent header
-                if let Some(user_agent) = headers.get("user-agent") {
-                    if let Ok(ua_str) = user_agent.to_str() {
-                        let device = Device::from_useragent(ua_str);
-                        return Some(Device {
-                            client: device.client,
-                            device: device.device,
-                            device_id: device.device_id,
-                            version: device.version,
-                        });
-                    }
-                }
-                None
+                let user_agent = headers.get("user-agent")?.to_str().ok()?;
+                Some(Device::from_useragent(user_agent))
             }
         }
     }
 
     pub(crate) fn from_headers_url(headers: &http::HeaderMap, url: &url::Url) -> Option<Self> {
+        Self::read(headers, Some(url))
+    }
+
+    pub(crate) fn token_from_headers(headers: &http::HeaderMap) -> Option<String> {
+        Self::read(headers, None)?.token()
+    }
+
+    pub(crate) fn token_from_request(request: &reqwest::Request) -> Option<String> {
+        Self::from_headers_url(request.headers(), request.url())?.token()
+    }
+
+    fn read(headers: &http::HeaderMap, url: Option<&url::Url>) -> Option<Self> {
         let header = |name: &str| {
             headers
                 .get(name)
@@ -151,7 +141,7 @@ impl JellyfinAuthorization {
                     .map(|s| Self::XEmbyToken(s.into()))
             })
             .or_else(|| {
-                url.query_pairs().find_map(|(k, v)| {
+                url?.query_pairs().find_map(|(k, v)| {
                     (matches!(k.as_ref(), "api_key" | "ApiKey") && !v.is_empty())
                         .then(|| Self::ApiKey(v.into_owned()))
                 })

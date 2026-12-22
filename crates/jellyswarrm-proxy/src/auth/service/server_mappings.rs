@@ -296,6 +296,16 @@ impl UserAuthorizationService {
         Ok(id)
     }
 
+    fn decrypt_with_mapping_key(
+        &self,
+        secret: &EncryptedPassword,
+    ) -> Result<Password, MappingCredentialError> {
+        let key = self.mapping_key.as_ref();
+        Ok(key
+            .ok_or(MappingCredentialError::MissingKey)?
+            .decrypt(secret)?)
+    }
+
     pub(crate) fn decrypt_mapping_token(
         &self,
         mapping: &ServerMapping,
@@ -307,12 +317,8 @@ impl UserAuthorizationService {
         };
         if mapping.credential_format == CredentialFormat::SessionV1 {
             return self
-                .mapping_key
-                .as_ref()
-                .ok_or(MappingCredentialError::MissingKey)?
-                .decrypt(token)
-                .map(Password::into_inner)
-                .map_err(MappingCredentialError::Encryption);
+                .decrypt_with_mapping_key(token)
+                .map(Password::into_inner);
         }
         // New Quick Connect links use the admin key. Try that first so routine
         // validation does not log an expected failed user-key decryption.
@@ -335,12 +341,7 @@ impl UserAuthorizationService {
             return Err(MappingCredentialError::WrongKind);
         };
         if mapping.credential_format == CredentialFormat::SessionV1 {
-            return self
-                .mapping_key
-                .as_ref()
-                .ok_or(MappingCredentialError::MissingKey)?
-                .decrypt(password)
-                .map_err(MappingCredentialError::Encryption);
+            return self.decrypt_with_mapping_key(password);
         }
         // Try user password first
         if let Ok(decrypted) = decrypt_password(password, user_password) {
@@ -572,7 +573,7 @@ impl UserAuthorizationService {
     /// this server. Multiple devices are fine; ambiguous account aliases aren't.
     pub(crate) async fn virtual_user_id_for_backend(
         &self,
-        server_id: crate::domain::ids::ServerId,
+        server_id: jellyswarrm_media::ServerId,
         original_user_id: &str,
     ) -> Result<Option<String>, sqlx::Error> {
         let ids: Vec<String> = sqlx::query_scalar(

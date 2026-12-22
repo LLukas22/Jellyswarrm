@@ -1,6 +1,7 @@
 //! Live progress of the running inventory scan. Kept in memory only; saved
 //! reports carry the outcome.
-use crate::{domain::ids::ServerId, servers::Server};
+use crate::servers::Server;
+use jellyswarrm_media::ServerId;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 #[derive(Clone, Debug, PartialEq, Eq)]

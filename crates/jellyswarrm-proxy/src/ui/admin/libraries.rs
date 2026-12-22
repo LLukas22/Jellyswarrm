@@ -5,18 +5,19 @@ use askama::Template;
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
-    response::{Html, IntoResponse, Response},
+    response::{IntoResponse, Response},
     Form,
 };
 use serde::Deserialize;
 use tracing::{error, info};
 
 use crate::{
-    domain::ids::ServerId,
-    http::state::ManagementState,
+    application::admin::libraries::{DiscoveryIssue, DiscoveryStage},
     libraries::service::{collection_types_compatible, AssignLibraryError},
     persistence::epochs::LIBRARIES,
+    ui::{render, state::ManagementState, UiError, UiResult},
 };
+use jellyswarrm_media::ServerId;
 
 #[derive(Template)]
 #[template(path = "admin/libraries.html")]
@@ -115,22 +116,18 @@ pub(crate) struct UpdateMergeLibrariesForm {
     pub(crate) merge_libraries: bool,
 }
 
-pub(crate) async fn libraries_page(State(state): State<ManagementState>) -> impl IntoResponse {
+pub(crate) async fn libraries_page(State(state): State<ManagementState>) -> UiResult {
     let merge_libraries = state.settings.read().await.merge_libraries;
     let revision = LIBRARIES.current();
-    let board = match render_library_groups_list(&state).await {
-        Ok(html) => html,
-        Err(message) => return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response(),
-    };
-    let template = LibrariesPageTemplate {
-        board,
+    let board = library_board(&state, None).await?;
+    Ok(render(LibrariesPageTemplate {
+        board: board.render().map_err(UiError::failed("Template error"))?,
         revision,
         merge_libraries,
         has_merge_libraries_error: false,
         merge_libraries_error: String::new(),
         ui_route: state.paths.ui_route(),
-    };
-    crate::ui::render(template)
+    }))
 }
 
 fn render_merge_libraries_control(
@@ -144,7 +141,7 @@ fn render_merge_libraries_control(
         merge_libraries_error: error_message.unwrap_or_default().to_string(),
         ui_route,
     };
-    crate::ui::render(template)
+    render(template)
 }
 
 pub(crate) async fn update_merge_libraries(
@@ -181,68 +178,44 @@ pub(crate) struct BoardCheck {
 pub(crate) async fn check_libraries(
     State(state): State<ManagementState>,
     Query(check): Query<BoardCheck>,
-) -> Response {
+) -> UiResult {
     let issues = state.library_administration.refresh_if_due().await;
     if issues.is_empty() && check.revision == LIBRARIES.current() {
-        return StatusCode::NO_CONTENT.into_response();
+        return Ok(StatusCode::NO_CONTENT.into_response());
     }
-    discovery_response(&state, issues).await
+    discovered_board(&state, issues).await
 }
 
-pub(crate) async fn library_groups_list(State(state): State<ManagementState>) -> impl IntoResponse {
+pub(crate) async fn library_groups_list(State(state): State<ManagementState>) -> UiResult {
     let issues = state.library_administration.refresh().await;
-    discovery_response(&state, issues).await
+    discovered_board(&state, issues).await
 }
 
-async fn discovery_response(
-    state: &ManagementState,
-    issues: Vec<crate::application::admin::libraries::DiscoveryIssue>,
-) -> Response {
+async fn discovered_board(state: &ManagementState, issues: Vec<DiscoveryIssue>) -> UiResult {
     let errors = issues.into_iter().map(discovery_message).collect();
-    match render_library_groups_list_with_errors(state, Some(errors)).await {
-        Ok(html) => Html(html).into_response(),
-        Err(message) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Html(format!("<div class=\"alert alert-error\">{message}</div>")),
-        )
-            .into_response(),
-    }
+    Ok(render(library_board(state, Some(errors)).await?))
 }
 
-async fn library_groups_response(state: &ManagementState) -> Response {
-    match render_library_groups_list(state).await {
-        Ok(html) => Html(html).into_response(),
-        Err(message) => (StatusCode::INTERNAL_SERVER_ERROR, message).into_response(),
-    }
+async fn updated_board(state: &ManagementState) -> UiResult {
+    Ok(render(library_board(state, None).await?))
 }
 
-async fn render_library_groups_list(state: &ManagementState) -> Result<String, String> {
-    render_library_groups_list_with_errors(state, None).await
-}
-
-async fn render_library_groups_list_with_errors(
+async fn library_board(
     state: &ManagementState,
     discovery_errors: Option<Vec<String>>,
-) -> Result<String, String> {
-    let configured = state
-        .virtual_library_service
-        .index()
-        .await
-        .map_err(|e| format!("Failed to load groups: {e}"))?;
-
+) -> Result<LibraryGroupsListTemplate, sqlx::Error> {
+    let configured = state.virtual_library_service.index().await?;
     let server_names = state
         .server_storage
         .list_servers()
-        .await
-        .map_err(|error| format!("Failed to load servers: {error}"))?
+        .await?
         .into_iter()
         .map(|server| (server.id, server.name))
         .collect::<HashMap<_, _>>();
     let discovered = state
         .virtual_library_service
         .list_discovered_libraries()
-        .await
-        .map_err(|error| format!("Failed to load discovered libraries: {error}"))?;
+        .await?;
     let mut group_views = Vec::with_capacity(configured.groups.len());
     for (group, records) in &configured.groups {
         let members = records
@@ -301,20 +274,15 @@ async fn render_library_groups_list_with_errors(
             .then_with(|| left.library_name.cmp(&right.library_name))
     });
 
-    let template = LibraryGroupsListTemplate {
+    Ok(LibraryGroupsListTemplate {
         groups: group_views,
         discovered_libraries: discovered_views,
         ui_route: state.paths.ui_route(),
         discovery_errors,
-    };
-
-    template
-        .render()
-        .map_err(|e| format!("Template error: {e}"))
+    })
 }
 
-fn discovery_message(issue: crate::application::admin::libraries::DiscoveryIssue) -> String {
-    use crate::application::admin::libraries::DiscoveryStage;
+fn discovery_message(issue: DiscoveryIssue) -> String {
     let server = issue.server.unwrap_or_default();
     match issue.stage {
         DiscoveryStage::Servers => "Could not load servers. Library discovery is incomplete.".into(),
@@ -332,96 +300,50 @@ fn discovery_message(issue: crate::application::admin::libraries::DiscoveryIssue
 pub(crate) async fn create_group(
     State(state): State<ManagementState>,
     Form(form): Form<CreateGroupForm>,
-) -> Response {
-    if form.name.trim().is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Html("<div class=\"alert alert-error\">Group name is required</div>"),
-        )
-            .into_response();
+) -> UiResult {
+    let name = form.name.trim();
+    if name.is_empty() {
+        return Err(UiError::invalid("Group name is required"));
     }
-
-    match state
-        .virtual_library_service
-        .create_group(form.name.trim())
-        .await
-    {
-        Ok(group) => {
-            info!("Created library group: {}", group.name);
-            library_groups_response(&state).await
-        }
-        Err(e) => {
-            error!("Failed to create library group: {}", e);
-            let message = if e.to_string().contains("UNIQUE constraint failed") {
-                "A group with that name already exists"
-            } else {
-                "Failed to create library group"
-            };
-            (
-                StatusCode::BAD_REQUEST,
-                Html(format!("<div class=\"alert alert-error\">{message}</div>")),
-            )
-                .into_response()
-        }
-    }
+    let created = state.virtual_library_service.create_group(name).await;
+    let group = created.map_err(|error| {
+        error!("Failed to create library group: {error}");
+        let exists = error.to_string().contains("UNIQUE constraint failed");
+        UiError::invalid(if exists {
+            "A group with that name already exists"
+        } else {
+            "Failed to create library group"
+        })
+    })?;
+    info!("Created library group: {}", group.name);
+    updated_board(&state).await
 }
 
 pub(crate) async fn delete_group(
     State(state): State<ManagementState>,
     Path(virtual_id): Path<String>,
-) -> Response {
-    match state
+) -> UiResult {
+    let deleted = state
         .virtual_library_service
         .delete_group(&virtual_id)
         .await
-    {
-        Ok(true) => library_groups_response(&state).await,
-        Ok(false) => (
-            StatusCode::NOT_FOUND,
-            Html("<div class=\"alert alert-error\">Group not found</div>"),
-        )
-            .into_response(),
-        Err(e) => {
-            error!("Failed to delete library group: {}", e);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Html("<div class=\"alert alert-error\">Failed to delete group</div>"),
-            )
-                .into_response()
-        }
-    }
+        .map_err(UiError::failed("Failed to delete group"))?;
+    UiError::ensure_found(deleted, "Group not found")?;
+    updated_board(&state).await
 }
 
 pub(crate) async fn assign_library(
     State(state): State<ManagementState>,
     Form(form): Form<AssignLibraryForm>,
-) -> Response {
+) -> UiResult {
     let server_id = ServerId::new(form.server_id);
-    let library = match state
-        .virtual_library_service
+    let libraries = &state.virtual_library_service;
+    let library = libraries
         .get_discovered_library(server_id, &form.library_id)
         .await
-    {
-        Ok(Some(library)) => library,
-        Ok(None) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Html("<div class=\"alert alert-error\">Real library not found.</div>"),
-            )
-                .into_response();
-        }
-        Err(error) => {
-            error!("Failed to load library before assignment: {error}");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Html("<div class=\"alert alert-error\">Failed to assign library.</div>"),
-            )
-                .into_response();
-        }
-    };
-
-    match state
-        .virtual_library_service
+        .map_err(UiError::failed("Failed to assign library."))?
+        .ok_or(UiError::not_found("Real library not found."))?;
+    libraries
         .add_member(
             &form.group_virtual_id,
             server_id,
@@ -430,97 +352,57 @@ pub(crate) async fn assign_library(
             &library.collection_type,
         )
         .await
-    {
-        Ok(()) => library_groups_response(&state).await,
-        Err(AssignLibraryError::CollectionTypeMismatch {
-            group_type,
-            library_type,
-        }) => (
-            StatusCode::CONFLICT,
-            Html(format!(
-                "<div class=\"alert alert-error\">This virtual library contains {group_type} libraries, not {} libraries.</div>",
-                if library_type.is_empty() { "mixed" } else { &library_type }
-            )),
-        )
-            .into_response(),
-        Err(AssignLibraryError::GroupNotFound) => (
-            StatusCode::NOT_FOUND,
-            Html("<div class=\"alert alert-error\">Virtual library not found.</div>".to_string()),
-        )
-            .into_response(),
-        Err(AssignLibraryError::Database(error)) => {
-            error!("Failed to assign library to group: {error}");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Html("<div class=\"alert alert-error\">Failed to assign library.</div>".to_string()),
-            )
-                .into_response()
-        }
-    }
+        .map_err(|error| match error {
+            AssignLibraryError::CollectionTypeMismatch {
+                group_type,
+                library_type,
+            } => {
+                let library_type = if library_type.is_empty() {
+                    "mixed"
+                } else {
+                    &library_type
+                };
+                let message = format!("This virtual library contains {group_type} libraries, not {library_type} libraries.");
+                UiError::new(StatusCode::CONFLICT, message)
+            }
+            AssignLibraryError::GroupNotFound => UiError::not_found("Virtual library not found."),
+            AssignLibraryError::Database(error) => {
+                UiError::failed("Failed to assign library.")(error)
+            }
+        })?;
+    updated_board(&state).await
 }
 
 pub(crate) async fn rename_group(
     State(state): State<ManagementState>,
     Path(virtual_id): Path<String>,
     Form(form): Form<RenameGroupForm>,
-) -> Response {
+) -> UiResult {
     if form.name.trim().is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Html("<div class=\"alert alert-error\">Display name is required</div>"),
-        )
-            .into_response();
+        return Err(UiError::invalid("Display name is required"));
     }
-
-    match state
+    let renamed = state
         .virtual_library_service
         .rename_group(&virtual_id, form.name.trim())
         .await
-    {
-        Ok(true) => library_groups_response(&state).await,
-        Ok(false) => (
-            StatusCode::NOT_FOUND,
-            Html("<div class=\"alert alert-error\">Group not found</div>"),
-        )
-            .into_response(),
-        Err(e) => {
-            error!("Failed to rename library group: {}", e);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Html("<div class=\"alert alert-error\">Failed to rename group</div>"),
-            )
-                .into_response()
-        }
-    }
+        .map_err(UiError::failed("Failed to rename group"))?;
+    UiError::ensure_found(renamed, "Group not found")?;
+    updated_board(&state).await
 }
 
 pub(crate) async fn remove_member(
     State(state): State<ManagementState>,
     Path(group_virtual_id): Path<String>,
     Form(form): Form<RemoveMemberForm>,
-) -> Response {
+) -> UiResult {
     let server_id = ServerId::new(form.server_id);
-
-    match state
+    let removed = state
         .virtual_library_service
         .remove_member(&group_virtual_id, server_id, &form.library_id)
         .await
-    {
-        Ok(true) => library_groups_response(&state).await,
-        Ok(false) => (
-            StatusCode::NOT_FOUND,
-            Html("<div class=\"alert alert-error\">Library assignment not found</div>"),
-        )
-            .into_response(),
-        Err(e) => {
-            error!("Failed to remove library from group: {}", e);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Html("<div class=\"alert alert-error\">Failed to remove library</div>"),
-            )
-                .into_response()
-        }
-    }
+        .map_err(UiError::failed("Failed to remove library"))?;
+    UiError::ensure_found(removed, "Library assignment not found")?;
+    updated_board(&state).await
 }
 
 #[cfg(test)]

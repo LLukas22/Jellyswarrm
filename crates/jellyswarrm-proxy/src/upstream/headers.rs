@@ -33,6 +33,13 @@ pub(crate) fn remove_hop_by_hop_headers(headers: &mut HeaderMap) {
     headers.remove(hyper::header::UPGRADE);
 }
 
+/// The lowercase MIME type without its parameters.
+pub(super) fn mime_type(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(http::header::CONTENT_TYPE)?.to_str().ok()?;
+    let mime = value.split(';').next()?.trim();
+    Some(mime.to_ascii_lowercase())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

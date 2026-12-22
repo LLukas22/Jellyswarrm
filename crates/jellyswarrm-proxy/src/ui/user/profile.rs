@@ -2,7 +2,6 @@
 use askama::Template;
 use axum::{
     extract::State,
-    http::StatusCode,
     response::{Html, IntoResponse},
     Form,
 };
@@ -10,7 +9,8 @@ use serde::Deserialize;
 use tracing::error;
 
 use crate::{
-    domain::security::Password, http::state::ManagementState, ui::auth::AuthenticatedUser,
+    domain::security::Password,
+    ui::{auth::AuthenticatedUser, state::ManagementState},
 };
 
 #[cfg(test)]
@@ -217,108 +217,71 @@ pub(crate) async fn get_user_profile(
     crate::ui::render(template)
 }
 
+/// htmx swaps only successful responses into the page.
+fn problem(message: &str) -> Html<String> {
+    Html(format!(
+        r#"
+            <div role="alert" style="background-color: #c62828; color: white; padding: 0.75rem; border-radius: 0.25rem;">
+                <i class="fas fa-exclamation-circle" style="margin-right: 0.5rem;"></i> {message}
+            </div>
+        "#
+    ))
+}
+
 pub(crate) async fn post_user_password(
     State(state): State<ManagementState>,
     AuthenticatedUser(user): AuthenticatedUser,
     Form(form): Form<ChangePasswordForm>,
-) -> impl IntoResponse {
+) -> Html<String> {
     if form.new_password != form.confirm_password {
-        return (
-            StatusCode::OK,
-            Html(r#"
-                <div role="alert" style="background-color: #c62828; color: white; padding: 0.75rem; border-radius: 0.25rem;">
-                    <i class="fas fa-exclamation-circle" style="margin-right: 0.5rem;"></i> New passwords do not match
-                </div>
-            "#),
-        )
-            .into_response();
+        return problem("New passwords do not match");
     }
-
-    match state
-        .user_authorization
+    let users = &state.user_authorization;
+    match users
         .verify_user_password(&user.id, &form.current_password)
         .await
     {
-        Ok(true) => {
-            if let Err(error) = prepare_mappings_for_password_change(
-                &state, &user, &form.current_password,
-            ).await {
-                error!("Failed to validate legacy mappings before password change: {error}");
-                return (StatusCode::OK, Html(
-                    "<div role=\"alert\">Could not validate your legacy server connections. Check that the servers are reachable, or reconnect them from Connected Servers, then retry. Your local password has not been changed.</div>".to_string()
-                )).into_response();
-            }
-            let admin_password = {
-                state.credentials.password()
-            };
-
-            match state
-                .user_authorization
-                .update_user_password(
-                    &user.id,
-                    &form.current_password,
-                    &form.new_password,
-                    &admin_password,
-                )
-                .await
-            {
-                Ok(true) => {
-                    let logout_url = format!("/{}/logout", state.paths.ui_route());
-                    (
-                        StatusCode::OK,
-                        Html(format!(r#"
-                            <div role="alert" style="background-color: #2e7d32; color: white; padding: 0.75rem; border-radius: 0.25rem;">
-                                <i class="fas fa-check-circle" style="margin-right: 0.5rem;"></i> Password updated successfully
-                            </div>
-                            <script>
-                                document.getElementById("password_form").reset();
-                                setTimeout(function() {{
-                                    alert("Password changed successfully. You will be logged out.");
-                                    window.location.href = "{}";
-                                }}, 100);
-                            </script>
-                        "#, logout_url)),
-                    )
-                        .into_response()
-                },
-                Ok(false) => (
-                    StatusCode::OK,
-                    Html("<div role=\"alert\">Your credentials changed while this request was in progress. Your requested password change was not applied. Reload the page and retry with your current password.</div>".to_string()),
-                ).into_response(),
-                Err(e) => {
-                    error!("Failed to update password: {}", e);
-                    (
-                        StatusCode::OK,
-                        Html(r#"
-                            <div role="alert" style="background-color: #c62828; color: white; padding: 0.75rem; border-radius: 0.25rem;">
-                                <i class="fas fa-exclamation-circle" style="margin-right: 0.5rem;"></i> Database error
-                            </div>
-                        "#.to_string()),
-                    )
-                        .into_response()
-                }
-            }
+        Ok(true) => {}
+        Ok(false) => return problem("Incorrect current password"),
+        Err(error) => {
+            error!("Failed to verify password: {error}");
+            return problem("Database error");
         }
-        Ok(false) => (
-            StatusCode::OK,
-            Html(r#"
-                <div role="alert" style="background-color: #c62828; color: white; padding: 0.75rem; border-radius: 0.25rem;">
-                    <i class="fas fa-exclamation-circle" style="margin-right: 0.5rem;"></i> Incorrect current password
-                </div>
-            "#),
+    }
+    if let Err(error) =
+        prepare_mappings_for_password_change(&state, &user, &form.current_password).await
+    {
+        error!("Failed to validate legacy mappings before password change: {error}");
+        return Html("<div role=\"alert\">Could not validate your legacy server connections. Check that the servers are reachable, or reconnect them from Connected Servers, then retry. Your local password has not been changed.</div>".into());
+    }
+    match users
+        .update_user_password(
+            &user.id,
+            &form.current_password,
+            &form.new_password,
+            &state.credentials.password(),
         )
-            .into_response(),
-        Err(e) => {
-            error!("Failed to verify password: {}", e);
-            (
-                StatusCode::OK,
-                Html(r#"
-                    <div role="alert" style="background-color: #c62828; color: white; padding: 0.75rem; border-radius: 0.25rem;">
-                        <i class="fas fa-exclamation-circle" style="margin-right: 0.5rem;"></i> Database error
-                    </div>
-                "#),
-            )
-                .into_response()
+        .await
+    {
+        Ok(true) => Html(format!(
+            r#"
+                <div role="alert" style="background-color: #2e7d32; color: white; padding: 0.75rem; border-radius: 0.25rem;">
+                    <i class="fas fa-check-circle" style="margin-right: 0.5rem;"></i> Password updated successfully
+                </div>
+                <script>
+                    document.getElementById("password_form").reset();
+                    setTimeout(function() {{
+                        alert("Password changed successfully. You will be logged out.");
+                        window.location.href = "/{}/logout";
+                    }}, 100);
+                </script>
+            "#,
+            state.paths.ui_route()
+        )),
+        Ok(false) => Html("<div role=\"alert\">Your credentials changed while this request was in progress. Your requested password change was not applied. Reload the page and retry with your current password.</div>".into()),
+        Err(error) => {
+            error!("Failed to update password: {error}");
+            problem("Database error")
         }
     }
 }

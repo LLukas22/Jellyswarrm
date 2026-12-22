@@ -14,10 +14,7 @@
 use std::cmp::Reverse;
 use std::time::Duration;
 
-use crate::{
-    domain::ids::ServerId,
-    protocol::models::{MediaSource, MediaStream},
-};
+use jellyswarrm_media::{MediaSource, MediaStream, ServerId};
 
 /// Bitrates within one bucket count as equal, so two encodes that differ by a
 /// few Mbit/s fall back to server priority instead of flipping between servers.

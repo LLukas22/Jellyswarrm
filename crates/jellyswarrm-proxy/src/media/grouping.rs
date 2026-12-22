@@ -1,19 +1,32 @@
 //! Define media grouping and deduplication rules, separate from catalog-fetching workflows.
 use std::collections::{HashMap, HashSet};
 
-use crate::{
-    domain::ids::VirtualItemId,
-    media::identity::{MediaAlias, MediaKind, StableMediaGroup},
-    media::presentation::{CatalogItem, ItemPresentation},
-    protocol::models::{enums::BaseItemKind, MediaItem},
-    servers::compare_routes,
-    servers::storage::Server,
+use super::disjoint::DisjointSets;
+use crate::{servers::compare_routes, servers::storage::Server};
+use jellyswarrm_catalog::{CatalogItem, ItemPresentation};
+use jellyswarrm_media::{
+    BaseItemKind, MediaAlias, MediaItem, MediaKind, StableMediaGroup, VirtualItemId,
 };
 
 #[derive(Debug, Clone)]
 pub(crate) struct TaggedMediaItem {
     pub(crate) item: MediaItem,
     pub(crate) server: Server,
+}
+
+/// The position of the preferred server's copy among the usable ones.
+pub(crate) fn best_route(
+    copies: &[TaggedMediaItem],
+    usable: impl Fn(&MediaItem) -> bool,
+) -> Option<usize> {
+    copies
+        .iter()
+        .enumerate()
+        .filter(|(_, copy)| usable(&copy.item))
+        .max_by(|(_, left), (_, right)| {
+            compare_routes(&left.server, &left.item.id, &right.server, &right.item.id)
+        })
+        .map(|(index, _)| index)
 }
 
 #[derive(Debug)]
@@ -28,46 +41,31 @@ pub(crate) struct CatalogGroup<T> {
 #[derive(Debug)]
 pub(crate) struct MediaDedupPlan<T = TaggedMediaItem> {
     groups: Vec<CatalogGroup<T>>,
-    retain_titles: bool,
 }
 
+#[cfg(test)]
 impl MediaDedupPlan {
-    #[cfg(test)]
-    pub(crate) fn new(items: Vec<TaggedMediaItem>) -> Self {
-        let aliases = items
-            .iter()
-            .map(|tagged| MediaAlias::from_item(&tagged.item))
-            .collect::<Vec<_>>();
-        Self::with_aliases(items, aliases, false)
-    }
-
-    pub(crate) fn with_aliases(
-        items: Vec<TaggedMediaItem>,
-        aliases: Vec<std::collections::BTreeSet<MediaAlias>>,
-        retain_titles: bool,
-    ) -> Self {
-        assert_eq!(items.len(), aliases.len());
+    fn new(items: Vec<TaggedMediaItem>) -> Self {
         Self::group(
-            items.into_iter().zip(aliases).map(|(tagged, aliases)| {
-                let fallback = if aliases.is_empty() {
-                    duplicate_key(&tagged.item)
-                } else {
-                    String::new()
-                };
-                (tagged, aliases, fallback)
-            }),
-            retain_titles,
+            items
+                .into_iter()
+                .map(|tagged| {
+                    let aliases = MediaAlias::from_item(&tagged.item);
+                    let fallback = duplicate_key(&tagged.item);
+                    (tagged, aliases, fallback)
+                })
+                .collect::<Vec<_>>()
+                .into_iter(),
         )
     }
 
-    pub(crate) fn collapse(
+    fn collapse(
         self,
         stable_groups: &HashMap<VirtualItemId, StableMediaGroup>,
     ) -> Vec<CatalogItem> {
-        let retain_titles = self.retain_titles;
         self.joined(stable_groups, |member| member.item.id.as_str().into())
             .into_iter()
-            .flat_map(|group| group.collapse(stable_groups, retain_titles))
+            .flat_map(|group| group.collapse(stable_groups, false))
             .collect()
     }
 }
@@ -75,9 +73,8 @@ impl MediaDedupPlan {
 impl<T> MediaDedupPlan<T> {
     pub(crate) fn group(
         items: impl ExactSizeIterator<Item = (T, std::collections::BTreeSet<MediaAlias>, String)>,
-        retain_titles: bool,
     ) -> Self {
-        let mut parents = (0..items.len()).collect::<Vec<_>>();
+        let mut sets = DisjointSets::new(items.len());
         let mut alias_owners = HashMap::new();
         let mut fallback_owners = HashMap::new();
         let mut members = Vec::with_capacity(items.len());
@@ -86,34 +83,32 @@ impl<T> MediaDedupPlan<T> {
             if has_aliases {
                 for alias in aliases {
                     if let Some(owner) = alias_owners.insert(alias, index) {
-                        union(&mut parents, owner, index);
+                        sets.union(owner, index);
                     }
                 }
             } else if let Some(owner) = fallback_owners.insert(fallback, index) {
-                union(&mut parents, owner, index);
+                sets.union(owner, index);
             }
             members.push((item, has_aliases));
         }
         drop((alias_owners, fallback_owners));
-        // Union always picks the earliest root. Reuse its slot for the group index.
+        // The first member of a set opens its group, so earlier members are placed.
+        let mut positions = Vec::with_capacity(members.len());
         let mut groups = Vec::<CatalogGroup<T>>::new();
         for (index, (item, has_media_aliases)) in members.into_iter().enumerate() {
-            let parent = parents[index];
-            if parent == index {
-                parents[index] = groups.len();
+            let first = sets.find(index);
+            if first == index {
+                positions.push(groups.len());
                 groups.push(CatalogGroup {
                     has_media_aliases,
                     members: vec![item],
                 });
             } else {
-                parents[index] = parents[parent];
-                groups[parents[index]].members.push(item);
+                positions.push(positions[first]);
+                groups[positions[first]].members.push(item);
             }
         }
-        Self {
-            groups,
-            retain_titles,
-        }
+        Self { groups }
     }
 
     pub(crate) fn into_groups(self) -> Vec<CatalogGroup<T>> {
@@ -231,26 +226,6 @@ impl CatalogGroup<TaggedMediaItem> {
     }
 }
 
-fn find(parents: &mut [usize], index: usize) -> usize {
-    if parents[index] != index {
-        parents[index] = find(parents, parents[index]);
-    }
-    parents[index]
-}
-
-fn union(parents: &mut [usize], left: usize, right: usize) {
-    let left = find(parents, left);
-    let right = find(parents, right);
-    if left != right {
-        let (root, child) = if left < right {
-            (left, right)
-        } else {
-            (right, left)
-        };
-        parents[child] = root;
-    }
-}
-
 pub(crate) fn merge_media_group(mut members: Vec<TaggedMediaItem>, group_id: &str) -> MediaItem {
     let advertises_versions = members.iter().any(|member| {
         MediaKind::from_item_kind(&member.item.item_type)
@@ -262,14 +237,7 @@ pub(crate) fn merge_media_group(mut members: Vec<TaggedMediaItem>, group_id: &st
         .sum::<i64>()
         .min(i32::MAX as i64) as i32;
 
-    let best_index = members
-        .iter()
-        .enumerate()
-        .max_by(|(_, left), (_, right)| {
-            compare_routes(&left.server, &left.item.id, &right.server, &right.item.id)
-        })
-        .expect("media group is never empty")
-        .0;
+    let best_index = best_route(&members, |_| true).expect("media group is never empty");
 
     let mut best = members.swap_remove(best_index);
     if advertises_versions {
@@ -297,12 +265,12 @@ pub(crate) fn merge_media_group(mut members: Vec<TaggedMediaItem>, group_id: &st
 /// as a fallback, keeping the preferred copy on ties. The returned index
 /// identifies the winner when the preferred copy is candidate zero.
 pub(crate) fn merge_playback_user_data<'a>(
-    base: &mut Option<crate::protocol::models::UserData>,
-    candidates: impl IntoIterator<Item = Option<&'a crate::protocol::models::UserData>>,
+    base: &mut Option<jellyswarrm_media::UserData>,
+    candidates: impl IntoIterator<Item = Option<&'a jellyswarrm_media::UserData>>,
 ) -> usize {
     let mut selected = 0;
     fn rank(
-        data: &crate::protocol::models::UserData,
+        data: &jellyswarrm_media::UserData,
     ) -> (Option<chrono::DateTime<chrono::FixedOffset>>, bool) {
         (
             data.last_played_date
@@ -329,22 +297,6 @@ pub(crate) fn merge_playback_user_data<'a>(
         }
     }
     selected
-}
-
-pub(crate) fn label_duplicates(items: Vec<TaggedMediaItem>) -> Vec<CatalogItem> {
-    let mut group_indexes: HashMap<String, usize> = HashMap::new();
-    let mut groups: Vec<Vec<TaggedMediaItem>> = Vec::new();
-    for tagged in items {
-        let key = duplicate_key(&tagged.item);
-        if let Some(&index) = group_indexes.get(&key) {
-            groups[index].push(tagged);
-        } else {
-            group_indexes.insert(key, groups.len());
-            groups.push(vec![tagged]);
-        }
-    }
-
-    groups.into_iter().flat_map(label_duplicate_group).collect()
 }
 
 fn label_duplicate_group(group: Vec<TaggedMediaItem>) -> Vec<CatalogItem> {
@@ -476,12 +428,16 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
 
-    use crate::{
-        config::MediaStreamingMode,
-        domain::ids::ServerId,
-        media::identity::{MediaKind, MediaProvider},
-        servers::url::ServerUrl,
-    };
+    fn label_duplicates(items: Vec<TaggedMediaItem>) -> Vec<CatalogItem> {
+        let items = items.into_iter().map(|tagged| {
+            let key = duplicate_key(&tagged.item);
+            (tagged, BTreeSet::new(), key)
+        });
+        MediaDedupPlan::group(items.collect::<Vec<_>>().into_iter()).collapse(&HashMap::new())
+    }
+
+    use crate::{config::MediaStreamingMode, servers::url::ServerUrl};
+    use jellyswarrm_media::{MediaKind, MediaProvider, ServerId};
 
     fn tagged(server_id: i64, priority: i32, name: &str, provider: &str) -> TaggedMediaItem {
         let item: MediaItem = serde_json::from_value(serde_json::json!({

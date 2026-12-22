@@ -1,10 +1,11 @@
-//! Apply access-scoped catalog filters and translate named or requested media IDs.
+//! Ask the sources for filter options, and keep facet IDs with their owner.
 use crate::application::error::{ApplicationError, FailureStage};
+use crate::protocol::url::{query_list, remove_query};
+use jellyswarrm_catalog::{CatalogEndpoint, CatalogQuery};
 use serde_json::{json, Value};
 
 use super::{
-    library_resolution::{resolve_catalog_plan, CatalogFetchTarget, CatalogPlan},
-    query::CatalogEndpoint,
+    library_resolution::{resolve_plan, CatalogFetchTarget, CatalogPlan},
     request_policy::replace_aggregate_parent_id,
 };
 use crate::application::media_services::MediaServices;
@@ -15,7 +16,7 @@ use crate::application::request::input::OperationRequest;
 pub(super) async fn restrict_named_ids(
     state: &MediaServices,
     url: &mut url::Url,
-    server_id: crate::domain::ids::ServerId,
+    server_id: jellyswarrm_media::ServerId,
 ) -> Result<bool, ApplicationError> {
     let guide = CatalogEndpoint::from_url(url) == CatalogEndpoint::LiveTvPrograms;
     const FILTERS: &[&str] = &[
@@ -28,21 +29,12 @@ pub(super) async fn restrict_named_ids(
         "AlbumIds",
         "ExcludeArtistIds",
     ];
-    let mut filters = std::collections::BTreeMap::<&str, Vec<String>>::new();
-    for (name, value) in url.query_pairs() {
-        let Some(key) = FILTERS
-            .iter()
-            .copied()
-            .chain(guide.then_some("ChannelIds"))
-            .find(|key| name.eq_ignore_ascii_case(key))
-        else {
+    let keys = FILTERS.iter().copied();
+    for key in keys.chain(guide.then_some("ChannelIds")) {
+        let ids = query_list(url, key);
+        if ids.is_empty() {
             continue;
-        };
-        for id in value.split(',').map(str::trim).filter(|id| !id.is_empty()) {
-            filters.entry(key).or_default().push(id.to_owned());
         }
-    }
-    for (key, ids) in filters {
         let mut selected = Vec::new();
         for id in ids {
             if state
@@ -59,12 +51,7 @@ pub(super) async fn restrict_named_ids(
         if selected.is_empty() && key != "ExcludeArtistIds" {
             return Ok(false);
         }
-        let pairs = url
-            .query_pairs()
-            .filter(|(name, _)| !name.eq_ignore_ascii_case(key))
-            .map(|(name, value)| (name.into_owned(), value.into_owned()))
-            .collect::<Vec<_>>();
-        url.query_pairs_mut().clear().extend_pairs(pairs);
+        remove_query(url, &[key]);
         if !selected.is_empty() {
             url.query_pairs_mut().append_pair(key, &selected.join(","));
         }
@@ -74,32 +61,19 @@ pub(super) async fn restrict_named_ids(
 
 /// Filter DTOs contain arrays of options rather than paged BaseItemDto lists.
 /// Resolve library members as for browsing, then union their visible options.
-pub(crate) async fn get_filters(
+pub(super) async fn fetch_filters(
     state: &MediaServices,
     preprocessed: OperationRequest,
+    query: &CatalogQuery,
 ) -> Result<Value, ApplicationError> {
-    let modern = preprocessed
-        .original_request
-        .url()
-        .path_segments()
-        .and_then(Iterator::last)
-        .is_some_and(|s| s.eq_ignore_ascii_case("Filters2"));
-    let projection = if modern {
-        super::derived::Projection::Filters2
-    } else {
-        super::derived::Projection::Filters
-    };
-    if let Some(value) = super::derived::read(state, &preprocessed, projection).await {
-        return Ok(value);
-    }
-    let targets = match resolve_catalog_plan(state, &preprocessed).await? {
+    let targets = match resolve_plan(state, &preprocessed, query, false).await? {
         CatalogPlan::EmptyVirtual => {
             return Ok(json!({"Genres":[],"Tags":[],"Years":[],"OfficialRatings":[]}))
         }
         CatalogPlan::SingleServer => {
             let (server, session, _) = crate::application::request::routing::resolve_server(
                 &preprocessed.context.backends().sessions,
-                &preprocessed.body_analysis,
+                preprocessed.body_analysis.as_deref(),
                 state,
                 &preprocessed.original_request,
                 preprocessed.context.access_scope(),

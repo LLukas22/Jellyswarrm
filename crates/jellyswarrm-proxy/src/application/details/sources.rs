@@ -1,5 +1,5 @@
 //! Resolve authorized media-source detail routes and project backend item details.
-use crate::protocol::models::enums::BaseItemKind;
+use jellyswarrm_media::{normalize_media_id, BaseItemKind, MediaItem, MediaSource};
 use std::collections::HashSet;
 
 use serde_json::Value;
@@ -12,14 +12,12 @@ use crate::{
     application::request::context::{RequestContext, TargetError},
     application::request::response::response_json_to_payload,
     auth::service::AuthorizationSession,
-    domain::ids::normalize_media_id,
     libraries::service::VirtualLibraryAccessScope,
     media::storage::{
         MappedMember, MediaMapping, MediaVersionGroup, MediaVersionSourceObservation,
     },
     protocol::caller::JellyfinAuthorization,
-    protocol::models::{MediaItem, MediaSource},
-    protocol::url::{ensure_query_list_value, replace_path_id},
+    protocol::url::{ensure_query_list_values, replace_path_id},
     servers::compare_routes,
     servers::storage::Server,
 };
@@ -76,7 +74,7 @@ struct HostedMediaSources {
     member_mapping: MediaMapping,
     server: Server,
     sources: Vec<MediaSource>,
-    user_data: Option<crate::protocol::models::UserData>,
+    user_data: Option<jellyswarrm_media::UserData>,
     is_primary: bool,
 }
 
@@ -157,7 +155,7 @@ pub(crate) async fn merge_media_detail(
     }
     if is_aggregate {
         item.id = group.virtual_media_id.as_str().to_owned();
-        if crate::media::identity::MediaKind::from_item_kind(&item.item_type)
+        if jellyswarrm_media::MediaKind::from_item_kind(&item.item_type)
             .is_some_and(|kind| kind.has_media_sources())
         {
             let winner = crate::media::grouping::merge_playback_user_data(
@@ -292,7 +290,7 @@ pub(crate) async fn preserve_media_parent_groups<'a>(
     viewer: &str,
     catalog_scope: Option<&str>,
 ) -> Result<(), ApplicationError> {
-    use crate::domain::ids::VirtualItemId;
+    use jellyswarrm_media::VirtualItemId;
 
     let links = navigation_links(items);
     let ids = links
@@ -405,7 +403,7 @@ async fn fetch_member_source(
     }
 
     normalize_detail_member(&mut original_request, &host.member.mapping)?;
-    ensure_query_list_value(original_request.url_mut(), "Fields", MEDIA_SOURCES_FIELD);
+    ensure_query_list_values(original_request.url_mut(), "Fields", &[MEDIA_SOURCES_FIELD]);
 
     let context = RequestContext::new(
         &original_request,
@@ -499,7 +497,7 @@ fn merge_sources(
 fn best_version_server(
     sources: &[MediaSource],
     hosted_sources: &[HostedMediaSources],
-) -> Option<crate::domain::ids::ServerId> {
+) -> Option<jellyswarrm_media::ServerId> {
     let best = sources.first()?;
     hosted_sources
         .iter()
@@ -575,7 +573,8 @@ fn storage_error(error: sqlx::Error) -> ApplicationError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{config::MediaStreamingMode, domain::ids::ServerId, servers::url::ServerUrl};
+    use crate::{config::MediaStreamingMode, servers::url::ServerUrl};
+    use jellyswarrm_media::ServerId;
     use serde_json::json;
 
     fn server(server_id: i64, name: &str) -> Server {
@@ -595,7 +594,7 @@ mod tests {
             id,
             virtual_media_id: format!("virtual-{id}").into(),
             original_media_id: format!("original-{id}").into(),
-            server_id: crate::domain::ids::ServerId::new(server_id),
+            server_id: jellyswarrm_media::ServerId::new(server_id),
             server_url: "http://example:8096".to_string(),
             created_at: chrono::Utc::now(),
         }
@@ -778,7 +777,7 @@ mod tests {
             &[member.id]
         ));
         session.original_item_id = Some(member.original_media_id.clone());
-        session.server_id = crate::domain::ids::ServerId::new(99);
+        session.server_id = jellyswarrm_media::ServerId::new(99);
         assert!(!PreserveActiveNegotiatedSources::retain(
             &session,
             &route,

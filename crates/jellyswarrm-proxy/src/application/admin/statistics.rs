@@ -5,8 +5,10 @@ pub(crate) mod progress;
 
 use crate::{
     application::library_views::LibraryViews,
-    auth::UserAuthorizationService,
-    domain::security::{decrypt_password, HashedPassword},
+    auth::{
+        temporary_login::{AdminLoginError, AdminLogins},
+        UserAuthorizationService,
+    },
     servers::{Server, ServerStorageService},
     statistics::{
         inventory::{self, Scan},
@@ -53,8 +55,7 @@ pub(crate) struct StatisticsAdministration {
     users: Arc<UserAuthorizationService>,
     views: LibraryViews,
     statistics: Arc<StatisticsService>,
-    admin_key: HashedPassword,
-    transport: reqwest::Client,
+    admins: AdminLogins,
     page_timeout: Duration,
     progress: ScanProgress,
 }
@@ -65,8 +66,7 @@ impl StatisticsAdministration {
         users: Arc<UserAuthorizationService>,
         views: LibraryViews,
         statistics: Arc<StatisticsService>,
-        admin_key: HashedPassword,
-        transport: reqwest::Client,
+        admins: AdminLogins,
         page_timeout: Duration,
     ) -> Self {
         Self {
@@ -74,8 +74,7 @@ impl StatisticsAdministration {
             users,
             views,
             statistics,
-            admin_key,
-            transport,
+            admins,
             page_timeout,
             progress: ScanProgress::default(),
         }
@@ -143,18 +142,6 @@ impl StatisticsAdministration {
         }
     }
 
-    fn client(&self, server: &Server) -> Result<JellyfinClient, &'static str> {
-        JellyfinClient::new_with_client(
-            server.url.as_str(),
-            jellyfin_api::ClientInfo {
-                device_id: format!("jellyswarrm-stats-{}", uuid::Uuid::new_v4()),
-                ..crate::config::CLIENT_INFO.clone()
-            },
-            self.transport.clone(),
-        )
-        .map_err(|_| "Invalid server URL")
-    }
-
     /// `None` when the host has no saved account that is still an administrator.
     async fn scan_as_admin(
         &self,
@@ -162,32 +149,22 @@ impl StatisticsAdministration {
         indexed: &HashSet<String>,
         progress: &(impl Fn(HostStage) + Sync),
     ) -> Result<Option<Scan>, &'static str> {
-        let Some(admin) = self
-            .servers
-            .get_server_admin(server.id)
-            .await
-            .map_err(|_| "Credential lookup failed")?
-        else {
-            return Ok(None);
+        let login = match self.admins.open(server, "stats").await {
+            Ok(login) => login,
+            Err(
+                AdminLoginError::NotConfigured
+                | AdminLoginError::Decryption(_)
+                | AdminLoginError::Backend(BackendError::AuthenticationFailed(_)),
+            ) => return Ok(None),
+            Err(AdminLoginError::Storage(_)) => return Err("Credential lookup failed"),
+            Err(AdminLoginError::Backend(error)) => return Err(failed(error.into())),
         };
-        let Ok(password) = decrypt_password(&admin.password, &self.admin_key) else {
-            return Ok(None);
-        };
-        let client = self.client(server)?;
-        let user = match client
-            .authenticate_by_name(&admin.username, password.as_str())
-            .await
-        {
-            Ok(user) => user,
-            Err(jellyfin_api::error::Error::AuthenticationFailed(_)) => return Ok(None),
-            Err(error) => return Err(failed(error.into())),
-        };
-        let result = if user.policy.is_some_and(|p| p.is_administrator) {
+        let result = if login.is_administrator() {
             async {
-                let folders = client.get_media_folders(None).await?;
+                let folders = login.client.get_media_folders(None).await?;
                 let libraries = folders.into_iter().map(|folder| Library {
-                    client: &client,
-                    user_id: &user.id,
+                    client: &login.client,
+                    user_id: &login.user.id,
                     folder,
                 });
                 let types = item_types();
@@ -206,7 +183,7 @@ impl StatisticsAdministration {
         } else {
             Ok(None)
         };
-        let _ = client.logout().await;
+        login.close().await;
         result
     }
 }

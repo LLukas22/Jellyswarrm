@@ -2,15 +2,16 @@
 //! fall back to another backend when their selected owner is unavailable.
 
 use super::target::MediaTargetResolver;
+use crate::protocol::url::query_values;
 use anyhow::{anyhow, Result};
 
 use crate::{
     auth::service::AuthorizationSession,
     libraries::service::VirtualLibraryAccessScope,
     media::storage::{MediaMapping, MediaStorageService},
-    playback::PlaybackRegistry,
+    playback::{PlaybackRegistry, PlaybackSession},
     servers::storage::Server,
-    translation::request_analyzer::RequestBodyAnalysisResult,
+    translation::request_analyzer::BodyClaims,
 };
 
 #[derive(Debug)]
@@ -23,13 +24,14 @@ pub(crate) struct ResolvedReportTarget {
 // update another copy's playback state. Only top-level item/source fields route them.
 pub(crate) async fn resolve_server(
     sessions: &Option<Vec<(AuthorizationSession, Server)>>,
-    analysis: &RequestBodyAnalysisResult,
+    claims: &BodyClaims,
+    binding: Option<&PlaybackSession>,
     media_storage: &MediaStorageService,
 ) -> Result<ResolvedReportTarget> {
     let sessions = sessions
         .as_ref()
         .ok_or_else(|| anyhow!("no authorization sessions available"))?;
-    let item_id = analysis
+    let item_id = claims
         .requested_play_item_id
         .as_ref()
         .ok_or_else(|| anyhow!("playback report requires an item"))?;
@@ -37,14 +39,7 @@ pub(crate) async fn resolve_server(
         media: media_storage,
     };
     let mut candidates = resolver
-        .owners(
-            item_id,
-            analysis.requested_play_source_id.as_ref(),
-            analysis
-                .authoritative_play_session
-                .as_ref()
-                .map(|binding| binding.session()),
-        )
+        .owners(item_id, claims.requested_play_source_id.as_ref(), binding)
         .await?;
     candidates.retain(|id| sessions.iter().any(|(_, server)| server.id == *id));
     candidates.sort_by_key(|id| id.as_i64());
@@ -65,11 +60,12 @@ pub(crate) async fn resolve_server(
 }
 
 pub(crate) async fn resolve_member(
-    analysis: &RequestBodyAnalysisResult,
+    claims: &BodyClaims,
+    binding: Option<&PlaybackSession>,
     media_storage: &MediaStorageService,
     server: &Server,
 ) -> Result<MediaMapping> {
-    let item_id = analysis
+    let item_id = claims
         .requested_play_item_id
         .as_ref()
         .ok_or_else(|| anyhow!("playback report requires an item"))?;
@@ -78,11 +74,8 @@ pub(crate) async fn resolve_member(
     }
     .member(
         item_id,
-        analysis.requested_play_source_id.as_ref(),
-        analysis
-            .authoritative_play_session
-            .as_ref()
-            .map(|binding| binding.session()),
+        claims.requested_play_source_id.as_ref(),
+        binding,
         server.id,
     )
     .await?)
@@ -116,11 +109,7 @@ pub(crate) async fn resolve_cancellation(
         })?;
     // Jellyfin only recognizes PlaySessionId on this endpoint. Accepting
     // SessionId alone would turn a targeted stop into a device-wide stop.
-    if !request
-        .url()
-        .query_pairs()
-        .any(|(key, value)| key.eq_ignore_ascii_case("PlaySessionId") && !value.is_empty())
-    {
+    if query_values(request.url(), "PlaySessionId").all(|value| value.is_empty()) {
         return Err(RoutingError::InvalidSelection(anyhow!(
             "transcoder cancellation requires PlaySessionId"
         )));
@@ -161,10 +150,10 @@ pub(crate) async fn resolve_cancellation(
 mod tests {
     use super::*;
     use crate::{
-        config::MediaStreamingMode, domain::ids::ServerId, persistence::MIGRATOR,
-        playback::PlaybackSession, protocol::device::Device,
+        config::MediaStreamingMode, persistence::MIGRATOR, protocol::device::Device,
         servers::storage::ServerStorageService,
     };
+    use jellyswarrm_media::ServerId;
 
     fn binding(server_id: ServerId, original_item_id: &str) -> PlaybackSession {
         PlaybackSession {
@@ -206,25 +195,28 @@ mod tests {
             .get_or_create_media_mapping(&"item".into(), &server)
             .await
             .unwrap();
-        let mut analysis = RequestBodyAnalysisResult {
+        let mut claims = BodyClaims {
             requested_play_item_id: Some(item.virtual_media_id.clone()),
-            authoritative_play_session: Some(binding(id, "different-member").into()),
             ..Default::default()
         };
+        let conflicting = binding(id, "different-member");
         assert_eq!(
-            resolve_member(&analysis, &media, &server)
+            resolve_member(&claims, Some(&conflicting), &media, &server)
                 .await
                 .unwrap_err()
                 .to_string(),
             "conflicting playback session and item/source authority"
         );
-        analysis.authoritative_play_session = Some(binding(id, "item").into());
+        let bound = binding(id, "item");
         assert_eq!(
-            resolve_member(&analysis, &media, &server).await.unwrap().id,
+            resolve_member(&claims, Some(&bound), &media, &server)
+                .await
+                .unwrap()
+                .id,
             item.id
         );
         assert_eq!(
-            resolve_server(&Some(vec![]), &analysis, &media)
+            resolve_server(&Some(vec![]), &claims, Some(&bound), &media)
                 .await
                 .unwrap_err()
                 .to_string(),
@@ -232,7 +224,7 @@ mod tests {
         );
         let sessions = Some(vec![(authorization(), server.clone())]);
         assert_eq!(
-            resolve_server(&sessions, &analysis, &media)
+            resolve_server(&sessions, &claims, Some(&bound), &media)
                 .await
                 .unwrap()
                 .server
@@ -253,9 +245,9 @@ mod tests {
             .get_or_create_media_mapping(&"source".into(), &other)
             .await
             .unwrap();
-        analysis.requested_play_source_id = Some(source.virtual_media_id);
+        claims.requested_play_source_id = Some(source.virtual_media_id);
         assert_eq!(
-            resolve_server(&sessions, &analysis, &media)
+            resolve_server(&sessions, &claims, Some(&bound), &media)
                 .await
                 .unwrap_err()
                 .to_string(),

@@ -1,20 +1,21 @@
 //! Catalog policy, derived from the interpretation owned by [`CatalogQuery`].
-use super::postprocessing::Pagination;
-use super::query::{CatalogEndpoint, CatalogQuery};
-use crate::media::identity::MediaKind;
-use crate::media::storage::MediaStorageService;
+use crate::protocol::{
+    routes::matches_case_insensitive,
+    url::{ensure_query_list_values, has_query_key, query_list, remove_query, rewrite_query},
+};
+use jellyswarrm_catalog::{
+    CatalogEndpoint, CatalogQuery, Pagination, SearchScope, SortPolicy, MAX_BOUNDED_ROW_LIMIT,
+};
+use jellyswarrm_media::MediaKind;
 use std::collections::BTreeSet;
-
-/// Largest `Limit` treated as a bounded row. Home-screen rows ask for 12–24.
-pub(super) const MAX_BOUNDED_ROW_LIMIT: usize = 100;
 
 /// One interpretation of the client query, shared by fetching and finalization.
 pub(crate) struct CatalogRequestPolicy {
-    pub(super) search: Option<super::search::Scope>,
+    pub(super) search: Option<SearchScope>,
     pub(super) changes: Option<std::sync::Arc<super::changes::Plan>>,
     endpoint: CatalogEndpoint,
     pub(super) pagination: Pagination,
-    pub(super) sort: super::postprocessing::SortPolicy,
+    pub(super) sort: SortPolicy,
     pub(super) episode_start_id: Option<String>,
     pub(crate) inventory_types: BTreeSet<MediaKind>,
     pub(crate) reconcile_playback: bool,
@@ -47,15 +48,6 @@ impl PlaybackFilter {
 impl CatalogRequestPolicy {
     pub(super) fn from_query(query: &CatalogQuery) -> Self {
         let endpoint = query.endpoint();
-        let episode_start_id = (endpoint == CatalogEndpoint::ShowEpisodes)
-            .then(|| {
-                query
-                    .parameters()
-                    .iter()
-                    .find(|(key, _)| key.eq_ignore_ascii_case("StartItemId"))
-                    .map(|(_, value)| MediaStorageService::normalize_uuid(value))
-            })
-            .flatten();
         let mut playback_filters = Vec::new();
         for (key, value) in query.parameters() {
             if key.eq_ignore_ascii_case("Filters") {
@@ -88,8 +80,8 @@ impl CatalogRequestPolicy {
             changes: None,
             endpoint,
             pagination: query.pagination,
-            sort: super::postprocessing::SortPolicy::from_query(query),
-            episode_start_id,
+            sort: SortPolicy::from_query(query),
+            episode_start_id: query.episode_start_id(),
             // A row is a sample of a listing, never proof of what is missing.
             inventory_types: if bounded_row {
                 BTreeSet::new()
@@ -119,7 +111,7 @@ impl CatalogRequestPolicy {
 
     #[cfg(test)]
     pub(crate) fn from_url(url: &url::Url) -> Self {
-        CatalogQuery::from_url(url).policy()
+        Self::from_query(&CatalogQuery::from_url(url))
     }
 
     pub(crate) fn endpoint(&self) -> CatalogEndpoint {
@@ -130,39 +122,25 @@ impl CatalogRequestPolicy {
         if self.episode_start_id.is_some() {
             // The anchor can live on only one member server. Fetch every
             // member's episodes and apply the inclusive window after merging.
-            let pairs = url
-                .query_pairs()
-                .filter(|(key, _)| !key.eq_ignore_ascii_case("StartItemId"))
-                .map(|(key, value)| (key.into_owned(), value.into_owned()))
-                .collect::<Vec<_>>();
-            url.query_pairs_mut().clear().extend_pairs(pairs);
+            remove_query(url, &["StartItemId"]);
         }
         if self.reconcile_playback && !self.playback_filters.is_empty() {
             // Fetch all copies before applying playback predicates. Otherwise a
             // newer completion can be hidden by an older resumable copy.
-            let pairs = url
-                .query_pairs()
-                .filter_map(|(key, value)| {
-                    if key.eq_ignore_ascii_case("IsPlayed")
-                        || key.eq_ignore_ascii_case("EnableUserData")
-                    {
-                        return None;
-                    }
-                    if key.eq_ignore_ascii_case("Filters") {
-                        let remaining = value
-                            .split(',')
-                            .filter(|value| PlaybackFilter::parse(value).is_none())
-                            .collect::<Vec<_>>()
-                            .join(",");
-                        return (!remaining.is_empty()).then(|| (key.into_owned(), remaining));
-                    }
-                    Some((key.into_owned(), value.into_owned()))
-                })
-                .collect::<Vec<_>>();
-            url.query_pairs_mut()
-                .clear()
-                .extend_pairs(pairs)
-                .append_pair("EnableUserData", "true");
+            rewrite_query(url, |key, value| {
+                if matches_case_insensitive(key, &["IsPlayed", "EnableUserData"]) {
+                    return None;
+                }
+                if !key.eq_ignore_ascii_case("Filters") {
+                    return Some(value);
+                }
+                let remaining = value
+                    .split(',')
+                    .filter(|value| PlaybackFilter::parse(value).is_none())
+                    .collect::<Vec<_>>();
+                (!remaining.is_empty()).then(|| remaining.join(","))
+            });
+            url.query_pairs_mut().append_pair("EnableUserData", "true");
             // A window asks each backend for its own resumable items. Only a
             // full scan lists every copy.
             if let Some(path) = self
@@ -181,13 +159,14 @@ impl CatalogRequestPolicy {
         if !self.bounded_row {
             stabilize_random_sort(url);
         }
-        ensure_item_fields(url, &self.sort.required_fields());
+        let mut fields = self.sort.required_fields();
         if include_identity {
-            ensure_duplicate_identity_field(url);
+            fields.push(IDENTITY_FIELD);
         }
+        ensure_query_list_values(url, "Fields", &fields);
     }
 
-    pub(crate) fn matches_playback(&self, item: &crate::protocol::models::MediaItem) -> bool {
+    pub(crate) fn matches_playback(&self, item: &jellyswarrm_media::MediaItem) -> bool {
         !self.reconcile_playback
             || self.playback_filters.iter().all(|filter| match filter {
                 PlaybackFilter::Played(played) => {
@@ -210,39 +189,20 @@ pub(super) const UPSTREAM_SCAN_CONCURRENCY: usize = 4;
 /// Leave other parent references for the per-server request processor.
 pub(super) fn replace_aggregate_parent_id(
     url: &url::Url,
-    resolved_id: &crate::domain::ids::VirtualItemId,
-    new_id: &crate::domain::ids::VirtualItemId,
+    resolved_id: &jellyswarrm_media::VirtualItemId,
+    new_id: &jellyswarrm_media::VirtualItemId,
 ) -> url::Url {
-    let pairs = url
-        .query_pairs()
-        .map(|(key, value)| {
-            let value = if value == resolved_id.as_str()
-                && ["ParentId", "SeriesId", "SeasonId"]
-                    .iter()
-                    .any(|expected| key.eq_ignore_ascii_case(expected))
-            {
-                new_id.as_str().to_string()
-            } else {
-                value.into_owned()
-            };
-            (key.into_owned(), value)
-        })
-        .collect::<Vec<_>>();
-
     let mut new_url = url.clone();
-    new_url.query_pairs_mut().clear().extend_pairs(pairs);
-    new_url
-}
-
-pub(super) fn has_query_key(url: &url::Url, keys: &[&str]) -> bool {
-    url.query()
-        .map(|query| {
-            url::form_urlencoded::parse(query.as_bytes()).any(|(key, _)| {
-                keys.iter()
-                    .any(|expected_key| key.eq_ignore_ascii_case(expected_key))
-            })
+    rewrite_query(&mut new_url, |key, value| {
+        let names_parent = value == resolved_id.as_str()
+            && matches_case_insensitive(key, &["ParentId", "SeriesId", "SeasonId"]);
+        Some(if names_parent {
+            new_id.as_str().to_owned()
+        } else {
+            value
         })
-        .unwrap_or(false)
+    });
+    new_url
 }
 
 #[cfg(test)]
@@ -297,28 +257,15 @@ fn authoritative_inventory_types(query: &CatalogQuery) -> BTreeSet<MediaKind> {
 /// keys before `Random` and finish with `SortName`, so that every page shares
 /// one order. A leading `Random` is reapplied by the proxy after merging.
 fn stabilize_random_sort(url: &mut url::Url) {
-    let values = |name: &str| {
-        url.query_pairs()
-            .filter(|(key, _)| key.eq_ignore_ascii_case(name))
-            .flat_map(|(_, value)| {
-                value
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .map(str::to_string)
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>()
-    };
-    let fields = values("SortBy");
+    let mut fields = query_list(url, "SortBy");
     let Some(random) = fields
         .iter()
         .position(|field| field.eq_ignore_ascii_case("Random"))
     else {
         return;
     };
-    let mut orders = values("SortOrder");
-    let mut fields = fields[..random].to_vec();
+    let mut orders = query_list(url, "SortOrder");
+    fields.truncate(random);
     if !fields
         .iter()
         .any(|field| field.eq_ignore_ascii_case("SortName"))
@@ -335,40 +282,22 @@ fn stabilize_random_sort(url: &mut url::Url) {
         orders.resize(random, inherited);
         orders.resize(fields.len(), "Ascending".into());
     }
-    let pairs = url
-        .query_pairs()
-        .filter(|(key, _)| {
-            !key.eq_ignore_ascii_case("SortBy") && !key.eq_ignore_ascii_case("SortOrder")
-        })
-        .map(|(key, value)| (key.into_owned(), value.into_owned()))
-        .collect::<Vec<_>>();
+    remove_query(url, &["SortBy", "SortOrder"]);
     url.query_pairs_mut()
-        .clear()
-        .extend_pairs(pairs)
         .append_pair("SortBy", &fields.join(","))
         .append_pair("SortOrder", &orders.join(","));
 }
 
 pub(super) fn set_upstream_page(url: &mut url::Url, start_index: usize, limit: usize) {
-    let pairs = url
-        .query_pairs()
-        .filter(|(key, _)| {
-            !is_pagination_key(key) && !key.eq_ignore_ascii_case("EnableTotalRecordCount")
-        })
-        .map(|(key, value)| (key.into_owned(), value.into_owned()))
-        .collect::<Vec<_>>();
-
-    let mut query = url.query_pairs_mut();
-    query.clear().extend_pairs(pairs);
-    query
+    remove_query(url, &["StartIndex", "Limit", "EnableTotalRecordCount"]);
+    url.query_pairs_mut()
         .append_pair("EnableTotalRecordCount", "true")
         .append_pair("StartIndex", &start_index.to_string())
         .append_pair("Limit", &limit.to_string());
 }
 
-pub(super) fn ensure_duplicate_identity_field(url: &mut url::Url) {
-    ensure_item_fields(url, &["ProviderIds"]);
-}
+/// The field that identifies copies of one title across servers.
+const IDENTITY_FIELD: &str = "ProviderIds";
 
 /// Whether a query key narrows an item listing to a part of the library.
 pub(super) fn narrows_library(key: &str) -> bool {
@@ -380,7 +309,7 @@ pub(super) fn narrows_library(key: &str) -> bool {
 /// repeatedly, unless told otherwise. Statistics match titles across hosts by
 /// provider ID, also when versions are not merged.
 pub(super) fn complete_library_listing(url: &mut url::Url) {
-    ensure_duplicate_identity_field(url);
+    ensure_query_list_values(url, "Fields", &[IDENTITY_FIELD]);
     url.query_pairs_mut().append_pair(UNGROUPED.0, UNGROUPED.1);
 }
 
@@ -391,37 +320,30 @@ fn ensure_global_sort_fields(url: &mut url::Url) {
     CatalogRequestPolicy::from_url(url).prepare_upstream(url, false);
 }
 
-fn ensure_item_fields(url: &mut url::Url, required_fields: &[&str]) {
-    for required_field in required_fields {
-        crate::protocol::url::ensure_query_list_value(url, "Fields", required_field);
-    }
-}
-
 pub(super) fn normalize_upstream_pagination(url: &mut url::Url, pagination: Pagination) {
-    let pairs = url
-        .query_pairs()
-        .filter(|(key, _)| !is_pagination_key(key))
-        .map(|(key, value)| (key.into_owned(), value.into_owned()))
-        .collect::<Vec<_>>();
-
-    let upstream_limit = pagination
-        .limit
-        .map(|limit| pagination.start_index.saturating_add(limit));
-
-    let mut query = url.query_pairs_mut();
-    query.clear().extend_pairs(pairs);
-    if let Some(upstream_limit) = upstream_limit {
-        query.append_pair("Limit", &upstream_limit.to_string());
+    remove_query(url, &["StartIndex", "Limit"]);
+    if let Some(limit) = pagination.limit {
+        let upstream_limit = pagination.start_index.saturating_add(limit);
+        url.query_pairs_mut()
+            .append_pair("Limit", &upstream_limit.to_string());
     }
-}
-
-fn is_pagination_key(key: &str) -> bool {
-    key.eq_ignore_ascii_case("StartIndex") || key.eq_ignore_ascii_case("Limit")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_materialized_listing_drops_the_page_and_keeps_the_sort_order() {
+        let url = "http://proxy/Items?Limit=2&sortBy=AlbumArtist&SortBy=DateCreated,SortName&sortOrder=Ascending&SortOrder=Descending,Ascending".parse().unwrap();
+        let mut policy = CatalogRequestPolicy::from_url(&url);
+        assert_eq!(policy.pagination.limit, Some(2));
+        let requested = policy.sort.clone();
+        assert!(matches!(&requested, SortPolicy::Fields(fields) if fields.len() == 3));
+        policy.materialize();
+        assert!(policy.pagination.limit.is_none());
+        assert!(policy.sort == requested);
+    }
 
     #[test]
     fn episode_start_is_a_global_window_only_for_show_episode_lists() {
@@ -581,12 +503,15 @@ mod tests {
 
     #[test]
     fn duplicate_identity_field_only_adds_provider_ids() {
-        let mut url = url::Url::parse("http://localhost/Items?Fields=Genres").unwrap();
-        ensure_duplicate_identity_field(&mut url);
+        let mut url = url::Url::parse("http://localhost/Items?SortBy=Name&Fields=Genres").unwrap();
+        CatalogRequestPolicy::from_url(&url).prepare_upstream(&mut url, true);
 
         assert_eq!(
             query_pairs(&url),
-            vec![("Fields".to_string(), "Genres,ProviderIds".to_string())]
+            vec![
+                ("SortBy".to_string(), "Name".to_string()),
+                ("Fields".to_string(), "Genres,ProviderIds".to_string()),
+            ]
         );
     }
 

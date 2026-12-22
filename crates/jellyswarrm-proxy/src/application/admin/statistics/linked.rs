@@ -5,7 +5,8 @@ use super::{
     collect, failed, file_types, item_types, HostStage, Library, Scan, StatisticsAdministration,
 };
 use crate::{
-    auth::mapping_authentication::AuthenticatedMapping, libraries::service::normalize_library_id,
+    auth::{mapping_authentication::AuthenticatedMapping, temporary_login::temporary_client},
+    libraries::service::normalize_library_id,
     servers::Server,
 };
 use futures_util::{stream, StreamExt};
@@ -28,7 +29,8 @@ impl StatisticsAdministration {
             return Err("No admin or linked user account");
         }
         // An unreachable host should not wait for a timeout per user.
-        self.client(server)?
+        temporary_client(&self.admins.transport, server, "stats")
+            .map_err(|_| "Invalid server URL")?
             .get_public_system_info()
             .await
             .map_err(|error| failed(error.into()))?;
@@ -173,6 +175,7 @@ async fn widest<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::temporary_login::AdminLogins;
     use crate::{
         application::library_views::LibraryViews,
         auth::{mapping_authentication::MappingAuthenticator, UserAuthorizationService},
@@ -241,8 +244,7 @@ mod tests {
             users.clone(),
             LibraryViews::new(Arc::default(), libraries, users.clone(), authenticator),
             Arc::new(StatisticsService::new(pool)),
-            key.clone(),
-            reqwest::Client::new(),
+            AdminLogins::new(servers.clone(), key.clone(), reqwest::Client::new()),
             std::time::Duration::from_secs(5),
         );
         let id = servers

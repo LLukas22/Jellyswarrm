@@ -7,12 +7,18 @@ use super::AppConfig;
 
 /// Settings supported by the administrative edit operation. Listener, routing,
 /// transport and encryption settings are intentionally not part of this input.
+/// Browsers omit unchecked checkboxes, so a missing flag is off.
+#[derive(serde::Deserialize)]
 pub(crate) struct SettingsUpdate {
     pub(crate) public_address: String,
     pub(crate) server_name: String,
+    #[serde(default)]
     pub(crate) include_server_name_in_media: bool,
+    #[serde(default)]
     pub(crate) auto_create_users_on_login: bool,
+    #[serde(default)]
     pub(crate) deduplicate_media: bool,
+    #[serde(default)]
     pub(crate) prefer_best_version: bool,
 }
 

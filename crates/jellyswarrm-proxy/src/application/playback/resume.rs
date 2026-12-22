@@ -1,13 +1,11 @@
 //! A resume position belongs to a particular copy. Different catalog scopes
 //! can publish different aggregate IDs for that same set of copies.
-use crate::{
-    application::{
-        error::ApplicationError,
-        media_services::MediaServices,
-        request::context::{AuthorizedTarget, RequestContext},
-    },
-    domain::ids::VirtualItemId,
+use crate::application::{
+    error::ApplicationError,
+    media_services::MediaServices,
+    request::context::{AuthorizedTarget, RequestContext},
 };
+use jellyswarrm_media::VirtualItemId;
 
 /// Use a hint only within the current viewer's reachable members. A source
 /// from the library scope may not have a route in the Resume scope yet.

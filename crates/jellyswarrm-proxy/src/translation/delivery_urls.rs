@@ -62,7 +62,7 @@ impl DeliveryUrlTranslator {
         Ok(Some(format_delivery_url(url, style)))
     }
 
-    pub(crate) async fn remap_path(&self, url: &mut url::Url, server: &Server) -> Result<()> {
+    pub(super) async fn remap_path(&self, url: &mut url::Url, server: &Server) -> Result<()> {
         let Some(segments) = url.path_segments() else {
             return Ok(());
         };
@@ -70,7 +70,7 @@ impl DeliveryUrlTranslator {
         let mut remapped_segments = Vec::new();
         for segment in segments {
             if is_id_like(segment) {
-                remapped_segments.push(self.virtual_media_id(segment, server).await?);
+                remapped_segments.push(self.media.virtual_media_id(segment, server).await?);
                 changed = true;
             } else {
                 remapped_segments.push(segment.to_string());
@@ -82,7 +82,7 @@ impl DeliveryUrlTranslator {
         Ok(())
     }
 
-    pub(crate) async fn remap_query(
+    async fn remap_query(
         &self,
         url: &mut url::Url,
         server: &Server,
@@ -94,26 +94,36 @@ impl DeliveryUrlTranslator {
         let mut changed = false;
         let mut pairs = Vec::new();
         for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
-            if matches_case_insensitive(&key, API_KEY_QUERY_TAGS) {
-                changed = true;
-                if let Some(proxy_api_key) = proxy_api_key {
-                    pairs.push((key.into_owned(), proxy_api_key.to_string()));
-                }
-                continue;
+            let translated = self
+                .query_value(&key, &value, server, proxy_api_key)
+                .await?;
+            changed |= translated.as_deref() != Some(&*value);
+            if let Some(translated) = translated {
+                pairs.push((key.into_owned(), translated));
             }
-            let value = if matches_case_insensitive(&key, MEDIA_ID_QUERY_TAGS) {
-                let remapped = self.remap_query_value(&value, server).await?;
-                changed |= remapped != value;
-                remapped
-            } else {
-                value.into_owned()
-            };
-            pairs.push((key.into_owned(), value));
         }
         if changed {
             url.query_pairs_mut().clear().extend_pairs(pairs);
         }
         Ok(())
+    }
+
+    /// One query field as the client sees it: the proxy API key replaces the
+    /// backend's and media IDs become virtual. `None` drops the field.
+    pub(super) async fn query_value(
+        &self,
+        key: &str,
+        value: &str,
+        server: &Server,
+        proxy_api_key: Option<&str>,
+    ) -> Result<Option<String>> {
+        if matches_case_insensitive(key, API_KEY_QUERY_TAGS) {
+            return Ok(proxy_api_key.map(str::to_owned));
+        }
+        if matches_case_insensitive(key, MEDIA_ID_QUERY_TAGS) {
+            return self.remap_query_value(value, server).await.map(Some);
+        }
+        Ok(Some(value.to_owned()))
     }
 
     async fn remap_query_value(&self, value: &str, server: &Server) -> Result<String> {
@@ -125,7 +135,7 @@ impl DeliveryUrlTranslator {
                 continue;
             }
             if is_id_like(id) {
-                remapped_ids.push(self.virtual_media_id(id, server).await?);
+                remapped_ids.push(self.media.virtual_media_id(id, server).await?);
                 changed = true;
             } else {
                 remapped_ids.push(id.to_string());
@@ -137,25 +147,16 @@ impl DeliveryUrlTranslator {
             value.to_string()
         })
     }
-
-    async fn virtual_media_id(&self, id: &str, server: &Server) -> Result<String> {
-        Ok(self
-            .media
-            .get_or_create_media_mapping(&id.into(), server)
-            .await?
-            .virtual_media_id
-            .into_string())
-    }
 }
 
 #[derive(Clone, Copy)]
-enum DeliveryUrlStyle {
+pub(crate) enum DeliveryUrlStyle {
     Absolute,
     RootRelative,
     Relative,
 }
 
-fn parse_delivery_url(value: &str) -> Option<(url::Url, DeliveryUrlStyle)> {
+pub(crate) fn parse_delivery_url(value: &str) -> Option<(url::Url, DeliveryUrlStyle)> {
     if let Ok(url) = url::Url::parse(value) {
         return Some((url, DeliveryUrlStyle::Absolute));
     }

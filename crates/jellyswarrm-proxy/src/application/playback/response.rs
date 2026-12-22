@@ -4,27 +4,19 @@ use crate::application::media_services::MediaServices;
 use tracing::info;
 
 use crate::{
-    application::request::response::response_json_to_payload,
+    application::{
+        playback::{live::prepare_live_source, resources::extract_stream_item_id},
+        request::response::response_json_to_payload,
+    },
     auth::service::AuthorizationSession,
-    domain::ids::{PlaybackSessionId, ViewerId, VirtualItemId},
-    protocol::models::{MediaSource, PlaybackRequest, PlaybackResponse},
+    domain::ids::{PlaybackSessionId, ViewerId},
+    protocol::models::{PlaybackRequest, PlaybackResponse},
     servers::storage::Server,
-    translation::response_processor::ResponseProcessingProfile,
+    translation::{
+        delivery_urls::parse_delivery_url, response_processor::ResponseProcessingProfile,
+    },
 };
-
-fn parse_delivery_url(value: &str) -> Option<url::Url> {
-    if let Ok(url) = url::Url::parse(value) {
-        return Some(url);
-    }
-
-    let path = if value.starts_with('/') {
-        value.to_string()
-    } else {
-        format!("/{value}")
-    };
-
-    url::Url::parse(&format!("http://localhost{path}")).ok()
-}
+use jellyswarrm_media::{MediaSource, VirtualItemId};
 
 pub(crate) async fn remap_playback_request(
     payload: &mut PlaybackRequest,
@@ -74,21 +66,18 @@ pub(crate) async fn process_playback_response(
     session: &AuthorizationSession,
     proxy_api_key: Option<&str>,
 ) -> Result<Vec<std::sync::Arc<crate::playback::PreparedLiveStream>>, ApplicationError> {
-    let mut plans = Vec::new();
-    for source in &mut response.media_sources {
-        if let Some(plan) = crate::application::playback::live::prepare_live_source(
-            &state.playback_registry,
-            source,
-            &session.user_id,
-            server,
-        )
-        .await?
-        {
-            plans.push(plan);
-        }
-    }
     let mut response_json =
         serde_json::to_value(&*response).map_err(ApplicationError::Serialization)?;
+    let mut plans = Vec::new();
+    for source in response_json["MediaSources"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+    {
+        plans.extend(
+            prepare_live_source(&state.playback_registry, source, &session.user_id, server).await,
+        );
+    }
 
     state
         .process_response_json(
@@ -149,7 +138,7 @@ pub(crate) async fn track_play_session(
 
     for tracked_session_id in session_ids {
         for item_id in &item_ids {
-            add_tracked_play_session(item_id, &tracked_session_id, user_id, server, state).await;
+            track_playback_alias(item_id, &tracked_session_id, user_id, server, state).await;
         }
     }
 }
@@ -159,16 +148,19 @@ fn collect_delivery_url_tracking_values(
     session_ids: &mut Vec<PlaybackSessionId>,
     item_ids: &mut Vec<VirtualItemId>,
 ) {
-    let Some(value) = value else {
+    let Some((url, _)) = value.and_then(parse_delivery_url) else {
         return;
     };
-
-    if let Some(session_id) = extract_play_session_id_from_delivery_url(value) {
+    let session_id = url.query_pairs().find_map(|(key, value)| {
+        (key.eq_ignore_ascii_case("PlaySessionId") || key.eq_ignore_ascii_case("SessionId"))
+            .then(|| value.as_ref().into())
+            .filter(|value: &PlaybackSessionId| !value.as_str().is_empty())
+    });
+    if let Some(session_id) = session_id {
         push_unique(session_ids, session_id);
     }
-
-    if let Some(item_id) = extract_media_id_from_delivery_url(value) {
-        push_unique(item_ids, item_id);
+    if let Some(item_id) = extract_stream_item_id(url.path()) {
+        push_unique(item_ids, item_id.into());
     }
 }
 
@@ -178,7 +170,11 @@ fn push_unique<T: PartialEq>(values: &mut Vec<T>, value: T) {
     }
 }
 
-async fn add_tracked_play_session(
+/// Associates an aggregate client-facing item ID with the upstream play
+/// session selected during playback negotiation. Subsequent stream requests
+/// can then route by `(PlaySessionId, aggregate item id)` even though the
+/// aggregate ID does not exist on any backend.
+pub(crate) async fn track_playback_alias(
     item_id: &VirtualItemId,
     session_id: &PlaybackSessionId,
     user_id: &ViewerId,
@@ -195,45 +191,6 @@ async fn add_tracked_play_session(
         .await;
 }
 
-/// Associates an aggregate client-facing item ID with the upstream play
-/// session selected during playback negotiation. Subsequent stream requests
-/// can then route by `(PlaySessionId, aggregate item id)` even though the
-/// aggregate ID does not exist on any backend.
-pub(crate) async fn track_playback_alias(
-    item_id: &VirtualItemId,
-    session_id: &PlaybackSessionId,
-    user_id: &ViewerId,
-    server: &Server,
-    state: &MediaServices,
-) {
-    add_tracked_play_session(item_id, session_id, user_id, server, state).await;
-}
-
-fn extract_media_id_from_delivery_url(value: &str) -> Option<VirtualItemId> {
-    let url = parse_delivery_url(value)?;
-    let mut segments = url.path_segments()?;
-
-    while let Some(segment) = segments.next() {
-        if segment.eq_ignore_ascii_case("Videos") || segment.eq_ignore_ascii_case("Audio") {
-            return segments
-                .next()
-                .filter(|segment| !segment.is_empty())
-                .map(VirtualItemId::from);
-        }
-    }
-
-    None
-}
-
-fn extract_play_session_id_from_delivery_url(value: &str) -> Option<PlaybackSessionId> {
-    let url = parse_delivery_url(value)?;
-    url.query_pairs().find_map(|(key, value)| {
-        (key.eq_ignore_ascii_case("PlaySessionId") || key.eq_ignore_ascii_case("SessionId"))
-            .then(|| value.as_ref().into())
-            .filter(|value: &PlaybackSessionId| !value.as_str().is_empty())
-    })
-}
-
 #[cfg(test)]
 mod tests {
 
@@ -244,10 +201,10 @@ mod tests {
     use crate::test_support::MediaFixture;
     use crate::{
         config::{AppConfig, MediaStreamingMode},
-        domain::ids::ServerId,
         persistence::MIGRATOR,
         servers::url::ServerUrl,
     };
+    use jellyswarrm_media::ServerId;
 
     async fn create_test_state() -> (MediaFixture, Server) {
         let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
@@ -401,7 +358,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(was_modified);
+        assert!(was_modified.modified);
         assert_ne!(media_item["Id"].as_str(), Some(original_item_id));
         assert!(
             state
@@ -463,7 +420,7 @@ mod tests {
 
     #[tokio::test]
     async fn item_name_policy_preserves_titles_or_decorates_only_listing_items() {
-        use crate::media::presentation::ItemNamePolicy;
+        use jellyswarrm_catalog::ItemNamePolicy;
         let (state, server) = create_test_state().await;
         let title = format!("Original title [{}]", server.name);
         for enabled in [false, true] {
@@ -484,7 +441,7 @@ mod tests {
                     )
                     .await
                     .unwrap();
-                let mut items: crate::protocol::models::ItemsResponseWithCount =
+                let mut items: jellyswarrm_media::ItemsResponseWithCount =
                     serde_json::from_value(json!({
                         "Items": payload["Items"], "TotalRecordCount": 2, "StartIndex": 0
                     }))
@@ -543,13 +500,13 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(was_modified);
+        assert!(was_modified.modified);
         assert_ne!(media_items[0]["Id"].as_str(), Some(first_id));
         assert_ne!(media_items[1]["People"][0]["Id"].as_str(), Some(person_id));
     }
 
     #[tokio::test]
-    async fn best_effort_response_profile_remaps_media_like_fields() {
+    async fn response_processor_remaps_media_like_fields() {
         let (state, server) = create_test_state().await;
         let original_item_id = "41414141414141414141414141414141";
         let mut payload = json!({
@@ -563,13 +520,13 @@ mod tests {
             .process_response_json(
                 &mut payload,
                 &server,
-                ResponseProcessingProfile::BestEffortMedia,
+                ResponseProcessingProfile::Media,
                 Some("proxy-token"),
             )
             .await
             .unwrap();
 
-        assert!(was_modified);
+        assert!(was_modified.modified);
         assert_ne!(payload["Id"].as_str(), Some(original_item_id));
         assert_eq!(payload["ServerId"], "proxy-server");
         assert_eq!(payload["CanDelete"], false);
@@ -623,7 +580,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(was_modified);
+        assert!(was_modified.modified);
 
         let remapped_url = payload["DeliveryUrl"].as_str().unwrap();
         let url = url::Url::parse(&format!("http://localhost{remapped_url}")).unwrap();

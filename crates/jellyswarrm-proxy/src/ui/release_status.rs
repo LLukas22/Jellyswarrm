@@ -12,6 +12,8 @@ use std::{
 };
 use tracing::{error, warn};
 
+use crate::ui::state::ManagementState;
+
 const RELEASE_STATUS_CACHE_TTL: Duration = Duration::from_secs(60 * 60 * 3);
 const JELLYSWARRM_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/LLukas22/Jellyswarrm/releases/latest";
@@ -78,9 +80,9 @@ struct ReleaseStatusTemplate {
 }
 
 pub(crate) async fn jellyswarrm_release_status(
-    State(state): State<reqwest::Client>,
+    State(state): State<ManagementState>,
 ) -> impl IntoResponse {
-    let status = get_jellyswarrm_release_status(&state).await;
+    let status = get_jellyswarrm_release_status(&state.http_client).await;
     let template = ReleaseStatusTemplate {
         css_variant: status.css_variant,
         icon_class: status.icon_class,
@@ -97,7 +99,7 @@ pub(crate) async fn jellyswarrm_release_status(
     }
 }
 
-async fn get_jellyswarrm_release_status(state: &reqwest::Client) -> JellyswarrmReleaseStatus {
+async fn get_jellyswarrm_release_status(client: &reqwest::Client) -> JellyswarrmReleaseStatus {
     {
         let cache = JELLYSWARRM_RELEASE_STATUS_CACHE.read().await;
         if let Some(entry) = cache.as_ref() {
@@ -107,7 +109,7 @@ async fn get_jellyswarrm_release_status(state: &reqwest::Client) -> JellyswarrmR
         }
     }
 
-    let status = fetch_jellyswarrm_release_status(state).await;
+    let status = fetch_jellyswarrm_release_status(client).await;
 
     let mut cache = JELLYSWARRM_RELEASE_STATUS_CACHE.write().await;
     *cache = Some(ReleaseStatusCacheEntry {

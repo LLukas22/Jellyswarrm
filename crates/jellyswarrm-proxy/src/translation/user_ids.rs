@@ -1,9 +1,7 @@
 //! Narrow user-ID resolution shared by request-body and URL translation.
+use crate::auth::{service::AuthorizationSession, UserAuthorizationService};
 use crate::domain::user_id::UserId;
-use crate::{
-    auth::{service::AuthorizationSession, UserAuthorizationService},
-    domain::ids::ServerId,
-};
+use jellyswarrm_media::ServerId;
 use std::sync::Arc;
 
 #[derive(Debug, thiserror::Error)]

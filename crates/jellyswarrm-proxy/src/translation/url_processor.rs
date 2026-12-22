@@ -7,15 +7,15 @@ use crate::{
     auth::service::AuthorizationSession,
     auth::UserAuthorizationService,
     config::SettingsView,
-    domain::ids::{ServerId, VirtualItemId},
     libraries::service::VirtualLibraryAccessScope,
     libraries::VirtualLibraryService,
-    media::storage::{MappedMember, MediaMapping},
+    media::storage::MediaMapping,
     media::MediaStorageService,
     playback::PlaybackRegistry,
     protocol::url::{contains_id, decoded_path_segments, is_id_like, replace_id},
     servers::storage::Server,
 };
+use jellyswarrm_media::{ServerId, VirtualItemId};
 use std::sync::Arc;
 
 use crate::protocol::routes::{
@@ -180,9 +180,8 @@ impl UrlProcessor {
                 _ => anyhow::bail!("unsupported HLS media path"),
             }
         }
-        self.remap_delivery_url_path(&mut url, server).await?;
-        self.remap_delivery_url_query(&mut url, server, proxy_api_key)
-            .await?;
+        let translator = DeliveryUrlTranslator::new(self.media_storage.clone());
+        translator.remap_path(&mut url, server).await?;
 
         let mut pairs = Vec::new();
         for (key, value) in url.query_pairs() {
@@ -191,18 +190,23 @@ impl UrlProcessor {
             }
             let value = if key.eq_ignore_ascii_case("LiveStreamId") {
                 match viewer {
-                    Some(user) => self
-                        .playback_registry
-                        .register_live_binding(&value.as_ref().into(), &user.into(), server.id)
-                        .await
-                        .as_str()
-                        .to_owned(),
-                    None => continue,
+                    Some(user) => Some(
+                        self.playback_registry
+                            .register_live_binding(&value.as_ref().into(), &user.into(), server.id)
+                            .await
+                            .as_str()
+                            .to_owned(),
+                    ),
+                    None => None,
                 }
             } else {
-                value.into_owned()
+                translator
+                    .query_value(&key, &value, server, proxy_api_key)
+                    .await?
             };
-            pairs.push((key.into_owned(), value));
+            if let Some(value) = value {
+                pairs.push((key.into_owned(), value));
+            }
         }
         if let Some(key) = proxy_api_key {
             if !pairs
@@ -431,23 +435,6 @@ impl UrlProcessor {
         Ok(changed.then(|| resolved_ids.join(",")))
     }
 
-    async fn remap_delivery_url_path(&self, url: &mut url::Url, server: &Server) -> Result<()> {
-        DeliveryUrlTranslator::new(self.media_storage.clone())
-            .remap_path(url, server)
-            .await
-    }
-
-    async fn remap_delivery_url_query(
-        &self,
-        url: &mut url::Url,
-        server: &Server,
-        proxy_api_key: Option<&str>,
-    ) -> Result<()> {
-        DeliveryUrlTranslator::new(self.media_storage.clone())
-            .remap_query(url, server, proxy_api_key)
-            .await
-    }
-
     /// The mapping of `virtual_media_id` on the already-selected backend.
     /// Unlike `UrlSelection::client_media_mapping`, this never consults server
     /// health: a chosen target stays chosen.
@@ -467,15 +454,12 @@ impl UrlProcessor {
         {
             return Ok((mapping.server_id == server_id).then_some(mapping));
         }
-        if let Some(member) = self
+        if let Some(mapping) = self
             .media_storage
-            .get_media_version_members_by_virtual_id(virtual_media_id)
+            .member_on_server(virtual_media_id, server_id)
             .await?
-            .into_iter()
-            .filter(|member| member.server.id == server_id)
-            .max_by(MappedMember::compare_route)
         {
-            return Ok(Some(member.mapping));
+            return Ok(Some(mapping));
         }
 
         Ok(self

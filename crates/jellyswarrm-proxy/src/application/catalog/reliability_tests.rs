@@ -1,9 +1,9 @@
 //! Federated handler regressions for incomplete results and backend failure handling.
 use super::as_json::{get_aggregate_show_items, get_catalog, get_virtual_library_items};
-use super::{
-    tests::{fixture_member_parent_ids, outage_request, request, setup},
-    *,
-};
+use super::*;
+use crate::test_support::catalog::{fixture_member_parent_ids, outage_request, request, setup};
+use library_resolution::CatalogFetchTarget;
+use read::get_listing;
 use serde_json::json;
 use wiremock::{
     matchers::{method, path},
@@ -549,11 +549,17 @@ async fn home_rows_use_the_feed_cache_during_an_outage_but_counts_do_not() {
                 assert_eq!(reads().await - before, expected, "{path}, merged: {merged}");
             }
         }
-        use super::derived::{read, Projection};
+        use super::read::read_projection as read;
+        use jellyswarrm_catalog::Projection;
         let counts = outage_request("/Items/Counts", &sessions, 1);
-        assert!(read(&state.services, &counts, Projection::Counts)
-            .await
-            .is_none());
+        assert!(read(
+            &state.services,
+            &counts,
+            &counts.catalog_query(),
+            Projection::Counts
+        )
+        .await
+        .is_none());
     }
 }
 
@@ -664,8 +670,9 @@ async fn incomplete_sources_are_discarded_without_caching_degraded_results_or_pr
 
 #[test]
 fn sorting_uses_original_names_then_stable_ids_before_display_labels() {
-    use super::postprocessing::{FederatedItems, ResponseShape};
-    use crate::{media::presentation::ItemNamePolicy, protocol::models::MediaItem};
+    use super::postprocessing::FederatedItems;
+    use jellyswarrm_catalog::{ItemNamePolicy, ResponseShape};
+    use jellyswarrm_media::MediaItem;
     let item = |id: &str| {
         serde_json::from_value::<MediaItem>(json!({"Id": id, "Name": "Equal", "Type": "Movie"}))
             .unwrap()
@@ -693,9 +700,9 @@ async fn numbered_episode_versions_keep_ranges_distinct_and_route_same_server_co
                 target::{MediaTargetResolver, PlaybackIntent, SelectionPolicy, SelectionReason},
             },
         },
-        protocol::models::MediaSource,
         servers::storage::Server,
     };
+    use jellyswarrm_media::MediaSource;
     let (state, pool, mut sessions, mut upstreams) = setup().await;
     let third = wiremock::MockServer::start().await;
     let row = sqlx::query("INSERT INTO servers (name, url, priority, created_at, updated_at) VALUES ('Third', ?, 100, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) RETURNING *")
@@ -2177,7 +2184,7 @@ async fn merged_resume_checks_a_known_copy_finished_elsewhere() {
     }
     let inventory = request("/Items?Recursive=true&Limit=1", &sessions);
     let query = inventory.catalog_query();
-    super::get_listing(&state.services, inventory, query, true)
+    get_listing(&state.services, inventory, query, true)
         .await
         .unwrap();
     state.catalog_snapshots.user_data_changed("viewer");
@@ -2253,7 +2260,7 @@ async fn merged_next_up_checks_a_known_series_outside_the_other_page() {
     }
     let inventory = request("/Items?Recursive=true&Limit=1", &sessions);
     let query = inventory.catalog_query();
-    super::get_listing(&state.services, inventory, query, true)
+    get_listing(&state.services, inventory, query, true)
         .await
         .unwrap();
     state.catalog_snapshots.user_data_changed("viewer");

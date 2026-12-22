@@ -12,14 +12,38 @@ use crate::{
         },
     },
     auth::service::AuthorizationSession,
+    playback::RevisionedPlaybackSession,
     servers::Server,
-    translation::request_analyzer::RequestBodyAnalysisResult,
+    translation::request_analyzer::BodyClaims,
 };
 
 pub(crate) struct OperationRequest {
     pub(crate) original_request: reqwest::Request,
     pub(crate) context: RequestContext,
-    pub(crate) body_analysis: Option<RequestBodyAnalysisResult>,
+    /// Boxed: most requests have no JSON body and move through many futures.
+    pub(crate) body_analysis: Option<Box<BodyAnalysis>>,
+}
+
+/// A JSON body: what the client claims, and what those claims resolve to.
+#[derive(Debug)]
+pub(crate) struct BodyAnalysis {
+    /// Not yet checked against the caller's access scope.
+    pub(crate) claims: BodyClaims,
+    pub(crate) kind: BodyKind,
+}
+
+#[derive(Debug)]
+pub(crate) enum BodyKind {
+    /// A playback report. It routes by its item, source and play session.
+    Report {
+        /// As the client sent it.
+        json: serde_json::Value,
+        /// The caller's binding for the report's play session.
+        play_session: Option<RevisionedPlaybackSession>,
+    },
+    /// Any other body, with the backend owning most of its claimed items and
+    /// play sessions.
+    Other { server: Option<Server> },
 }
 
 pub(crate) struct ResolvedTarget {
@@ -70,7 +94,7 @@ impl OperationRequest {
             selection.validated_path_ids(url, Some(scope)).await?;
             if let Some(analysis) = &self.body_analysis {
                 selection
-                    .validate_body_ids(&analysis.found_ids, scope)
+                    .validate_body_ids(&analysis.claims.found_ids, scope)
                     .await?;
             }
             if self
@@ -97,7 +121,7 @@ impl OperationRequest {
     ) -> Result<ResolvedTarget, ApplicationError> {
         let (server, session, server_matched_request) = super::routing::resolve_server(
             &self.context.backends().sessions,
-            &self.body_analysis,
+            self.body_analysis.as_deref(),
             state,
             &self.original_request,
             self.context.access_scope(),
@@ -128,7 +152,7 @@ impl OperationRequest {
             server.id,
             self.body_analysis
                 .as_ref()
-                .map(|analysis| analysis.found_ids.as_slice())
+                .map(|analysis| analysis.claims.found_ids.as_slice())
                 .unwrap_or_default(),
         )
         .await

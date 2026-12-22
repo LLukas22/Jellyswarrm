@@ -3,8 +3,9 @@
 //!
 //! Only complete item listings whose membership and order do not depend on the
 //! viewer's watched state are written, after they are admitted to the memory
-//! cache. A file holds the listing as compressed JSON under the listing's
-//! revision-free key, in a directory per viewer. Listings are built with
+//! cache. A file holds the listing as [`jellyswarrm_catalog::SavedListing`]
+//! encodes it under the listing's revision-free key, in a directory per
+//! viewer. Listings are built with
 //! [`SHARED_TOKEN`](super::snapshots::SHARED_TOKEN) in place of any caller's
 //! token, so no credential is ever written.
 //!
@@ -15,12 +16,11 @@
 //!
 //! Files are read only when a listing is requested and not in memory. The
 //! total size is bounded; the least recently used files are deleted first.
-use super::item_store::{ItemStore, StoredListing};
-use serde::{Deserialize, Serialize};
+use jellyswarrm_catalog::{ItemStore, SavedListing, StoredListing};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::{self, BufRead, BufReader, BufWriter, Read, Write},
+    io::{self, BufReader, BufWriter},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -29,11 +29,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-const MAGIC: &[u8] = b"JSWCAT1\n";
 const EXTENSION: &str = "snap";
 const TRASH_PREFIX: &str = ".trash-";
-/// Fast and still small: listings are mostly repeated field names and IDs.
-const COMPRESSION_LEVEL: i32 = 3;
 
 /// Where one listing is persisted, and the viewer's inventory revision when
 /// its build started.
@@ -42,13 +39,6 @@ pub(crate) struct PersistTarget {
     pub(crate) viewer: String,
     pub(crate) key: String,
     pub(crate) inventory: u64,
-}
-
-#[derive(Serialize, Deserialize)]
-struct Header {
-    key: String,
-    built_at: u64,
-    envelope: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 pub(crate) struct DiskCache {
@@ -221,28 +211,12 @@ impl DiskCache {
         store: &Arc<ItemStore>,
         now: u64,
     ) -> io::Result<Option<(StoredListing, Duration)>> {
-        let mut file = BufReader::new(file);
-        let mut magic = [0; MAGIC.len()];
-        file.read_exact(&mut magic)?;
-        if magic != MAGIC {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "unknown format"));
-        }
-        let mut reader = BufReader::new(zstd::stream::read::Decoder::with_buffer(file)?);
-        let mut header = String::new();
-        reader.read_line(&mut header)?;
-        let header: Header = serde_json::from_str(&header)?;
-        let age = Duration::from_secs(now.saturating_sub(header.built_at));
-        if header.key != target.key || age >= max_age {
+        let saved = SavedListing::open(BufReader::new(file))?;
+        let age = Duration::from_secs(now.saturating_sub(saved.built_at()));
+        if saved.key() != target.key || age >= max_age {
             return Ok(None);
         }
-        // Parsing from memory is about twice as fast as from a reader, and
-        // the compressed form keeps the buffer short-lived.
-        let mut items = Vec::new();
-        reader.read_to_end(&mut items)?;
-        store
-            .read_listing(header.envelope, &items)
-            .map(|listing| Some((listing, max_age - age)))
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))
+        Ok(Some((saved.load(store)?, max_age - age)))
     }
 
     /// Write `listing` for `target`. Blocking. The file is committed only if
@@ -256,8 +230,10 @@ impl DiskCache {
         let dir = self.viewer_dir(&target.viewer);
         fs::create_dir_all(&dir)?;
         let temporary = dir.join(format!("{}.{:016x}.tmp", target.key, rand::random::<u64>()));
-        let written = self.write(&temporary, target, listing);
-        let size = written.and_then(|()| Ok(fs::metadata(&temporary)?.len()));
+        let written = fs::File::create(&temporary)
+            .and_then(|file| listing.save(&target.key, now_secs(), BufWriter::new(file)))
+            .and_then(|file| file.into_inner().map_err(|error| error.into_error()));
+        let size = written.and_then(|file| Ok(file.metadata()?.len()));
         let committed = size.and_then(|size| {
             let path = self.path(target);
             let _fence = self.fence();
@@ -278,32 +254,6 @@ impl DiskCache {
         if self.used() > self.budget {
             self.evict();
         }
-        Ok(())
-    }
-
-    fn write(
-        &self,
-        path: &Path,
-        target: &PersistTarget,
-        listing: &StoredListing,
-    ) -> io::Result<()> {
-        let mut file = BufWriter::new(fs::File::create(path)?);
-        file.write_all(MAGIC)?;
-        let mut encoder = zstd::stream::write::Encoder::new(file, COMPRESSION_LEVEL)?;
-        serde_json::to_writer(
-            &mut encoder,
-            &Header {
-                key: target.key.clone(),
-                built_at: now_secs(),
-                envelope: listing.envelope().cloned(),
-            },
-        )?;
-        encoder.write_all(b"\n")?;
-        listing.write_items(&mut encoder)?;
-        encoder
-            .finish()?
-            .into_inner()
-            .map_err(|error| error.into_error())?;
         Ok(())
     }
 
@@ -394,7 +344,7 @@ mod tests {
 
     fn listing(store: &Arc<ItemStore>, ids: &[&str]) -> StoredListing {
         store
-            .store_listing(json!({
+            .store_json(json!({
                 "Items": ids.iter().map(|id| json!({
                     "Id": id, "Type": "Movie", "Name": format!("Movie {id}"),
                     "UserData": {"Played": false}, "ImageTags": {"Primary": "tag"}
@@ -425,10 +375,7 @@ mod tests {
         let (restored, _) = cache
             .load(&target("viewer", "key"), Duration::from_secs(60), &store)
             .unwrap();
-        let unbounded = super::super::postprocessing::Pagination {
-            start_index: 0,
-            limit: None,
-        };
+        let unbounded = jellyswarrm_catalog::Pagination::unbounded();
         assert_eq!(restored.page(unbounded), original.page(unbounded));
         // A restart near expiry cannot give the listing a second lifetime.
         let key = target("viewer", "key");

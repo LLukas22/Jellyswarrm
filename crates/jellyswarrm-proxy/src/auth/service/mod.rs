@@ -2,7 +2,6 @@
 use sqlx::{Row, SqlitePool};
 use tracing::{debug, info};
 
-use crate::domain::ids::ServerId;
 use crate::domain::security::{
     decrypt_password, decrypt_password_with_key_material, encrypt_password, is_legacy_plaintext,
     EncryptedPassword, HashedPassword, MappingEncryptionKey, Password,
@@ -10,6 +9,7 @@ use crate::domain::security::{
 use crate::persistence::epochs::EpochCache;
 use crate::servers::storage::Server;
 use crate::{domain::security::generate_token, protocol::authorization::Authorization};
+use jellyswarrm_media::ServerId;
 
 pub(crate) use super::credentials::LocalCredential;
 pub(crate) use super::models::{
@@ -206,18 +206,12 @@ impl UserAuthorizationService {
 
     #[cfg(test)]
     pub(crate) fn new(pool: SqlitePool) -> Self {
+        let session_key = MappingEncryptionKey::for_authorization_sessions(&[7; 64]).unwrap();
         Self {
-            pool,
-            session_changes: tokio::sync::watch::channel(()).0,
-            library_changes: tokio::sync::broadcast::channel(128).0,
-            caches: AuthCaches::default(),
-            preserved_devices: moka::future::Cache::builder()
-                .time_to_idle(std::time::Duration::from_secs(3600))
-                .build(),
-            preserve_upstream_device_ids: false,
             mapping_key: None,
-            session_key: Some(MappingEncryptionKey::for_authorization_sessions(&[7; 64]).unwrap()),
+            session_key: Some(session_key.clone()),
             legacy_admin_key: None,
+            ..Self::with_mapping_key(pool, session_key, HashedPassword::from_password(""))
         }
     }
 }

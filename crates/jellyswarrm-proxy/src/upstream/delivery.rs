@@ -11,7 +11,7 @@ use hyper::{body::Bytes, header, HeaderMap, StatusCode};
 
 use super::hls;
 use crate::protocol::media::{is_playlist_path, set_backend_credential};
-use crate::upstream::headers::remove_hop_by_hop_headers;
+use crate::upstream::headers::{mime_type, remove_hop_by_hop_headers};
 
 #[derive(thiserror::Error)]
 pub(crate) enum DeliveryError {
@@ -23,26 +23,7 @@ pub(crate) enum DeliveryError {
     Playlist(#[from] hls::HlsError),
 }
 
-impl std::fmt::Debug for DeliveryError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(self, f)
-    }
-}
-
-/// Concrete transport dependencies, with authorization resolved by the caller.
-pub(crate) struct DeliveryContext<'a> {
-    streaming_client: &'a reqwest::Client,
-    hls: hls::HlsContext<'a>,
-}
-
-impl<'a> DeliveryContext<'a> {
-    pub(crate) fn new(streaming_client: &'a reqwest::Client, hls: hls::HlsContext<'a>) -> Self {
-        Self {
-            streaming_client,
-            hls,
-        }
-    }
-}
+crate::domain::debug_as_display!(DeliveryError);
 
 pub(crate) type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, io::Error>> + Send>>;
 
@@ -61,13 +42,6 @@ pub(crate) struct DeliveryResponse {
 /// Encode a backend-owned temporary redirect using already selected credentials.
 /// Used for progressive playback and file downloads, never playlist links.
 pub(crate) fn redirect(
-    request: &reqwest::Request,
-    backend_token: Option<&str>,
-) -> Result<DeliveryResponse, DeliveryError> {
-    redirect_url(request.url().clone(), backend_token)
-}
-
-pub(crate) fn redirect_url(
     mut url: url::Url,
     backend_token: Option<&str>,
 ) -> Result<DeliveryResponse, DeliveryError> {
@@ -92,24 +66,16 @@ pub(crate) fn redirect_url(
 
 /// Keep audio and video off generic response paths in Redirect mode.
 pub(crate) fn is_media_body(headers: &HeaderMap) -> bool {
-    headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| {
-            let mime = value
-                .split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            mime.starts_with("audio/") || mime.starts_with("video/") || mime == "application/mp4"
-        })
+    mime_type(headers).is_some_and(|mime| {
+        mime.starts_with("audio/") || mime.starts_with("video/") || mime == "application/mp4"
+    })
 }
 
 /// Execute a resolved request without selecting or changing its backend.
 /// Binary bodies are never collected; only HLS playlists are buffered.
 pub(crate) async fn proxy(
-    context: &DeliveryContext<'_>,
+    client: &reqwest::Client,
+    hls: &hls::HlsContext<'_>,
     mut request: reqwest::Request,
 ) -> Result<DeliveryResponse, DeliveryError> {
     let playlist_path = is_playlist_path(request.url());
@@ -129,8 +95,7 @@ pub(crate) async fn proxy(
             request.headers_mut().remove(header);
         }
     }
-    let response = context
-        .streaming_client
+    let response = client
         .execute(request)
         .await
         .map_err(|error| DeliveryError::Transport(error.without_url()))?;
@@ -139,16 +104,7 @@ pub(crate) async fn proxy(
         return Err(hls::HlsError::InvalidPayload("unexpected upstream media redirect").into());
     }
     if playlist_path || hls::is_playlist_type(response.headers()) {
-        let playlist = hls::response(&context.hls, response, head).await?;
-        return Ok(DeliveryResponse {
-            status: StatusCode::OK,
-            headers: playlist.headers,
-            body: if head {
-                DeliveryBody::Empty
-            } else {
-                DeliveryBody::Playlist(playlist.body)
-            },
-        });
+        return Ok(hls::response(hls, response, head).await?);
     }
 
     let status = response.status();
@@ -178,7 +134,7 @@ mod tests {
             .get("http://upstream/Videos/item/stream?api_key=old&Range=1&Static=true")
             .build()
             .unwrap();
-        let response = redirect(&request, Some("backend-token")).unwrap();
+        let response = redirect(request.url().clone(), Some("backend-token")).unwrap();
         assert_eq!(response.status, StatusCode::TEMPORARY_REDIRECT);
         assert_eq!(response.headers[header::REFERRER_POLICY], "no-referrer");
         assert!(matches!(response.body, DeliveryBody::Empty));
@@ -209,7 +165,7 @@ mod tests {
             .get("http://upstream/Audio/item/universal?Static=true")
             .build()
             .unwrap();
-        let response = redirect(&request, None).unwrap();
+        let response = redirect(request.url().clone(), None).unwrap();
         assert_eq!(response.headers[header::LOCATION], request.url().as_str());
     }
 }

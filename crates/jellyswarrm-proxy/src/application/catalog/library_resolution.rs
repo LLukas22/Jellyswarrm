@@ -1,15 +1,11 @@
 //! Catalog target planning and library eligibility/grouping policy.
-use crate::protocol::models::{
-    enums::{BaseItemKind, CollectionType},
-    MediaItem,
-};
+use jellyswarrm_media::{BaseItemKind, CollectionType, MediaItem, VirtualItemId};
 use std::collections::HashSet;
 
 use crate::application::error::{ApplicationError, FailureStage};
-use crate::domain::ids::{BackendItemId, VirtualItemId};
+use crate::domain::ids::BackendItemId;
 use tracing::debug;
 
-use super::query::{CatalogEndpoint, CatalogQuery};
 use crate::application::media_services::MediaServices;
 use crate::{
     application::request::input::OperationRequest,
@@ -21,6 +17,7 @@ use crate::{
     media::storage::MappedMember,
     servers::storage::Server,
 };
+use jellyswarrm_catalog::{CatalogEndpoint, CatalogQuery};
 
 pub(crate) enum CatalogPlan {
     EmptyVirtual,
@@ -92,6 +89,7 @@ pub(super) fn unavailable_source_count(
     })
 }
 
+#[cfg(test)]
 pub(crate) async fn resolve_catalog_plan(
     state: &MediaServices,
     preprocessed: &OperationRequest,
@@ -107,9 +105,8 @@ pub(super) async fn resolve_plan(
     query: &CatalogQuery,
     search_inventory: bool,
 ) -> Result<CatalogPlan, ApplicationError> {
-    let url = preprocessed.original_request.url();
-    let parent = parent_id(url);
-    if let Some(parent_id) = parent.as_deref() {
+    let parent = query.parent_id();
+    if let Some(parent_id) = parent {
         let resolution = state
             .virtual_library_service
             .resolve(parent_id, preprocessed.context.access_scope())
@@ -144,8 +141,8 @@ pub(super) async fn resolve_plan(
                 }
             }
         }
-    } else if let Some(series) = series_parent_id(url) {
-        if let Some(plan) = resolve_aggregate_plan(state, preprocessed, &series).await? {
+    } else if let Some(series) = query.series_parent_id() {
+        if let Some(plan) = resolve_aggregate_plan(state, preprocessed, series).await? {
             return Ok(plan);
         }
     }
@@ -155,13 +152,7 @@ pub(super) async fn resolve_plan(
 
     let kind = match endpoint {
         endpoint if endpoint.is_library_root() => None,
-        _ if query
-            .parameters()
-            .iter()
-            .any(|(key, _)| key.eq_ignore_ascii_case("SearchTerm")) =>
-        {
-            Some(MediaScopeKind::Search)
-        }
+        _ if query.has("SearchTerm") => Some(MediaScopeKind::Search),
         CatalogEndpoint::Items if search_inventory => Some(MediaScopeKind::Catalog),
         CatalogEndpoint::Resume => Some(MediaScopeKind::Resume),
         CatalogEndpoint::NextUp => Some(MediaScopeKind::NextUp),
@@ -170,11 +161,8 @@ pub(super) async fn resolve_plan(
         CatalogEndpoint::Artists => Some(MediaScopeKind::Catalog),
         CatalogEndpoint::Items
             if query.included_media_types().next().is_some()
-                || query.parameters().iter().any(|(key, value)| {
-                    (key.eq_ignore_ascii_case("MediaTypes") && value.eq_ignore_ascii_case("Video"))
-                        || (key.eq_ignore_ascii_case("Recursive")
-                            && value.eq_ignore_ascii_case("true"))
-                }) =>
+                || query.has_value("MediaTypes", "Video")
+                || query.has_value("Recursive", "true") =>
         {
             Some(MediaScopeKind::Catalog)
         }
@@ -202,10 +190,7 @@ pub(super) async fn resolve_plan(
         let resource = if kind == MediaScopeKind::Catalog {
             "all".to_owned()
         } else {
-            parent
-                .as_deref()
-                .map(normalize_library_id)
-                .unwrap_or_default()
+            parent.map(normalize_library_id).unwrap_or_default()
         };
         return Ok(CatalogPlan::Virtual {
             catalog_scope_key: MediaCatalogScope {
@@ -258,20 +243,6 @@ fn available_sessions(
     }
 }
 
-fn parent_id(url: &url::Url) -> Option<String> {
-    url.query_pairs()
-        .find(|(key, _)| key.eq_ignore_ascii_case("ParentId"))
-        .map(|(_, value)| value.into_owned())
-}
-
-fn series_parent_id(url: &url::Url) -> Option<String> {
-    url.query_pairs()
-        .find(|(key, _)| {
-            key.eq_ignore_ascii_case("SeriesId") || key.eq_ignore_ascii_case("SeasonId")
-        })
-        .map(|(_, value)| value.into_owned())
-}
-
 pub(super) struct AggregateTargets {
     pub(super) id: String,
     pub(super) targets: Vec<CatalogFetchTarget>,
@@ -321,11 +292,6 @@ async fn resolve_aggregate_plan(
     else {
         return Ok(None);
     };
-    let viewer = preprocessed
-        .context
-        .access_scope()
-        .map(|scope| scope.user_id())
-        .unwrap_or("anonymous");
     debug!(
         "ParentId {} is version aggregate '{}' - fanning out to {} members",
         parent_id,
@@ -335,7 +301,7 @@ async fn resolve_aggregate_plan(
     Ok(Some(CatalogPlan::Virtual {
         catalog_scope_key: MediaCatalogScope {
             kind: MediaScopeKind::Aggregate,
-            viewer,
+            viewer: preprocessed.context.viewer_key(),
             resource_id: id.as_str(),
         }
         .to_string(),
@@ -388,10 +354,6 @@ async fn owner_plan(
 }
 
 // Library eligibility and grouping used by planning, roots, and presentation.
-pub(super) fn is_live_tv_user_view(item: &MediaItem) -> bool {
-    item.collection_type == Some(CollectionType::LiveTv) && item.item_type == BaseItemKind::UserView
-}
-
 pub(super) fn is_library_folder(item: &MediaItem) -> bool {
     matches!(
         item.item_type,
@@ -435,13 +397,13 @@ mod tests {
     fn parent_id_is_read_case_insensitively() {
         let url = url::Url::parse("http://localhost/Items?parentid=library-id").unwrap();
 
-        assert_eq!(parent_id(&url).as_deref(), Some("library-id"));
+        assert_eq!(CatalogQuery::from_url(&url).parent_id(), Some("library-id"));
     }
 
     #[test]
     fn parent_id_does_not_match_query_values() {
         let url = url::Url::parse("http://localhost/Items?Filter=ParentId").unwrap();
 
-        assert_eq!(parent_id(&url), None);
+        assert_eq!(CatalogQuery::from_url(&url).parent_id(), None);
     }
 }

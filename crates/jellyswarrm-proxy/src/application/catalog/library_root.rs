@@ -11,18 +11,19 @@ use crate::{
         automatic_library_key, normalize_library_id, AutomaticVirtualLibrary, LibraryIndex,
         VirtualLibraryAccessScope, VirtualLibraryResolution,
     },
-    media::presentation::CatalogItem,
-    protocol::models::MediaItem,
-    servers::compare_routes,
+    media::grouping::best_route,
+    protocol::caller::JellyfinAuthorization,
 };
+use jellyswarrm_catalog::CatalogItem;
+use jellyswarrm_media::MediaItem;
 
 use super::{
+    build,
     fetch::{fetch_inventory, process_items_response_json, FetchedCatalog, RawServerItems},
-    finalize_snapshot_response,
     library_resolution::library_metadata,
     library_resolution::CatalogFetchTarget,
     postprocessing::FederatedItems,
-    snapshots::SnapshotResponse,
+    snapshots::{SnapshotBody, SnapshotResponse},
 };
 
 type ServerMediaItem = crate::media::grouping::TaggedMediaItem;
@@ -80,7 +81,7 @@ pub(super) async fn build(
     state: &MediaServices,
     request: OperationRequest,
     targets: Vec<CatalogFetchTarget>,
-    policy: super::CatalogRequestPolicy,
+    policy: super::request_policy::CatalogRequestPolicy,
     automatic: bool,
 ) -> Result<SnapshotResponse, ApplicationError> {
     let viewer = if automatic {
@@ -101,16 +102,12 @@ pub(super) async fn build(
         .index()
         .await
         .map_err(ApplicationError::Storage)?;
-    let names = super::catalog_name_policy(state).await;
+    let names = build::name_policy(state).await;
     let grouped = automatic || !index.groups.is_empty();
     let mut groups: BTreeMap<FolderGroup, Vec<ServerMediaItem>> = BTreeMap::new();
     let mut interleaved = Vec::new();
     let original_request = request.original_request;
-    let auth = crate::protocol::caller::JellyfinAuthorization::from_headers_url(
-        original_request.headers(),
-        original_request.url(),
-    );
-    let token = auth.as_ref().and_then(|auth| auth.token_ref());
+    let token = JellyfinAuthorization::token_from_request(&original_request);
     for fetched in server_items {
         let RawServerItems {
             mut response,
@@ -139,7 +136,7 @@ pub(super) async fn build(
                 Some(FolderGroup::Unassigned(key))
             })
             .collect();
-        process_items_response_json(&mut response, state, &server, token).await?;
+        process_items_response_json(&mut response, state, &server, token.as_deref()).await?;
         let mut other = Vec::new();
         for (key, item) in keys.into_iter().zip(response.into_items()) {
             if let Some(key) = key {
@@ -199,14 +196,7 @@ pub(super) async fn build(
     }
     let items = FederatedItems::from_merged_items(library_items).merge_interleaved(interleaved);
     Ok(SnapshotResponse {
-        response: finalize_snapshot_response(
-            state,
-            &original_request,
-            items,
-            &policy,
-            response_shape,
-        )
-        .await?,
+        response: SnapshotBody::Json(items.into_json(&policy, response_shape)?),
         report,
     })
 }
@@ -218,10 +208,10 @@ pub(super) fn merge_virtual_library_items(
     display_name: String,
     virtual_id: String,
 ) -> Result<CatalogItem, ApplicationError> {
-    let preferred = preferred_library_source_index(&group).ok_or(
-        ApplicationError::MissingIdentity("preferred library source"),
-    )?;
-    let artwork = preferred_library_image_source_index(&group).map(|i| {
+    let preferred = best_route(&group, |_| true).ok_or(ApplicationError::MissingIdentity(
+        "preferred library source",
+    ))?;
+    let artwork = best_route(&group, has_primary_image).map(|i| {
         let source = &group[i].item;
         (
             source.id.clone(),
@@ -259,33 +249,10 @@ pub(super) fn merge_virtual_library_items(
     Ok(item.into())
 }
 
-fn preferred_library_source_index(group: &[ServerMediaItem]) -> Option<usize> {
-    group
-        .iter()
-        .enumerate()
-        .max_by(|(_, left), (_, right)| {
-            compare_routes(&left.server, &left.item.id, &right.server, &right.item.id)
-        })
-        .map(|(index, _)| index)
-}
-
-/// Picks the highest-ranked server that actually has a Primary image, walking down
-/// the same deterministic order used for request routing.
-fn preferred_library_image_source_index(group: &[ServerMediaItem]) -> Option<usize> {
-    group
-        .iter()
-        .enumerate()
-        .filter(|(_, source)| {
-            source
-                .item
-                .image_tags
-                .as_ref()
-                .is_some_and(|tags| tags.contains_key("Primary"))
-        })
-        .max_by(|(_, left), (_, right)| {
-            compare_routes(&left.server, &left.item.id, &right.server, &right.item.id)
-        })
-        .map(|(index, _)| index)
+fn has_primary_image(item: &MediaItem) -> bool {
+    item.image_tags
+        .as_ref()
+        .is_some_and(|tags| tags.contains_key("Primary"))
 }
 
 fn attach_library_folder_image_source(
@@ -329,9 +296,9 @@ mod tests {
     use super::*;
     use crate::{
         config::MediaStreamingMode,
-        domain::ids::ServerId,
         servers::{storage::Server, url::ServerUrl},
     };
+    use jellyswarrm_media::ServerId;
     use serde_json::json;
 
     fn typed_media_item(id: &str, item_type: &str, collection_type: Option<&str>) -> MediaItem {
@@ -415,8 +382,8 @@ mod tests {
                 library_source("preferred", primary, 3, 300),
             ];
             for _ in 0..2 {
-                let metadata = preferred_library_source_index(&group).unwrap();
-                let artwork = preferred_library_image_source_index(&group).unwrap();
+                let metadata = best_route(&group, |_| true).unwrap();
+                let artwork = best_route(&group, has_primary_image).unwrap();
                 assert_eq!(group[metadata].item.id, "preferred");
                 let image = &group[artwork].item;
                 assert_eq!(image.id, expected);

@@ -201,7 +201,7 @@ impl<'r> sqlx::FromRow<'r, SqliteRow> for MediaMapping {
     fn from_row(row: &SqliteRow) -> Result<Self, sqlx::Error> {
         Ok(Self {
             id: row.try_get("id")?,
-            virtual_media_id: row.try_get("virtual_media_id")?,
+            virtual_media_id: VirtualItemId::from(row.try_get::<String, _>("virtual_media_id")?),
             original_media_id: row.try_get("original_media_id")?,
             server_id: ServerId::new(row.try_get("server_id")?),
             server_url: row.try_get("server_url")?,

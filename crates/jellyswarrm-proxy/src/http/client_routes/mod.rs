@@ -120,7 +120,7 @@ pub(crate) fn router() -> Router<AppState> {
 
 // Shared with HTTP integration tests so mutations exercise the production route.
 pub(crate) fn item_detail_routes() -> MethodRouter<AppState> {
-    get(item)
+    get(item_or_counts)
         .post(forwarding::forward)
         .delete(forwarding::forward)
 }
@@ -302,6 +302,21 @@ async fn item(
     details::get_item_detail(&state, input, true)
         .await
         .map(Json)
+}
+
+/// `/Items/{item_id}`. `/Items/Counts` arrives here in every casing and is an
+/// aggregate of its own, not an item.
+async fn item_or_counts(
+    State(state): State<MediaServices>,
+    Path(item_id): Path<String>,
+    OperationInput(input): OperationInput,
+) -> JsonResult {
+    if item_id.eq_ignore_ascii_case("Counts") {
+        catalog::read::get_item_counts(&state, input).await
+    } else {
+        details::get_item_detail(&state, input, true).await
+    }
+    .map(Json)
 }
 
 /// Item-scoped lists (similar, trailers, special features, …) without version merging.

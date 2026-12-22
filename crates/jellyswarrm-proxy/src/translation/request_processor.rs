@@ -1,20 +1,22 @@
 //! Translate virtual IDs and sharing permissions in outgoing JSON request bodies.
-use async_trait::async_trait;
+use anyhow::Context;
 use serde_json::Value;
-use tracing::debug;
 
-use super::{user_ids::BackendUserIds, MixedServerSelection};
+use super::{
+    field_matcher::{ID_FIELDS, MEDIA_ID_LIST_PARENT_FIELDS, USER_FIELDS},
+    json_processor::{walk, Field, ProcessingErrors},
+    user_ids::BackendUserIds,
+    MixedServerSelection, ProcessingError,
+};
 use crate::auth::service::AuthorizationSession;
-use crate::domain::ids::VirtualItemId;
+use crate::protocol::body::{json_body, set_json_body};
 use crate::servers::storage::Server;
-use crate::translation::field_matcher::{
-    ID_FIELDS, MEDIA_ID_LIST_PARENT_FIELDS, SESSION_FIELDS, USER_FIELDS,
-};
-use crate::translation::json_processor::{
-    JsonProcessingContext, JsonProcessingResult, JsonProcessor,
-};
 use crate::{auth::UserAuthorizationService, media::MediaStorageService};
-use std::sync::Arc;
+use jellyswarrm_media::{ServerId, VirtualItemId};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 pub(crate) struct RequestProcessor {
     media_storage: Arc<MediaStorageService>,
@@ -32,29 +34,95 @@ impl RequestProcessor {
         }
     }
 
-    async fn upstream_media_id(
+    /// Translate the JSON body of `request`. Other bodies are forwarded as sent.
+    pub(crate) async fn translate_request(
         &self,
-        virtual_id: &str,
-        server: &Server,
-    ) -> Result<Option<String>, sqlx::Error> {
-        let virtual_id = VirtualItemId::from(virtual_id);
-        if let Some(mapping) = self
-            .media_storage
-            .get_media_mapping_by_virtual(&virtual_id)
-            .await?
+        request: &mut reqwest::Request,
+        context: &RequestProcessingContext,
+    ) -> Result<(), ProcessingError> {
+        let Some(mut body) = json_body(request) else {
+            return Ok(());
+        };
+        if self
+            .translate(&mut body, context)
+            .await
+            .map_err(|errors| ProcessingError::RequestBody(errors.into()))?
         {
-            return Ok(
-                (mapping.server_id == server.id).then(|| mapping.original_media_id.into_string())
-            );
+            set_json_body(request, &body)?;
         }
+        Ok(())
+    }
 
-        Ok(self
-            .media_storage
-            .get_media_version_members_by_virtual_id(&virtual_id)
-            .await?
-            .into_iter()
-            .find(|member| member.mapping.server_id == server.id)
-            .map(|member| member.mapping.original_media_id.into_string()))
+    /// Returns whether `body` changed. A failure leaves it as it was.
+    async fn translate(
+        &self,
+        body: &mut Value,
+        context: &RequestProcessingContext,
+    ) -> Result<bool, ProcessingErrors> {
+        let mut wanted = BTreeMap::new();
+        walk(body, |field, value| {
+            if let Some(id) = named_id(field, value) {
+                wanted.entry(id).or_insert_with(|| field.to_string());
+            }
+            Ok(None)
+        })?;
+        let mut backend_ids = HashMap::new();
+        let mut causes = Vec::new();
+        for (id, path) in wanted {
+            match self.backend_id(&id, &path, context).await {
+                Ok(Some(backend_id)) => {
+                    backend_ids.insert(id, backend_id);
+                }
+                Ok(None) => {}
+                Err(error) => causes.push(error),
+            }
+        }
+        ProcessingErrors::check(causes)?;
+        if backend_ids.is_empty() {
+            return Ok(false);
+        }
+        walk(body, |field, value| {
+            if let Some(backend_id) = named_id(field, value).and_then(|id| backend_ids.get(&id)) {
+                *value = Value::String(backend_id.clone());
+            }
+            Ok(None)
+        })?;
+        Ok(true)
+    }
+
+    /// `None` keeps an ID the target server does not know.
+    async fn backend_id(
+        &self,
+        (kind, id): &(IdKind, String),
+        path: &str,
+        context: &RequestProcessingContext,
+    ) -> anyhow::Result<Option<String>> {
+        if *kind == IdKind::User {
+            let session = context.session.as_ref();
+            let id = self.user_ids.resolve(id, session, context.server.id);
+            return Ok(Some(id.await?));
+        }
+        let found = self
+            .media_id_on_server(id, context.server.id)
+            .await
+            .with_context(|| format!("Media ID lookup failed at {path}"))?;
+        if found.is_none() && *kind == IdKind::Listed {
+            return Err(MixedServerSelection::Playlist.into());
+        }
+        Ok(found)
+    }
+
+    async fn media_id_on_server(
+        &self,
+        id: &str,
+        server_id: ServerId,
+    ) -> Result<Option<String>, sqlx::Error> {
+        let (id, media) = (VirtualItemId::from(id), &self.media_storage);
+        let mapping = match media.get_media_mapping_by_virtual(&id).await? {
+            Some(mapping) => Some(mapping).filter(|mapping| mapping.server_id == server_id),
+            None => media.member_on_server(&id, server_id).await?,
+        };
+        Ok(mapping.map(|mapping| mapping.original_media_id.into_string()))
     }
 }
 
@@ -65,102 +133,26 @@ pub(crate) struct RequestProcessingContext {
     pub(crate) session: Option<AuthorizationSession>,
 }
 
-#[async_trait]
-impl JsonProcessor<RequestProcessingContext> for RequestProcessor {
-    async fn process(
-        &self,
-        json_context: &JsonProcessingContext,
-        value: &mut Value,
-        context: &RequestProcessingContext,
-    ) -> JsonProcessingResult {
-        let mut result = JsonProcessingResult::new();
-        // Media ID lists (e.g. `Ids`, `EntryIds`) carry one ID per array
-        // item, where the key is the array index. Match on the parent field.
-        if json_context.is_array_item
-            && MEDIA_ID_LIST_PARENT_FIELDS.contains(last_segment(&json_context.parent_path))
-        {
-            if let Value::String(ref virtual_id) = value {
-                let original_media_id =
-                    match self.upstream_media_id(virtual_id, &context.server).await {
-                        Ok(id) => id,
-                        Err(error) => {
-                            return result.add_cause(anyhow::Error::new(error).context(format!(
-                                "Media ID lookup failed at {}",
-                                json_context.path
-                            )));
-                        }
-                    };
-                if let Some(original_media_id) = original_media_id {
-                    debug!(
-                        "Replacing virtual id {} -> {} for list field: {} in payload",
-                        virtual_id, original_media_id, &json_context.parent_path
-                    );
-                    *value = Value::String(original_media_id);
-                    result = result.mark_modified();
-                } else {
-                    return result.add_cause(MixedServerSelection::Playlist.into());
-                }
-            }
-            return result;
-        }
-        // Check if this is an ID field (case-insensitive)
-        if ID_FIELDS.contains(&json_context.key) {
-            if let Value::String(ref virtual_id) = value {
-                let original_media_id =
-                    match self.upstream_media_id(virtual_id, &context.server).await {
-                        Ok(id) => id,
-                        Err(error) => {
-                            return result.add_cause(anyhow::Error::new(error).context(format!(
-                                "Media ID lookup failed at {}",
-                                json_context.path
-                            )));
-                        }
-                    };
-                if let Some(original_media_id) = original_media_id {
-                    debug!(
-                        "Replacing virtual id  {} -> {} for field: {} in payload",
-                        virtual_id, original_media_id, &json_context.key
-                    );
-                    *value = Value::String(original_media_id);
-                    result = result.mark_modified();
-                }
-                // For r equests, we need to convert virtual IDs back to real IDs
-            }
-        }
-        // Handle session IDs that might need transformation
-        else if SESSION_FIELDS.contains(&json_context.key) {
-            // For requests, session IDs typically stay as-is
-        }
-        // Handle user IDs
-        else if USER_FIELDS.contains(&json_context.key) {
-            if let Value::String(ref virtual_id) = value {
-                match self
-                    .user_ids
-                    .resolve(virtual_id, context.session.as_ref(), context.server.id)
-                    .await
-                {
-                    Ok(upstream) => {
-                        *value = Value::String(upstream);
-                        result = result.mark_modified();
-                    }
-                    Err(error) => return result.add_cause(error.into()),
-                }
-            }
-        }
-        // Handle any other request-specific transformations
-        else {
-            // Handle any other request-specific transformations
-        }
-
-        result
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum IdKind {
+    /// Part of a selection such as `Ids`, which the server must have entirely.
+    Listed,
+    Media,
+    User,
 }
 
-fn last_segment(path: &str) -> &str {
-    path.rsplit('.')
-        .next()
-        .map(|segment| segment.split('[').next().unwrap_or(segment))
-        .unwrap_or(path)
+fn named_id(field: &Field<'_>, value: &Value) -> Option<(IdKind, String)> {
+    let id = value.as_str()?;
+    let kind = if field.is_item_of(MEDIA_ID_LIST_PARENT_FIELDS) {
+        IdKind::Listed
+    } else if field.is_named(ID_FIELDS) {
+        IdKind::Media
+    } else if field.is_named(USER_FIELDS) {
+        IdKind::User
+    } else {
+        return None;
+    };
+    Some((kind, id.to_owned()))
 }
 
 #[cfg(test)]
@@ -175,46 +167,19 @@ mod tests {
     use crate::{
         auth::service::UserAuthorizationService,
         config::{AppConfig, MediaStreamingMode},
-        domain::ids::ServerId,
-        media::identity::{MediaAlias, MediaKind, MediaObservation, MediaProvider},
         media::storage::{MediaCatalogSnapshot, MediaStorageService},
         persistence::MIGRATOR,
         protocol::device::Device,
         servers::storage::ServerStorageService,
         servers::url::ServerUrl,
-        translation::process_json,
     };
+    use jellyswarrm_media::{MediaAlias, MediaKind, MediaObservation, MediaProvider, ServerId};
 
     async fn processor_fixture() -> (MediaServices, SqlitePool) {
         let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
         MIGRATOR.run(&pool).await.unwrap();
         let media = MediaFixture::new(pool.clone(), AppConfig::default()).services;
         (media, pool)
-    }
-
-    #[tokio::test]
-    async fn array_object_fields_cannot_claim_top_level_playback_authority() {
-        use crate::protocol::routes::PlaybackSessionAction;
-        use crate::translation::{
-            analyze_json,
-            request_analyzer::{
-                RequestAnalysisContext, RequestAnalyzer, RequestBodyAnalysisResult,
-            },
-        };
-        let (data, _) = processor_fixture().await;
-        let analyzer = RequestAnalyzer::new(
-            data.media_storage.clone(),
-            data.server_storage.clone(),
-            data.playback_registry.clone(),
-            data.user_authorization.clone(),
-        );
-        let analyzed = analyze_json(&json!([{"ItemId":"nested-item", "MediaSourceId":"nested-source", "PlaySessionId":"nested-session"}]), &analyzer,
-            &RequestAnalysisContext { authenticated_user_id: Some("viewer".into()), playback_session_action: Some(PlaybackSessionAction::Refresh) },
-            RequestBodyAnalysisResult::default()).await.unwrap();
-        assert!(analyzed.requested_play_item_id.is_none());
-        assert!(analyzed.requested_play_source_id.is_none());
-        assert!(analyzed.requested_play_session_id.is_none());
-        assert!(analyzed.authoritative_play_session.is_none());
     }
 
     fn test_server() -> Server {
@@ -264,9 +229,9 @@ mod tests {
                 .json(&payload)
                 .build()
                 .unwrap();
-            let url = request.url().clone();
             let error = processors
-                .process_request_body(&mut request, &context, &url)
+                .request_processor
+                .translate_request(&mut request, &context)
                 .await
                 .unwrap_err();
             let crate::translation::ProcessingError::RequestBody(cause) = error else {
@@ -286,12 +251,6 @@ mod tests {
 
     #[tokio::test]
     async fn playlist_body_lists_preserve_duplicates_aliases_and_reject_unavailable_ids() {
-        use crate::translation::{
-            analyze_json,
-            request_analyzer::{
-                RequestAnalysisContext, RequestAnalyzer, RequestBodyAnalysisResult,
-            },
-        };
         let (data, _) = processor_fixture().await;
         let id = data
             .server_storage
@@ -329,32 +288,10 @@ mod tests {
             );
         }
         let mut create = json!({"Ids":[ids[0], ids[0]]});
-        let analysis = analyze_json(
-            &create,
-            &RequestAnalyzer::new(
-                data.media_storage.clone(),
-                data.server_storage.clone(),
-                data.playback_registry.clone(),
-                data.user_authorization.clone(),
-            ),
-            &RequestAnalysisContext {
-                authenticated_user_id: None,
-                playback_session_action: None,
-            },
-            RequestBodyAnalysisResult::default(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(analysis.found_ids.len(), 2);
-        assert_eq!(analysis.get_server().unwrap().id, server.id);
-        process_json(&mut create, &requests, &context)
-            .await
-            .unwrap();
+        requests.translate(&mut create, &context).await.unwrap();
         assert_eq!(create, json!({"Ids":["song", "song"]}));
         let mut remove = json!({"EntryIds":[ids[1], ids[2]], "PlaylistItemIds":[ids[1], ids[2]]});
-        process_json(&mut remove, &requests, &context)
-            .await
-            .unwrap();
+        requests.translate(&mut remove, &context).await.unwrap();
         assert_eq!(
             remove,
             json!({"EntryIds":["entry-1", "entry-2"], "PlaylistItemIds":["entry-1", "entry-2"]})
@@ -386,7 +323,8 @@ mod tests {
             ("unknown", "unknown"),
         ] {
             let mut body = json!({"Ids":[ids[0], unavailable_id]});
-            let error = process_json(&mut body, &requests, &context)
+            let error = requests
+                .translate(&mut body, &context)
                 .await
                 .expect_err(case);
             assert!(
@@ -398,9 +336,6 @@ mod tests {
 
     #[tokio::test]
     async fn recipient_body_fields_accept_uuid_formats_and_nested_case_aliases() {
-        use crate::translation::request_analyzer::{
-            RequestAnalysisContext, RequestAnalyzer, RequestBodyAnalysisResult,
-        };
         let (data, _) = processor_fixture().await;
         let server_id = data
             .server_storage
@@ -459,25 +394,14 @@ mod tests {
         ] {
             for key in ["UserId", "userId", "USERID"] {
                 let mut body = json!({key: id, "Users": [{key: id}]});
-                let analysis = crate::translation::analyze_json(
-                    &body,
-                    &RequestAnalyzer::new(
-                        data.media_storage.clone(),
-                        data.server_storage.clone(),
-                        data.playback_registry.clone(),
-                        data.user_authorization.clone(),
-                    ),
-                    &RequestAnalysisContext {
-                        authenticated_user_id: Some("proxy-user".into()),
-                        playback_session_action: None,
-                    },
-                    RequestBodyAnalysisResult::default(),
-                )
-                .await
-                .unwrap();
-                assert_eq!(analysis.users.len(), 2);
-                assert!(analysis.users.iter().all(|resolved| resolved.id == user.id));
-                process_json(&mut body, &requests, &context).await.unwrap();
+                let claims =
+                    crate::translation::request_analyzer::body_claims(&mut body, None).unwrap();
+                assert_eq!(claims.found_user_ids.len(), 2);
+                for id in &claims.found_user_ids {
+                    let resolved = data.user_authorization.get_user_by_id(id).await.unwrap();
+                    assert_eq!(resolved.unwrap().id, user.id);
+                }
+                requests.translate(&mut body, &context).await.unwrap();
                 assert_eq!(body[key], "upstream-recipient");
                 assert_eq!(body["Users"][0][key], "upstream-recipient");
             }
@@ -495,11 +419,9 @@ mod tests {
         };
         let mut payload = json!({ "UserId": "proxy-user" });
 
-        let response = process_json(&mut payload, &processor, &context)
-            .await
-            .unwrap();
+        let modified = processor.translate(&mut payload, &context).await.unwrap();
 
-        assert!(response.was_modified);
+        assert!(modified);
         assert_eq!(payload["UserId"], "upstream-user");
     }
 
@@ -519,15 +441,13 @@ mod tests {
 
         assert_eq!(
             processor
-                .upstream_media_id("missing-id", &context.server)
+                .media_id_on_server("missing-id", context.server.id)
                 .await
                 .unwrap(),
             None
         );
-        let response = process_json(&mut payload, &processor, &context)
-            .await
-            .unwrap();
-        assert!(!response.was_modified);
+        let modified = processor.translate(&mut payload, &context).await.unwrap();
+        assert!(!modified);
         assert_eq!(payload, original);
 
         pool.close().await;
@@ -537,27 +457,25 @@ mod tests {
         let original = payload.clone();
         assert!(matches!(
             processor
-                .upstream_media_id("unseen-id", &context.server)
+                .media_id_on_server("unseen-id", context.server.id)
                 .await,
             Err(sqlx::Error::PoolClosed)
         ));
         assert!(matches!(
             processor
-                .upstream_media_id("other-unseen-id", &context.server)
+                .media_id_on_server("other-unseen-id", context.server.id)
                 .await,
             Err(sqlx::Error::PoolClosed)
         ));
-        let error = process_json(&mut payload, &processor, &context)
+        let error = processor
+            .translate(&mut payload, &context)
             .await
             .unwrap_err();
         assert!(error
             .to_string()
             .contains("Media ID lookup failed at ItemId"));
-        let fields = error
-            .downcast_ref::<crate::translation::ProcessingErrors>()
-            .unwrap();
         assert!(matches!(
-            fields.causes[0].downcast_ref::<sqlx::Error>(),
+            error.causes[0].downcast_ref::<sqlx::Error>(),
             Some(sqlx::Error::PoolClosed)
         ));
         assert_eq!(payload, original);
@@ -625,11 +543,9 @@ mod tests {
         };
         let mut payload = json!({ "ItemId": aggregate_id, "Ids": [aggregate_id] });
 
-        let response = process_json(&mut payload, &processor, &context)
-            .await
-            .unwrap();
+        let modified = processor.translate(&mut payload, &context).await.unwrap();
 
-        assert!(response.was_modified);
+        assert!(modified);
         assert_eq!(payload["ItemId"], "upstream-item");
         assert_eq!(payload["Ids"], json!(["upstream-item"]));
     }
