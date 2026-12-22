@@ -13,7 +13,7 @@ use crate::{
         normalize_library_id, VirtualLibraryAccessScope, VirtualLibraryResolution,
     },
     media::{
-        scope::{MediaCatalogScope, MediaScopeKind},
+        scope::MediaScopeKind,
         storage::{MappedMember, MediaMapping},
     },
     request::ClientRequest,
@@ -210,13 +210,9 @@ pub(super) async fn resolve_plan(
                 } else {
                     parent.map(normalize_library_id).unwrap_or_default()
                 };
-                let scope = MediaCatalogScope {
-                    kind,
-                    viewer: request.context.signed_in()?.user_id(),
-                    resource_id: &resource,
-                };
+                request.context.signed_in()?;
                 Combine::Copies {
-                    scope: scope.to_string(),
+                    scope: kind.key(&resource),
                     show: None,
                 }
             }
@@ -255,23 +251,19 @@ pub(super) async fn merged_item(
     let Some(group) = media.get_media_version_group(&id.into()).await? else {
         return Ok(None);
     };
-    let members = media.get_media_version_members(group.id).await?;
+    let viewer = Some(request.context.viewer_key());
+    let members = media.get_media_version_members(group.id, viewer).await?;
     if members.is_empty() {
         return Ok(None);
     }
     let (targets, skipped) = request_targets(request, id, &members)?;
-    let id = group.virtual_media_id.into_string();
-    let scope = MediaCatalogScope {
-        kind: MediaScopeKind::Aggregate,
-        viewer: request.context.viewer_key(),
-        resource_id: &id,
-    };
+    let id = group.canonical_id.into_string();
     Ok((!targets.is_empty()).then(|| Sources {
         targets,
         skipped,
         combine: Combine::Copies {
-            scope: scope.to_string(),
-            show: is_show.then(|| id.clone()),
+            scope: MediaScopeKind::Aggregate.key(&id),
+            show: is_show.then_some(id),
         },
     }))
 }

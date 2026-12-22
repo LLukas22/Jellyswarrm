@@ -1,5 +1,13 @@
 //! Reconcile complete or partial catalog evidence and rebuild stable media groups atomically.
-use super::*;
+//!
+//! A scope is one library view. Its members and groups are the same for every
+//! viewer. What a viewer sees of it follows from the sources they read: lists of
+//! the items a backend reported. Viewers with the same access read the same
+//! source where the library index is its origin, and else have their own.
+//!
+//! A group is a title with several copies. Nobody has to see all of them:
+//! whether a viewer gets the copies as one item is decided by those they see.
+use super::{models::numbered, *};
 use crate::media::disjoint::DisjointSets;
 
 /// Rows per batched statement: at most five bound values each, well under
@@ -12,74 +20,99 @@ const BATCH_ROWS: usize = 500;
 #[derive(sqlx::FromRow)]
 struct Scope {
     id: i64,
-    sources_generation: i64,
     inventory_revision: i64,
+}
+
+/// One part of a scope as an audience sees it.
+struct Source {
+    id: i64,
+    audience: String,
+    /// By media kind, when all items of that kind were last listed.
+    watermarks: HashMap<String, i64>,
+}
+
+impl Source {
+    fn covers(&self, kinds: impl IntoIterator<Item = MediaKind>, generation: i64) -> bool {
+        let mut kinds = kinds.into_iter();
+        kinds.all(|kind| self.covered(kind.as_str()) >= generation)
+    }
+
+    /// Zero if never.
+    fn covered(&self, kind: &str) -> i64 {
+        self.watermarks.get(kind).copied().unwrap_or_default()
+    }
 }
 
 struct InventoryPlan<'a> {
     scope: Option<Scope>,
     prune: bool,
-    pruned: Vec<i64>,
-    /// With the generation of what was observed.
-    members: Vec<(i64, MediaKind, i64)>,
-    replace_aliases: Vec<i64>,
-    aliases: Vec<(i64, MediaAlias)>,
     sources: Vec<SourceWrites<'a>>,
-    groups: GroupPlan,
+    /// Sources that the viewer reads no more.
+    unread: Vec<i64>,
+    /// `None` if every source already lists what was observed.
+    changes: Option<Changes>,
 }
 
 struct SourceWrites<'a> {
     snapshot: &'a MediaCatalogSnapshot,
+    /// The stored source, or a new one without an ID.
+    source: Source,
+    /// What the viewer read in its place until now.
+    replaces: Option<i64>,
     generation: i64,
     /// Ordered so adjacent inserts land on the same B-tree pages.
     sighted: BTreeSet<i64>,
     unseen: Vec<i64>,
-    watermarks: HashMap<String, i64>,
+    /// The source lists all of it already, so nothing has to be written.
+    current: bool,
 }
 
-struct StoredMember {
-    member: ActiveMediaMember,
+#[derive(Default)]
+struct Changes {
+    /// With the generation of what was observed.
+    members: Vec<(i64, MediaKind, i64)>,
+    replace_aliases: Vec<i64>,
+    aliases: Vec<(i64, MediaAlias)>,
+    groups: GroupPlan,
+}
+
+/// An item of a scope, on one backend.
+#[derive(Default)]
+struct Member {
+    group_id: Option<i64>,
+    aliases: BTreeSet<MediaAlias>,
     kind: Option<String>,
     generation: i64,
+    /// Whether anybody sees it.
     active: bool,
-}
-
-struct NewGroup {
-    token: String,
-    mapping_ids: Vec<i64>,
-}
-
-/// A split or merge, the only group change that redirects historical IDs.
-struct GroupChange {
-    component: Vec<usize>,
-    /// The surviving group and its stored state, or `None` to create one.
-    keep: Option<(i64, StableMediaGroup)>,
-    losing: Vec<i64>,
-    aliases: BTreeSet<MediaAlias>,
-    ambiguous: bool,
-    publish: bool,
+    /// Its stored aliases are different ones.
+    outdated: bool,
 }
 
 #[derive(Default)]
 struct GroupPlan {
-    assignments: HashMap<VirtualItemId, StableMediaGroup>,
-    members: Vec<ActiveMediaMember>,
+    /// Members that leave their group.
     clear: Vec<i64>,
-    changes: Vec<GroupChange>,
+    /// The surviving group, and those whose IDs lead to it from now on.
+    merges: Vec<(i64, Vec<i64>)>,
+    /// `(member, group)`
     attach: Vec<(i64, i64)>,
-    /// `(group, ambiguous, published)`; `published` never reverts to false.
-    flags: Vec<(i64, bool, bool)>,
     reset_aliases: Vec<i64>,
     aliases: Vec<(i64, MediaAlias)>,
-    new_groups: HashMap<(bool, bool), Vec<NewGroup>>,
+    /// By their members.
+    new_groups: Vec<Vec<i64>>,
 }
 
-/// Points each `(mapping_id, group_id)` row of `?2` at its group. Drive both
-/// joins from the bounded batch, or SQLite may scan the scope for every row.
-const ATTACH_MEMBERS: &str = "UPDATE movie_version_members AS m SET group_id = batch.value->>1
-     FROM json_each(?2) AS batch
-     WHERE m.rowid = (SELECT rowid FROM movie_version_members
-         WHERE scope_id = ?1 AND media_mapping_id = (batch.value->>0))";
+/// An item as one viewer sees it, for tests.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SeenItem {
+    /// The merged item's ID if it is part of one.
+    pub(crate) virtual_media_id: VirtualItemId,
+    pub(crate) active_member_count: usize,
+    pub(crate) ambiguous: bool,
+    pub(crate) published: bool,
+}
 
 impl MediaStorageService {
     /// The next generation of the persistent clock. Generations come from a
@@ -105,47 +138,81 @@ impl MediaStorageService {
         Ok(ReconciliationGeneration(block.next))
     }
 
+    /// Reconcile, and report every item with provider IDs that `viewer` sees.
     #[cfg(test)]
     pub(crate) async fn reconcile_media_catalog(
         &self,
         scope_key: &str,
+        viewer: &str,
         generation: ReconciliationGeneration,
         snapshots: &[MediaCatalogSnapshot],
         prune_missing_sources: bool,
-    ) -> Result<HashMap<VirtualItemId, StableMediaGroup>, sqlx::Error> {
-        self.reconcile_inventory(
-            scope_key,
-            generation,
-            snapshots,
-            prune_missing_sources,
-            &MediaKind::ALL.into_iter().collect(),
+    ) -> Result<HashMap<VirtualItemId, SeenItem>, sqlx::Error> {
+        let (prune, kinds) = (prune_missing_sources, MediaKind::ALL.into_iter().collect());
+        self.reconcile_inventory(scope_key, viewer, generation, snapshots, prune, &kinds)
+            .await?;
+        let items = sqlx::query_as::<_, (String, Option<i64>, Option<String>, bool)>(
+            "SELECT DISTINCT mapping.virtual_media_id, g.id, ids.virtual_media_id,
+                    coalesce(g.published, 0)
+             FROM movie_catalog_scopes scope
+             JOIN movie_catalog_seen seen ON seen.scope_id = scope.id AND seen.viewer = ?
+             JOIN movie_version_aliases alias ON alias.scope_id = scope.id
+                 AND alias.media_mapping_id = seen.media_mapping_id
+             JOIN media_mappings mapping ON mapping.id = alias.media_mapping_id
+             JOIN movie_version_members member ON member.scope_id = scope.id
+                 AND member.media_mapping_id = alias.media_mapping_id
+             LEFT JOIN movie_version_groups g ON g.id = member.group_id
+             LEFT JOIN movie_version_group_ids ids ON ids.group_id = g.id AND ids.canonical = 1
+             WHERE scope.scope_key = ?",
         )
-        .await
+        .bind(viewer)
+        .bind(scope_key)
+        .fetch_all(&self.pool)
+        .await?;
+        let groups: Vec<_> = items.iter().filter_map(|(_, group, ..)| *group).collect();
+        let shown = self.shown_copies(&groups, Some(viewer)).await?;
+        let mut sizes = HashMap::<i64, usize>::new();
+        for group in groups {
+            *sizes.entry(group).or_default() += 1;
+        }
+        let items = items.into_iter().map(|(copy, group, id, published)| {
+            let seen = SeenItem {
+                virtual_media_id: id.as_deref().unwrap_or(&copy).into(),
+                active_member_count: group.map_or(1, |group| sizes[&group]),
+                ambiguous: group.is_some_and(|group| !shown.contains_key(&group)),
+                published,
+            };
+            (copy.into(), seen)
+        });
+        Ok(items.collect())
     }
 
     pub(crate) async fn apply_inventory_update(
         &self,
         scope_key: &str,
+        viewer: &str,
         generation: ReconciliationGeneration,
         update: InventoryUpdate,
-    ) -> Result<HashMap<VirtualItemId, StableMediaGroup>, sqlx::Error> {
+    ) -> Result<(), sqlx::Error> {
         match update {
             // This proves nothing, and the update would load the whole scope.
             InventoryUpdate::Observations(snapshots)
                 if snapshots.iter().all(|s| s.observations.is_empty()) =>
             {
-                Ok(HashMap::new())
+                Ok(())
             }
             InventoryUpdate::Observations(mut snapshots) => {
                 for snapshot in &mut snapshots {
                     snapshot.complete = false;
                 }
-                self.reconcile_inventory(scope_key, generation, &snapshots, false, &BTreeSet::new())
+                let kinds = BTreeSet::new();
+                self.reconcile_inventory(scope_key, viewer, generation, &snapshots, false, &kinds)
                     .await
             }
             InventoryUpdate::CompleteInventory(inventory) => {
                 self.reconcile_inventory(
                     scope_key,
+                    viewer,
                     generation,
                     &inventory.snapshots,
                     inventory.prune_missing_sources,
@@ -156,16 +223,53 @@ impl MediaStorageService {
         }
     }
 
+    /// The public ID of each copy that `viewer` sees as part of a merged item.
+    /// Copies that share a server stay apart, unless they are encodings of one
+    /// numbered episode.
+    pub(crate) async fn merged_ids(
+        &self,
+        scope_key: &str,
+        viewer: &str,
+    ) -> Result<HashMap<VirtualItemId, VirtualItemId>, sqlx::Error> {
+        let ids = sqlx::query_as::<_, (String, String)>(concat!(
+            "WITH shown AS (
+                SELECT member.group_id, mapping.virtual_media_id, mapping.server_id
+                FROM movie_catalog_scopes scope
+                JOIN movie_version_groups g ON g.scope_id = scope.id AND g.published
+                JOIN movie_version_members member ON member.group_id = g.id
+                JOIN media_mappings mapping ON mapping.id = member.media_mapping_id
+                WHERE scope.scope_key = ?1 AND EXISTS (
+                    SELECT 1 FROM movie_catalog_seen seen
+                    WHERE seen.viewer = ?2 AND seen.scope_id = member.scope_id
+                      AND seen.media_mapping_id = member.media_mapping_id)
+            )
+            SELECT shown.virtual_media_id, ids.virtual_media_id
+            FROM (SELECT group_id FROM shown GROUP BY group_id
+                  HAVING COUNT(*) = COUNT(DISTINCT server_id) OR ",
+            numbered!("shown.group_id"),
+            ") AS merged
+            JOIN shown ON shown.group_id = merged.group_id
+            JOIN movie_version_group_ids ids ON ids.group_id = merged.group_id AND ids.canonical = 1"
+        ))
+        .bind(scope_key)
+        .bind(viewer)
+        .fetch_all(&self.pool)
+        .await?;
+        let ids = ids.into_iter();
+        Ok(ids.map(|(id, merged)| (id.into(), merged.into())).collect())
+    }
+
     /// A complete source scan replaces sightings only for the types covered by
     /// the query. Per-type watermarks also fence older full or filtered scans.
     pub(super) async fn reconcile_inventory(
         &self,
         scope_key: &str,
+        viewer: &str,
         generation: ReconciliationGeneration,
         snapshots: &[MediaCatalogSnapshot],
         prune_missing_sources: bool,
         complete_types: &BTreeSet<MediaKind>,
-    ) -> Result<HashMap<VirtualItemId, StableMediaGroup>, sqlx::Error> {
+    ) -> Result<(), sqlx::Error> {
         let generation = generation.0;
         let _guard = self.media_version_reconciliation.lock().await;
 
@@ -175,6 +279,7 @@ impl MediaStorageService {
             let mut plan = self
                 .plan_inventory(
                     scope_key,
+                    viewer,
                     generation,
                     snapshots,
                     prune_missing_sources,
@@ -182,38 +287,48 @@ impl MediaStorageService {
                 )
                 .await?;
             let mut transaction = self.pool.begin().await?;
-            let Some(scope_id) = Self::claim_inventory(
-                &mut transaction,
-                scope_key,
-                plan.scope.as_ref(),
-                generation,
-                plan.prune,
-            )
-            .await?
+            let Some(scope_id) =
+                Self::claim_inventory(&mut transaction, scope_key, plan.scope.as_ref()).await?
             else {
                 transaction.rollback().await?;
                 continue;
             };
             let started = std::time::Instant::now();
-            Self::apply_members(&mut transaction, scope_id, &plan).await?;
-            Self::apply_sources(&mut transaction, scope_id, complete_types, &plan).await?;
-            Self::apply_groups(&mut transaction, scope_id, &mut plan.groups).await?;
+            if let Some(changes) = &plan.changes {
+                Self::apply_members(&mut transaction, scope_id, changes).await?;
+            }
+            for writes in &mut plan.sources {
+                Self::apply_source(&mut transaction, scope_id, complete_types, writes).await?;
+            }
+            let other_sources =
+                Self::apply_reads(&mut transaction, scope_id, viewer, generation, &plan).await?;
+            if let Some(changes) = &plan.changes {
+                Self::apply_groups(&mut transaction, scope_id, &changes.groups).await?;
+            }
+            let changed = plan.changes.is_some() || other_sources;
+            if changed {
+                Self::publish_groups(&mut transaction, scope_id, viewer).await?;
+            }
             transaction.commit().await?;
-            Self::versions_changed();
+            if changed {
+                Self::versions_changed();
+            }
             debug!(
                 scope_id,
                 generation,
-                changed_members = plan.members.len(),
+                changed,
+                changed_members = plan.changes.map_or(0, |changes| changes.members.len()),
                 write_ms = started.elapsed().as_millis(),
                 "Published media inventory"
             );
-            return Ok(plan.groups.assignments);
+            return Ok(());
         }
     }
 
     async fn plan_inventory<'a>(
         &self,
         scope_key: &str,
+        viewer: &str,
         generation: i64,
         snapshots: &'a [MediaCatalogSnapshot],
         prune_missing_sources: bool,
@@ -221,240 +336,281 @@ impl MediaStorageService {
     ) -> Result<InventoryPlan<'a>, sqlx::Error> {
         let mut reader = self.pool.begin().await?;
         let scope = sqlx::query_as::<_, Scope>(
-            "SELECT id, sources_generation, inventory_revision
-             FROM movie_catalog_scopes WHERE scope_key = ?",
+            "SELECT id, inventory_revision FROM movie_catalog_scopes WHERE scope_key = ?",
         )
         .bind(scope_key)
         .fetch_optional(&mut *reader)
         .await?;
         let scope_id = scope.as_ref().map(|row| row.id);
-        let scope_sources_generation = scope.as_ref().map_or(0, |row| row.sources_generation);
-        let all_types = complete_types.len() == MediaKind::ALL.len();
-        // Only a complete, authoritative scope can replace per-member freshness
-        // with a single watermark. Partial scans may overlap across sources.
-        let full_scope = prune_missing_sources
-            && all_types
-            && snapshots.iter().all(|snapshot| snapshot.complete);
+        let pruned_at: i64 = sqlx::query_scalar(
+            "SELECT sources_generation FROM movie_catalog_viewers WHERE viewer = ? AND scope_id = ?",
+        )
+        .bind(viewer)
+        .bind(scope_id)
+        .fetch_optional(&mut *reader)
+        .await?
+        .unwrap_or_default();
+        let reads = sqlx::query_as::<_, (String, i64, i64)>(
+            "SELECT source.source_key, source.id, reads.generation
+             FROM movie_catalog_viewers viewer
+             JOIN movie_catalog_viewer_sources reads ON reads.viewer_id = viewer.id
+             JOIN movie_catalog_sources source ON source.id = reads.source_id
+             WHERE viewer.viewer = ? AND viewer.scope_id = ?",
+        )
+        .bind(viewer)
+        .bind(scope_id)
+        .fetch_all(&mut *reader)
+        .await?;
+
         let mut sources = Vec::with_capacity(snapshots.len());
-        let mut by_source = HashMap::new();
-        let mut stored = Self::load_inventory(&mut reader, scope_id).await?;
-        let mut aliases_by_mapping = HashMap::<i64, (MediaKind, i64, BTreeSet<MediaAlias>)>::new();
         for snapshot in snapshots {
-            let previous = sqlx::query_as::<_, (i64, i64)>(
-                "SELECT id, committed_generation FROM movie_catalog_sources
-                 WHERE scope_id = ? AND source_key = ?",
-            )
-            .bind(scope_id)
-            .bind(&snapshot.source_key)
-            .fetch_optional(&mut *reader)
-            .await?;
-            let seen_at = snapshot.as_of.map_or(generation, |seen| seen.0);
-            if generation <= scope_sources_generation || previous.is_some_and(|(_, g)| seen_at <= g)
+            let seen_at = snapshot.indexed.map_or(generation, |index| index.as_of.0);
+            let read = reads.iter().find(|(key, ..)| *key == snapshot.source_key);
+            let read = read.map(|(_, id, _)| *id);
+            let audience = match snapshot.indexed {
+                Some(index) => format!("{:016x}", index.audience),
+                None => format!("viewer:{viewer}"),
+            };
+            let mut stored =
+                Self::load_sources(&mut reader, scope_id, &snapshot.source_key, read, &audience)
+                    .await?;
+            let known = stored.iter().find(|source| Some(source.id) == read);
+            if generation <= pruned_at
+                || known.is_some_and(|source| source.covers(MediaKind::ALL, seen_at))
             {
                 continue;
             }
-            let source_id = previous.map(|(id, _)| id);
-            if let Some(id) = source_id {
-                by_source.insert(id, sources.len());
+            // A partial listing adds to what the viewer reads. Others who read it
+            // have the same access, so it is there for them, too. A complete one
+            // takes its place.
+            let kinds = || snapshot.observations.iter().map(|item| item.kind);
+            let intended = |source: &Source| source.audience == audience;
+            let listed = |source: &Source| intended(source) && source.covers(kinds(), seen_at);
+            let source = if snapshot.complete || known.is_none() || stored.iter().any(listed) {
+                stored.iter().position(intended)
+            } else {
+                stored.iter().position(|source| Some(source.id) == read)
+            };
+            let source = source.map(|index| stored.swap_remove(index));
+            let source = source.unwrap_or_else(|| Source {
+                id: 0,
+                audience,
+                watermarks: HashMap::new(),
+            });
+            let complete_types = complete_types.iter().copied();
+            let current = source.id != 0
+                && source.covers(kinds(), seen_at)
+                && (!snapshot.complete || source.covers(complete_types, seen_at));
+            sources.push(SourceWrites {
+                snapshot,
+                replaces: read.filter(|read| *read != source.id),
+                source,
+                generation: seen_at,
+                sighted: BTreeSet::new(),
+                unseen: Vec::new(),
+                current,
+            });
+        }
+
+        // Only a complete, authoritative scope can replace per-member freshness
+        // with a single watermark. Partial scans may overlap across sources.
+        let full_scope = prune_missing_sources
+            && complete_types.len() == MediaKind::ALL.len()
+            && snapshots.iter().all(|snapshot| snapshot.complete);
+        let prune = full_scope && generation > pruned_at;
+        let missing = |key: &str| !snapshots.iter().any(|s| s.source_key == key);
+        let unread = reads
+            .iter()
+            .filter(|(key, _, read_at)| prune && *read_at <= generation && missing(key));
+        let unread = unread.map(|(_, id, _)| *id).collect();
+        let changes = if sources.iter().all(|writes| writes.current) {
+            None
+        } else {
+            let sources = &mut sources;
+            let changes = Self::plan_changes(reader, scope_id, sources, full_scope, complete_types);
+            Some(changes.await?)
+        };
+        Ok(InventoryPlan {
+            scope,
+            prune,
+            sources,
+            unread,
+            changes,
+        })
+    }
+
+    /// The source `read` and the one for `audience`, as far as they exist.
+    async fn load_sources(
+        reader: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        scope_id: Option<i64>,
+        source_key: &str,
+        read: Option<i64>,
+        audience: &str,
+    ) -> Result<Vec<Source>, sqlx::Error> {
+        let rows = sqlx::query_as::<_, (i64, String, Option<String>, Option<i64>)>(
+            "SELECT source.id, source.audience, listed.media_kind, listed.committed_generation
+             FROM movie_catalog_sources source
+             LEFT JOIN movie_catalog_type_generations listed ON listed.source_id = source.id
+             WHERE source.scope_id = ? AND source.source_key = ?
+               AND (source.audience = ? OR source.id = ?)
+             ORDER BY source.id",
+        )
+        .bind(scope_id)
+        .bind(source_key)
+        .bind(audience)
+        .bind(read)
+        .fetch_all(&mut **reader)
+        .await?;
+        let mut sources: Vec<Source> = Vec::new();
+        for (id, audience, kind, generation) in rows {
+            if sources.last().is_none_or(|source| source.id != id) {
+                sources.push(Source {
+                    id,
+                    audience,
+                    watermarks: HashMap::new(),
+                });
             }
-            let type_generations = sqlx::query_as::<_, (String, i64)>(
-                "SELECT media_kind, committed_generation FROM movie_catalog_type_generations
-                 WHERE source_id = ?",
-            )
-            .bind(source_id)
-            .fetch_all(&mut *reader)
-            .await?
-            .into_iter()
-            .collect::<HashMap<_, _>>();
-            let current = snapshot
-                .observations
-                .iter()
-                .filter(|observation| {
-                    !type_generations
-                        .get(observation.kind.as_str())
-                        .is_some_and(|committed| seen_at <= *committed)
-                })
+            if let (Some(source), Some(kind), Some(generation)) =
+                (sources.last_mut(), kind, generation)
+            {
+                source.watermarks.insert(kind, generation);
+            }
+        }
+        Ok(sources)
+    }
+
+    /// Work out what the observations change for the scope as a whole.
+    async fn plan_changes(
+        mut reader: sqlx::Transaction<'_, sqlx::Sqlite>,
+        scope_id: Option<i64>,
+        sources: &mut [SourceWrites<'_>],
+        full_scope: bool,
+        complete_types: &BTreeSet<MediaKind>,
+    ) -> Result<Changes, sqlx::Error> {
+        let written: Vec<i64> = sources
+            .iter()
+            .filter(|writes| !writes.current)
+            .map(|writes| writes.source.id)
+            .collect();
+        let mut stored = Self::load_inventory(&mut reader, scope_id, &written).await?;
+        let mut observed = HashMap::<i64, (MediaKind, i64, BTreeSet<MediaAlias>)>::new();
+        for writes in sources.iter_mut().filter(|writes| !writes.current) {
+            let seen_at = writes.generation;
+            let observations = writes.snapshot.observations.iter();
+            let news = observations
+                .filter(|item| writes.source.covered(item.kind.as_str()) < seen_at)
                 .collect::<Vec<_>>();
             let mapping_ids = Self::mapping_ids_on_server(
                 &mut reader,
-                snapshot.server_id,
-                current
-                    .iter()
-                    .map(|observation| observation.virtual_media_id.normalized().into_string()),
+                writes.snapshot.server_id,
+                news.iter()
+                    .map(|item| item.virtual_media_id.normalized().into_string()),
             )
             .await?;
-            let mut sighted = BTreeSet::new();
-            for observation in current {
-                let Some(&mapping_id) =
-                    mapping_ids.get(observation.virtual_media_id.normalized().as_str())
-                else {
+            for observation in news {
+                let id = observation.virtual_media_id.normalized();
+                let Some(&mapping_id) = mapping_ids.get(id.as_str()) else {
                     continue;
                 };
-                sighted.insert(mapping_id);
-
-                stored
-                    .entry(mapping_id)
-                    .or_insert_with(|| StoredMember {
-                        member: ActiveMediaMember {
-                            mapping_id,
-                            server_id: snapshot.server_id,
-                            virtual_media_id: observation.virtual_media_id.normalized(),
-                            group_id: None,
-                            aliases: BTreeSet::new(),
-                        },
-                        kind: None,
-                        generation: 0,
-                        active: false,
-                    })
-                    .active = true;
-                let (_, seen, aliases) = aliases_by_mapping
+                writes.sighted.insert(mapping_id);
+                stored.entry(mapping_id).or_default().active = true;
+                let (_, seen, aliases) = observed
                     .entry(mapping_id)
                     .or_insert_with(|| (observation.kind, seen_at, BTreeSet::new()));
                 *seen = seen_at.max(*seen);
                 aliases.extend(observation.aliases.iter().cloned());
             }
-
-            sources.push(SourceWrites {
-                snapshot,
-                generation: seen_at,
-                sighted,
-                unseen: Vec::new(),
-                watermarks: type_generations,
-            });
         }
 
-        let mut members = Vec::new();
-        let mut replace_aliases = Vec::new();
-        let mut aliases = Vec::new();
-        for (id, (kind, seen_at, incoming)) in aliases_by_mapping {
+        let mut changes = Changes::default();
+        for (id, (kind, seen_at, incoming)) in observed {
             let old = stored.get_mut(&id).expect("resolved mapping");
             if old.generation >= seen_at {
                 continue;
             }
-            if old.kind.as_deref() == Some(kind.as_str()) && old.member.aliases == incoming {
+            if old.kind.as_deref() == Some(kind.as_str()) && old.aliases == incoming {
                 if full_scope {
                     continue;
                 }
             } else {
-                if !old.member.aliases.is_empty() {
-                    replace_aliases.push(id);
-                }
                 old.kind = Some(kind.as_str().to_owned());
-                old.member.aliases.clone_from(&incoming);
-                aliases.extend(incoming.into_iter().map(|alias| (id, alias)));
+                old.aliases = incoming;
+                old.outdated = true;
             }
-            members.push((id, kind, seen_at));
+            changes.members.push((id, kind, seen_at));
         }
-        members.sort_unstable_by_key(|(id, ..)| *id);
-        aliases.sort_unstable_by_key(|(id, _)| *id);
-        replace_aliases.sort_unstable();
-
-        let prune = full_scope && generation > scope_sources_generation;
-        let mut pruned = Vec::new();
-        if prune {
-            let candidates = sqlx::query_as::<_, (i64, String)>(
-                "SELECT id, source_key FROM movie_catalog_sources AS src
-                 WHERE scope_id = ? AND committed_generation <= ?
-                   AND NOT EXISTS (SELECT 1 FROM movie_catalog_sightings
-                                   WHERE source_id = src.id AND generation > ?)
-                   AND NOT EXISTS (SELECT 1 FROM movie_catalog_type_generations
-                                   WHERE source_id = src.id AND committed_generation > ?)",
-            )
-            .bind(scope_id)
-            .bind(generation)
-            .bind(generation)
-            .bind(generation)
-            .fetch_all(&mut *reader)
-            .await?;
-            pruned = candidates
-                .into_iter()
-                .filter(|(_, key)| !snapshots.iter().any(|s| s.source_key == *key))
-                .map(|(id, _)| id)
-                .collect();
+        changes.members.sort_unstable_by_key(|(id, ..)| *id);
+        for (id, member) in stored.iter().filter(|(_, member)| member.outdated) {
+            if member.generation > 0 {
+                changes.replace_aliases.push(*id);
+            }
+            let aliases = member.aliases.iter();
+            changes.aliases.extend(aliases.map(|a| (*id, a.clone())));
         }
+        changes.aliases.sort_unstable_by_key(|(id, _)| *id);
+        changes.replace_aliases.sort_unstable();
 
         // Project the post-commit active set, including sightings from sources
         // missing from a partial response. Never erase a newer observation.
-        let sightings = sqlx::query_as::<_, (i64, i64, i64)>(
-            "SELECT source_id, media_mapping_id, generation
-             FROM movie_catalog_sightings WHERE scope_id = ?",
-        )
-        .bind(scope_id)
-        .fetch_all(&mut *reader)
-        .await?;
-        for (source, id, seen) in sightings {
-            if pruned.contains(&source) {
-                continue;
-            }
-            let Some(old) = stored.get_mut(&id) else {
-                continue;
-            };
-            if let Some(&index) = by_source.get(&source) {
-                let delta = &mut sources[index];
-                let complete = delta.snapshot.complete && all_types;
-                if delta.sighted.contains(&id) {
-                    if complete || seen >= delta.generation {
-                        delta.sighted.remove(&id);
+        let all_types = complete_types.len() == MediaKind::ALL.len();
+        for writes in sources.iter_mut().filter(|writes| !writes.current) {
+            let sightings = sqlx::query_as::<_, (i64, i64)>(
+                "SELECT media_mapping_id, generation FROM movie_catalog_sightings WHERE source_id = ?",
+            )
+            .bind(writes.source.id)
+            .fetch_all(&mut *reader)
+            .await?;
+            let complete = writes.snapshot.complete;
+            for (id, seen) in sightings {
+                let Some(member) = stored.get_mut(&id) else {
+                    continue;
+                };
+                if writes.sighted.contains(&id) {
+                    if complete && all_types || seen >= writes.generation {
+                        writes.sighted.remove(&id);
                     }
-                } else if delta.snapshot.complete
-                    && seen <= delta.generation
-                    && old.kind.as_deref().map_or(complete, |kind| {
+                } else if complete
+                    && seen <= writes.generation
+                    && member.kind.as_deref().map_or(all_types, |kind| {
                         MediaKind::parse(kind).is_some_and(|k| complete_types.contains(&k))
-                            && delta
-                                .watermarks
-                                .get(kind)
-                                .is_none_or(|g| delta.generation > *g)
+                            && writes.source.covered(kind) < writes.generation
                     })
                 {
-                    delta.unseen.push(id);
+                    writes.unseen.push(id);
                     continue;
                 }
+                member.active = true;
             }
-            old.active = true;
         }
-        let (historical_groups, stored_groups) = Self::group_history(&mut reader, scope_id).await?;
+        let historical_groups = Self::group_history(&mut reader, scope_id).await?;
         reader.commit().await?;
         // Release the WAL snapshot and the connection before CPU-heavy grouping.
-        let groups = tokio::task::spawn_blocking(move || {
-            Self::plan_groups(historical_groups, stored_groups, stored)
-        })
-        .await
-        .map_err(|_| sqlx::Error::WorkerCrashed)?;
-
-        Ok(InventoryPlan {
-            scope,
-            prune,
-            pruned,
-            members,
-            replace_aliases,
-            aliases,
-            sources,
-            groups,
-        })
+        changes.groups =
+            tokio::task::spawn_blocking(move || Self::plan_groups(historical_groups, stored))
+                .await
+                .map_err(|_| sqlx::Error::WorkerCrashed)?;
+        Ok(changes)
     }
 
     async fn apply_members(
         transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         scope_id: i64,
-        plan: &InventoryPlan<'_>,
+        changes: &Changes,
     ) -> Result<(), sqlx::Error> {
-        let observed_at = chrono::Utc::now();
         Self::insert_batches(
             transaction,
             "INSERT INTO movie_version_members \
-             (scope_id, media_mapping_id, aliases_generation, observed_at, media_kind) ",
-            &plan.members,
+             (scope_id, media_mapping_id, aliases_generation, media_kind) ",
+            &changes.members,
             |mut row, (mapping_id, kind, generation)| {
                 row.push_bind(scope_id)
                     .push_bind(*mapping_id)
                     .push_bind(*generation)
-                    .push_bind(observed_at)
                     .push_bind(kind.as_str());
             },
             " ON CONFLICT (scope_id, media_mapping_id) DO UPDATE SET \
                 aliases_generation = excluded.aliases_generation, \
-                media_kind = excluded.media_kind, \
-                observed_at = excluded.observed_at \
+                media_kind = excluded.media_kind \
              WHERE movie_version_members.aliases_generation < excluded.aliases_generation",
         )
         .await?;
@@ -463,13 +619,13 @@ impl MediaStorageService {
             "DELETE FROM movie_version_aliases
              WHERE scope_id = ?1 AND media_mapping_id IN (SELECT value FROM json_each(?2))",
             scope_id,
-            &plan.replace_aliases,
+            &changes.replace_aliases,
         )
         .await?;
         Self::insert_batches(
             transaction,
             "INSERT INTO movie_version_aliases (scope_id, media_mapping_id, provider, provider_id) ",
-            &plan.aliases,
+            &changes.aliases,
             |mut row, (mapping_id, alias)| {
                 row.push_bind(scope_id)
                     .push_bind(*mapping_id)
@@ -481,91 +637,185 @@ impl MediaStorageService {
         .await
     }
 
-    async fn apply_sources(
+    async fn apply_source(
         transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         scope_id: i64,
         complete_types: &BTreeSet<MediaKind>,
-        plan: &InventoryPlan<'_>,
+        writes: &mut SourceWrites<'_>,
     ) -> Result<(), sqlx::Error> {
-        let all_types = complete_types.len() == MediaKind::ALL.len();
-        for SourceWrites {
-            snapshot,
-            generation,
-            sighted,
-            unseen,
-            ..
-        } in &plan.sources
-        {
-            let source_id = Self::media_source_id(
-                transaction,
-                scope_id,
-                &snapshot.source_key,
-                snapshot.server_id,
-            )
-            .await?;
-            // A complete source advances its own watermark below. Only
-            // partial sightings need an individual fence against late deletes.
-            let on_conflict = if snapshot.complete && all_types {
-                " ON CONFLICT (source_id, media_mapping_id) DO NOTHING"
-            } else {
-                " ON CONFLICT (source_id, media_mapping_id) DO UPDATE SET
-                  generation = excluded.generation WHERE generation < excluded.generation"
-            };
-            Self::insert_batches(
-                transaction,
-                "INSERT INTO movie_catalog_sightings \
-                 (source_id, scope_id, media_mapping_id, generation) ",
-                &sighted.iter().copied().collect::<Vec<_>>(),
-                |mut row, mapping_id| {
-                    row.push_bind(source_id)
-                        .push_bind(scope_id)
-                        .push_bind(*mapping_id)
-                        .push_bind(*generation);
-                },
-                on_conflict,
-            )
-            .await?;
-
-            if snapshot.complete {
-                for chunk in unseen.chunks(BATCH_ROWS) {
-                    sqlx::query(
-                        "DELETE FROM movie_catalog_sightings WHERE source_id = ? AND generation <= ?
-                         AND media_mapping_id IN (SELECT value FROM json_each(?))",
-                    )
-                    .bind(source_id)
-                    .bind(generation)
-                    .bind(serde_json::json!(chunk).to_string())
-                    .execute(&mut **transaction)
-                    .await?;
-                }
-                for kind in complete_types {
-                    sqlx::query("INSERT INTO movie_catalog_type_generations (source_id, media_kind, committed_generation) VALUES (?, ?, ?) ON CONFLICT(source_id, media_kind) DO UPDATE SET committed_generation = MAX(committed_generation, excluded.committed_generation)")
-                        .bind(source_id)
-                        .bind(kind.as_str())
-                        .bind(generation)
-                        .execute(&mut **transaction)
-                        .await?;
-                }
-                if all_types {
-                    sqlx::query(
-                        "UPDATE movie_catalog_sources SET committed_generation = ? WHERE id = ?",
-                    )
-                    .bind(generation)
-                    .bind(source_id)
-                    .execute(&mut **transaction)
-                    .await?;
-                }
-            }
+        if writes.current {
+            return Ok(());
         }
+        let SourceWrites {
+            snapshot,
+            source,
+            generation,
+            ..
+        } = writes;
+        source.id = sqlx::query_scalar(
+            "INSERT INTO movie_catalog_sources (scope_id, source_key, audience, server_id)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT (scope_id, source_key, audience) DO UPDATE SET server_id = excluded.server_id
+             RETURNING id",
+        )
+        .bind(scope_id)
+        .bind(&snapshot.source_key)
+        .bind(&source.audience)
+        .bind(snapshot.server_id.as_i64())
+        .fetch_one(&mut **transaction)
+        .await?;
+        let source_id = source.id;
+        let all_types = complete_types.len() == MediaKind::ALL.len();
+        // A complete source advances its own watermarks below. Only
+        // partial sightings need an individual fence against late deletes.
+        let on_conflict = if snapshot.complete && all_types {
+            " ON CONFLICT (source_id, media_mapping_id) DO NOTHING"
+        } else {
+            " ON CONFLICT (source_id, media_mapping_id) DO UPDATE SET
+              generation = excluded.generation WHERE generation < excluded.generation"
+        };
+        Self::insert_batches(
+            transaction,
+            "INSERT INTO movie_catalog_sightings (source_id, media_mapping_id, generation) ",
+            &writes.sighted.iter().copied().collect::<Vec<_>>(),
+            |mut row, mapping_id| {
+                row.push_bind(source_id)
+                    .push_bind(*mapping_id)
+                    .push_bind(*generation);
+            },
+            on_conflict,
+        )
+        .await?;
+        if !snapshot.complete {
+            return Ok(());
+        }
+        for chunk in writes.unseen.chunks(BATCH_ROWS) {
+            sqlx::query(
+                "DELETE FROM movie_catalog_sightings WHERE source_id = ? AND generation <= ?
+                 AND media_mapping_id IN (SELECT value FROM json_each(?))",
+            )
+            .bind(source_id)
+            .bind(*generation)
+            .bind(serde_json::json!(chunk).to_string())
+            .execute(&mut **transaction)
+            .await?;
+        }
+        for kind in complete_types {
+            sqlx::query("INSERT INTO movie_catalog_type_generations (source_id, media_kind, committed_generation) VALUES (?, ?, ?) ON CONFLICT(source_id, media_kind) DO UPDATE SET committed_generation = MAX(committed_generation, excluded.committed_generation)")
+                .bind(source_id)
+                .bind(kind.as_str())
+                .bind(*generation)
+                .execute(&mut **transaction)
+                .await?;
+        }
+        Ok(())
+    }
 
+    /// Point the viewer at the sources of `plan`. Returns whether they are other
+    /// ones than before. A source that nobody reads any more deletes itself.
+    async fn apply_reads(
+        transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        scope_id: i64,
+        viewer: &str,
+        generation: i64,
+        plan: &InventoryPlan<'_>,
+    ) -> Result<bool, sqlx::Error> {
+        let viewer_id: i64 = sqlx::query_scalar(
+            "INSERT INTO movie_catalog_viewers (viewer, scope_id, sources_generation)
+             VALUES (?, ?, ?)
+             ON CONFLICT (viewer, scope_id) DO UPDATE SET
+                 sources_generation = MAX(sources_generation, excluded.sources_generation)
+             RETURNING id",
+        )
+        .bind(viewer)
+        .bind(scope_id)
+        .bind(if plan.prune { generation } else { 0 })
+        .fetch_one(&mut **transaction)
+        .await?;
+        let mut unread = plan.unread.clone();
+        let mut added = false;
+        for writes in &plan.sources {
+            let source_id = writes.source.id;
+            let read_before: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM movie_catalog_viewer_sources
+                                WHERE viewer_id = ? AND source_id = ?)",
+            )
+            .bind(viewer_id)
+            .bind(source_id)
+            .fetch_one(&mut **transaction)
+            .await?;
+            added |= !read_before;
+            sqlx::query(
+                "INSERT INTO movie_catalog_viewer_sources (viewer_id, source_id, generation)
+                 VALUES (?, ?, ?)
+                 ON CONFLICT (viewer_id, source_id) DO UPDATE SET
+                     generation = MAX(generation, excluded.generation)",
+            )
+            .bind(viewer_id)
+            .bind(source_id)
+            .bind(generation)
+            .execute(&mut **transaction)
+            .await?;
+            let Some(replaced) = writes.replaces else {
+                continue;
+            };
+            // Keep what the new source cannot know: items seen since, and kinds
+            // of items it was never asked for.
+            sqlx::query(
+                "INSERT INTO movie_catalog_sightings
+                 SELECT ?1, seen.media_mapping_id, seen.generation
+                 FROM movie_catalog_sightings seen
+                 JOIN movie_version_members member ON member.scope_id = ?3
+                     AND member.media_mapping_id = seen.media_mapping_id
+                 WHERE seen.source_id = ?2 AND NOT EXISTS (
+                     SELECT 1 FROM movie_catalog_type_generations listed
+                     WHERE listed.source_id = ?1 AND listed.media_kind = member.media_kind
+                       AND listed.committed_generation >= seen.generation)
+                 ON CONFLICT (source_id, media_mapping_id) DO UPDATE SET
+                     generation = MAX(generation, excluded.generation)",
+            )
+            .bind(source_id)
+            .bind(replaced)
+            .bind(scope_id)
+            .execute(&mut **transaction)
+            .await?;
+            unread.push(replaced);
+        }
         Self::execute_batches(
             transaction,
-            "DELETE FROM movie_catalog_sources
-             WHERE scope_id = ?1 AND id IN (SELECT value FROM json_each(?2))",
-            scope_id,
-            &plan.pruned,
+            "DELETE FROM movie_catalog_viewer_sources
+             WHERE viewer_id = ?1 AND source_id IN (SELECT value FROM json_each(?2))",
+            viewer_id,
+            &unread,
         )
-        .await
+        .await?;
+        Ok(added || !unread.is_empty())
+    }
+
+    /// From now on, the IDs of the groups that `viewer` sees as one item are in use.
+    async fn publish_groups(
+        transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        scope_id: i64,
+        viewer: &str,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(concat!(
+            "UPDATE movie_version_groups AS g SET published = 1
+             WHERE g.scope_id = ?1 AND NOT g.published AND (
+                 SELECT COUNT(*) > 1 AND (COUNT(*) = COUNT(DISTINCT mapping.server_id) OR ",
+            numbered!("g.id"),
+            ")
+                 FROM movie_version_members member
+                 JOIN media_mappings mapping ON mapping.id = member.media_mapping_id
+                 WHERE member.group_id = g.id AND EXISTS (
+                     SELECT 1 FROM movie_catalog_seen seen
+                     WHERE seen.viewer = ?2 AND seen.scope_id = ?1
+                       AND seen.media_mapping_id = member.media_mapping_id))"
+        ))
+        .bind(scope_id)
+        .bind(viewer)
+        .execute(&mut **transaction)
+        .await?;
+        Ok(())
     }
 
     /// Runs `sql` per batch of `rows`, with `scope_id` as `?1` and the batch as
@@ -610,88 +860,101 @@ impl MediaStorageService {
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         key: &str,
         scope: Option<&Scope>,
-        generation: i64,
-        prune: bool,
     ) -> Result<Option<i64>, sqlx::Error> {
-        if let Some(scope) = scope {
-            sqlx::query_scalar(
-                "UPDATE movie_catalog_scopes SET inventory_revision = inventory_revision + 1,
-                    committed_generation = MAX(committed_generation, ?),
-                    sources_generation = CASE WHEN ? THEN ? ELSE sources_generation END
+        let claim = match scope {
+            Some(scope) => sqlx::query_scalar(
+                "UPDATE movie_catalog_scopes SET inventory_revision = inventory_revision + 1
                  WHERE id = ? AND inventory_revision = ? RETURNING id",
             )
-            .bind(generation)
-            .bind(prune)
-            .bind(generation)
             .bind(scope.id)
-            .bind(scope.inventory_revision)
-            .fetch_optional(&mut **tx)
-            .await
-        } else {
-            sqlx::query_scalar(
-                "INSERT INTO movie_catalog_scopes
-                 (scope_key, committed_generation, sources_generation, inventory_revision)
-                 VALUES (?, ?, ?, 1) ON CONFLICT(scope_key) DO NOTHING RETURNING id",
+            .bind(scope.inventory_revision),
+            None => sqlx::query_scalar(
+                "INSERT INTO movie_catalog_scopes (scope_key, inventory_revision)
+                 VALUES (?, 1) ON CONFLICT(scope_key) DO NOTHING RETURNING id",
             )
-            .bind(key)
-            .bind(generation)
-            .bind(if prune { generation } else { 0 })
-            .fetch_optional(&mut **tx)
-            .await
-        }
+            .bind(key),
+        };
+        claim.fetch_optional(&mut **tx).await
     }
 
+    /// The members of a scope. Those that a source other than `written` lists
+    /// are active.
     async fn load_inventory(
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         scope_id: Option<i64>,
-    ) -> Result<HashMap<i64, StoredMember>, sqlx::Error> {
-        let rows = sqlx::query(
-            "SELECT m.media_mapping_id, m.group_id, m.aliases_generation, m.media_kind,
-                    mapping.virtual_media_id, mapping.server_id
-             FROM movie_version_members m
-             JOIN media_mappings mapping ON mapping.id = m.media_mapping_id
-             WHERE m.scope_id = ?",
+        written: &[i64],
+    ) -> Result<HashMap<i64, Member>, sqlx::Error> {
+        let rows = sqlx::query_as::<_, (i64, Option<i64>, i64, Option<String>, bool)>(
+            "SELECT member.media_mapping_id, member.group_id, member.aliases_generation,
+                    member.media_kind, EXISTS (
+                        SELECT 1 FROM movie_catalog_sightings sighting
+                        JOIN movie_catalog_sources source ON source.id = sighting.source_id
+                        WHERE sighting.media_mapping_id = member.media_mapping_id
+                          AND source.scope_id = member.scope_id
+                          AND source.id NOT IN (SELECT value FROM json_each(?2)))
+             FROM movie_version_members member WHERE member.scope_id = ?1",
         )
         .bind(scope_id)
+        .bind(serde_json::json!(written).to_string())
         .fetch_all(&mut **tx)
         .await?;
         let mut stored = HashMap::with_capacity(rows.len());
-        for row in rows {
-            let mapping_id = row.try_get("media_mapping_id")?;
+        for (id, group_id, generation, kind, active) in rows {
             stored.insert(
-                mapping_id,
-                StoredMember {
-                    member: ActiveMediaMember {
-                        mapping_id,
-                        group_id: row.try_get("group_id")?,
-                        virtual_media_id: VirtualItemId::from(
-                            row.try_get::<String, _>("virtual_media_id")?,
-                        ),
-                        server_id: ServerId::new(row.try_get("server_id")?),
-                        aliases: BTreeSet::new(),
-                    },
-                    generation: row.try_get("aliases_generation")?,
-                    kind: row.try_get("media_kind")?,
-                    active: false,
+                id,
+                Member {
+                    group_id,
+                    kind,
+                    generation,
+                    active,
+                    ..Member::default()
                 },
             );
         }
-        let aliases = sqlx::query_as::<_, (i64, String, String)>(
+        let rows = sqlx::query_as::<_, (i64, String, String)>(
             "SELECT media_mapping_id, provider, provider_id
              FROM movie_version_aliases WHERE scope_id = ?",
         )
         .bind(scope_id)
         .fetch_all(&mut **tx)
         .await?;
-        for (id, provider, value) in aliases {
-            if let (Some(stored), Some(alias)) = (
-                stored.get_mut(&id),
-                MediaAlias::parse_storage(&provider, &value),
-            ) {
-                stored.member.aliases.insert(alias);
+        let mut aliases = Vec::with_capacity(rows.len());
+        for (id, provider, value) in rows {
+            aliases.extend(MediaAlias::parse_storage(&provider, &value).map(|alias| (id, alias)));
+        }
+        let renamed = Self::renamed_series(tx, &aliases).await?;
+        for (id, mut alias) in aliases {
+            let Some(member) = stored.get_mut(&id) else {
+                continue;
+            };
+            if let Some(series) = alias.series_id().and_then(|series| renamed.get(series)) {
+                alias = alias.in_series(series);
+                member.outdated = true;
             }
+            member.aliases.insert(alias);
         }
         Ok(stored)
+    }
+
+    /// Seasons and episodes are identified by their merged show. Shows that were
+    /// merged since have another ID now: these, by the one in `aliases`.
+    async fn renamed_series(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        aliases: &[(i64, MediaAlias)],
+    ) -> Result<HashMap<String, String>, sqlx::Error> {
+        let series: HashSet<_> = aliases
+            .iter()
+            .filter_map(|(_, alias)| alias.series_id())
+            .collect();
+        let renamed = sqlx::query_as(
+            "SELECT old.virtual_media_id, current.virtual_media_id
+             FROM json_each(?) AS series
+             JOIN movie_version_group_ids old ON old.virtual_media_id = series.value
+             JOIN movie_version_group_ids current ON current.group_id = old.group_id
+             WHERE old.canonical = 0 AND current.canonical = 1",
+        );
+        let renamed = renamed.bind(serde_json::json!(series).to_string());
+        Ok(renamed.fetch_all(&mut **tx).await?.into_iter().collect())
     }
 
     /// Mapping row IDs by virtual ID, for those of `virtual_ids` on `server`.
@@ -728,90 +991,39 @@ impl MediaStorageService {
         Ok(found)
     }
 
-    pub(super) async fn media_source_id(
-        transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-        scope_id: i64,
-        source_key: &str,
-        server_id: ServerId,
-    ) -> Result<i64, sqlx::Error> {
-        sqlx::query(
-            "INSERT INTO movie_catalog_sources (scope_id, source_key, server_id) VALUES (?, ?, ?) ON CONFLICT (scope_id, source_key) DO UPDATE SET server_id = excluded.server_id WHERE server_id != excluded.server_id",
-        )
-        .bind(scope_id)
-        .bind(source_key)
-        .bind(server_id.as_i64())
-        .execute(&mut **transaction)
-        .await?;
-        let (id,): (i64,) = sqlx::query_as(
-            "SELECT id FROM movie_catalog_sources WHERE scope_id = ? AND source_key = ?",
-        )
-        .bind(scope_id)
-        .bind(source_key)
-        .fetch_one(&mut **transaction)
-        .await?;
-        Ok(id)
-    }
-
+    /// The groups by the aliases of their copies, including former ones.
     async fn group_history(
         transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         scope_id: Option<i64>,
-    ) -> Result<(HashMap<MediaAlias, i64>, HashMap<i64, StableMediaGroup>), sqlx::Error> {
-        let group_alias_rows = sqlx::query(
+    ) -> Result<HashMap<MediaAlias, i64>, sqlx::Error> {
+        let rows = sqlx::query_as::<_, (i64, String, String)>(
             "SELECT group_id, provider, provider_id FROM movie_version_group_aliases WHERE scope_id = ?",
         )
         .bind(scope_id)
         .fetch_all(&mut **transaction)
         .await?;
-        let mut historical_groups = HashMap::new();
-        for row in group_alias_rows {
-            let provider: String = row.get("provider");
-            let provider_id: String = row.get("provider_id");
-            let Some(alias) = MediaAlias::parse_storage(&provider, &provider_id) else {
-                continue;
-            };
-            historical_groups.insert(alias, row.get::<i64, _>("group_id"));
-        }
-        // Load canonical IDs and flags once instead of a round trip per group.
-        let existing = sqlx::query(
-            "SELECT g.id, i.virtual_media_id, g.ambiguous, g.published
-             FROM movie_version_groups g JOIN movie_version_group_ids i ON i.group_id = g.id
-             WHERE g.scope_id = ? AND i.canonical = 1",
-        )
-        .bind(scope_id)
-        .fetch_all(&mut **transaction)
-        .await?;
-        let mut stored_groups = HashMap::new();
-        for row in existing {
-            stored_groups.insert(
-                row.get::<i64, _>(0),
-                StableMediaGroup {
-                    virtual_media_id: VirtualItemId::from(row.get::<String, _>(1)),
-                    active_member_count: 0,
-                    ambiguous: row.get(2),
-                    published: row.get(3),
-                },
-            );
-        }
-        Ok((historical_groups, stored_groups))
+        let groups = rows.into_iter().filter_map(|(id, provider, value)| {
+            Some((MediaAlias::parse_storage(&provider, &value)?, id))
+        });
+        Ok(groups.collect())
     }
 
     fn plan_groups(
         historical_groups: HashMap<MediaAlias, i64>,
-        stored_groups: HashMap<i64, StableMediaGroup>,
-        stored: HashMap<i64, StoredMember>,
+        stored: HashMap<i64, Member>,
     ) -> GroupPlan {
         let mut plan = GroupPlan::default();
         let mut members = Vec::new();
-        for entry in stored.into_values().filter(|e| e.active) {
-            if !entry.member.aliases.is_empty() {
-                members.push(entry.member);
-            } else if entry.member.group_id.is_some() {
-                plan.clear.push(entry.member.mapping_id);
+        for (id, member) in stored.into_iter().filter(|(_, member)| member.active) {
+            if !member.aliases.is_empty() {
+                members.push((id, member));
+            } else if member.group_id.is_some() {
+                plan.clear.push(id);
             }
         }
         let mut sets = DisjointSets::new(members.len());
         let mut alias_owners = HashMap::new();
-        for (index, member) in members.iter().enumerate() {
+        for (index, (_, member)) in members.iter().enumerate() {
             for alias in &member.aliases {
                 if let Some(owner) = alias_owners.insert(alias, index) {
                     sets.union(owner, index);
@@ -819,37 +1031,20 @@ impl MediaStorageService {
             }
         }
         drop(alias_owners);
-        let mut components = HashMap::<usize, Vec<usize>>::new();
-        for index in 0..members.len() {
-            components.entry(sets.find(index)).or_default().push(index);
+        let mut components = HashMap::<usize, Vec<&(i64, Member)>>::new();
+        for (index, member) in members.iter().enumerate() {
+            components.entry(sets.find(index)).or_default().push(member);
         }
         let mut components = components.into_values().collect::<Vec<_>>();
-        components.sort_by_cached_key(|component| {
-            component
-                .iter()
-                .map(|index| members[*index].mapping_id)
-                .min()
-                .unwrap_or_default()
-        });
+        components.sort_by_cached_key(|component| component.iter().map(|(id, _)| *id).min());
 
         let component_groups = components
             .iter()
             .map(|component| {
-                let mut group_ids = component
-                    .iter()
-                    .filter_map(|index| members[*index].group_id)
-                    .collect::<HashSet<_>>();
-                for alias in component
-                    .iter()
-                    .flat_map(|index| members[*index].aliases.iter())
-                {
-                    if let Some(group_id) = historical_groups.get(alias) {
-                        group_ids.insert(*group_id);
-                    }
-                }
-                let mut group_ids = group_ids.into_iter().collect::<Vec<_>>();
-                group_ids.sort_unstable();
-                group_ids
+                let current = component.iter().filter_map(|(_, member)| member.group_id);
+                let aliases = component.iter().flat_map(|(_, member)| &member.aliases);
+                let former = aliases.filter_map(|alias| historical_groups.get(alias).copied());
+                current.chain(former).collect::<BTreeSet<_>>()
             })
             .collect::<Vec<_>>();
 
@@ -858,209 +1053,88 @@ impl MediaStorageService {
             *alias_counts.entry(*id).or_default() += 1;
         }
         let mut group_components = HashMap::<i64, usize>::new();
-        for group_ids in &component_groups {
-            for group_id in group_ids {
-                *group_components.entry(*group_id).or_default() += 1;
-            }
+        for id in component_groups.iter().flatten() {
+            *group_components.entry(*id).or_default() += 1;
         }
-        let split_groups = group_components
-            .iter()
-            .filter_map(|(group_id, count)| (*count > 1).then_some(*group_id))
-            .collect::<HashSet<_>>();
-        plan.flags
-            .extend(split_groups.iter().map(|id| (*id, true, false)));
 
-        let mut assignments = HashMap::with_capacity(members.len());
-        for (component, existing_groups) in components.into_iter().zip(component_groups) {
-            let component_aliases = component
+        for (component, groups) in components.into_iter().zip(component_groups) {
+            // Copies that turned out to be different titles leave their group:
+            // its ID could mean any of them. Of the others, the first survives.
+            let mut unsplit = groups
                 .iter()
-                .flat_map(|index| members[*index].aliases.iter())
-                .collect::<BTreeSet<_>>();
-            // Multiple encodings on one backend are versions only when every
-            // member has the exact same numbered, provider-matched series identity.
-            let numbered_episode = component_aliases.len() == 1
-                && component_aliases.iter().next().is_some_and(|alias| {
-                    alias.kind == jellyswarrm_media::MediaKind::Episode
-                        && alias.provider == jellyswarrm_media::MediaProvider::SeriesGroup
-                });
-            let server_count = component
-                .iter()
-                .map(|index| members[*index].server_id)
-                .collect::<HashSet<_>>()
-                .len();
-            let ambiguous = server_count != component.len() && !numbered_episode;
-            let publish = !ambiguous && component.len() > 1;
-
-            // New groups have no redirects. Prepare their IDs now and batch
-            // the inserts by flags so even a fully duplicated library avoids
-            // per-group SQL while holding the writer.
-            if existing_groups.is_empty() {
-                let token = generate_token();
-                let stable = StableMediaGroup {
-                    virtual_media_id: token.clone().into(),
-                    active_member_count: component.len(),
-                    ambiguous,
-                    published: publish,
-                };
-                let mut mapping_ids = Vec::with_capacity(component.len());
-                for index in component {
-                    let member = &members[index];
-                    assignments.insert(member.virtual_media_id.clone(), stable.clone());
-                    mapping_ids.push(member.mapping_id);
+                .copied()
+                .filter(|id| group_components[id] == 1);
+            let Some(group_id) = unsplit.next() else {
+                plan.reset_aliases.extend(&groups);
+                let attached = component.iter().filter(|(_, m)| m.group_id.is_some());
+                plan.clear.extend(attached.map(|(id, _)| *id));
+                // A title with a single copy keeps the ID of that.
+                if component.len() > 1 {
+                    let ids = component.iter().map(|(id, _)| *id);
+                    plan.new_groups.push(ids.collect());
                 }
-                plan.new_groups
-                    .entry((ambiguous, publish))
-                    .or_default()
-                    .push(NewGroup { token, mapping_ids });
                 continue;
+            };
+            let merged = unsplit.collect::<Vec<_>>();
+            let aliases = component
+                .iter()
+                .flat_map(|(_, member)| &member.aliases)
+                .collect::<BTreeSet<_>>();
+            if groups.len() > 1
+                || alias_counts.get(&group_id) != Some(&aliases.len())
+                || aliases
+                    .iter()
+                    .any(|alias| historical_groups.get(*alias) != Some(&group_id))
+            {
+                // Replace every alias of these groups, so the inserts cannot conflict.
+                plan.reset_aliases.extend(&groups);
+                let aliases = aliases.into_iter().cloned();
+                plan.aliases.extend(aliases.map(|alias| (group_id, alias)));
             }
-
-            // With a single unsplit identity, members either already belong
-            // to it or have no group (and hence no playback routes). Accumulate
-            // just the differences, even when an entire backend comes online.
-            if let [id] = existing_groups.as_slice() {
-                if let Some(group) = stored_groups.get(id).filter(|_| !split_groups.contains(id)) {
-                    let mut stable = group.clone();
-                    stable.active_member_count = component.len();
-                    stable.ambiguous = ambiguous;
-                    stable.published |= publish;
-                    if group.ambiguous != ambiguous || group.published != stable.published {
-                        plan.flags.push((*id, ambiguous, stable.published));
+            for (id, member) in component {
+                if member.group_id != Some(group_id) {
+                    if member.group_id.is_some() {
+                        plan.clear.push(*id);
                     }
-                    if alias_counts.get(id) != Some(&component_aliases.len())
-                        || component_aliases
-                            .iter()
-                            .any(|alias| historical_groups.get(*alias) != Some(id))
-                    {
-                        plan.reset_aliases.push(*id);
-                        plan.aliases
-                            .extend(component_aliases.into_iter().map(|a| (*id, a.clone())));
-                    }
-                    for i in component {
-                        if members[i].group_id.is_none() {
-                            plan.attach.push((members[i].mapping_id, *id));
-                        }
-                        assignments.insert(members[i].virtual_media_id.clone(), stable.clone());
-                    }
-                    continue;
+                    plan.attach.push((*id, group_id));
                 }
             }
-
-            // Only splits and merges need to redirect historical group IDs. The
-            // first unsplit group survives; a split group keeps its identity.
-            // Replace every alias of these groups, so the inserts cannot conflict.
-            plan.reset_aliases.extend(&existing_groups);
-            let mut unsplit = existing_groups
-                .into_iter()
-                .filter(|id| !split_groups.contains(id));
-            plan.changes.push(GroupChange {
-                keep: unsplit
-                    .next()
-                    .and_then(|id| Some((id, stored_groups.get(&id)?.clone()))),
-                losing: unsplit.collect(),
-                aliases: component_aliases.into_iter().cloned().collect(),
-                component,
-                ambiguous,
-                publish,
-            });
+            if !merged.is_empty() {
+                plan.merges.push((group_id, merged));
+            }
         }
-        plan.assignments = assignments;
-        plan.members = members;
         plan
     }
 
     async fn apply_groups(
         transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         scope_id: i64,
-        plan: &mut GroupPlan,
+        plan: &GroupPlan,
     ) -> Result<(), sqlx::Error> {
-        const DELETE_ROUTES: &str = "DELETE FROM movie_version_sources
-             WHERE scope_id = ?1 AND member_mapping_id IN (SELECT value FROM json_each(?2))";
-        Self::execute_batches(transaction, DELETE_ROUTES, scope_id, &plan.clear).await?;
-        Self::execute_batches(
-            transaction,
+        // Routes reference the member's current group, so drop them first.
+        for sql in [
+            "DELETE FROM movie_version_sources
+             WHERE scope_id = ?1 AND member_mapping_id IN (SELECT value FROM json_each(?2))",
             "UPDATE movie_version_members SET group_id = NULL
              WHERE scope_id = ?1 AND media_mapping_id IN (SELECT value FROM json_each(?2))",
-            scope_id,
-            &plan.clear,
-        )
-        .await?;
-
-        // Structural changes stay per group; their member, flag and alias
-        // writes join the batches below.
-        let mut moved = Vec::new();
-        for GroupChange {
-            component,
-            keep,
-            losing,
-            aliases,
-            ambiguous,
-            publish,
-        } in plan.changes.drain(..)
-        {
-            let (group_id, mut stable) = match keep {
-                Some(kept) => kept,
-                None => Self::create_media_group(transaction, scope_id).await?,
-            };
-            for losing_group_id in losing {
-                sqlx::query(
-                    "UPDATE movie_version_group_ids SET canonical = 0, group_id = ? WHERE group_id = ?",
-                )
-                .bind(group_id)
-                .bind(losing_group_id)
-                .execute(&mut **transaction)
-                .await?;
-                sqlx::query(
-                    "DELETE FROM movie_version_sources WHERE scope_id = ? AND group_id = ?",
-                )
-                .bind(scope_id)
-                .bind(losing_group_id)
-                .execute(&mut **transaction)
-                .await?;
-                sqlx::query(
-                    "UPDATE movie_version_members SET group_id = ? WHERE scope_id = ? AND group_id = ?",
-                )
-                .bind(group_id)
-                .bind(scope_id)
-                .bind(losing_group_id)
-                .execute(&mut **transaction)
-                .await?;
-                sqlx::query("DELETE FROM movie_version_groups WHERE id = ? AND scope_id = ?")
-                    .bind(losing_group_id)
-                    .bind(scope_id)
-                    .execute(&mut **transaction)
-                    .await?;
-            }
-            stable.active_member_count = component.len();
-            stable.ambiguous = ambiguous;
-            stable.published |= publish;
-            plan.flags.push((group_id, ambiguous, stable.published));
-            plan.aliases
-                .extend(aliases.into_iter().map(|alias| (group_id, alias)));
-            for index in component {
-                let member = &plan.members[index];
-                if member.group_id != Some(group_id) {
-                    moved.push(member.mapping_id);
-                    plan.attach.push((member.mapping_id, group_id));
-                }
-                plan.assignments
-                    .insert(member.virtual_media_id.clone(), stable.clone());
+        ] {
+            Self::execute_batches(transaction, sql, scope_id, &plan.clear).await?;
+        }
+        for (group_id, merged) in &plan.merges {
+            for sql in [
+                "UPDATE movie_version_group_ids SET canonical = 0, group_id = ?1
+                 WHERE group_id IN (SELECT value FROM json_each(?2))",
+                "DELETE FROM movie_version_sources
+                 WHERE group_id != ?1 AND group_id IN (SELECT value FROM json_each(?2))",
+                "UPDATE movie_version_members SET group_id = ?1
+                 WHERE group_id IN (SELECT value FROM json_each(?2))",
+                "DELETE FROM movie_version_groups
+                 WHERE id != ?1 AND id IN (SELECT value FROM json_each(?2))",
+            ] {
+                Self::execute_batches(transaction, sql, *group_id, merged).await?;
             }
         }
-
-        // Routes reference the member's current group, so drop them first.
-        Self::execute_batches(transaction, DELETE_ROUTES, scope_id, &moved).await?;
         Self::execute_batches(transaction, ATTACH_MEMBERS, scope_id, &plan.attach).await?;
-        Self::execute_batches(
-            transaction,
-            "UPDATE movie_version_groups AS g
-             SET ambiguous = batch.value->>1, published = MAX(g.published, batch.value->>2)
-             FROM json_each(?2) AS batch
-             WHERE g.id = (batch.value->>0) AND g.scope_id = ?1",
-            scope_id,
-            &plan.flags,
-        )
-        .await?;
         Self::execute_batches(
             transaction,
             "DELETE FROM movie_version_group_aliases INDEXED BY idx_movie_version_group_aliases_group
@@ -1082,11 +1156,8 @@ impl MediaStorageService {
             "",
         )
         .await?;
-
-        for (&(ambiguous, published), groups) in &plan.new_groups {
-            for chunk in groups.chunks(BATCH_ROWS) {
-                Self::insert_groups(transaction, scope_id, chunk, ambiguous, published).await?;
-            }
+        for groups in plan.new_groups.chunks(BATCH_ROWS) {
+            Self::insert_groups(transaction, scope_id, groups).await?;
         }
         Ok(())
     }
@@ -1094,20 +1165,15 @@ impl MediaStorageService {
     async fn insert_groups(
         transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         scope_id: i64,
-        batch: &[NewGroup],
-        ambiguous: bool,
-        published: bool,
+        batch: &[Vec<i64>],
     ) -> Result<(), sqlx::Error> {
-        let mut insert = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-            "INSERT INTO movie_version_groups (scope_id, ambiguous, published) ",
-        );
-        insert.push_values(batch, |mut row, _| {
-            row.push_bind(scope_id)
-                .push_bind(ambiguous)
-                .push_bind(published);
-        });
         // The new groups are interchangeable until paired with members here.
         // No assumption about RETURNING order or consecutive row IDs.
+        let mut insert =
+            sqlx::QueryBuilder::<sqlx::Sqlite>::new("INSERT INTO movie_version_groups (scope_id) ");
+        insert.push_values(batch, |mut row, _| {
+            row.push_bind(scope_id);
+        });
         let groups = insert
             .push(" RETURNING id")
             .build_query_scalar::<i64>()
@@ -1116,9 +1182,9 @@ impl MediaStorageService {
             .await?;
         let mut ids = Vec::with_capacity(batch.len());
         let mut rows = Vec::with_capacity(batch.len());
-        for (group, id) in batch.iter().zip(groups) {
-            ids.push((&group.token, id));
-            rows.extend(group.mapping_ids.iter().map(|mapping| (*mapping, id)));
+        for (members, id) in batch.iter().zip(groups) {
+            ids.push((generate_token(), id));
+            rows.extend(members.iter().map(|mapping| (*mapping, id)));
         }
         sqlx::query(
             "INSERT INTO movie_version_group_ids (virtual_media_id, group_id)
@@ -1145,33 +1211,11 @@ impl MediaStorageService {
         .await?;
         Ok(())
     }
-
-    async fn create_media_group(
-        transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-        scope_id: i64,
-    ) -> Result<(i64, StableMediaGroup), sqlx::Error> {
-        let result =
-            sqlx::query("INSERT INTO movie_version_groups (scope_id, created_at) VALUES (?, ?)")
-                .bind(scope_id)
-                .bind(chrono::Utc::now())
-                .execute(&mut **transaction)
-                .await?;
-        let group_id = result.last_insert_rowid();
-        let token = generate_token();
-        sqlx::query(
-            "INSERT INTO movie_version_group_ids (virtual_media_id, group_id, canonical, created_at) VALUES (?, ?, 1, ?)",
-        )
-        .bind(&token)
-        .bind(group_id)
-        .bind(chrono::Utc::now())
-        .execute(&mut **transaction)
-        .await?;
-        let group = StableMediaGroup {
-            virtual_media_id: token.into(),
-            active_member_count: 0,
-            ambiguous: false,
-            published: false,
-        };
-        Ok((group_id, group))
-    }
 }
+
+/// Points each `(mapping_id, group_id)` row of `?2` at its group. An upsert looks
+/// every member up by its key, where an update may scan the scope for each row.
+const ATTACH_MEMBERS: &str =
+    "INSERT INTO movie_version_members (scope_id, media_mapping_id, group_id)
+     SELECT ?1, value->>0, value->>1 FROM json_each(?2) WHERE true
+     ON CONFLICT (scope_id, media_mapping_id) DO UPDATE SET group_id = excluded.group_id";

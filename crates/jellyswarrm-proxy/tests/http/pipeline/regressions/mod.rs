@@ -49,7 +49,7 @@ async fn regression_play_queue_lookup_preserves_requested_aggregate_ids() {
     let members = f
         .state
         .media_storage
-        .copies(&aggregate.as_str().into())
+        .copies(&aggregate.as_str().into(), None)
         .await
         .unwrap();
     let member = members[0].mapping.virtual_media_id.as_str();

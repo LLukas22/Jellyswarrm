@@ -195,13 +195,14 @@ impl ClientRequest {
         state: &Services,
         in_url: &[String],
     ) -> Result<(), ApplicationError> {
-        if self.context.access_scope().is_none() {
+        let Some(scope) = self.context.access_scope() else {
             return Ok(());
-        }
+        };
+        let viewer = Some(scope.user_id());
         let in_url = in_url.iter().map(|id| id.as_str().into());
         let in_body = self.body.iter().flat_map(|body| body.media_ids.clone());
         for id in in_url.chain(in_body) {
-            let copies = state.media_storage.copies(&id).await?;
+            let copies = state.media_storage.copies(&id, viewer).await?;
             if !copies.is_empty() && !copies.iter().any(|copy| self.allows(copy.server.id)) {
                 return Err(ApplicationError::AccessDenied);
             }

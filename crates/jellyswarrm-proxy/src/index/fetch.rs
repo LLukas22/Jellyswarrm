@@ -175,7 +175,7 @@ async fn fetch_source_rows(
     let mut rows = Rows::new(StoredListing::new(Arc::clone(&store)));
     let server = source.target.server.name.clone();
     if let Some(answer) = source.indexed(&reader.policy.sort).await {
-        let outcome = FetchOutcome::Indexed(answer.as_of());
+        let outcome = FetchOutcome::Indexed(answer.indexed());
         let pages = answer.pages();
         let answer = Arc::new(answer);
         let pages = futures_util::stream::iter(pages).map(|page| {
@@ -256,7 +256,10 @@ where
         .filter(|_| show)
     {
         let id = VirtualItemId::from(id.as_ref());
-        seasons = Some(state.media_storage.copies(&id).await?);
+        let viewer = targets
+            .first()
+            .map(|target| target.session.user_id.as_str());
+        seasons = Some(state.media_storage.copies(&id, viewer).await?);
     }
     let mut tasks = JoinSet::new();
     let mut outcomes = Vec::with_capacity(targets.len());

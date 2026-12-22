@@ -133,7 +133,7 @@ impl MediaFixture {
             provider_id: "42".into(),
         };
         let snapshots = copies.iter().map(|(id, server)| MediaCatalogSnapshot {
-            as_of: None,
+            indexed: None,
             source_key: (*id).into(),
             server_id: server.id,
             complete: true,
@@ -147,7 +147,7 @@ impl MediaFixture {
         let media = &self.media_storage;
         let generation = media.begin_media_reconciliation().await.unwrap();
         let groups = media
-            .reconcile_media_catalog("configured:library:viewer", generation, &snapshots, true)
+            .reconcile_media_catalog("configured:library", "viewer", generation, &snapshots, true)
             .await
             .unwrap();
         let id = groups[&copies[0].0.into()].virtual_media_id.as_str();

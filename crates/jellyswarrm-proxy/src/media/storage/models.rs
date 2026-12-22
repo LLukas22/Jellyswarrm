@@ -11,7 +11,10 @@ pub(crate) struct MediaMapping {
 #[derive(Debug, Clone)]
 pub(crate) struct MediaVersionGroup {
     pub(crate) id: i64,
+    /// The ID it was asked for by.
     pub(crate) virtual_media_id: VirtualItemId,
+    /// The ID it is listed under. Others are from before a merge.
+    pub(crate) canonical_id: VirtualItemId,
 }
 
 /// One backend's copy of an item.
@@ -53,10 +56,20 @@ pub(crate) struct MediaCatalogSnapshot {
     pub(crate) source_key: String,
     pub(crate) server_id: ServerId,
     pub(crate) complete: bool,
-    /// When this was true, if that is before the update it is part of.
-    /// Whatever was seen since then stays.
-    pub(crate) as_of: Option<ReconciliationGeneration>,
+    /// Set if this is from the library index. Otherwise the backend just told
+    /// this one viewer.
+    pub(crate) indexed: Option<Indexed>,
     pub(crate) observations: Vec<MediaObservation>,
+}
+
+/// Where the library index has a listing from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Indexed {
+    /// When it was true. Whatever was seen since then stays.
+    pub(crate) as_of: ReconciliationGeneration,
+    /// Digest of the access it reflects. Everybody with this access gets the
+    /// same listing.
+    pub(crate) audience: u64,
 }
 
 /// Issued by the persistent reconciliation clock; cannot be fabricated from an
@@ -175,6 +188,7 @@ impl<'r> sqlx::FromRow<'r, SqliteRow> for MediaVersionGroup {
         Ok(Self {
             id: row.try_get("id")?,
             virtual_media_id: VirtualItemId::from(row.try_get::<String, _>("virtual_media_id")?),
+            canonical_id: VirtualItemId::from(row.try_get::<String, _>("canonical_id")?),
         })
     }
 }
@@ -193,3 +207,47 @@ macro_rules! select_members {
     };
 }
 pub(super) use select_members;
+
+/// Whether several copies on one server are fine in the group `$id`: they are
+/// encodings of the same numbered episode of a matched show.
+macro_rules! numbered {
+    ($id:literal) => {
+        concat!(
+            "(SELECT COUNT(*) = 1 AND MIN(provider) = 'series-group:episode'
+              FROM movie_version_group_aliases WHERE group_id = ",
+            $id,
+            ")"
+        )
+    };
+}
+pub(super) use numbered;
+
+/// Whether `viewer`, an SQL parameter, sees the member `$member` of a scope. If
+/// it is null: whether anybody does.
+macro_rules! visible {
+    ($viewer:literal, $member:literal) => {
+        concat!(
+            "CASE WHEN ",
+            $viewer,
+            " IS NULL THEN EXISTS (
+                 SELECT 1 FROM movie_catalog_active active
+                 WHERE active.scope_id = ",
+            $member,
+            ".scope_id
+                   AND active.media_mapping_id = ",
+            $member,
+            ".media_mapping_id)
+             ELSE EXISTS (
+                 SELECT 1 FROM movie_catalog_seen seen
+                 WHERE seen.viewer = ",
+            $viewer,
+            " AND seen.scope_id = ",
+            $member,
+            ".scope_id
+                   AND seen.media_mapping_id = ",
+            $member,
+            ".media_mapping_id) END"
+        )
+    };
+}
+pub(super) use visible;

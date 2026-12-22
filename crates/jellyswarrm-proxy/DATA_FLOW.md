@@ -69,7 +69,10 @@ after a change, as long as the cache has room.
    Only what these [cannot answer](src/indexer/read.rs) goes to the servers.
 3. **Publish the result.** The proxy [reconciles identities](src/index/media_reconciliation.rs)
    before indexing. When several copies become one visible title, the proxy
-   keeps the member IDs needed to select a particular copy later.
+   keeps the member IDs needed to select a particular copy later. The title has
+   the [same ID for every viewer](src/media/storage/inventory.rs), also for those
+   who may only use some of its copies. The database holds it once, and for each
+   viewer only which lists of items apply to them.
 
 The local catalog consists of **complete listings and their indexes**.
 The [item store](../jellyswarrm-catalog/src/item_store.rs) holds translated

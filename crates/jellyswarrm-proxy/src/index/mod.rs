@@ -65,7 +65,7 @@ impl From<serde_json::Value> for CatalogResponse {
 #[cfg(test)]
 pub(crate) mod as_json {
     use super::*;
-    use crate::media::scope::{MediaCatalogScope, MediaScopeKind};
+    use crate::media::scope::MediaScopeKind;
     use crate::request::ClientRequest;
     use crate::services::Services;
     use sources::{CatalogFetchTarget, Combine, Sources};
@@ -131,14 +131,9 @@ pub(crate) mod as_json {
         targets: Vec<CatalogFetchTarget>,
         skipped: usize,
     ) -> Result<serde_json::Value, ApplicationError> {
-        let scope = MediaCatalogScope {
-            kind: MediaScopeKind::Aggregate,
-            viewer: preprocessed.context.viewer_key(),
-            resource_id: &aggregate_id,
-        };
         let combine = Combine::Copies {
-            scope: scope.to_string(),
-            show: Some(aggregate_id.clone()),
+            scope: MediaScopeKind::Aggregate.key(&aggregate_id),
+            show: Some(aggregate_id),
         };
         get_merged(state, preprocessed, targets, skipped, combine).await
     }

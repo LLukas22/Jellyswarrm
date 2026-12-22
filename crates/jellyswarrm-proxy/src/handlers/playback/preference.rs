@@ -29,7 +29,9 @@ pub(crate) async fn preferred_start(
     let Some(group) = media.get_media_version_group(item).await? else {
         return Ok(None);
     };
-    let copies = media.get_media_version_members(group.id).await?;
+    let viewer = context.viewer_key();
+    let copies = media.get_media_version_members(group.id, Some(viewer));
+    let copies = copies.await?;
     if ticks > 0 {
         let start = resumed_copy(state, context, group.id, &copies, ticks).await?;
         if start.is_some() {
@@ -41,7 +43,6 @@ pub(crate) async fn preferred_start(
         None => None,
     };
     let version = if state.prefer_best_version_enabled().await {
-        let viewer = context.viewer_key();
         state.version_hints.preferred_server(viewer, group.id).await
     } else {
         None

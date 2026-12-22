@@ -46,15 +46,16 @@ pub(super) struct CopyKey {
     pub(super) source: Source,
     /// Digest of the settings that shape the answer. Accounts with the same
     /// audience get the same one.
-    audience: u64,
+    pub(super) audience: u64,
 }
 
 /// What an account can see, in terms of copies.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct View {
     pub(super) libraries: Vec<CopyKey>,
-    /// Digest behind [`Self::directory`].
-    access: u64,
+    /// Digest of all settings that shape answers. Accounts with the same access
+    /// get the same from every library and [`Self::directory`].
+    pub(super) access: u64,
     pub(super) own: CopyKey,
     /// The libraries and the account's own items are everything. Folders that
     /// Jellyfin groups for the account can hide a library from the list.

@@ -9,29 +9,18 @@ use sqlx::{sqlite::SqliteRow, Row, SqlitePool};
 use tracing::debug;
 
 use crate::domain::ids::BackendItemId;
+use crate::domain::security::generate_token;
 use crate::persistence::epochs::EpochCache;
 use crate::servers::storage::Server;
-use crate::{domain::security::generate_token, media::scope::MediaCatalogScope};
-use jellyswarrm_media::{
-    MediaAlias, MediaKind, MediaObservation, ServerId, StableMediaGroup, VirtualItemId,
-};
+use jellyswarrm_media::{MediaAlias, MediaKind, MediaObservation, ServerId, VirtualItemId};
 use moka::future::Cache;
 
 mod models;
 pub(crate) use models::{
-    InventorySourceEvidence, InventorySourceStatus, InventoryUpdate, MappedMember,
+    Indexed, InventorySourceEvidence, InventorySourceStatus, InventoryUpdate, MappedMember,
     MediaCatalogSnapshot, MediaMapping, MediaVersionGroup, MediaVersionSourceObservation,
     ReconciliationGeneration, VersionCoverage,
 };
-
-#[derive(Debug)]
-struct ActiveMediaMember {
-    mapping_id: i64,
-    virtual_media_id: VirtualItemId,
-    server_id: ServerId,
-    group_id: Option<i64>,
-    aliases: BTreeSet<MediaAlias>,
-}
 
 /// The backend items behind one virtual ID.
 pub(crate) type Copies = Arc<[MappedMember]>;
@@ -50,7 +39,7 @@ pub(crate) struct MediaStorageService {
     /// joined server rows can change, so these follow the server registry.
     items: EpochCache<String, Copies>,
     version_groups: EpochCache<String, Option<MediaVersionGroup>>,
-    version_members: EpochCache<i64, Copies>,
+    version_members: EpochCache<(i64, Option<String>), Copies>,
     source_routes: EpochCache<(i64, String), Option<MediaMapping>>,
     episode_series: EpochCache<(String, String), Option<String>>,
     detail_routes: EpochCache<(String, String), Option<(MediaVersionGroup, MediaMapping)>>,
@@ -103,5 +92,7 @@ impl MediaStorageService {
 
 const IDLE: Duration = Duration::from_secs(60 * 30);
 
+#[cfg(test)]
+mod sharing_tests;
 #[cfg(test)]
 mod tests;

@@ -268,13 +268,14 @@ impl PlaybackRegistry {
         });
     }
 
-    pub(crate) async fn sessions_for_user(&self, user_id: &UserId) -> Vec<PlaybackSession> {
-        self.live_sessions()
-            .await
-            .iter()
-            .filter(|tracked| &tracked.session.user_id == user_id)
-            .map(|tracked| tracked.session.clone())
-            .collect()
+    /// The live sessions that match, latest first.
+    pub(crate) async fn sessions(
+        &self,
+        matches: impl Fn(&PlaybackSession) -> bool,
+    ) -> Vec<PlaybackSession> {
+        let sessions = self.live_sessions().await;
+        let sessions = sessions.iter().rev().map(|tracked| &tracked.session);
+        sessions.filter(|s| matches(s)).cloned().collect()
     }
 
     /// Live IDs are backend-local, and may collide across servers. Keep their
@@ -472,14 +473,7 @@ impl PlaybackRegistry {
         item_id: &VirtualItemId,
     ) -> Vec<PlaybackSession> {
         let item_id = item_id.normalized();
-        let sessions = self.live_sessions().await;
-
-        sessions
-            .iter()
-            .rev()
-            .filter(|tracked| tracked.session.item_id == item_id)
-            .map(|tracked| tracked.session.clone())
-            .collect()
+        self.sessions(|session| session.item_id == item_id).await
     }
 
     pub(crate) async fn remove_revisioned_session(&self, binding: &RevisionedPlaybackSession) {
@@ -561,7 +555,7 @@ mod tests {
             .is_some());
         assert_eq!(
             storage
-                .sessions_for_user(&alternate.as_str().into())
+                .sessions(|session| session.user_id == alternate.as_str().into())
                 .await
                 .len(),
             1

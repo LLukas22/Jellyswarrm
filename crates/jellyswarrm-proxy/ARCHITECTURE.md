@@ -109,7 +109,7 @@ of them imports `handlers/` or `ui/`.
 | `auth/` | Local users, credentials, API keys, backend authorization sessions (`auth/service/authorization_sessions.rs`), backend account mappings and Quick Connect. `auth/temporary_login.rs` owns short-lived backend logins for administration, validation and account sync: whoever opens one closes it. `auth/federation.rs` creates and deletes a user's accounts on the backends with them. |
 | `servers/` | Backend registration, addresses, health and stable server ordering. |
 | `libraries/` | Virtual library groups and their backend members. |
-| `media/` | Media grouping and deduplication rules, virtual ID mappings, versions and catalog inventory. |
+| `media/` | Media grouping and deduplication rules, virtual ID mappings, versions and catalog inventory. See [below](#media-identities). |
 | `statistics/` | What each host holds, for the admin statistics: items from the indexer's copies, sizes and formats from explicit scans, and the title ranking. |
 | `bandwidth/` | Observed connection speeds. Meters and playback reports feed it. `BandwidthService` returns the best estimate per device (`devices`) and per backend (`backends`). |
 | `playback.rs` | Playback-session and stream bindings that keep later requests on the right backend. |
@@ -120,6 +120,26 @@ Three kinds of "session" exist and are kept apart by name:
 **authorization sessions** (`auth`) hold backend tokens per login and backend mapping,
 **playback sessions** (`playback.rs`) track *where media is playing*, and
 **client sessions** (`client_sessions/`) track *which clients are connected*.
+
+### Media identities
+
+Every item of a backend has a virtual ID, and a title with copies on several
+backends has one more for all of them. **Both are the same for every user.**
+`media/storage/` keeps them in these tables, which hold more than movies despite
+their names:
+
+| Table | Holds | Per user? |
+|---|---|---|
+| `media_mappings` | An item of a backend and its virtual ID. | no |
+| `movie_catalog_scopes` | The views in which copies are matched, such as `catalog:all`, `automatic:<library>` or `aggregate:<show>`. A title can have another ID in another view. | no |
+| `movie_version_members`, `movie_version_aliases` | The items of a view and their provider IDs. | no |
+| `movie_version_groups`, `_group_ids`, `_group_aliases` | Titles with several copies, their IDs and provider IDs. An ID from before two groups were merged leads to the remaining one. | no |
+| `movie_version_sources` | Which copy has which version. | no |
+| `movie_catalog_sources`, `movie_catalog_sightings` | Lists of the items a backend reported. The library index has one per access, and a direct answer of the backend belongs to the user who asked. | only direct answers |
+| `movie_catalog_viewers`, `movie_catalog_viewer_sources` | Which of these lists a user reads. | yes |
+
+So a user costs a few rows, not a copy of the catalog. The lists decide which
+copies of a title somebody gets, and whether they are shown as one item.
 
 ## Talking to backends
 

@@ -74,7 +74,7 @@ async fn translation_uses_the_best_copy_on_a_server_with_several() {
     let members = fixture
         .state
         .media_storage
-        .copies(&fixture.aggregate.as_str().into())
+        .copies(&fixture.aggregate.as_str().into(), None)
         .await
         .unwrap();
     let member = &members[0];
@@ -199,7 +199,7 @@ async fn fixture() -> Fixture {
             sources.push(source.virtual_media_id.into_string());
         }
         snapshots.push(MediaCatalogSnapshot {
-            as_of: None,
+            indexed: None,
             source_key: upstream.uri(),
             server_id: server.id,
             complete: true,
@@ -215,7 +215,7 @@ async fn fixture() -> Fixture {
         .unwrap();
     let assignments = state
         .media_storage
-        .reconcile_media_catalog("automatic:library:viewer", generation, &snapshots, true)
+        .reconcile_media_catalog("automatic:library", "viewer", generation, &snapshots, true)
         .await
         .unwrap();
     let aggregate = assignments[&owners[0].as_str().into()]
@@ -229,7 +229,7 @@ async fn fixture() -> Fixture {
         .unwrap();
     let members = state
         .media_storage
-        .get_media_version_members(group.id)
+        .get_media_version_members(group.id, None)
         .await
         .unwrap();
     let observations = owners
@@ -512,7 +512,7 @@ async fn aggregate_source_from_any_scope_names_no_version() {
             })
             .collect();
         snapshots.push(MediaCatalogSnapshot {
-            as_of: None,
+            indexed: None,
             source_key: upstream.uri(),
             server_id: server.id,
             complete: true,
@@ -528,7 +528,7 @@ async fn aggregate_source_from_any_scope_names_no_version() {
     let assignments = fixture
         .state
         .media_storage
-        .reconcile_media_catalog("resume:viewer:", generation, &snapshots, true)
+        .reconcile_media_catalog("resume:", "viewer", generation, &snapshots, true)
         .await
         .unwrap();
     let same_copies = assignments[&fixture.owners[0].as_str().into()]
@@ -622,7 +622,7 @@ async fn remember_best_on_backend_1(fixture: &Fixture) {
     fixture
         .state
         .version_hints
-        .remember_best(group.id, fixture.sessions[1].1.id)
+        .remember_best("viewer", group.id, fixture.sessions[1].1.id)
         .await;
 }
 
@@ -795,7 +795,7 @@ async fn invalid_successful_negotiation_does_not_commit_playback_binding() {
         assert!(fixture
             .state
             .playback_registry
-            .sessions_for_user(&"viewer".into())
+            .sessions(|_| true)
             .await
             .is_empty());
     }
@@ -953,7 +953,7 @@ async fn shared_explicit_source_plan_never_falls_back_from_offline_owner() {
     assert!(fixture
         .state
         .playback_registry
-        .sessions_for_user(&"viewer".into())
+        .sessions(|_| true)
         .await
         .is_empty());
     for upstream in &fixture.upstreams {

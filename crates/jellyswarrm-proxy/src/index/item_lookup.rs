@@ -52,6 +52,7 @@ impl RequestedItems {
             })
             .collect::<Vec<_>>();
         let media = &state.media_storage;
+        let viewer = Some(request.context.viewer_key());
         let mut seen = HashSet::new();
         let mut entries = Vec::new();
         for id in ids.into_iter().filter(|id| seen.insert(id.clone())) {
@@ -63,7 +64,7 @@ impl RequestedItems {
                 VirtualLibraryResolution::Resolved(library) => {
                     (library.members, Some(library.name))
                 }
-                _ => (media.copies(&id.as_str().into()).await?, None),
+                _ => (media.copies(&id.as_str().into(), viewer).await?, None),
             };
             let scope = request.context.access_scope();
             let visible = scope.is_some_and(|scope| {
@@ -281,7 +282,6 @@ impl RequestedItems {
                 state,
                 items.iter_mut().map(|item| &mut item.item),
                 scope.user_id(),
-                None,
             )
             .await?;
         }

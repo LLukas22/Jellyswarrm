@@ -79,7 +79,7 @@ async fn fixture() -> (Fixture, Vec<String>, Vec<String>) {
     for item in &items {
         catalog(&f, &format!("/Items/{item}")).await;
         let id = item.as_str().into();
-        let copies = f.state.media_storage.copies(&id).await.unwrap();
+        let copies = f.state.media_storage.copies(&id, None).await.unwrap();
         let member = copies.iter().find(|member| {
             member.server.url.as_str().trim_end_matches('/') == f.upstreams[1].uri()
         });
@@ -281,7 +281,7 @@ async fn failed_or_preview_negotiation_does_not_change_episode_server_preference
     let first_source = f
         .state
         .media_storage
-        .copies(&items[1].as_str().into())
+        .copies(&items[1].as_str().into(), None)
         .await
         .unwrap()
         .iter()

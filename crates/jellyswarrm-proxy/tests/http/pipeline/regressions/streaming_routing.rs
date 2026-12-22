@@ -124,7 +124,7 @@ async fn ambiguous_implicit_delivery_preserves_deterministic_mapping_default() {
     let members = f
         .state
         .media_storage
-        .copies(&aggregate.as_str().into())
+        .copies(&aggregate.as_str().into(), None)
         .await
         .unwrap();
     let default = members

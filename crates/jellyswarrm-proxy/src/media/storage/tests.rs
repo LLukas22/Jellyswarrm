@@ -20,14 +20,17 @@ async fn foreign_key_pool() -> SqlitePool {
         .unwrap()
 }
 
-async fn migrated_service() -> (SqlitePool, MediaStorageService) {
+pub(super) async fn migrated_service() -> (SqlitePool, MediaStorageService) {
     let pool = foreign_key_pool().await;
     MIGRATOR.run(&pool).await.unwrap();
     let service = MediaStorageService::new(pool.clone());
     (pool, service)
 }
 
-fn tmdb_movie_observation(virtual_media_id: &str, provider_id: &str) -> MediaObservation {
+pub(super) fn tmdb_movie_observation(
+    virtual_media_id: &str,
+    provider_id: &str,
+) -> MediaObservation {
     MediaObservation {
         virtual_media_id: virtual_media_id.into(),
         kind: MediaKind::Movie,
@@ -39,7 +42,7 @@ fn tmdb_movie_observation(virtual_media_id: &str, provider_id: &str) -> MediaObs
     }
 }
 
-async fn assert_no_foreign_key_violations(pool: &SqlitePool) {
+pub(super) async fn assert_no_foreign_key_violations(pool: &SqlitePool) {
     let violations = sqlx::query("PRAGMA foreign_key_check")
         .fetch_all(pool)
         .await
@@ -61,16 +64,16 @@ async fn episode_continuity_parent_uses_persisted_viewer_scoped_unambiguous_iden
         );
     }
     let mut aggregate = String::new();
-    for (scope, parent) in [
-        ("aggregate:show:alice", "alice-show"),
-        ("aggregate:show:bob", "bob-show"),
+    for (scope, viewer, parent) in [
+        ("aggregate:one", "alice", "alice-show"),
+        ("aggregate:two", "bob", "bob-show"),
     ] {
         let episode = serde_json::from_value(serde_json::json!({
             "Id":"episode", "Type":"Episode", "ParentIndexNumber":1, "IndexNumber":1
         }))
         .unwrap();
         let snapshots = vec![MediaCatalogSnapshot {
-            as_of: None,
+            indexed: None,
             source_key: "episodes".into(),
             server_id: server.id,
             complete: false,
@@ -85,19 +88,19 @@ async fn episode_continuity_parent_uses_persisted_viewer_scoped_unambiguous_iden
         }];
         let generation = service.begin_media_reconciliation().await.unwrap();
         let groups = service
-            .reconcile_media_catalog(scope, generation, &snapshots, false)
+            .reconcile_media_catalog(scope, viewer, generation, &snapshots, false)
             .await
             .unwrap();
         let id = &groups[&members[0].virtual_media_id].virtual_media_id;
         assert_eq!(
             service
-                .get_episode_series_id(id, scope.rsplit(':').next().unwrap())
+                .get_episode_series_id(id, viewer)
                 .await
                 .unwrap()
                 .as_deref(),
             Some(parent)
         );
-        if scope.ends_with("alice") {
+        if viewer == "alice" {
             aggregate = id.as_str().to_owned();
         }
     }
@@ -140,10 +143,11 @@ async fn episode_continuity_parent_uses_persisted_viewer_scoped_unambiguous_iden
     let generation = service.begin_media_reconciliation().await.unwrap();
     service
         .reconcile_media_catalog(
-            "aggregate:other:alice",
+            "aggregate:other",
+            "alice",
             generation,
             &[MediaCatalogSnapshot {
-                as_of: None,
+                indexed: None,
                 source_key: "other".into(),
                 server_id: server.id,
                 complete: false,
@@ -171,7 +175,7 @@ async fn episode_continuity_parent_uses_persisted_viewer_scoped_unambiguous_iden
 #[tokio::test]
 async fn inventory_authority_requires_matching_source_identity_and_nonempty_coverage() {
     let snapshot = || MediaCatalogSnapshot {
-        as_of: None,
+        indexed: None,
         source_key: "source".into(),
         server_id: ServerId::new(1),
         complete: true,
@@ -242,7 +246,7 @@ async fn validated_inventory_keeps_observations_bounded_and_missing_sources_non_
             .await
             .unwrap();
         snapshots.push(MediaCatalogSnapshot {
-            as_of: None,
+            indexed: None,
             source_key: format!("source-{}", server.id),
             server_id: server.id,
             complete: false,
@@ -272,7 +276,7 @@ async fn validated_inventory_keeps_observations_bounded_and_missing_sources_non_
     )
     .unwrap();
     service
-        .apply_inventory_update("authority", generation, update)
+        .apply_inventory_update("authority", "viewer", generation, update)
         .await
         .unwrap();
     let empty = snapshots
@@ -303,7 +307,7 @@ async fn validated_inventory_keeps_observations_bounded_and_missing_sources_non_
             .unwrap(),
         };
         service
-            .apply_inventory_update("authority", generation, update)
+            .apply_inventory_update("authority", "viewer", generation, update)
             .await
             .unwrap();
         assert_eq!(count().fetch_one(&pool).await.unwrap(), 2);
@@ -319,7 +323,7 @@ async fn validated_inventory_keeps_observations_bounded_and_missing_sources_non_
     )
     .unwrap();
     service
-        .apply_inventory_update("authority", generation, update)
+        .apply_inventory_update("authority", "viewer", generation, update)
         .await
         .unwrap();
     assert_eq!(count().fetch_one(&pool).await.unwrap(), 1);
@@ -332,7 +336,7 @@ async fn validated_inventory_keeps_observations_bounded_and_missing_sources_non_
     )
     .unwrap();
     service
-        .apply_inventory_update("authority", generation, update)
+        .apply_inventory_update("authority", "viewer", generation, update)
         .await
         .unwrap();
     assert_eq!(count().fetch_one(&pool).await.unwrap(), 0);
@@ -371,16 +375,22 @@ async fn typed_inventory_removals_fence_old_scans_without_pruning_other_types() 
         aliases: BTreeSet::new(),
     });
     let snapshot = |observations, complete| MediaCatalogSnapshot {
-        as_of: None,
+        indexed: None,
         source_key: "library".into(),
         server_id: server.id,
         complete,
         observations,
     };
-    let scope = "configured:library:viewer";
+    let (scope, viewer) = ("configured:library", "viewer");
     let seed = service.begin_media_reconciliation().await.unwrap();
     service
-        .reconcile_media_catalog(scope, seed, &[snapshot(observations.clone(), true)], true)
+        .reconcile_media_catalog(
+            scope,
+            viewer,
+            seed,
+            &[snapshot(observations.clone(), true)],
+            true,
+        )
         .await
         .unwrap();
     let old_full = service.begin_media_reconciliation().await.unwrap();
@@ -388,6 +398,7 @@ async fn typed_inventory_removals_fence_old_scans_without_pruning_other_types() 
     service
         .reconcile_inventory(
             scope,
+            viewer,
             movie_refresh,
             &[snapshot(vec![], true)],
             true,
@@ -401,6 +412,7 @@ async fn typed_inventory_removals_fence_old_scans_without_pruning_other_types() 
         service
             .reconcile_media_catalog(
                 scope,
+                viewer,
                 old_full,
                 &[snapshot(observations.clone(), complete)],
                 complete,
@@ -408,7 +420,7 @@ async fn typed_inventory_removals_fence_old_scans_without_pruning_other_types() 
             .await
             .unwrap();
     }
-    let kinds: Vec<(String,)> = sqlx::query_as("SELECT member.media_kind FROM movie_catalog_sightings sighting JOIN movie_version_members member ON member.scope_id = sighting.scope_id AND member.media_mapping_id = sighting.media_mapping_id ORDER BY member.media_kind")
+    let kinds: Vec<(String,)> = sqlx::query_as("SELECT member.media_kind FROM movie_catalog_active active JOIN movie_version_members member USING (scope_id, media_mapping_id) ORDER BY member.media_kind")
         .fetch_all(&pool).await.unwrap();
     assert_eq!(
         kinds,
@@ -429,6 +441,7 @@ async fn typed_inventory_removals_fence_old_scans_without_pruning_other_types() 
     service
         .reconcile_media_catalog(
             scope,
+            viewer,
             recovered,
             &[snapshot(vec![observations[0].clone()], false)],
             false,
@@ -438,6 +451,7 @@ async fn typed_inventory_removals_fence_old_scans_without_pruning_other_types() 
     service
         .reconcile_inventory(
             scope,
+            viewer,
             delayed,
             &[snapshot(vec![], true)],
             false,
@@ -456,31 +470,13 @@ async fn typed_inventory_removals_fence_old_scans_without_pruning_other_types() 
 #[tokio::test]
 async fn typed_inventory_migration_preserves_ids_and_backfills_existing_members() {
     let (pool, service) = migrated_service().await;
-    let server = create_test_server_with_url(&pool, "http://upgrade:8096").await;
-    let mapping = service
-        .get_or_create_media_mapping(&"movie".into(), &server)
-        .await
-        .unwrap();
+    let mut snapshots = copies_of_a_movie(&pool, &service, &["upgrade", "sibling"]).await;
     let generation = service.begin_media_reconciliation().await.unwrap();
     let groups = service
-        .reconcile_media_catalog(
-            "configured:library:viewer",
-            generation,
-            &[MediaCatalogSnapshot {
-                as_of: None,
-                source_key: "library".into(),
-                server_id: server.id,
-                complete: true,
-                observations: vec![tmdb_movie_observation(
-                    mapping.virtual_media_id.as_str(),
-                    "42",
-                )],
-            }],
-            true,
-        )
+        .reconcile_media_catalog("configured:library", "viewer", generation, &snapshots, true)
         .await
         .unwrap();
-    let id = &groups[&mapping.virtual_media_id].virtual_media_id;
+    let id = &groups[&snapshots[0].observations[0].virtual_media_id].virtual_media_id;
     MIGRATOR.undo(&pool, 20260926010000).await.unwrap();
     // Exercise the legacy unqualified movie-provider representation as well.
     sqlx::query("UPDATE movie_version_aliases SET provider = 'tmdb'")
@@ -488,38 +484,57 @@ async fn typed_inventory_migration_preserves_ids_and_backfills_existing_members(
         .await
         .unwrap();
     MIGRATOR.run(&pool).await.unwrap();
-    assert_eq!(service.copies(id).await.unwrap().len(), 1);
-    let (kind,): (String,) = sqlx::query_as("SELECT media_kind FROM movie_version_members")
-        .fetch_one(&pool)
+    assert_eq!(service.copies(id, None).await.unwrap().len(), 2);
+    let kinds: Vec<String> = sqlx::query_scalar("SELECT media_kind FROM movie_version_members")
+        .fetch_all(&pool)
         .await
         .unwrap();
-    assert_eq!(kind, "movie");
+    assert_eq!(kinds, ["movie", "movie"]);
+    for snapshot in &mut snapshots {
+        snapshot.observations.clear();
+    }
     let generation = service.begin_media_reconciliation().await.unwrap();
     service
         .reconcile_inventory(
-            "configured:library:viewer",
+            "configured:library",
+            "viewer",
             generation,
-            &[MediaCatalogSnapshot {
-                as_of: None,
-                source_key: "library".into(),
-                server_id: server.id,
-                complete: true,
-                observations: vec![],
-            }],
+            &snapshots,
             false,
             &BTreeSet::from([MediaKind::Movie]),
         )
         .await
         .unwrap();
-    assert!(service.copies(id).await.unwrap().is_empty());
+    assert!(service.copies(id, None).await.unwrap().is_empty());
     assert_no_foreign_key_violations(&pool).await;
+}
+
+/// One movie on each of `servers`, as their libraries list it.
+pub(super) async fn copies_of_a_movie(
+    pool: &SqlitePool,
+    service: &MediaStorageService,
+    servers: &[&str],
+) -> Vec<MediaCatalogSnapshot> {
+    let mut snapshots = Vec::new();
+    for name in servers {
+        let server = create_test_server_with_url(pool, &format!("http://{name}:8096")).await;
+        let copy = service.virtual_media_id("movie", &server).await.unwrap();
+        snapshots.push(MediaCatalogSnapshot {
+            indexed: None,
+            source_key: (*name).into(),
+            server_id: server.id,
+            complete: true,
+            observations: vec![tmdb_movie_observation(&copy, "42")],
+        });
+    }
+    snapshots
 }
 
 async fn create_test_server(pool: &SqlitePool) -> Server {
     create_test_server_with_url(pool, "http://localhost:8096").await
 }
 
-async fn create_test_server_with_url(pool: &SqlitePool, url: &str) -> Server {
+pub(super) async fn create_test_server_with_url(pool: &SqlitePool, url: &str) -> Server {
     let now = chrono::Utc::now();
     let result = sqlx::query(
         r#"
@@ -548,6 +563,7 @@ async fn create_test_server_with_url(pool: &SqlitePool, url: &str) -> Server {
 #[tokio::test]
 async fn playback_source_observations_preserve_siblings_and_respect_full_refresh_generations() {
     let (pool, service) = migrated_service().await;
+    let mut snapshots = copies_of_a_movie(&pool, &service, &["sibling"]).await;
     let server = create_test_server(&pool).await;
     let owner = service
         .get_or_create_media_mapping(&"owner".into(), &server)
@@ -561,23 +577,19 @@ async fn playback_source_observations_preserve_siblings_and_respect_full_refresh
         .get_or_create_media_mapping(&"source-b".into(), &server)
         .await
         .unwrap();
+    snapshots.push(MediaCatalogSnapshot {
+        indexed: None,
+        source_key: "library".into(),
+        server_id: server.id,
+        complete: true,
+        observations: vec![tmdb_movie_observation(
+            owner.virtual_media_id.as_str(),
+            "42",
+        )],
+    });
     let initial = service.begin_media_reconciliation().await.unwrap();
     let groups = service
-        .reconcile_media_catalog(
-            "scope",
-            initial,
-            &[MediaCatalogSnapshot {
-                as_of: None,
-                source_key: "library".into(),
-                server_id: server.id,
-                complete: true,
-                observations: vec![tmdb_movie_observation(
-                    owner.virtual_media_id.as_str(),
-                    "42",
-                )],
-            }],
-            true,
-        )
+        .reconcile_media_catalog("scope", "viewer", initial, &snapshots, true)
         .await
         .unwrap();
     let group = service
@@ -682,7 +694,7 @@ async fn parent_navigation_accepts_filtered_subsets_but_rejects_incomparable_gro
             .await
             .unwrap();
         snapshots.push(MediaCatalogSnapshot {
-            as_of: None,
+            indexed: None,
             source_key: server.url.to_string(),
             server_id: server.id,
             complete: false,
@@ -700,13 +712,14 @@ async fn parent_navigation_accepts_filtered_subsets_but_rejects_incomparable_gro
     let member = &snapshots[0].observations[0].virtual_media_id;
     let generation = service.begin_media_reconciliation().await.unwrap();
     service
-        .reconcile_media_catalog("search:viewer:", generation, &snapshots[..2], false)
+        .reconcile_media_catalog("search:", "viewer", generation, &snapshots[..2], false)
         .await
         .unwrap();
     let generation = service.begin_media_reconciliation().await.unwrap();
     service
         .reconcile_media_catalog(
-            "latest:viewer:",
+            "latest:",
+            "viewer",
             generation,
             &[snapshots[0].clone(), snapshots[2].clone()],
             false,
@@ -714,18 +727,24 @@ async fn parent_navigation_accepts_filtered_subsets_but_rejects_incomparable_gro
         .await
         .unwrap();
     assert!(service
-        .get_media_parent_group_id(member, "viewer", None)
+        .get_media_parent_group_id(member, Some("viewer"), None)
         .await
         .unwrap()
         .is_none());
     let generation = service.begin_media_reconciliation().await.unwrap();
     let groups = service
-        .reconcile_media_catalog("configured:library:viewer", generation, &snapshots, false)
+        .reconcile_media_catalog(
+            "configured:library",
+            "viewer",
+            generation,
+            &snapshots,
+            false,
+        )
         .await
         .unwrap();
     assert_eq!(
         service
-            .get_media_parent_group_id(member, "viewer", None)
+            .get_media_parent_group_id(member, Some("viewer"), None)
             .await
             .unwrap()
             .as_ref()
@@ -733,7 +752,7 @@ async fn parent_navigation_accepts_filtered_subsets_but_rejects_incomparable_gro
         Some(groups[member].virtual_media_id.as_str())
     );
     assert!(service
-        .get_media_parent_group_id(member, "another-viewer", None)
+        .get_media_parent_group_id(member, Some("another-viewer"), None)
         .await
         .unwrap()
         .is_none());
@@ -816,7 +835,7 @@ async fn check_older_full_catalog(from_index: bool) {
         ));
     }
     let snapshot = |observations, complete| MediaCatalogSnapshot {
-        as_of: None,
+        indexed: None,
         source_key: "source".to_string(),
         server_id: server.id,
         complete,
@@ -826,6 +845,7 @@ async fn check_older_full_catalog(from_index: bool) {
     service
         .reconcile_media_catalog(
             "scope",
+            "viewer",
             initial,
             &[snapshot(vec![observations[3].clone()], true)],
             true,
@@ -839,6 +859,7 @@ async fn check_older_full_catalog(from_index: bool) {
     service
         .reconcile_media_catalog(
             "scope",
+            "viewer",
             newer,
             &[snapshot(vec![changed, observations[2].clone()], false)],
             false,
@@ -849,11 +870,13 @@ async fn check_older_full_catalog(from_index: bool) {
     let mut full = snapshot(observations[..2].to_vec(), true);
     let mut build = older;
     if from_index {
-        full.as_of = Some(older);
+        let audience = 7;
+        let as_of = older;
+        full.indexed = Some(Indexed { as_of, audience });
         build = service.begin_media_reconciliation().await.unwrap();
     }
     let merged = service
-        .reconcile_media_catalog("scope", build, &[full], true)
+        .reconcile_media_catalog("scope", "viewer", build, &[full], true)
         .await
         .unwrap();
     assert!(
@@ -867,7 +890,7 @@ async fn check_older_full_catalog(from_index: bool) {
     );
     assert!(!merged.contains_key(&observations[3].virtual_media_id));
     let generations: Vec<(String, i64, i64)> = sqlx::query_as(
-        "SELECT mapping.original_media_id, sighting.generation, member.aliases_generation FROM movie_catalog_sightings sighting JOIN media_mappings mapping ON mapping.id = sighting.media_mapping_id JOIN movie_version_members member ON member.scope_id = sighting.scope_id AND member.media_mapping_id = sighting.media_mapping_id ORDER BY mapping.original_media_id",
+        "SELECT mapping.original_media_id, sighting.generation, member.aliases_generation FROM movie_catalog_sightings sighting JOIN media_mappings mapping ON mapping.id = sighting.media_mapping_id JOIN movie_version_members member ON member.media_mapping_id = sighting.media_mapping_id ORDER BY mapping.original_media_id",
     ).fetch_all(&pool).await.unwrap();
     assert_eq!(
         generations,
@@ -877,8 +900,8 @@ async fn check_older_full_catalog(from_index: bool) {
             ("shared".to_string(), newer.as_i64(), newer.as_i64())
         ]
     );
-    let watermarks: (i64, i64) = sqlx::query_as("SELECT scope.committed_generation, source.committed_generation FROM movie_catalog_scopes scope JOIN movie_catalog_sources source ON source.scope_id = scope.id WHERE scope.scope_key = 'scope'").fetch_one(&pool).await.unwrap();
-    assert_eq!(watermarks, (newer.max(build).as_i64(), older.as_i64()));
+    let watermarks: (i64, i64) = sqlx::query_as("SELECT viewer.sources_generation, MAX(listed.committed_generation) FROM movie_catalog_viewers viewer JOIN movie_catalog_viewer_sources reads ON reads.viewer_id = viewer.id JOIN movie_catalog_type_generations listed USING (source_id)").fetch_one(&pool).await.unwrap();
+    assert_eq!(watermarks, (build.as_i64(), older.as_i64()));
 }
 
 #[tokio::test]
@@ -890,7 +913,7 @@ async fn stale_catalogs_cannot_revive_newer_full_removals() {
         .await
         .unwrap();
     let mut snapshot = MediaCatalogSnapshot {
-        as_of: None,
+        indexed: None,
         source_key: "source".to_string(),
         server_id: server.id,
         complete: true,
@@ -901,24 +924,24 @@ async fn stale_catalogs_cannot_revive_newer_full_removals() {
     };
     let initial = service.begin_media_reconciliation().await.unwrap();
     service
-        .reconcile_media_catalog("scope", initial, &[snapshot.clone()], true)
+        .reconcile_media_catalog("scope", "viewer", initial, &[snapshot.clone()], true)
         .await
         .unwrap();
     let older = service.begin_media_reconciliation().await.unwrap();
     let newer = service.begin_media_reconciliation().await.unwrap();
     let empty = MediaCatalogSnapshot {
-        as_of: None,
+        indexed: None,
         observations: vec![],
         ..snapshot.clone()
     };
     service
-        .reconcile_media_catalog("scope", newer, &[empty], true)
+        .reconcile_media_catalog("scope", "viewer", newer, &[empty], true)
         .await
         .unwrap();
     for complete in [true, false] {
         snapshot.complete = complete;
         let groups = service
-            .reconcile_media_catalog("scope", older, &[snapshot.clone()], false)
+            .reconcile_media_catalog("scope", "viewer", older, &[snapshot.clone()], false)
             .await
             .unwrap();
         assert!(groups.is_empty());
@@ -949,7 +972,7 @@ async fn overlapping_catalog_sources_have_independent_freshness() {
             .await
             .unwrap();
         snapshots.push(MediaCatalogSnapshot {
-            as_of: None,
+            indexed: None,
             source_key: server.id.to_string(),
             server_id: server.id,
             complete: true,
@@ -963,11 +986,11 @@ async fn overlapping_catalog_sources_have_independent_freshness() {
     let middle = service.begin_media_reconciliation().await.unwrap();
     let newer = service.begin_media_reconciliation().await.unwrap();
     service
-        .reconcile_media_catalog("scope", newer, &snapshots[1..], false)
+        .reconcile_media_catalog("scope", "viewer", newer, &snapshots[1..], false)
         .await
         .unwrap();
     let merged = service
-        .reconcile_media_catalog("scope", older, &snapshots[..1], true)
+        .reconcile_media_catalog("scope", "viewer", older, &snapshots[..1], true)
         .await
         .unwrap();
     assert_eq!(merged.len(), 2);
@@ -980,7 +1003,7 @@ async fn overlapping_catalog_sources_have_independent_freshness() {
     alternate.source_key = "alternate".to_string();
     alternate.observations[0].aliases.clear();
     let merged = service
-        .reconcile_media_catalog("scope", middle, &[alternate], false)
+        .reconcile_media_catalog("scope", "viewer", middle, &[alternate], false)
         .await
         .unwrap();
     assert_eq!(merged.len(), 2);
@@ -992,11 +1015,11 @@ async fn overlapping_catalog_sources_have_independent_freshness() {
     let stale = service.begin_media_reconciliation().await.unwrap();
     let prune = service.begin_media_reconciliation().await.unwrap();
     service
-        .reconcile_media_catalog("scope", prune, &snapshots[..1], true)
+        .reconcile_media_catalog("scope", "viewer", prune, &snapshots[..1], true)
         .await
         .unwrap();
     let merged = service
-        .reconcile_media_catalog("scope", stale, &snapshots, true)
+        .reconcile_media_catalog("scope", "viewer", stale, &snapshots, true)
         .await
         .unwrap();
     assert_eq!(merged.len(), 1);
@@ -1028,7 +1051,7 @@ async fn detail_routes_require_equivalent_viewer_scopes() {
             .await
             .unwrap();
         snapshots.push(MediaCatalogSnapshot {
-            as_of: None,
+            indexed: None,
             source_key: server.url.to_string(),
             server_id: server.id,
             complete: true,
@@ -1045,14 +1068,14 @@ async fn detail_routes_require_equivalent_viewer_scopes() {
         FirstViewerScope,
         EquivalentViewerScope,
     }
-    for (phase, scope) in [
-        (Phase::OtherViewer, "configured:library:other"),
-        (Phase::FirstViewerScope, "automatic:library:viewer"),
-        (Phase::EquivalentViewerScope, "latest:viewer:"),
+    for (phase, scope, viewer) in [
+        (Phase::OtherViewer, "configured:library", "other"),
+        (Phase::FirstViewerScope, "automatic:library", "viewer"),
+        (Phase::EquivalentViewerScope, "latest:", "viewer"),
     ] {
         let generation = service.begin_media_reconciliation().await.unwrap();
         let assignments = service
-            .reconcile_media_catalog(scope, generation, &snapshots, true)
+            .reconcile_media_catalog(scope, viewer, generation, &snapshots, true)
             .await
             .unwrap();
         let group = service
@@ -1103,35 +1126,19 @@ async fn detail_routes_require_equivalent_viewer_scopes() {
                 .is_none());
         }
         if phase == Phase::FirstViewerScope {
-            for (update, disabled) in [
-                (
-                    "UPDATE movie_version_groups SET ambiguous = ? WHERE id = ?",
-                    1,
-                ),
-                (
-                    "UPDATE movie_version_groups SET published = ? WHERE id = ?",
-                    0,
-                ),
-            ] {
-                sqlx::query(update)
-                    .bind(disabled)
+            for published in [false, true] {
+                sqlx::query("UPDATE movie_version_groups SET published = ? WHERE id = ?")
+                    .bind(published)
                     .bind(group.id)
                     .execute(&pool)
                     .await
                     .unwrap();
                 crate::persistence::epochs::MEDIA_VERSIONS.bump();
-                assert!(service
+                let route = service
                     .get_media_version_detail_route(&source.virtual_media_id, "viewer")
                     .await
-                    .unwrap()
-                    .is_none());
-                sqlx::query(update)
-                    .bind(1 - disabled)
-                    .bind(group.id)
-                    .execute(&pool)
-                    .await
                     .unwrap();
-                crate::persistence::epochs::MEDIA_VERSIONS.bump();
+                assert_eq!(route.is_some(), published);
             }
         }
         if phase == Phase::EquivalentViewerScope {
@@ -1139,7 +1146,8 @@ async fn detail_routes_require_equivalent_viewer_scopes() {
             // the larger group merely because it was encountered first.
             sqlx::query(
                 "DELETE FROM movie_catalog_sightings WHERE media_mapping_id != ?2
-                 AND scope_id = (SELECT scope_id FROM movie_version_groups WHERE id = ?1)",
+                 AND source_id IN (SELECT source.id FROM movie_catalog_sources source
+                    JOIN movie_version_groups g ON g.scope_id = source.scope_id WHERE g.id = ?1)",
             )
             .bind(group.id)
             .bind(owner.id)
@@ -1163,7 +1171,7 @@ async fn detail_routes_require_equivalent_viewer_scopes() {
             snapshots[1].observations[0].virtual_media_id = other_owner.virtual_media_id.clone();
             let generation = service.begin_media_reconciliation().await.unwrap();
             let assignments = service
-                .reconcile_media_catalog(scope, generation, &snapshots, true)
+                .reconcile_media_catalog(scope, viewer, generation, &snapshots, true)
                 .await
                 .unwrap();
             let other_group = service
@@ -1218,18 +1226,19 @@ async fn media_groups_have_stable_ids_and_exact_source_routes() {
     let generation = service.begin_media_reconciliation().await.unwrap();
     let assignments = service
         .reconcile_media_catalog(
-            "configured:library:user",
+            "configured:library",
+            "user",
             generation,
             &[
                 MediaCatalogSnapshot {
-                    as_of: None,
+                    indexed: None,
                     source_key: "primary:library".to_string(),
                     server_id: primary.id,
                     complete: true,
                     observations: vec![primary_observation.clone()],
                 },
                 MediaCatalogSnapshot {
-                    as_of: None,
+                    indexed: None,
                     source_key: "sibling:library".to_string(),
                     server_id: sibling.id,
                     complete: true,
@@ -1253,20 +1262,20 @@ async fn media_groups_have_stable_ids_and_exact_source_routes() {
     // not borrow an aggregate from another viewer's catalog.
     assert_eq!(
         service
-            .get_media_parent_group_id(&primary_mapping.virtual_media_id, "user", None)
+            .get_media_parent_group_id(&primary_mapping.virtual_media_id, Some("user"), None)
             .await
             .unwrap(),
         Some(aggregate_id.clone())
     );
     assert_eq!(
         service
-            .get_media_parent_group_id(&sibling_mapping.virtual_media_id, "user", None)
+            .get_media_parent_group_id(&sibling_mapping.virtual_media_id, Some("user"), None)
             .await
             .unwrap(),
         Some(aggregate_id.clone())
     );
     assert!(service
-        .get_media_parent_group_id(&primary_mapping.virtual_media_id, "other", None)
+        .get_media_parent_group_id(&primary_mapping.virtual_media_id, Some("other"), None)
         .await
         .unwrap()
         .is_none());
@@ -1278,7 +1287,7 @@ async fn media_groups_have_stable_ids_and_exact_source_routes() {
         .unwrap();
     assert_eq!(
         service
-            .get_media_version_members(group.id)
+            .get_media_version_members(group.id, None)
             .await
             .unwrap()
             .len(),
@@ -1318,10 +1327,11 @@ async fn media_groups_have_stable_ids_and_exact_source_routes() {
     let ambiguous_generation = service.begin_media_reconciliation().await.unwrap();
     let assignments = service
         .reconcile_media_catalog(
-            "configured:library:user",
+            "configured:library",
+            "user",
             ambiguous_generation,
             &[MediaCatalogSnapshot {
-                as_of: None,
+                indexed: None,
                 source_key: "sibling:library".to_string(),
                 server_id: sibling.id,
                 complete: false,
@@ -1336,10 +1346,11 @@ async fn media_groups_have_stable_ids_and_exact_source_routes() {
     let recovery_generation = service.begin_media_reconciliation().await.unwrap();
     let recovered = service
         .reconcile_media_catalog(
-            "configured:library:user",
+            "configured:library",
+            "user",
             recovery_generation,
             &[MediaCatalogSnapshot {
-                as_of: None,
+                indexed: None,
                 source_key: "sibling:library".to_string(),
                 server_id: sibling.id,
                 complete: true,
@@ -1357,10 +1368,11 @@ async fn media_groups_have_stable_ids_and_exact_source_routes() {
     let fresh_generation = service.begin_media_reconciliation().await.unwrap();
     service
         .reconcile_media_catalog(
-            "configured:library:user",
+            "configured:library",
+            "user",
             fresh_generation,
             &[MediaCatalogSnapshot {
-                as_of: None,
+                indexed: None,
                 source_key: "sibling:library".to_string(),
                 server_id: sibling.id,
                 complete: true,
@@ -1372,10 +1384,11 @@ async fn media_groups_have_stable_ids_and_exact_source_routes() {
         .unwrap();
     let stale = service
         .reconcile_media_catalog(
-            "configured:library:user",
+            "configured:library",
+            "user",
             stale_generation,
             &[MediaCatalogSnapshot {
-                as_of: None,
+                indexed: None,
                 source_key: "sibling:library".to_string(),
                 server_id: sibling.id,
                 complete: true,
@@ -1398,11 +1411,12 @@ async fn media_groups_have_stable_ids_and_exact_source_routes() {
     let replacement_generation = service.begin_media_reconciliation().await.unwrap();
     let replacements = service
         .reconcile_media_catalog(
-            "configured:library:user",
+            "configured:library",
+            "user",
             replacement_generation,
             &[
                 MediaCatalogSnapshot {
-                    as_of: None,
+                    indexed: None,
                     source_key: "primary:library".to_string(),
                     server_id: primary.id,
                     complete: true,
@@ -1412,7 +1426,7 @@ async fn media_groups_have_stable_ids_and_exact_source_routes() {
                     )],
                 },
                 MediaCatalogSnapshot {
-                    as_of: None,
+                    indexed: None,
                     source_key: "sibling:library".to_string(),
                     server_id: sibling.id,
                     complete: true,
@@ -1536,6 +1550,7 @@ async fn scoped_media_migration_preserves_legacy_aggregate_routes() {
 #[tokio::test]
 async fn removing_provider_ids_deletes_recorded_sources_only_in_the_current_scope() {
     let (pool, service) = migrated_service().await;
+    let sibling = copies_of_a_movie(&pool, &service, &["sibling"]).await;
     let server = create_test_server(&pool).await;
     let mapping = service
         .get_or_create_media_mapping(&"member".into(), &server)
@@ -1546,7 +1561,7 @@ async fn removing_provider_ids_deletes_recorded_sources_only_in_the_current_scop
         .await
         .unwrap();
     let mut snapshots = vec![MediaCatalogSnapshot {
-        as_of: None,
+        indexed: None,
         source_key: "library".to_string(),
         server_id: server.id,
         complete: true,
@@ -1555,11 +1570,12 @@ async fn removing_provider_ids_deletes_recorded_sources_only_in_the_current_scop
             "42",
         )],
     }];
+    snapshots.extend(sibling);
     let mut groups = Vec::new();
     for scope in ["scope-a", "scope-b"] {
         let generation = service.begin_media_reconciliation().await.unwrap();
         let assignments = service
-            .reconcile_media_catalog(scope, generation, &snapshots, true)
+            .reconcile_media_catalog(scope, "viewer", generation, &snapshots, true)
             .await
             .unwrap();
         let group = service
@@ -1592,7 +1608,7 @@ async fn removing_provider_ids_deletes_recorded_sources_only_in_the_current_scop
     snapshots[0].observations[0].aliases.clear();
     let generation = service.begin_media_reconciliation().await.unwrap();
     let assignments = service
-        .reconcile_media_catalog("scope-a", generation, &snapshots, true)
+        .reconcile_media_catalog("scope-a", "viewer", generation, &snapshots, true)
         .await
         .unwrap();
     assert!(!assignments.contains_key(&mapping.virtual_media_id));
@@ -1641,7 +1657,7 @@ async fn rebuilding_one_scope_does_not_move_another_scopes_source_routes() {
     let snapshots = || {
         vec![
             MediaCatalogSnapshot {
-                as_of: None,
+                indexed: None,
                 source_key: "primary:library".to_string(),
                 server_id: primary.id,
                 complete: true,
@@ -1651,7 +1667,7 @@ async fn rebuilding_one_scope_does_not_move_another_scopes_source_routes() {
                 )],
             },
             MediaCatalogSnapshot {
-                as_of: None,
+                indexed: None,
                 source_key: "sibling:library".to_string(),
                 server_id: sibling.id,
                 complete: true,
@@ -1663,10 +1679,10 @@ async fn rebuilding_one_scope_does_not_move_another_scopes_source_routes() {
         ]
     };
     let mut groups = Vec::new();
-    for scope in ["configured:library:user-a", "configured:library:user-b"] {
+    for scope in ["configured:library-a", "configured:library-b"] {
         let generation = service.begin_media_reconciliation().await.unwrap();
         let assignments = service
-            .reconcile_media_catalog(scope, generation, &snapshots(), true)
+            .reconcile_media_catalog(scope, "viewer", generation, &snapshots(), true)
             .await
             .unwrap();
         let group = service
@@ -1702,7 +1718,8 @@ async fn rebuilding_one_scope_does_not_move_another_scopes_source_routes() {
     }]);
     service
         .reconcile_media_catalog(
-            "configured:library:user-a",
+            "configured:library-a",
+            "viewer",
             split_generation,
             &split_snapshots,
             true,
@@ -1786,7 +1803,7 @@ async fn repeat_inventory_writes_only_watermarks_and_changed_groups() {
     let (pool, service) = migrated_service().await;
     let server = create_test_server(&pool).await;
     let mut snapshot = MediaCatalogSnapshot {
-        as_of: None,
+        indexed: None,
         source_key: "source".into(),
         server_id: server.id,
         complete: true,
@@ -1812,7 +1829,13 @@ async fn repeat_inventory_writes_only_watermarks_and_changed_groups() {
         let generation = service.begin_media_reconciliation().await.unwrap();
         let before = changes().fetch_one(&pool).await.unwrap();
         let groups = service
-            .reconcile_media_catalog("scope", generation, std::slice::from_ref(&snapshot), true)
+            .reconcile_media_catalog(
+                "scope",
+                "viewer",
+                generation,
+                std::slice::from_ref(&snapshot),
+                true,
+            )
             .await
             .unwrap();
         let writes = changes().fetch_one(&pool).await.unwrap() - before;
@@ -1840,7 +1863,7 @@ async fn unchanged_inventory_fences_late_aliases_from_a_recreated_source() {
         .await
         .unwrap();
     let snapshot = MediaCatalogSnapshot {
-        as_of: None,
+        indexed: None,
         source_key: "primary".into(),
         server_id: server.id,
         complete: true,
@@ -1858,6 +1881,7 @@ async fn unchanged_inventory_fences_late_aliases_from_a_recreated_source() {
     service
         .reconcile_media_catalog(
             "scope",
+            "viewer",
             initial,
             &[snapshot.clone(), alternate.clone()],
             true,
@@ -1865,7 +1889,7 @@ async fn unchanged_inventory_fences_late_aliases_from_a_recreated_source() {
         .await
         .unwrap();
     service
-        .reconcile_media_catalog("scope", refresh, &[snapshot], true)
+        .reconcile_media_catalog("scope", "viewer", refresh, &[snapshot], true)
         .await
         .unwrap();
     // The alternate source comes back without observing this particular item.
@@ -1873,9 +1897,10 @@ async fn unchanged_inventory_fences_late_aliases_from_a_recreated_source() {
     service
         .reconcile_media_catalog(
             "scope",
+            "viewer",
             partial,
             &[MediaCatalogSnapshot {
-                as_of: None,
+                indexed: None,
                 observations: vec![],
                 ..alternate.clone()
             }],
@@ -1885,7 +1910,7 @@ async fn unchanged_inventory_fences_late_aliases_from_a_recreated_source() {
         .unwrap();
     alternate.observations[0].aliases.clear();
     let groups = service
-        .reconcile_media_catalog("scope", late, &[alternate], false)
+        .reconcile_media_catalog("scope", "viewer", late, &[alternate], false)
         .await
         .unwrap();
     assert!(groups.contains_key(&mapping.virtual_media_id));
@@ -1936,7 +1961,7 @@ async fn wal_inventory(
         .await
         .unwrap();
     let snapshot = MediaCatalogSnapshot {
-        as_of: None,
+        indexed: None,
         source_key: "source".into(),
         server_id: server.id,
         complete: true,
@@ -1954,7 +1979,13 @@ async fn planning_allows_writes_and_retries_after_a_competing_inventory() {
     let older = service.begin_media_reconciliation().await.unwrap();
     let newer = service.begin_media_reconciliation().await.unwrap();
     let seed = service
-        .reconcile_media_catalog("scope", initial, std::slice::from_ref(&snapshot), true)
+        .reconcile_media_catalog(
+            "scope",
+            "viewer",
+            initial,
+            std::slice::from_ref(&snapshot),
+            true,
+        )
         .await
         .unwrap();
     assert_eq!(seed.len(), 501);
@@ -1981,7 +2012,7 @@ async fn planning_allows_writes_and_retries_after_a_competing_inventory() {
         });
     let scan = tokio::spawn(async move {
         service
-            .reconcile_media_catalog("scope", older, &[snapshot], true)
+            .reconcile_media_catalog("scope", "viewer", older, &[snapshot], true)
             .await
             .unwrap()
     });
@@ -1999,7 +2030,7 @@ async fn planning_allows_writes_and_retries_after_a_competing_inventory() {
         .unwrap();
     let competing = MediaStorageService::new(peer.clone());
     competing
-        .reconcile_media_catalog("scope", newer, &[], true)
+        .reconcile_media_catalog("scope", "viewer", newer, &[], true)
         .await
         .unwrap();
     resume.send(()).unwrap();
@@ -2047,7 +2078,13 @@ async fn large_inventory_writer_latency() {
             }
         });
         let groups = service
-            .reconcile_media_catalog("scope", generation, std::slice::from_ref(&snapshot), true)
+            .reconcile_media_catalog(
+                "scope",
+                "viewer",
+                generation,
+                std::slice::from_ref(&snapshot),
+                true,
+            )
             .await
             .unwrap();
         done.send(()).unwrap();
@@ -2064,10 +2101,19 @@ async fn large_inventory_writer_latency() {
 async fn returning_backend_joins_existing_groups_across_batches() {
     let (_dir, service, peer, first) = wal_inventory(501).await;
     let initial = service.begin_media_reconciliation().await.unwrap();
-    let original = service
-        .reconcile_media_catalog("scope", initial, std::slice::from_ref(&first), true)
+    service
+        .reconcile_media_catalog(
+            "scope",
+            "viewer",
+            initial,
+            std::slice::from_ref(&first),
+            true,
+        )
         .await
         .unwrap();
+    let groups = || sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM movie_version_groups");
+    // A title with a single copy needs no ID besides that of the copy.
+    assert_eq!(groups().fetch_one(&peer).await.unwrap(), 0);
     let other = create_test_server_with_url(&peer, "http://other.test").await;
     sqlx::query("INSERT INTO media_mappings(original_media_id, virtual_media_id, server_id, server_url)
         SELECT original_media_id, 'other'||virtual_media_id, ?, ? FROM media_mappings WHERE server_id = ?")
@@ -2082,17 +2128,34 @@ async fn returning_backend_joins_existing_groups_across_batches() {
         alias.provider = jellyswarrm_media::MediaProvider::Imdb;
         obs.aliases.insert(alias);
     }
-    let generation = service.begin_media_reconciliation().await.unwrap();
-    let joined = service
-        .reconcile_media_catalog("scope", generation, &[first, second], true)
-        .await
-        .unwrap();
-    assert_eq!(joined.len(), 1002);
-    for (id, group) in original {
-        let current = &joined[&id];
-        assert_eq!(current.virtual_media_id, group.virtual_media_id);
-        assert!(current.published && !current.ambiguous);
-        assert_eq!(current.active_member_count, 2);
+    let mut joined = HashMap::new();
+    for present in [
+        vec![first.clone(), second.clone()],
+        vec![first.clone()],
+        vec![first.clone(), second],
+    ] {
+        let generation = service.begin_media_reconciliation().await.unwrap();
+        let copies = present.len();
+        let listed = service
+            .reconcile_media_catalog("scope", "viewer", generation, &present, true)
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), copies * 501);
+        for observation in &first.observations {
+            let id = &observation.virtual_media_id;
+            let current = &listed[id];
+            assert!(current.published && !current.ambiguous);
+            assert_eq!(current.active_member_count, copies);
+            let shown_as = &current.virtual_media_id;
+            assert_eq!(
+                joined.entry(id.clone()).or_insert(shown_as.clone()),
+                shown_as
+            );
+            if copies > 1 {
+                let sibling = format!("other{}", id.as_str()).into();
+                assert_eq!(&listed[&sibling].virtual_media_id, shown_as);
+            }
+        }
     }
     let counts: (i64, i64) =
         sqlx::query_as("SELECT COUNT(*),COUNT(DISTINCT group_id) FROM movie_version_group_aliases")

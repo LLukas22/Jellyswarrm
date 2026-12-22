@@ -210,7 +210,7 @@ impl FetchedSource<Rows> {
             source_key: source_key(self.server.id, self.parent.as_ref()),
             server_id: self.server.id,
             complete: complete && self.outcome.is_complete(),
-            as_of: self.outcome.as_of(),
+            indexed: self.outcome.indexed(),
             observations: self
                 .items
                 .facts
@@ -278,9 +278,10 @@ pub(super) async fn build(
             .map(|source| source.observations(false, authoritative))
             .collect();
         let update = inventory_update(authoritative, &report, observations, &policy)?;
-        stable = storage
-            .apply_inventory_update(&scope, generation, update)
+        storage
+            .apply_inventory_update(&scope, &viewer, generation, update)
             .await?;
+        stable = storage.merged_ids(&scope, &viewer).await?;
     }
     // The update can publish new shows and seasons, so resolve links after it.
     let links = sources
@@ -288,14 +289,14 @@ pub(super) async fn build(
         .flat_map(|source| source.items.facts.links.keys().cloned())
         .collect();
     let parents = storage
-        .media_parent_groups(links, &viewer, Some(&scope))
+        .media_parent_groups(links, Some(&viewer), Some(&scope))
         .await?;
     // A copy's episode ID collapses to a different public ID. Find the queue
     // anchor among the episodes this viewer just merged.
     let mut start_id = policy.episode_start_id.clone();
     if let Some(id) = &start_id {
         let merged = storage
-            .get_media_parent_group_id(&id.as_str().into(), &viewer, Some(&scope))
+            .get_media_parent_group_id(&id.as_str().into(), Some(&viewer), Some(&scope))
             .await?;
         start_id = merged.map(VirtualItemId::into_string).or(start_id);
     }
@@ -380,12 +381,19 @@ async fn match_shows(
     if shows.iter().any(|source| !source.observations.is_empty()) {
         state
             .media_storage
-            .apply_inventory_update(scope, generation, InventoryUpdate::Observations(shows))
+            .apply_inventory_update(
+                scope,
+                viewer,
+                generation,
+                InventoryUpdate::Observations(shows),
+            )
             .await?;
     }
+    // Everybody has to identify an episode by the same show, also one who sees a
+    // single copy of it.
     let parents = state
         .media_storage
-        .media_parent_groups(series, viewer, Some(scope))
+        .media_parent_groups(series, None, Some(scope))
         .await?;
     if parents.is_empty() {
         return Ok(sources);
@@ -411,8 +419,8 @@ async fn match_shows(
 
 struct Merge<'a> {
     policy: &'a CatalogRequestPolicy,
-    /// The published identity of each copy.
-    stable: &'a HashMap<VirtualItemId, jellyswarrm_media::StableMediaGroup>,
+    /// The merged item of each copy that is part of one.
+    stable: &'a HashMap<VirtualItemId, VirtualItemId>,
     parents: &'a HashMap<VirtualItemId, VirtualItemId>,
     series_group: Option<&'a str>,
     /// Rows are compared with each other after merging.
@@ -477,10 +485,7 @@ impl Merge<'_> {
         for group in groups {
             if let [(position, _)] = group.members.as_slice() {
                 let row = &rows[*position];
-                let merged_before = self
-                    .stable
-                    .get(&row.id)
-                    .is_some_and(|group| group.published && !group.ambiguous);
+                let merged_before = self.stable.contains_key(&row.id);
                 if !rewrite_all && !row.rewrite && !merged_before {
                     if row.shown {
                         order.push((*position, keys[*position].take().expect("unique position")));

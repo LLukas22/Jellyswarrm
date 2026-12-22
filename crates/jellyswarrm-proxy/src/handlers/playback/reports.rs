@@ -22,7 +22,6 @@ use crate::{
         caller::{AuthorizedTarget, RequestContext},
         ClientRequest,
     },
-    servers::Server,
     services::Services,
 };
 
@@ -57,7 +56,7 @@ impl PlaybackReport {
         };
         let binding = playing.as_ref().map(RevisionedPlaybackSession::session);
         let media = &state.media_storage;
-        let (session, copy) = reported_copy(context.sessions(), body, binding, media).await?;
+        let (session, copy) = reported_copy(media, context, body, binding).await?;
         let (server, copy) = (copy.server, copy.mapping);
         state
             .bandwidth
@@ -150,10 +149,10 @@ fn resume_ticks(report: &Value, action: PlaybackSessionAction) -> Option<i64> {
 
 /// The one copy a report can be about that the caller can use.
 async fn reported_copy(
-    sessions: &[(AuthorizationSession, Server)],
+    media: &MediaStorageService,
+    context: &RequestContext,
     report: &ReportBody,
     binding: Option<&PlaybackSession>,
-    media: &MediaStorageService,
 ) -> Result<(AuthorizationSession, MappedMember), ApplicationError> {
     let intent = PlaybackIntent {
         item: &report.item,
@@ -161,10 +160,8 @@ async fn reported_copy(
         binding,
     };
     let mut usable = Vec::new();
-    for copy in intent.copies(media).await? {
-        let session = sessions
-            .iter()
-            .find(|(_, server)| server.id == copy.server.id);
+    for copy in intent.copies(media, context.viewer_key()).await? {
+        let session = context.session_on(copy.server.id);
         usable.extend(session.map(|(session, _)| (session.clone(), copy)));
     }
     let copy = usable.pop().ok_or(ApplicationError::Unavailable)?;
@@ -232,6 +229,7 @@ mod tests {
     use crate::{
         libraries::service::VirtualLibraryAccessScope,
         media::storage::{MediaVersionSourceObservation, VersionCoverage},
+        servers::Server,
         test_support::{client_request, session_on, viewer, MediaFixture},
     };
 

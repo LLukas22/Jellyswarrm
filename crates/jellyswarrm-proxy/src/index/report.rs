@@ -1,13 +1,12 @@
 //! What a listing's sources returned, and what that proves.
-use crate::{indexer::scan::PartialReason, media::storage::ReconciliationGeneration};
+use crate::{indexer::scan::PartialReason, media::storage::Indexed};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FetchOutcome {
     Complete,
-    /// Complete, from the library index, which last heard from the backend
-    /// then. It does not know the watched state of every folder, and leaves out
-    /// `UserData` then.
-    Indexed(ReconciliationGeneration),
+    /// Complete, from the library index. It does not know the watched state of
+    /// every folder, and leaves out `UserData` then.
+    Indexed(Indexed),
     BoundedFeed,
     Partial(PartialReason),
 }
@@ -17,10 +16,9 @@ impl FetchOutcome {
         matches!(self, Self::Complete | Self::Indexed(_))
     }
 
-    /// When the library index last heard from the backend, if this is from it.
-    pub(super) fn as_of(self) -> Option<ReconciliationGeneration> {
+    pub(super) fn indexed(self) -> Option<Indexed> {
         match self {
-            Self::Indexed(as_of) => Some(as_of),
+            Self::Indexed(indexed) => Some(indexed),
             _ => None,
         }
     }
@@ -87,14 +85,14 @@ impl CatalogReport {
     }
     pub(super) fn is_indexed(&self) -> bool {
         let mut outcomes = self.outcomes.iter();
-        outcomes.any(|source| source.outcome.as_of().is_some())
+        outcomes.any(|source| source.outcome.indexed().is_some())
     }
     /// Nothing but the library index can change it.
     pub(super) fn is_only_indexed(&self) -> bool {
         let mut outcomes = self.outcomes.iter();
         self.unavailable_targets == 0
             && self.is_indexed()
-            && outcomes.all(|source| source.outcome.as_of().is_some())
+            && outcomes.all(|source| source.outcome.indexed().is_some())
     }
 }
 

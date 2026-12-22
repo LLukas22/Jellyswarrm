@@ -85,10 +85,11 @@ async fn same_server_episode_selection_survives_streams_and_all_playback_reports
         .state
         .media_storage
         .reconcile_media_catalog(
-            &format!("aggregate:series:{}", f.user.id),
+            "aggregate:series",
+            f.user.id.as_str(),
             generation,
             &[MediaCatalogSnapshot {
-                as_of: None,
+                indexed: None,
                 source_key: "episodes".into(),
                 server_id: server.id,
                 complete: true,
@@ -399,7 +400,7 @@ async fn offline_authorized_sources_retain_sightings_and_recover_without_identit
     assert_eq!(
         f.state
             .media_storage
-            .copies(&id.into())
+            .copies(&id.into(), None)
             .await
             .unwrap()
             .len(),
@@ -445,7 +446,7 @@ async fn offline_authorized_sources_retain_sightings_and_recover_without_identit
     assert_eq!(
         f.state
             .media_storage
-            .copies(&id.into())
+            .copies(&id.into(), None)
             .await
             .unwrap()
             .len(),

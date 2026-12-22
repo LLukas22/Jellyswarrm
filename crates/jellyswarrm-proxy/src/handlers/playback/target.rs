@@ -48,7 +48,7 @@ impl PlaybackIntent<'_> {
         }
         let merged = media.get_media_version_group(self.item).await?.is_some();
         let copies = if merged {
-            self.copies(media).await?
+            self.copies(media, context.viewer_key()).await?
         } else {
             Vec::new()
         };
@@ -77,12 +77,15 @@ impl PlaybackIntent<'_> {
     }
 
     /// The copies this can mean, online or not: the one with the named version or
-    /// the one the play session plays, else every copy of the item.
+    /// the one the play session plays, else every copy that `viewer` sees.
     pub(crate) async fn copies(
         self,
         media: &MediaStorageService,
+        viewer: &str,
     ) -> Result<Vec<MappedMember>, ApplicationError> {
-        let mut copies = media.copies(self.item).await?.to_vec();
+        let chosen = self.source().is_some() || self.binding.is_some();
+        let viewer = (!chosen).then_some(viewer);
+        let mut copies = media.copies(self.item, viewer).await?.to_vec();
         if copies.is_empty() {
             return Err(ApplicationError::InvalidInput("unknown playback item"));
         }

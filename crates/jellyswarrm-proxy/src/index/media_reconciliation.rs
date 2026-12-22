@@ -84,12 +84,13 @@ pub(super) async fn complete_playback_window(
         .flat_map(|source| source.items.listed(resume_path.is_none()))
         .collect::<HashSet<_>>();
     let storage = &state.media_storage;
+    let viewer = Some(scope.user_id());
     let groups = storage
-        .media_parent_groups(listed.clone(), scope.user_id(), None)
+        .media_parent_groups(listed.clone(), viewer, None)
         .await?;
     let mut copies = HashMap::<_, Vec<String>>::new();
     for group in groups.into_values().collect::<HashSet<_>>() {
-        for copy in storage.copies(&group).await?.iter() {
+        for copy in storage.copies(&group, viewer).await?.iter() {
             let id = &copy.mapping.virtual_media_id;
             if !listed.contains(&id.normalized()) {
                 let missing = copies.entry(copy.server.id).or_default();
@@ -389,10 +390,11 @@ mod tests {
             let generation = storage.begin_media_reconciliation().await.unwrap();
             storage
                 .reconcile_media_catalog(
-                    "aggregate:show:user",
+                    "aggregate:show",
+                    "user",
                     generation,
                     &[MediaCatalogSnapshot {
-                        as_of: None,
+                        indexed: None,
                         source_key: format!("{}:show", server.id),
                         server_id: server.id,
                         complete,

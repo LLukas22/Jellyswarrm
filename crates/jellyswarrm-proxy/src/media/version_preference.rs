@@ -103,9 +103,9 @@ pub(crate) fn order_by_quality(sources: &mut [MediaSource]) {
 /// version. A version the viewer chose explicitly always beats the best
 /// version, so the preference never overrides a choice.
 pub(crate) struct VersionHints {
-    /// Server of the best version, learned from merged detail responses that
+    /// Server of the best version a viewer can get, learned from merged detail responses that
     /// preselected by quality (never from a reload that names an edition).
-    best: moka::future::Cache<i64, ServerId>,
+    best: moka::future::Cache<(String, i64), ServerId>,
     /// Server of the version a viewer last started by naming it.
     chosen: moka::future::Cache<(String, i64), ServerId>,
 }
@@ -124,8 +124,10 @@ impl VersionHints {
         }
     }
 
-    pub(crate) async fn remember_best(&self, group_id: i64, server_id: ServerId) {
-        self.best.insert(group_id, server_id).await;
+    pub(crate) async fn remember_best(&self, viewer: &str, group_id: i64, server_id: ServerId) {
+        self.best
+            .insert((viewer.to_owned(), group_id), server_id)
+            .await;
     }
 
     pub(crate) async fn remember_choice(&self, viewer: &str, group_id: i64, server_id: ServerId) {
@@ -136,9 +138,10 @@ impl VersionHints {
 
     /// The viewer's own choice first, then the best version.
     pub(crate) async fn preferred_server(&self, viewer: &str, group_id: i64) -> Option<ServerId> {
-        match self.chosen.get(&(viewer.to_owned(), group_id)).await {
+        let key = (viewer.to_owned(), group_id);
+        match self.chosen.get(&key).await {
             Some(server_id) => Some(server_id),
-            None => self.best.get(&group_id).await,
+            None => self.best.get(&key).await,
         }
     }
 }
@@ -298,7 +301,7 @@ mod tests {
     async fn a_chosen_version_beats_the_best_version_for_that_viewer_only() {
         let hints = VersionHints::new();
         assert_eq!(hints.preferred_server("viewer", 7).await, None);
-        hints.remember_best(7, ServerId::new(2)).await;
+        hints.remember_best("viewer", 7, ServerId::new(2)).await;
         assert_eq!(
             hints.preferred_server("viewer", 7).await,
             Some(ServerId::new(2))
@@ -308,14 +311,16 @@ mod tests {
             hints.preferred_server("viewer", 7).await,
             Some(ServerId::new(1))
         );
-        // Another viewer and another item still get the best version.
+        // Another viewer and another item still get their best version.
+        assert_eq!(hints.preferred_server("other", 7).await, None);
+        hints.remember_best("other", 7, ServerId::new(2)).await;
         assert_eq!(
             hints.preferred_server("other", 7).await,
             Some(ServerId::new(2))
         );
         assert_eq!(hints.preferred_server("viewer", 8).await, None);
         // A newer best version does not override the viewer's choice.
-        hints.remember_best(7, ServerId::new(3)).await;
+        hints.remember_best("viewer", 7, ServerId::new(3)).await;
         assert_eq!(
             hints.preferred_server("viewer", 7).await,
             Some(ServerId::new(1))

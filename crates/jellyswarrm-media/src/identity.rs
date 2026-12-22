@@ -115,14 +115,26 @@ pub struct MediaAlias {
 }
 
 impl MediaAlias {
-    /// Parent series of an episode identified by matched series coordinates.
-    pub fn episode_series_id(&self) -> Option<&str> {
-        if self.provider != MediaProvider::SeriesGroup || self.kind != MediaKind::Episode {
+    /// The merged series of a season or episode that is identified by its place
+    /// in it.
+    pub fn series_id(&self) -> Option<&str> {
+        if self.provider != MediaProvider::SeriesGroup {
             return None;
         }
         self.provider_id
             .split_once(":season:")
             .map(|(series, _)| series)
+    }
+
+    /// The same place in the series `id`.
+    pub fn in_series(&self, id: &str) -> Self {
+        let place = self.series_id().map_or("", |series| {
+            self.provider_id.strip_prefix(series).unwrap_or_default()
+        });
+        Self {
+            provider_id: format!("{id}{place}"),
+            ..self.clone()
+        }
     }
 
     pub fn from_item(item: &MediaItem) -> BTreeSet<Self> {
@@ -296,14 +308,6 @@ pub struct MediaObservation {
     pub virtual_media_id: VirtualItemId,
     pub kind: MediaKind,
     pub aliases: BTreeSet<MediaAlias>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StableMediaGroup {
-    pub virtual_media_id: VirtualItemId,
-    pub active_member_count: usize,
-    pub ambiguous: bool,
-    pub published: bool,
 }
 
 #[cfg(test)]

@@ -174,14 +174,19 @@ impl MediaStorageService {
     }
 
     /// Every backend item behind a virtual ID: the item itself, or each copy of a
-    /// merged one. Empty for an unknown ID.
-    pub(crate) async fn copies(&self, id: &VirtualItemId) -> Result<Copies, sqlx::Error> {
+    /// merged one as in [`Self::get_media_version_members`]. Empty for an unknown
+    /// ID.
+    pub(crate) async fn copies(
+        &self,
+        id: &VirtualItemId,
+        viewer: Option<&str>,
+    ) -> Result<Copies, sqlx::Error> {
         let item = self.load_item(id).await?;
         if !item.is_empty() {
             return Ok(item);
         }
         match self.get_media_version_group(id).await? {
-            Some(group) => self.get_media_version_members(group.id).await,
+            Some(group) => self.get_media_version_members(group.id, viewer).await,
             None => Ok(item),
         }
     }

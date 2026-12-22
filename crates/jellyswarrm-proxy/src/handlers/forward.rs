@@ -371,7 +371,8 @@ async fn update_all_copies(
     };
     let scope = request.context.access_scope();
     let scope = scope.ok_or(ApplicationError::Unauthenticated("watched state"))?;
-    let copies = media.get_media_version_members(group.id).await?;
+    let copies = media.get_media_version_members(group.id, Some(scope.user_id()));
+    let copies = copies.await?;
     let mut copies: Vec<_> = copies.iter().collect();
     copies.retain(|copy| scope.allows(copy.server.id));
     if copies.is_empty() {

@@ -24,12 +24,12 @@ use crate::{
 
 #[tokio::test]
 async fn selected_source_detail_fetches_owner_and_keeps_versions_across_equivalent_scopes() {
-    check_selected_source_detail(&["automatic:library:viewer", "latest:viewer:"]).await;
+    check_selected_source_detail(&["automatic:library", "latest:"]).await;
 }
 
 #[tokio::test]
 async fn search_only_selected_source_detail_keeps_all_versions() {
-    check_selected_source_detail(&["search:viewer:"]).await;
+    check_selected_source_detail(&["search:"]).await;
 }
 
 async fn check_selected_source_detail(catalog_scopes: &[&str]) {
@@ -104,7 +104,7 @@ async fn check_selected_source_detail(catalog_scopes: &[&str]) {
             .await
             .unwrap();
         snapshots.push(MediaCatalogSnapshot {
-            as_of: None,
+            indexed: None,
             source_key: upstream.uri(),
             server_id: server.id,
             complete: true,
@@ -147,7 +147,7 @@ async fn check_selected_source_detail(catalog_scopes: &[&str]) {
             .unwrap();
         let assignments = state
             .media_storage
-            .reconcile_media_catalog(scope, generation, &snapshots, true)
+            .reconcile_media_catalog(scope, "viewer", generation, &snapshots, true)
             .await
             .unwrap();
         groups.push(

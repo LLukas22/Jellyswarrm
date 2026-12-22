@@ -115,7 +115,7 @@ async fn partial_search_membership_does_not_veto_recursive_catalog_parent_identi
         let response = get_virtual_library_items(
             service,
             request("/Items?Recursive=true", &sessions),
-            "configured:shows:viewer".into(),
+            "configured:shows".into(),
             targets,
             0,
         )
@@ -228,8 +228,10 @@ async fn snapshots_are_scoped_to_viewer_targets_and_display_configuration() {
         upstreams[0].received_requests().await.unwrap().len(),
         requests
     );
+    // Another viewer gets a listing of their own, but the same IDs.
     let other = fetch("other", "token-a").await.unwrap();
-    assert_ne!(first["Items"][0]["Id"], other["Items"][0]["Id"]);
+    assert!(upstreams[0].received_requests().await.unwrap().len() > requests);
+    assert_eq!(first["Items"][0]["Id"], other["Items"][0]["Id"]);
     state.config.write().await.include_server_name_in_media = false;
     let _ = fetch("viewer", "token-a").await.unwrap();
     let _ = get_catalog(service, build_request("viewer", "token-a", &sessions[..1]))
@@ -593,7 +595,7 @@ async fn incomplete_sources_are_discarded_without_caching_degraded_results_or_pr
         get_virtual_library_items(
             service,
             request("/Items?Recursive=true&Limit=1", &sessions),
-            "configured:library:viewer".into(),
+            "configured:library".into(),
             targets(),
             0,
         )
@@ -638,7 +640,7 @@ async fn incomplete_sources_are_discarded_without_caching_degraded_results_or_pr
         assert_eq!(
             state
                 .media_storage
-                .copies(&original["Items"][0]["Id"].as_str().unwrap().into())
+                .copies(&original["Items"][0]["Id"].as_str().unwrap().into(), None)
                 .await
                 .unwrap()
                 .len(),
@@ -797,7 +799,7 @@ async fn numbered_episode_versions_keep_ranges_distinct_and_route_same_server_co
         .unwrap();
     let members = state
         .media_storage
-        .get_media_version_members(group.id)
+        .get_media_version_members(group.id, None)
         .await
         .unwrap();
     assert_eq!(members.len(), 4);
@@ -1412,7 +1414,7 @@ async fn large_episode_catalog_reuses_snapshot_for_deep_pages() {
                 get_virtual_library_items(
                     &state.services,
                     request,
-                    "configured:episodes:viewer".into(),
+                    "configured:episodes".into(),
                     targets,
                     0,
                 )
@@ -1639,7 +1641,7 @@ async fn watched_changes_refresh_merged_copies() {
         get_virtual_library_items(
             &state.services,
             request("/Items?Recursive=true&Limit=10", &sessions),
-            "configured:movies:viewer".into(),
+            "configured:movies".into(),
             targets,
             0,
         )

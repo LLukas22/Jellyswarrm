@@ -2,10 +2,7 @@
 use jellyswarrm_media::VirtualItemId;
 
 use super::*;
-use crate::media::{
-    scope::{MediaCatalogScope, MediaScopeKind},
-    storage::MediaMapping,
-};
+use crate::media::{scope::MediaScopeKind, storage::MediaMapping};
 
 impl VirtualLibraryService {
     pub(crate) async fn resolve(
@@ -80,12 +77,7 @@ impl VirtualLibraryService {
             types.extend(collection_type);
             members.push(MappedMember { mapping, server });
         }
-        let key = MediaCatalogScope {
-            kind,
-            viewer: viewer.unwrap_or("anonymous"),
-            resource_id: &id,
-        };
-        let result = resolution(name.clone(), types.len() > 1, members, key.to_string());
+        let result = resolution(name.clone(), types.len() > 1, members, kind.key(&id));
         self.resolutions.insert(cache_key, stamp, result.clone());
         Ok(result)
     }
@@ -99,7 +91,8 @@ impl VirtualLibraryService {
         id: &VirtualItemId,
         scope: Option<&VirtualLibraryAccessScope>,
     ) -> Result<Copies, sqlx::Error> {
-        let copies = self.media_storage.copies(id).await?;
+        let viewer = scope.map(VirtualLibraryAccessScope::user_id);
+        let copies = self.media_storage.copies(id, viewer).await?;
         if !copies.is_empty() {
             return Ok(copies);
         }

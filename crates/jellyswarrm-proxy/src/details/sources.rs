@@ -80,7 +80,7 @@ pub(crate) async fn merge_media_detail(
     }
     let mut item: MediaItem = response_json_to_payload(payload.take())?;
     if let Some(scope) = scope {
-        preserve_media_parent_groups(state, [&mut item], scope.user_id(), None).await?;
+        preserve_media_parent_groups(state, [&mut item], scope.user_id()).await?;
     }
     if let Some(group) = group {
         merge_versions(state, &detail, &group, is_merged, &mut item).await?;
@@ -122,7 +122,9 @@ async fn merge_versions(
         // without a named version uses it unless the viewer chose another.
         if is_merged && copies.len() > 1 {
             if let Some(server_id) = best_version_server(&sources, &copies) {
-                state.version_hints.remember_best(group.id, server_id).await;
+                let viewer = detail.request.context.viewer_key();
+                let hints = &state.version_hints;
+                hints.remember_best(viewer, group.id, server_id).await;
             }
         }
     }
@@ -142,7 +144,7 @@ async fn merge_versions(
     }
 
     let refreshed: Vec<i64> = copies.iter().map(|copy| copy.member.mapping.id).collect();
-    routes.extend(playing_sources(state, detail.request, group.id, &refreshed).await?);
+    routes.extend(playing_sources(state, group.id, &copies).await?);
     let generation = detail.source_generation;
     let replaced = media
         .store_media_version_sources(
@@ -170,7 +172,9 @@ async fn fetch_other_copies(
     group: i64,
     base: i64,
 ) -> Result<Vec<HostedCopy>, ApplicationError> {
-    let members = state.media_storage.get_media_version_members(group).await?;
+    let viewer = Some(request.context.viewer_key());
+    let media = &state.media_storage;
+    let members = media.get_media_version_members(group, viewer).await?;
     let others = members.iter().map(|member| &member.mapping);
     let fetches = others
         .filter(|mapping| mapping.id != base)
@@ -235,37 +239,34 @@ async fn resume_source<'a>(
     Some(&source.id)
 }
 
-/// The sources the viewer is playing right now. Playback can negotiate one that
-/// no document lists (opening a live stream does), and it must stay routable.
+/// The sources of `copies` that anybody is playing right now. Playback can
+/// negotiate one that no document lists (opening a live stream does), and it must
+/// stay routable.
 async fn playing_sources(
     state: &Services,
-    request: &ClientRequest,
     group: i64,
-    refreshed: &[i64],
+    copies: &[HostedCopy],
 ) -> Result<Vec<MediaVersionSourceObservation>, ApplicationError> {
     let mut playing = Vec::new();
-    let Some(scope) = request.context.access_scope() else {
-        return Ok(playing);
-    };
-    let viewer = scope.user_id().into();
-    for session in state.playback_registry.sessions_for_user(&viewer).await {
-        let media = &state.media_storage;
-        let route = media.get_media_version_source_route(group, &session.item_id);
-        let Some(copy) = route.await? else { continue };
-        if plays_refreshed_copy(&session, &copy, refreshed) {
-            playing.push(MediaVersionSourceObservation {
-                member_mapping_id: copy.id,
-                source_virtual_id: session.item_id,
-            });
+    for copy in copies.iter().map(|copy| &copy.member.mapping) {
+        let registry = &state.playback_registry;
+        for session in registry.sessions(|session| plays(session, copy)).await {
+            let media = &state.media_storage;
+            let route = media.get_media_version_source_route(group, &session.item_id);
+            if route.await?.is_some_and(|route| route.id == copy.id) {
+                playing.push(MediaVersionSourceObservation {
+                    member_mapping_id: copy.id,
+                    source_virtual_id: session.item_id,
+                });
+            }
         }
     }
     Ok(playing)
 }
 
-fn plays_refreshed_copy(session: &PlaybackSession, copy: &MediaMapping, refreshed: &[i64]) -> bool {
+fn plays(session: &PlaybackSession, copy: &MediaMapping) -> bool {
     copy.server_id == session.server_id
         && session.original_item_id.as_ref() == Some(&copy.original_media_id)
-        && refreshed.contains(&copy.id)
 }
 
 /// A newer reconciliation won. Only list what it can still route.
@@ -338,7 +339,6 @@ pub(crate) async fn preserve_media_parent_groups<'a>(
     state: &Services,
     items: impl IntoIterator<Item = &'a mut MediaItem>,
     viewer: &str,
-    catalog_scope: Option<&str>,
 ) -> Result<(), ApplicationError> {
     let links = navigation_links(items);
     let ids = links
@@ -347,7 +347,7 @@ pub(crate) async fn preserve_media_parent_groups<'a>(
         .collect();
     let parents = state
         .media_storage
-        .media_parent_groups(ids, viewer, catalog_scope)
+        .media_parent_groups(ids, Some(viewer), None)
         .await?;
     for id in links {
         if let Some(aggregate) = parents.get(&VirtualItemId::from(id.as_str()).normalized()) {
@@ -464,7 +464,7 @@ pub(crate) async fn record_playback_sources(
     let Some(group) = media.get_media_version_group(aggregate_id).await? else {
         return Ok(());
     };
-    let copies = media.get_media_version_members(group.id).await?;
+    let copies = media.get_media_version_members(group.id, None).await?;
     let Some(member) = copies.iter().find(|member| {
         member.mapping.server_id == server.id
             && &member.mapping.original_media_id == original_item_id
@@ -684,7 +684,7 @@ mod tests {
     }
 
     #[test]
-    fn active_source_preservation_requires_exact_owner_item_and_refreshed_member() {
+    fn active_source_preservation_requires_the_exact_item_and_server() {
         let member = mapping(1, 1);
         let mut session = PlaybackSession {
             session_id: "player".into(),
@@ -693,13 +693,12 @@ mod tests {
             server_id: member.server_id,
             original_item_id: Some(member.original_media_id.clone()),
         };
-        assert!(plays_refreshed_copy(&session, &member, &[member.id]));
-        assert!(!plays_refreshed_copy(&session, &member, &[]));
+        assert!(plays(&session, &member));
         session.original_item_id = Some("another-item".into());
-        assert!(!plays_refreshed_copy(&session, &member, &[member.id]));
+        assert!(!plays(&session, &member));
         session.original_item_id = Some(member.original_media_id.clone());
         session.server_id = ServerId::new(99);
-        assert!(!plays_refreshed_copy(&session, &member, &[member.id]));
+        assert!(!plays(&session, &member));
     }
 
     #[test]

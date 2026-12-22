@@ -123,7 +123,7 @@ async fn movie_inventory_removes_deleted_member_and_preserves_other_types() {
     assert_eq!(
         f.state
             .media_storage
-            .copies(&series.into())
+            .copies(&series.into(), None)
             .await
             .unwrap()
             .len(),

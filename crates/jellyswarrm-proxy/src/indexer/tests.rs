@@ -272,6 +272,7 @@ impl Viewer {
 }
 
 struct World {
+    pool: sqlx::SqlitePool,
     state: MediaFixture,
     jellyfin: Shared,
     viewers: HashMap<&'static str, Viewer>,
@@ -352,6 +353,7 @@ async fn world_with(
     tasks.spawn(super::run(state.services.clone()));
     tasks.spawn(index::prepare::run(state.services.clone()));
     World {
+        pool,
         state,
         jellyfin,
         viewers,
@@ -881,4 +883,30 @@ async fn libraries_that_do_not_fit_are_read_once_and_then_by_whoever_asks() {
     assert!(!requests.iter().any(library), "{requests:#?}");
     assert_eq!(world.films_and_shows("alice").await, ALL);
     assert!(!item_requests(&world.take_requests()).is_empty());
+}
+
+#[tokio::test]
+async fn accounts_with_the_same_access_share_one_list_of_a_library() {
+    let all = json!({"EnableAllFolders": true});
+    let restricted = json!({"EnableAllFolders": true, "BlockedTags": ["secret"]});
+    let accounts = [("anna", all.clone()), ("ben", all), ("kid", restricted)];
+    let world = world(&accounts).await;
+    world.indexed().await;
+    world.sees("anna", &["Film", "Hidden film", "Show"]).await;
+    world.sees("ben", &["Film", "Hidden film", "Show"]).await;
+    world.sees("kid", &["Film", "Show"]).await;
+    let count = async |what: &'static str| {
+        let count = sqlx::query_scalar::<_, i64>(what);
+        count.fetch_one(&world.pool).await.unwrap()
+    };
+    // The titles once, and what each access shows of them.
+    let titles = "SELECT COUNT(*) FROM movie_version_members
+        WHERE media_kind IN ('movie', 'series')";
+    assert_eq!(count(titles).await, 3);
+    let lists = "SELECT COUNT(*) FROM movie_catalog_sources";
+    assert_eq!(count(lists).await, 2);
+    let listed = "SELECT COUNT(*) FROM movie_version_members
+        JOIN movie_catalog_sightings USING (media_mapping_id)
+        WHERE media_kind IN ('movie', 'series')";
+    assert_eq!(count(listed).await, 5);
 }

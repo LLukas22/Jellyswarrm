@@ -113,7 +113,7 @@ async fn paged_library_preserves_colliding_parent_ids_and_members_across_partial
         assert_eq!(
             state
                 .media_storage
-                .get_media_version_members(group.id)
+                .get_media_version_members(group.id, None)
                 .await
                 .unwrap()
                 .len(),
@@ -662,7 +662,12 @@ async fn merged_library_show_routes_merge_localized_seasons_and_keep_navigation(
         }
         season_id = id.to_string();
         assert_eq!(
-            state.media_storage.copies(&id.into()).await.unwrap().len(),
+            state
+                .media_storage
+                .copies(&id.into(), None)
+                .await
+                .unwrap()
+                .len(),
             2
         );
     }
@@ -1131,7 +1136,7 @@ async fn search_first_show_children_merge_and_keep_viewer_scoped_parent_links() 
         assert_eq!(
             state
                 .media_storage
-                .get_media_parent_group_id(&mapping.virtual_media_id, "viewer", None)
+                .get_media_parent_group_id(&mapping.virtual_media_id, Some("viewer"), None)
                 .await
                 .unwrap()
                 .as_ref()
@@ -1140,7 +1145,7 @@ async fn search_first_show_children_merge_and_keep_viewer_scoped_parent_links() 
         );
         assert!(state
             .media_storage
-            .get_media_parent_group_id(&mapping.virtual_media_id, "other-viewer", None)
+            .get_media_parent_group_id(&mapping.virtual_media_id, Some("other-viewer"), None)
             .await
             .unwrap()
             .is_none());
@@ -1220,7 +1225,7 @@ async fn item_catalog_seasons_use_their_provider_matched_series_parent() {
     let series = get_virtual_library_items(
         &state,
         request("/Items?IncludeItemTypes=Series", &sessions),
-        "configured:shows:viewer".into(),
+        "configured:shows".into(),
         targets(),
         0,
     )
@@ -1247,7 +1252,7 @@ async fn item_catalog_seasons_use_their_provider_matched_series_parent() {
     let seasons = get_virtual_library_items(
         &state,
         request("/Items?IncludeItemTypes=Season", &sessions),
-        "configured:shows:viewer".into(),
+        "configured:shows".into(),
         targets(),
         0,
     )
@@ -1258,7 +1263,7 @@ async fn item_catalog_seasons_use_their_provider_matched_series_parent() {
     for season in seasons {
         let members = state
             .media_storage
-            .copies(&season["Id"].as_str().unwrap().into())
+            .copies(&season["Id"].as_str().unwrap().into(), None)
             .await
             .unwrap();
         assert_eq!(members.len(), 2);
@@ -1294,7 +1299,7 @@ async fn first_recursive_catalog_merges_series_and_numbered_seasons_together() {
         let response = get_virtual_library_items(
             &state,
             request("/Items?Recursive=true", &sessions),
-            "configured:shows:viewer".into(),
+            "configured:shows".into(),
             targets,
             0,
         )
@@ -1341,7 +1346,7 @@ async fn first_recursive_catalog_merges_series_and_numbered_seasons_together() {
     let response = get_virtual_library_items(
         &state,
         request("/Items?Recursive=true", &sessions),
-        "configured:shows:viewer".into(),
+        "configured:shows".into(),
         targets,
         0,
     )
@@ -1351,7 +1356,7 @@ async fn first_recursive_catalog_merges_series_and_numbered_seasons_together() {
     let removed_season = previous_ids.unwrap().1;
     assert!(state
         .media_storage
-        .copies(&removed_season.as_str().unwrap().into())
+        .copies(&removed_season.as_str().unwrap().into(), None)
         .await
         .unwrap()
         .is_empty());

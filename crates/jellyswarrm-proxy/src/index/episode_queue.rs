@@ -12,7 +12,7 @@ use crate::{
         request_policy::CatalogRequestPolicy,
         sources::{CatalogFetchTarget, Sources},
     },
-    media::scope::{MediaCatalogScope, MediaScopeKind},
+    media::scope::MediaScopeKind,
     protocol::url::remove_query,
     request::ClientRequest,
     services::Services,
@@ -23,7 +23,7 @@ const QUEUE_LIMIT: usize = 100;
 pub(super) struct WebEpisodeQueue {
     anchor: String,
     viewer: String,
-    scope: String,
+    series: VirtualItemId,
 }
 
 impl WebEpisodeQueue {
@@ -56,16 +56,10 @@ impl WebEpisodeQueue {
         }
         let series = crate::protocol::url::contains_id(input.http.url(), "Shows")?;
         let viewer = input.context.access_scope()?.user_id().to_string();
-        let scope = MediaCatalogScope {
-            kind: MediaScopeKind::Aggregate,
-            viewer: &viewer,
-            resource_id: &series,
-        }
-        .to_string();
         Some(Self {
             anchor,
             viewer,
-            scope,
+            series: series.into(),
         })
     }
 
@@ -89,22 +83,25 @@ impl WebEpisodeQueue {
             .position(|item| item["Id"].as_str() == Some(&self.anchor));
         let mut selected = exact;
         if selected.is_none() {
+            let media = &state.media_storage;
+            let viewer = Some(self.viewer.as_str());
+            let series = media.get_media_version_group(&self.series).await?;
+            let scope =
+                series.map(|series| MediaScopeKind::Aggregate.key(series.canonical_id.as_str()));
             let anchor = VirtualItemId::from(self.anchor.as_str());
             let mut members = vec![anchor.clone()];
-            let copies = state.media_storage.copies(&anchor).await?;
+            let copies = media.copies(&anchor, viewer).await?;
             let copies = copies.iter();
             members.extend(copies.map(|copy| copy.mapping.virtual_media_id.clone()));
-            if let Some((_, owner)) = state
-                .media_storage
+            if let Some((_, owner)) = media
                 .get_media_version_detail_route(&anchor, &self.viewer)
                 .await?
             {
                 members.push(owner.virtual_media_id);
             }
             for member in members {
-                if let Some(group) = state
-                    .media_storage
-                    .get_media_parent_group_id(&member, &self.viewer, Some(&self.scope))
+                if let Some(group) = media
+                    .get_media_parent_group_id(&member, viewer, scope.as_deref())
                     .await?
                 {
                     selected = items
