@@ -2,7 +2,7 @@
 //! HTTP contract tests. Each handler extracts caller input, calls one application
 //! workflow, and renders the result; status policy lives in `http::error`.
 use super::{
-    extractors::{CatalogInput, LiveInput, OperationInput},
+    extractors::{CatalogInput, LiveInput, OperationInput, RequirePrimaryUser},
     forwarding, quick_connect,
     state::AppState,
 };
@@ -17,21 +17,24 @@ use crate::{
             negotiation, resources,
         },
     },
+    domain::user_id::UserId,
     http::assets::JELLYFIN_UI_VERSION,
     protocol::models::{
-        AuthenticateRequest, PlaybackResponse, PublicServerInfo, PublicUser, ServerInfo, User,
+        AuthenticateRequest, ChangePasswordRequest, PlaybackResponse, PublicServerInfo, PublicUser,
+        ServerInfo, User,
     },
     upstream::delivery::{DeliveryBody, DeliveryResponse},
 };
 use axum::{
     body::{to_bytes, Body},
-    extract::{OriginalUri, Path, Request, State},
+    extract::{OriginalUri, Path, Query, Request, State},
     handler::Handler,
     response::{IntoResponse, Response},
     routing::{get, post, MethodRouter},
     Json, Router,
 };
 use hyper::{HeaderMap, StatusCode};
+use serde::Deserialize;
 use serde_json::Value;
 
 mod media;
@@ -46,6 +49,8 @@ pub(crate) fn router() -> Router<AppState> {
             .nest("/Users", Router::new()
                 .route("/AuthenticateByName", post(authenticate_by_name))
                 .route("/AuthenticateWithQuickConnect", post(quick_connect::authenticate))
+                .route("/Password", post(change_password))
+                .route("/{user_id}/Password", post(change_password))
                 .route("/Public", get(public_users))
                 .route("/Me", get(me))
                 .route("/{user_id}", get(user_by_id))
@@ -155,6 +160,28 @@ async fn authenticate_by_name(
     accounts::authenticate_by_name(&state, headers, payload)
         .await
         .map(crate::http::client_sessions::authentication_response)
+}
+
+#[derive(Deserialize)]
+struct PasswordOwner {
+    #[serde(rename = "userId", alias = "UserId")]
+    user_id: Option<UserId>,
+}
+
+/// Clients name the user in the query, older ones in the path.
+async fn change_password(
+    State(state): State<AuthenticationService>,
+    RequirePrimaryUser(user): RequirePrimaryUser,
+    path: Option<Path<UserId>>,
+    Query(query): Query<PasswordOwner>,
+    Json(payload): Json<ChangePasswordRequest>,
+) -> Result<StatusCode, ApplicationError> {
+    let owner = path.map(|Path(id)| id).or(query.user_id);
+    if owner.is_some_and(|id| id != user.id) {
+        return Err(ApplicationError::AccessDenied);
+    }
+    accounts::change_password(&state, user, payload).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn public_users(State(state): State<AuthenticationService>) -> Json<Vec<PublicUser>> {
