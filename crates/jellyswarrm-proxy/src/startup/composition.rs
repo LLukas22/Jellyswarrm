@@ -19,6 +19,7 @@ use crate::{
     bandwidth::BandwidthService,
     client_sessions,
     config::{AppConfig, Paths, SettingsView},
+    domain::security::MappingEncryptionKey,
     http::state::{AdapterPaths, AppState, ManagementState, SettingsState},
     libraries::VirtualLibraryService,
     media::MediaStorageService,
@@ -52,6 +53,8 @@ pub(super) fn adapter_state(
     bandwidth: Arc<BandwidthService>,
 ) -> AppState {
     let credentials = config.admin_credentials();
+    let server_admin_key = MappingEncryptionKey::for_server_admins(&config.session_key)
+        .expect("validated session key");
     let startup = config.startup_config();
     let adapter_paths = AdapterPaths::new(&startup);
     let catalog_cache = startup.catalog_cache;
@@ -135,7 +138,7 @@ pub(super) fn adapter_state(
         federated_users: Arc::new(FederatedUserService::new(
             server_storage.clone(),
             user_authorization.clone(),
-            credentials.clone(),
+            server_admin_key.clone(),
         )),
         quick_connect: quick_connect.clone(),
         settings: settings.clone(),
@@ -145,7 +148,7 @@ pub(super) fn adapter_state(
         server_credentials: ServerCredentials::new(
             server_storage.clone(),
             clients.api.clone(),
-            (&credentials.password()).into(),
+            server_admin_key.clone(),
         ),
         server_administration: ServerAdministration::new(
             server_storage.clone(),
@@ -158,7 +161,7 @@ pub(super) fn adapter_state(
             user_authorization.clone(),
             virtual_library_service.clone(),
             library_views.clone(),
-            (&credentials.password()).into(),
+            server_admin_key.clone(),
             clients.api.clone(),
         ),
         statistics_administration: StatisticsAdministration::new(
@@ -166,7 +169,7 @@ pub(super) fn adapter_state(
             user_authorization.clone(),
             library_views,
             statistics.clone(),
-            (&credentials.password()).into(),
+            server_admin_key.clone(),
             clients.api.clone(),
             // A statistics page lists every file of its items: allow more time.
             std::time::Duration::from_secs(startup.timeout.saturating_mul(6).clamp(120, 600)),
@@ -174,7 +177,7 @@ pub(super) fn adapter_state(
         user_administration: UserAdministration::new(
             server_storage.clone(),
             user_authorization.clone(),
-            (&credentials.password()).into(),
+            server_admin_key,
             clients.api.clone(),
         ),
         connection_speeds: ConnectionSpeeds::new(

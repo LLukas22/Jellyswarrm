@@ -223,6 +223,7 @@ mod tests {
         MIGRATOR.run(&pool).await.unwrap();
         let admin_password = Password::from("admin-key");
         let key: HashedPassword = (&admin_password).into();
+        let server_admin_key = MappingEncryptionKey::for_server_admins(&[7; 64]).unwrap();
         let servers = Arc::new(ServerStorageService::new(pool.clone()));
         let users = Arc::new(UserAuthorizationService::with_mapping_key(
             pool.clone(),
@@ -241,7 +242,7 @@ mod tests {
             users.clone(),
             LibraryViews::new(Arc::default(), libraries, users.clone(), authenticator),
             Arc::new(StatisticsService::new(pool)),
-            key.clone(),
+            server_admin_key,
             reqwest::Client::new(),
             std::time::Duration::from_secs(5),
         );

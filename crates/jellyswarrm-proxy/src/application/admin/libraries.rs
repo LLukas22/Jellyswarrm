@@ -21,7 +21,7 @@ type LastDiscovery = Arc<Mutex<Option<(DiscoveryKey, Instant)>>>;
 
 use crate::{
     auth::{service::LocalUser, UserAuthorizationService},
-    domain::security::{decrypt_password, HashedPassword},
+    domain::security::MappingEncryptionKey,
     libraries::VirtualLibraryService,
     servers::{Server, ServerStorageService},
 };
@@ -50,7 +50,7 @@ pub(crate) struct LibraryAdministration {
     users: Arc<UserAuthorizationService>,
     libraries: Arc<VirtualLibraryService>,
     views: LibraryViews,
-    admin_key: HashedPassword,
+    admin_key: MappingEncryptionKey,
     transport: reqwest::Client,
     checks: moka::sync::Cache<ServerId, LastDiscovery>,
 }
@@ -61,7 +61,7 @@ impl LibraryAdministration {
         users: Arc<UserAuthorizationService>,
         libraries: Arc<VirtualLibraryService>,
         views: LibraryViews,
-        admin_key: HashedPassword,
+        admin_key: MappingEncryptionKey,
         transport: reqwest::Client,
     ) -> Self {
         Self {
@@ -165,7 +165,9 @@ impl LibraryAdministration {
         server: &Server,
         admin: ServerAdmin,
     ) -> Result<(), DiscoveryStage> {
-        let password = decrypt_password(&admin.password, &self.admin_key)
+        let password = self
+            .admin_key
+            .decrypt(&admin.password)
             .map_err(|_| DiscoveryStage::AdminCredentials)?;
         let client = jellyfin_api::JellyfinClient::new_with_client(
             server.url.as_str(),
@@ -236,9 +238,7 @@ mod tests {
     use super::*;
     use crate::libraries::service::DiscoveredLibrary;
     use crate::{
-        config::MediaStreamingMode,
-        domain::security::{encrypt_password, Password},
-        media::MediaStorageService,
+        config::MediaStreamingMode, domain::security::Password, media::MediaStorageService,
         persistence::MIGRATOR,
     };
     use wiremock::{
@@ -270,7 +270,7 @@ mod tests {
             .await
             .unwrap();
         let password = Password::from("admin-key");
-        let key: HashedPassword = (&password).into();
+        let key = MappingEncryptionKey::for_server_admins(&[7u8; 64]).unwrap();
         // The services share the same SQLite pool, so clones see the same data.
         let users = Arc::new(users);
         let operation = LibraryAdministration::new(
@@ -296,11 +296,7 @@ mod tests {
             1
         );
         registry
-            .add_server_admin(
-                id,
-                "admin",
-                &encrypt_password(&"password".into(), &key).unwrap(),
-            )
+            .add_server_admin(id, "admin", &key.encrypt(&"password".into()).unwrap())
             .await
             .unwrap();
         Mock::given(method("POST")).and(path("/Users/AuthenticateByName"))

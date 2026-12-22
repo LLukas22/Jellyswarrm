@@ -125,14 +125,15 @@ impl AuthnBackend for Backend {
     ) -> Result<Option<Self::User>, Self::Error> {
         let password = creds.password.into();
         info!("Authenticating user: {}", creds.username);
-        if creds.username == self.credentials.username() && password == self.credentials.password()
+        if creds.username == self.credentials.username()
+            && self.credentials.verify_password(&password).await
         {
             info!("Admin authentication successful");
             // If the password is correct, we return the default user.
             let user = UiUser {
                 id: "admin".into(),
                 username: creds.username,
-                local_credential: LocalCredential::Password(self.credentials.password().into()),
+                local_credential: self.credentials.local_credential(),
                 role: UserRole::Admin,
             };
             return Ok(Some(user));
@@ -165,7 +166,7 @@ impl AuthnBackend for Backend {
             return Ok(Some(UiUser {
                 id: "admin".into(),
                 username: self.credentials.username().to_owned(),
-                local_credential: LocalCredential::Password(self.credentials.password().into()),
+                local_credential: self.credentials.local_credential(),
                 role: UserRole::Admin,
             }));
         }

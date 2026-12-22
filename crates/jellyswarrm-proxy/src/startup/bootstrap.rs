@@ -13,7 +13,7 @@ pub(crate) async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let paths = crate::config::Paths::resolve()?;
     let _logging_guard = initialize_logging(&paths);
 
-    let loaded_config = crate::config::load_config(&paths)?;
+    let mut loaded_config = crate::config::load_config(&paths)?;
     let startup = loaded_config.startup_config();
     info!("Loaded configuration: {:?}", loaded_config);
 
@@ -68,6 +68,38 @@ pub(crate) async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     // Initialize server storage service
     let server_storage = ServerStorageService::new(pool.clone());
+
+    // Upgrade legacy SHA-256-keyed server_admins / server_mappings BEFORE
+    // hashing any plaintext admin password in jellyswarrm.toml to Argon2id.
+    let upgraded_admins = server_storage
+        .upgrade_legacy_server_admins(&loaded_config.session_key, &loaded_config.password)
+        .await?;
+    if upgraded_admins > 0 {
+        info!("Migrated {upgraded_admins} server admin credential(s) to session_key AES-256-GCM encryption");
+    }
+
+    let upgraded_mappings = user_authorization
+        .upgrade_legacy_admin_mappings(&loaded_config.password)
+        .await?;
+    if upgraded_mappings > 0 {
+        info!("Migrated {upgraded_mappings} legacy user mapping(s) to session_key AES-256-GCM encryption");
+    }
+
+    if !crate::auth::credentials::is_argon2_hash(loaded_config.password.as_str()) {
+        let hashed =
+            crate::auth::credentials::hash_argon2_password_async(loaded_config.password.clone())
+                .await?;
+        loaded_config.password = crate::domain::security::Password::from(hashed);
+        if std::env::var_os("JELLYSWARRM_PASSWORD").is_none() {
+            match crate::config::save_config(&paths, &loaded_config) {
+                Ok(()) => info!("Upgraded administrator password in configuration to Argon2id hash"),
+                Err(error) => warn!(
+                    "Could not persist Argon2id admin password hash to configuration file ({error}); continuing with hashed credentials in memory"
+                ),
+            }
+        }
+    }
+    let startup = loaded_config.startup_config();
 
     // Initialize media storage service
     let media_storage = MediaStorageService::new(pool.clone());

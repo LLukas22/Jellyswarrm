@@ -123,6 +123,10 @@ impl MappingEncryptionKey {
         Self::derive(session_key, b"jellyswarrm/authorization-session/v1")
     }
 
+    pub(crate) fn for_server_admins(session_key: &[u8]) -> Result<Self, EncryptionError> {
+        Self::derive(session_key, b"jellyswarrm/server-admin/v1")
+    }
+
     fn derive(session_key: &[u8], purpose: &[u8]) -> Result<Self, EncryptionError> {
         if session_key.len() < 32 {
             return Err(EncryptionError::EncryptionFailed(
@@ -397,5 +401,21 @@ mod tests {
         assert!(!is_legacy_plaintext(&EncryptedPassword::from_raw(
             "0123456789abcdef0123456789abcdef01234567".into()
         )));
+    }
+
+    #[test]
+    fn server_admin_key_is_purpose_separated_and_constant_time_eq_works() {
+        let secret = [9u8; 64];
+        let admin_key = MappingEncryptionKey::for_server_admins(&secret).unwrap();
+        let mapping_key = MappingEncryptionKey::from_session_key(&secret).unwrap();
+        let session_key = MappingEncryptionKey::for_authorization_sessions(&secret).unwrap();
+
+        let ciphertext = admin_key.encrypt(&Password::from("admin-secret")).unwrap();
+        assert_eq!(
+            admin_key.decrypt(&ciphertext).unwrap().as_str(),
+            "admin-secret"
+        );
+        assert!(mapping_key.decrypt(&ciphertext).is_err());
+        assert!(session_key.decrypt(&ciphertext).is_err());
     }
 }

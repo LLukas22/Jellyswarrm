@@ -6,7 +6,7 @@ use crate::{
     application::catalog::snapshots::CatalogSnapshots,
     config::MediaStreamingMode,
     domain::ids::ServerId,
-    domain::security::{encrypt_password, EncryptionError, HashedPassword, Password},
+    domain::security::{EncryptionError, MappingEncryptionKey, Password},
     playback::PlaybackRegistry,
     servers::ServerStorageService,
 };
@@ -17,7 +17,7 @@ use crate::{
 pub(crate) struct ServerCredentials {
     registry: Arc<ServerStorageService>,
     transport: reqwest::Client,
-    encryption_key: HashedPassword,
+    encryption_key: MappingEncryptionKey,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -40,7 +40,7 @@ impl ServerCredentials {
     pub(crate) fn new(
         registry: Arc<ServerStorageService>,
         transport: reqwest::Client,
-        encryption_key: HashedPassword,
+        encryption_key: MappingEncryptionKey,
     ) -> Self {
         Self {
             registry,
@@ -84,7 +84,7 @@ impl ServerCredentials {
         if !user.policy.is_some_and(|policy| policy.is_administrator) {
             return Err(ServerCredentialError::NotAdministrator);
         }
-        let encrypted = encrypt_password(password, &self.encryption_key)?;
+        let encrypted = self.encryption_key.encrypt(password)?;
         self.registry
             .add_server_admin(server_id, username, &encrypted)
             .await?;
@@ -173,7 +173,6 @@ mod tests {
 
     #[tokio::test]
     async fn administrator_credentials_are_verified_encrypted_and_failure_atomic() {
-        use crate::domain::security::decrypt_password;
         use wiremock::{
             matchers::{method, path},
             Mock, MockServer, ResponseTemplate,
@@ -186,7 +185,7 @@ mod tests {
             .add_server("Backend", &upstream.uri(), 100, MediaStreamingMode::Proxy)
             .await
             .unwrap();
-        let key: HashedPassword = (&Password::from("master-password")).into();
+        let key = MappingEncryptionKey::for_server_admins(&[7u8; 64]).unwrap();
         let operation =
             ServerCredentials::new(registry.clone(), reqwest::Client::new(), key.clone());
         Mock::given(method("POST")).and(path("/Users/AuthenticateByName"))
@@ -206,7 +205,7 @@ mod tests {
         let saved = registry.get_server_admin(id).await.unwrap().unwrap();
         assert_eq!(saved.username, "admin");
         assert_eq!(
-            decrypt_password(&saved.password, &key).unwrap(),
+            key.decrypt(&saved.password).unwrap(),
             Password::from("saved-password")
         );
         upstream.verify().await;
@@ -272,7 +271,7 @@ mod tests {
         let operation = ServerCredentials::new(
             registry,
             reqwest::Client::new(),
-            (&Password::from("master")).into(),
+            MappingEncryptionKey::for_server_admins(&[7u8; 64]).unwrap(),
         );
         assert!(matches!(
             operation
