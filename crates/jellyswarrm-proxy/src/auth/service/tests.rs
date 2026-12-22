@@ -95,6 +95,8 @@ async fn delayed_password_change_cannot_overwrite_newer_credentials_or_mappings(
                 &"before".into(),
                 &replacement,
                 &"admin".into(),
+                &"delayed".into(),
+                &[],
             )
             .await
             .unwrap()

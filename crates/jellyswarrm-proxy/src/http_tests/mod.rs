@@ -46,6 +46,7 @@ mod kodi;
 mod latency;
 mod live_tv;
 mod mutations;
+mod password_change;
 mod pipeline;
 mod preferences;
 mod resources;

@@ -175,6 +175,85 @@ impl MappingAuthenticator {
         }
         Ok(())
     }
+
+    /// Change the password on every backend that shares the login password, then
+    /// locally. If one step fails, the backends get their previous password back.
+    /// Callers must first verify the local password; false means that it was
+    /// changed in the meantime.
+    pub(crate) async fn change_password(
+        &self,
+        user: &LocalUser,
+        servers: &crate::servers::ServerStorageService,
+        current: &crate::domain::security::Password,
+        new: &crate::domain::security::Password,
+    ) -> Result<bool, MappingAuthenticationError> {
+        self.prepare_password_change(user, servers, current).await?;
+        let mut locks = Vec::new();
+        let mut mapping_ids = Vec::new();
+        let mut backends = Vec::new();
+        let mut attempted = 0;
+        let result = async {
+            // Sign in everywhere before changing anything, so an unavailable
+            // server stops the change early.
+            for mapping in self.authorization.list_server_mappings(&user.id).await? {
+                if !matches!(mapping.auth, MappingAuth::Password { .. })
+                    || self.mapped_password(user, &mapping, Some(current))? != *current
+                {
+                    continue;
+                }
+                let server = servers
+                    .get_server_by_id(mapping.server_id)
+                    .await?
+                    .ok_or(MappingAuthenticationError::MissingServer)?;
+                // Automatic logins wait instead of trying the replaced password.
+                locks.push(self.mapping_lock(mapping.id).await.lock_owned().await);
+                backends.push(self.authenticate(user, &server, &mapping).await?);
+                mapping_ids.push(mapping.id);
+            }
+            for backend in &backends {
+                attempted += 1;
+                backend
+                    .client
+                    .change_password(current.as_str(), new.as_str())
+                    .await?;
+            }
+            let credential = crate::auth::service::LocalCredential::from_password(new).await?;
+            Ok(self
+                .authorization
+                .update_user_password_if_current(
+                    user,
+                    current,
+                    &credential,
+                    &self.admin_password,
+                    new,
+                    &mapping_ids,
+                )
+                .await?)
+        }
+        .await;
+        if !matches!(result, Ok(true)) {
+            for backend in &backends[..attempted] {
+                match backend
+                    .client
+                    .change_password(new.as_str(), current.as_str())
+                    .await
+                {
+                    // Forbidden: this backend still has its previous password.
+                    Ok(()) | Err(jellyfin_api::error::Error::Forbidden) => {}
+                    Err(error) => tracing::error!(
+                        error = &error as &dyn std::error::Error,
+                        server = backend.system_info.server_name,
+                        "Could not restore the previous password"
+                    ),
+                }
+            }
+        }
+        for backend in backends {
+            backend.close().await;
+        }
+        result
+    }
+
     pub(crate) async fn authenticate_password(
         &self,
         server: &Server,

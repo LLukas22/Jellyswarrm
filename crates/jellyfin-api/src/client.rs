@@ -285,6 +285,17 @@ impl JellyfinClient {
         Ok(())
     }
 
+    /// Change the signed-in user's password. Jellyfin checks the current one
+    /// and signs out all other sessions of the user, but keeps this one.
+    pub async fn change_password(&self, current: &str, new: &str) -> Result<(), Error> {
+        self.request_no_content(
+            reqwest::Method::POST,
+            "Users/Password",
+            Some(&json!({ "CurrentPw": current, "NewPw": new })),
+        )
+        .await
+    }
+
     pub async fn get_me(&self) -> Result<User, Error> {
         self.request(reqwest::Method::GET, "Users/Me", None).await
     }

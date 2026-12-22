@@ -1,5 +1,6 @@
 //! Extract authenticated, access-scoped application inputs from incoming Axum requests.
-use axum::extract::{FromRef, FromRequest, Request};
+use axum::extract::{FromRef, FromRequest, FromRequestParts, Request};
+use http::request::Parts;
 use hyper::StatusCode;
 use tracing::error;
 
@@ -15,16 +16,16 @@ use crate::{
 
 pub(crate) struct RequirePrimaryUser(pub(crate) LocalUser);
 
-impl<S: Send + Sync> FromRequest<S> for RequirePrimaryUser
+impl<S: Send + Sync> FromRequestParts<S> for RequirePrimaryUser
 where
     std::sync::Arc<crate::auth::UserAuthorizationService>: FromRef<S>,
 {
     type Rejection = StatusCode;
 
-    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+    async fn from_request_parts(req: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let authorization =
             std::sync::Arc::<crate::auth::UserAuthorizationService>::from_ref(state);
-        let identity = resolve_request_identity(req.headers(), req.uri(), &authorization)
+        let identity = resolve_request_identity(&req.headers, &req.uri, &authorization)
             .await
             .map_err(|error| {
                 error!("Failed to resolve API key caller: {error}");

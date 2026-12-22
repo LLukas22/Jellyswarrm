@@ -388,16 +388,26 @@ impl UserAuthorizationService {
             return Ok(false);
         }
         let local_credential = LocalCredential::from_password(new_password).await?;
-        self.update_user_password_if_current(&user, old_password, &local_credential, admin_password)
-            .await
+        self.update_user_password_if_current(
+            &user,
+            old_password,
+            &local_credential,
+            admin_password,
+            new_password,
+            &[],
+        )
+        .await
     }
 
-    pub(super) async fn update_user_password_if_current(
+    /// `changed_mappings` are the backends that already use the new password.
+    pub(crate) async fn update_user_password_if_current(
         &self,
         expected_user: &LocalUser,
         old_password: &Password,
         local_credential: &LocalCredential,
         admin_password: &Password,
+        new_password: &Password,
+        changed_mappings: &[i64],
     ) -> Result<bool, sqlx::Error> {
         let _changed = super::AuthChange;
         let user_id = &expected_user.id;
@@ -443,6 +453,19 @@ impl UserAuthorizationService {
         let admin_password_hash = admin_password.into();
 
         for mapping in mappings {
+            if changed_mappings.contains(&mapping.id) {
+                let (encrypted, format) =
+                    self.encrypt_mapping_password(new_password, local_credential)?;
+                sqlx::query("UPDATE server_mappings SET mapped_password = ?, credential_format = ?, updated_at = ? WHERE id = ?")
+                    .bind(encrypted).bind(format.as_str()).bind(now).bind(mapping.id)
+                    .execute(&mut *transaction).await?;
+                // Jellyfin revoked these tokens together with the old password.
+                sqlx::query("DELETE FROM login_sessions WHERE mapping_id = ?")
+                    .bind(mapping.id)
+                    .execute(&mut *transaction)
+                    .await?;
+                continue;
+            }
             if mapping.credential_format == CredentialFormat::SessionV1 {
                 // No credential re-keying is needed for a local password change.
                 continue;
@@ -497,19 +520,8 @@ impl UserAuthorizationService {
                 .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
 
             // Encrypt with new password
-            let (new_encrypted_password, format) = if let Some(key) = &self.mapping_key {
-                (
-                    key.encrypt(&decrypted_password),
-                    CredentialFormat::SessionV1,
-                )
-            } else {
-                (
-                    encrypt_password(&decrypted_password, &local_credential.mapping_key()),
-                    CredentialFormat::Legacy,
-                )
-            };
-            let new_encrypted_password =
-                new_encrypted_password.map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
+            let (new_encrypted_password, format) =
+                self.encrypt_mapping_password(&decrypted_password, local_credential)?;
 
             // Update mapping in DB
             sqlx::query(
@@ -528,8 +540,31 @@ impl UserAuthorizationService {
         }
 
         transaction.commit().await?;
+        if !changed_mappings.is_empty() {
+            drop(_changed);
+            self.session_changes.send_replace(());
+        }
 
         Ok(true)
+    }
+
+    fn encrypt_mapping_password(
+        &self,
+        password: &Password,
+        local_credential: &LocalCredential,
+    ) -> Result<(EncryptedPassword, CredentialFormat), sqlx::Error> {
+        let (encrypted, format) = if let Some(key) = &self.mapping_key {
+            (key.encrypt(password), CredentialFormat::SessionV1)
+        } else {
+            (
+                encrypt_password(password, &local_credential.mapping_key()),
+                CredentialFormat::Legacy,
+            )
+        };
+        Ok((
+            encrypted.map_err(|e| sqlx::Error::Protocol(e.to_string()))?,
+            format,
+        ))
     }
 
     /// Verify user password

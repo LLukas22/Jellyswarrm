@@ -58,6 +58,15 @@ pub(crate) struct AuthenticateRequest {
 }
 
 #[multi_case_struct(pascal, camel)]
+#[derive(Debug, Deserialize)]
+pub(crate) struct ChangePasswordRequest {
+    pub(crate) current_pw: Option<Password>,
+    pub(crate) new_pw: Option<Password>,
+    #[serde(default)]
+    pub(crate) reset_password: bool,
+}
+
+#[multi_case_struct(pascal, camel)]
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub(crate) struct AuthenticateResponse {
     pub(crate) user: User,

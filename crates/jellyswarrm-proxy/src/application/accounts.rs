@@ -11,14 +11,16 @@ use crate::{
     application::request::input::OperationRequest,
     application::request::response::execute_json_request,
     auth::{
-        mapping_authentication::{BackendLogin, MappingAuthenticator},
+        mapping_authentication::{BackendLogin, MappingAuthenticationError, MappingAuthenticator},
         service::{CallerCredential, LocalCredential, LocalUser},
         UserAuthorizationService,
     },
     client_sessions::ClientSessionService,
     config::SettingsView,
     domain::security::Password,
-    protocol::models::{AuthenticateRequest, AuthenticateResponse, SyncPlayUserAccessType},
+    protocol::models::{
+        AuthenticateRequest, AuthenticateResponse, ChangePasswordRequest, SyncPlayUserAccessType,
+    },
     protocol::{
         authorization::Authorization,
         caller::{request_device, JellyfinAuthorization},
@@ -77,6 +79,50 @@ async fn process_user(
     server_user.policy.is_administrator = false;
     server_user.server_id = state.config.read().await.server_id.clone();
     server_user
+}
+
+/// Change the caller's password on their backends and locally.
+pub(crate) async fn change_password(
+    state: &AuthenticationService,
+    user: LocalUser,
+    payload: ChangePasswordRequest,
+) -> Result<(), ApplicationError> {
+    let [current, new] = [payload.current_pw, payload.new_pw]
+        .map(|password| password.unwrap_or_else(|| Password::from("")));
+    // A reset would drop the password without checking the current one.
+    if payload.reset_password
+        || !user
+            .local_credential
+            .verify_async(&current)
+            .await
+            .map_err(ApplicationError::Storage)?
+    {
+        return Err(ApplicationError::AccessDenied);
+    }
+    // Detached: a client that disconnects must not leave the change half done.
+    let (authenticator, servers) = (
+        state.mapping_authenticator.clone(),
+        state.server_storage.clone(),
+    );
+    let changed = tokio::spawn(async move {
+        authenticator
+            .change_password(&user, &servers, &current, &new)
+            .await
+    })
+    .await
+    .map_err(|error| ApplicationError::Internal(error.into()))?;
+    match changed {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(ApplicationError::AccessDenied),
+        Err(MappingAuthenticationError::Storage(error)) => Err(ApplicationError::Storage(error)),
+        Err(error) => {
+            warn!(
+                error = &error as &dyn std::error::Error,
+                "A mapped server did not change the password"
+            );
+            Err(ApplicationError::UnavailableOwner)
+        }
+    }
 }
 
 /// Users shown as profile tiles on client login screens. Every user is hidden
