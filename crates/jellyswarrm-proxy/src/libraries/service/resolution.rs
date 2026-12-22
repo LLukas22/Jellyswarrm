@@ -58,8 +58,22 @@ impl VirtualLibraryService {
         .await?;
         let mut members = Vec::with_capacity(records.len());
         let mut types = std::collections::HashSet::new();
+        let viewer_policies = if let Some(user_id) = viewer {
+            self.list_user_library_policies(user_id).await?
+        } else {
+            HashMap::new()
+        };
         for (server_id, original, collection_type) in records {
             let server_id = ServerId::new(server_id);
+            if let Some(policy) = viewer_policies.get(&server_id) {
+                if !policy.allow_all_libraries
+                    && !policy
+                        .allowed_library_ids
+                        .contains(&normalize_library_id(&original))
+                {
+                    continue;
+                }
+            }
             if !VirtualLibraryAccessScope::permits(server_id, access_scope, None)
                 || (automatic && index.position(server_id, &original).is_some())
             {

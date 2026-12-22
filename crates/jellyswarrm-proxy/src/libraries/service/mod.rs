@@ -27,8 +27,8 @@ pub(crate) fn normalize_library_id(id: &str) -> String {
 
 pub(crate) use super::models::{
     collection_types_compatible, AssignLibraryError, AutomaticVirtualLibrary, DiscoveredLibrary,
-    LibraryGroup, LibraryGroupMemberRecord, ResolvedVirtualLibrary, VirtualLibraryAccessScope,
-    VirtualLibraryResolution,
+    LibraryGroup, LibraryGroupMemberRecord, ResolvedVirtualLibrary, UserServerLibraryPolicy,
+    VirtualLibraryAccessScope, VirtualLibraryResolution,
 };
 
 pub(crate) fn automatic_library_key(kind: &str, name: &str) -> String {
@@ -65,6 +65,7 @@ pub(crate) struct VirtualLibraryService {
     index: EpochCache<(), Arc<LibraryIndex>>,
 }
 
+mod access;
 mod discovery;
 mod membership;
 mod resolution;

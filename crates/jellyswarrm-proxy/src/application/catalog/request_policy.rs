@@ -213,14 +213,17 @@ pub(super) fn replace_aggregate_parent_id(
     resolved_id: &crate::domain::ids::VirtualItemId,
     new_id: &crate::domain::ids::VirtualItemId,
 ) -> url::Url {
-    let pairs = url
+    let mut replaced = false;
+    let mut pairs = url
         .query_pairs()
         .map(|(key, value)| {
-            let value = if value == resolved_id.as_str()
+            let value = if !resolved_id.as_str().is_empty()
+                && value == resolved_id.as_str()
                 && ["ParentId", "SeriesId", "SeasonId"]
                     .iter()
                     .any(|expected| key.eq_ignore_ascii_case(expected))
             {
+                replaced = true;
                 new_id.as_str().to_string()
             } else {
                 value.into_owned()
@@ -228,6 +231,14 @@ pub(super) fn replace_aggregate_parent_id(
             (key.into_owned(), value)
         })
         .collect::<Vec<_>>();
+
+    if !pairs
+        .iter()
+        .any(|(key, _)| key.eq_ignore_ascii_case("ParentId"))
+        && (resolved_id.as_str().is_empty() || !replaced)
+    {
+        pairs.push(("ParentId".to_string(), new_id.as_str().to_string()));
+    }
 
     let mut new_url = url.clone();
     new_url.query_pairs_mut().clear().extend_pairs(pairs);
@@ -856,6 +867,19 @@ mod tests {
                 .map(|(_, value)| value.into_owned())
                 .collect::<Vec<_>>(),
             vec!["IsFavoriteOrLiked", "Random"]
+        );
+    }
+
+    #[test]
+    fn replace_aggregate_parent_id_appends_parent_when_empty_requested() {
+        let url = url::Url::parse("http://localhost/Items/Latest?Limit=20").unwrap();
+        let updated = replace_aggregate_parent_id(&url, &"".into(), &"virtual-allowed-lib".into());
+        assert_eq!(
+            updated
+                .query_pairs()
+                .find(|(k, _)| k == "ParentId")
+                .map(|(_, v)| v.into_owned()),
+            Some("virtual-allowed-lib".to_string())
         );
     }
 

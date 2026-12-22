@@ -96,6 +96,21 @@ pub(crate) struct DiscoveredLibrary {
     pub(crate) collection_type: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UserServerLibraryPolicy {
+    pub(crate) allow_all_libraries: bool,
+    pub(crate) allowed_library_ids: std::collections::HashSet<String>,
+}
+
+impl Default for UserServerLibraryPolicy {
+    fn default() -> Self {
+        Self {
+            allow_all_libraries: true,
+            allowed_library_ids: std::collections::HashSet::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedVirtualLibrary {
     pub(crate) name: String,
