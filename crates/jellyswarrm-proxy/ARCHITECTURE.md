@@ -94,6 +94,7 @@ To see what it does, look for these messages in the log:
 | `Planned the library index` | info | Which account reads which library. |
 | `Updated the library index` | info | What was read or changed, with the number of requests it took. |
 | `The library index misses changes. Reading the library again` | info | The total did not fit twice in a row. |
+| `The library index broke down. Reading everything again soon` | error | A bug ended one of the two tasks of a backend. Its panic message is above. Clients read from the backend until the index starts over a minute later. |
 | `Read a listing from the backend that the library index does not hold` | info | A client asked for something the copies cannot answer. |
 | `The library index is up to date` | debug | The backend was asked and nothing had changed. |
 | `Prepared a viewer's catalog` | debug | `index/prepare.rs` built somebody's listings. This asks no backend for items. |
@@ -135,7 +136,7 @@ their names:
 | `movie_version_members`, `movie_version_aliases` | The items of a view and their provider IDs. | no |
 | `movie_version_groups`, `_group_ids`, `_group_aliases` | Titles with several copies, their IDs and provider IDs. An ID from before two groups were merged leads to the remaining one. | no |
 | `movie_version_sources` | Which copy has which version. | no |
-| `movie_catalog_sources`, `movie_catalog_sightings` | Lists of the items a backend reported. The library index has one per access, and a direct answer of the backend belongs to the user who asked. | only direct answers |
+| `movie_catalog_sources`, `movie_catalog_sightings` | Lists of the items a backend reported. The library index has one per access, and a direct answer of the backend belongs to the user who asked. A user can read both: their own then only has what the index does not know yet. | only direct answers |
 | `movie_catalog_viewers`, `movie_catalog_viewer_sources` | Which of these lists a user reads. | yes |
 
 So a user costs a few rows, not a copy of the catalog. The lists decide which

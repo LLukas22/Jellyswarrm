@@ -6,7 +6,8 @@
 //! 200 accounts without restrictions cost one scan per library.
 //!
 //! Drawing a plan takes one request for all accounts' settings, and one per
-//! distinct access for its list of libraries.
+//! distinct access for its list of libraries. A backend that does not list its
+//! accounts is asked by each for its own.
 use std::{
     collections::{hash_map::Entry, HashMap},
     sync::Arc,
@@ -21,7 +22,8 @@ use serde_json::{Map, Value};
 
 use super::{account::Account, digest, get, ItemId};
 use crate::{
-    error::ApplicationError, servers::Server, services::Services, upstream::execute_json_request,
+    error::ApplicationError, media::storage::ReconciliationGeneration, servers::Server,
+    services::Services, upstream::execute_json_request,
 };
 
 /// Accounts unused for longer do not get libraries read ahead for them. They
@@ -210,15 +212,6 @@ impl Access {
         }
     }
 
-    /// The access of an account whose settings are unknown. Nobody shares it.
-    fn unknown(account: &str) -> Self {
-        let alone = digest(("alone", account));
-        Self {
-            restrictions: alone,
-            folders: alone,
-        }
-    }
-
     /// What an account with this access gets from `libraries`.
     fn view(self, libraries: &ItemsResponseVariants) -> View {
         let mut view = View {
@@ -277,9 +270,12 @@ pub(super) struct Planned {
 
 /// What a backend says about its accounts' access.
 pub(super) struct Rules {
-    /// By the backend's ID of the account. `None` if it does not tell.
-    accounts: Option<HashMap<String, Settings>>,
+    /// By the backend's ID of the account.
+    accounts: HashMap<String, Settings>,
     libraries: HashMap<Access, ItemsResponseVariants>,
+    /// From after the backend answered. Whatever an account got from it since
+    /// is something it may see.
+    pub(super) as_of: ReconciliationGeneration,
 }
 
 impl Rules {
@@ -294,6 +290,7 @@ impl Rules {
         let mut rules = Self {
             accounts: settings(state, server, accounts).await?,
             libraries: known.map(|known| known.libraries).unwrap_or_default(),
+            as_of: state.media_storage.begin_media_reconciliation().await?,
         };
         let groups = rules.groups(accounts);
         let current = |access: &Access, _: &mut _| groups.iter().any(|(group, _)| group == access);
@@ -313,13 +310,8 @@ impl Rules {
     }
 
     fn settings(&self, account: &Account) -> Option<Settings> {
-        match &self.accounts {
-            Some(accounts) => accounts.get(&normalize_media_id(&account.id)).copied(),
-            None => Some(Settings {
-                access: Access::unknown(&account.id),
-                home: 0,
-            }),
-        }
+        let id = normalize_media_id(&account.id);
+        self.accounts.get(&id).copied()
     }
 
     /// Accounts that see the same, without groups that nobody used for long.
@@ -398,49 +390,87 @@ impl Rules {
     }
 }
 
-/// Every account's access, by backend ID. Jellyfin lists all accounts with
-/// their settings to any of them. `None` if this backend does not.
-async fn settings(
-    state: &Services,
-    server: &Server,
-    accounts: &[Arc<Account>],
-) -> Result<Option<HashMap<String, Settings>>, ApplicationError> {
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "PascalCase")]
-    struct User {
-        id: String,
-        policy: Option<Map<String, Value>>,
-        configuration: Option<Map<String, Value>>,
-    }
-    let users = first(accounts, |account| {
-        let request = get(&account.session(), server, "Users", &[]);
-        execute_json_request::<Vec<User>>(&state.reqwest_client, request)
-    });
-    let users = match users.await {
-        Ok(users) => users,
-        Err(ApplicationError::UpstreamStatus(status))
-            if status.is_client_error() && status != StatusCode::UNAUTHORIZED =>
-        {
-            return Ok(None);
-        }
-        Err(error) => return Err(error),
-    };
-    // Without a policy there is no telling what the account may see.
-    if users.iter().any(|user| user.policy.is_none()) {
-        return Ok(None);
-    }
-    let settings = |user: User| {
-        let [policy, configuration] =
-            [user.policy, user.configuration].map(Option::unwrap_or_default);
+/// An account with its settings.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct User {
+    id: String,
+    policy: Option<Map<String, Value>>,
+    configuration: Option<Map<String, Value>>,
+}
+
+impl User {
+    /// `None` if the backend does not tell what the account may see.
+    fn settings(self) -> Option<(String, Settings)> {
+        let policy = self.policy?;
+        let configuration = self.configuration.unwrap_or_default();
         let home = HOME_SETTINGS.iter().map(|key| configuration.get(*key));
         let home = home.map(|value| value.map(Value::to_string));
         let settings = Settings {
             access: Access::of([&policy, &configuration]),
             home: digest(home.collect::<Vec<_>>()),
         };
-        (normalize_media_id(&user.id), settings)
-    };
-    Ok(Some(users.into_iter().map(settings).collect()))
+        Some((normalize_media_id(&self.id), settings))
+    }
+}
+
+/// The settings of `accounts` and maybe others, by backend ID. Jellyfin lists
+/// all accounts to any of them.
+async fn settings(
+    state: &Services,
+    server: &Server,
+    accounts: &[Arc<Account>],
+) -> Result<HashMap<String, Settings>, ApplicationError> {
+    let users = first(accounts, |account| {
+        let request = get(&account.session(), server, "Users", &[]);
+        execute_json_request::<Vec<User>>(&state.reqwest_client, request)
+    });
+    match users.await {
+        Ok(users) => {
+            let settings: Option<_> = users.into_iter().map(User::settings).collect();
+            if let Some(settings) = settings {
+                return Ok(settings);
+            }
+        }
+        Err(ApplicationError::UpstreamStatus(status))
+            if status.is_client_error() && status != StatusCode::UNAUTHORIZED => {}
+        Err(error) => return Err(error),
+    }
+    let mut settings = HashMap::new();
+    for account in accounts {
+        match own_settings(state, server, account).await {
+            Ok(own) => settings.extend([own]),
+            Err(_) if account.is_rejected() => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(settings)
+}
+
+async fn own_settings(
+    state: &Services,
+    server: &Server,
+    account: &Account,
+) -> Result<(String, Settings), ApplicationError> {
+    let path = format!("Users/{}", account.id);
+    let request = get(&account.session(), server, &path, &[]);
+    let user = execute_json_request::<User>(&state.reqwest_client, request).await;
+    let user = user.inspect_err(|error| account.note_failure(error))?;
+    let hidden = ApplicationError::InvalidUpstreamPayload("an account without a policy");
+    user.settings().ok_or(hidden)
+}
+
+/// Whether `account` still gets the same from `key` as everybody else who uses
+/// that copy.
+pub(super) async fn may_read(
+    state: &Services,
+    server: &Server,
+    account: &Account,
+    key: &CopyKey,
+) -> Result<bool, ApplicationError> {
+    let (_, settings) = own_settings(state, server, account).await?;
+    let view = account.view();
+    Ok(view.is_some_and(|view| view.access == digest(settings.access) && view.uses(key)))
 }
 
 /// The first answer an account gets. Those with an ended session are passed over.

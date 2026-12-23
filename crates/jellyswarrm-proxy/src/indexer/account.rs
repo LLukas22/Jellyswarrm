@@ -24,8 +24,8 @@ use super::{
     ItemId,
 };
 use crate::{
-    auth::service::AuthorizationSession, error::ApplicationError, servers::Server,
-    services::Services,
+    auth::service::AuthorizationSession, error::ApplicationError,
+    media::storage::ReconciliationGeneration, servers::Server, services::Services,
 };
 
 /// How long after its last use an account counts as active. Its watched state
@@ -74,6 +74,9 @@ pub(super) struct Account {
     view: RwLock<Option<Arc<View>>>,
     /// The last view that was known.
     known_view: Mutex<Option<Arc<View>>>,
+    /// When its access was last found to be another one. What the backend told
+    /// it before that may be hidden now.
+    access_since: Mutex<Option<ReconciliationGeneration>>,
     /// `view` is up to date, also if there is none.
     planned: AtomicBool,
     /// By [`Topic`].
@@ -83,9 +86,35 @@ pub(super) struct Account {
     connected: watch::Sender<bool>,
     /// The backend refused the session. Another login may bring a new one.
     rejected: AtomicBool,
-    watched: tokio::sync::Mutex<Option<Loaded>>,
-    /// A client changed the watched state, and Jellyfin has yet to announce it.
-    expecting: watch::Sender<bool>,
+    watched: Mutex<WatchedState>,
+    /// Held while the watched state is loaded.
+    loading: tokio::sync::Mutex<()>,
+    expecting: watch::Sender<Expecting>,
+}
+
+/// What clients changed of the watched state, until Jellyfin announces it.
+#[derive(Default)]
+struct Expecting {
+    changes: Vec<Expected>,
+    /// The number of the last change.
+    last: u64,
+}
+
+struct Expected {
+    number: u64,
+    /// The item, if its own state is announced.
+    item: Option<ItemId>,
+    until: Instant,
+}
+
+#[derive(Default)]
+struct WatchedState {
+    loaded: Option<Loaded>,
+    /// What was announced during a load, which may have read the state from
+    /// before that.
+    news: Vec<UserData>,
+    /// Something may have been missed during a load.
+    missed: bool,
 }
 
 struct Loaded {
@@ -93,6 +122,28 @@ struct Loaded {
     at: Instant,
     /// A change may have been missed.
     stale: bool,
+}
+
+impl Loaded {
+    /// Returns whether favorites or ratings are among the changes.
+    fn apply(&mut self, changes: &[UserData]) -> bool {
+        let mut rated = false;
+        let items = Arc::make_mut(&mut self.items);
+        for change in changes {
+            let Some(id) = change.item_id.as_deref().map(ItemId::new) else {
+                self.stale = true;
+                continue;
+            };
+            let before = if is_blank(change) {
+                items.remove(&id)
+            } else {
+                items.insert(id, change.clone())
+            };
+            rated |= ratings(before.as_ref()) != ratings(Some(change));
+        }
+        // There is no telling what else changed.
+        rated || self.stale
+    }
 }
 
 impl Account {
@@ -103,13 +154,15 @@ impl Account {
             used: Mutex::new(used),
             view: RwLock::default(),
             known_view: Mutex::default(),
+            access_since: Mutex::default(),
             planned: AtomicBool::default(),
             revisions: Default::default(),
             write: AtomicU64::default(),
             connected: watch::channel(false).0,
             rejected: AtomicBool::default(),
-            watched: tokio::sync::Mutex::default(),
-            expecting: watch::channel(false).0,
+            watched: Mutex::default(),
+            loading: tokio::sync::Mutex::default(),
+            expecting: watch::Sender::default(),
         }
     }
 
@@ -160,14 +213,29 @@ impl Account {
         view.clone()
     }
 
-    /// Take what a new plan found out. Listings follow if it is something else.
-    pub(super) fn set_view(&self, view: Option<Arc<View>>) {
+    pub(super) fn access_since(&self) -> Option<ReconciliationGeneration> {
+        *lock(&self.access_since)
+    }
+
+    /// Take what a new plan found out at `as_of`. Listings follow if it is
+    /// something else.
+    pub(super) fn set_view(&self, view: Option<Arc<View>>, as_of: ReconciliationGeneration) {
         if let Some(view) = &view {
             let known = lock(&self.known_view).replace(Arc::clone(view));
             if known.is_some_and(|known| !known.has_same_access(view)) {
+                *lock(&self.access_since) = Some(as_of);
                 self.changed(Topic::Access);
             }
         }
+        self.replace_view(view);
+    }
+
+    /// Nobody can tell what it may see.
+    pub(super) fn forget_view(&self) {
+        self.replace_view(None);
+    }
+
+    fn replace_view(&self, view: Option<Arc<View>>) {
         let mut current = self.view.write().unwrap_or_else(PoisonError::into_inner);
         let changed = *current != view;
         *current = view;
@@ -219,68 +287,116 @@ impl Account {
     }
 
     /// Take in what the account's connection reports. Returns whether its
-    /// watched state changed.
-    pub(super) async fn hear(&self, event: &Event) -> bool {
+    /// access or watched state changed.
+    pub(super) fn hear(&self, event: &Event) -> bool {
         match event {
             // What happened before the connection was not announced.
             Event::Connected | Event::Disconnected => {
-                self.mark_stale().await;
+                self.mark_stale();
                 self.connected
                     .send_replace(matches!(event, Event::Connected));
+                false
             }
             Event::UserData(changes) => {
-                self.apply(changes).await;
-                self.expecting.send_replace(false);
-                return true;
+                self.apply(changes);
+                let names = |item| {
+                    let mut ids = changes.iter().map(|change| change.item_id.as_deref());
+                    changes.is_empty() || ids.any(|id| ItemId::of(id) == item)
+                };
+                self.expecting.send_modify(|expecting| {
+                    let changes = &mut expecting.changes;
+                    changes.retain(|change| change.item.is_some_and(|item| !names(item)));
+                });
+                true
             }
-            Event::Library(_) | Event::Permissions => {}
+            // It may see less than before, also if nobody can tell for now.
+            Event::Permissions => {
+                self.await_plan();
+                self.changed(Topic::Access);
+                true
+            }
+            Event::Library(_) => false,
         }
-        false
     }
 
-    async fn apply(&self, changes: &[UserData]) {
-        // Unless the state is known, there is no telling what changed.
-        let mut rated = true;
-        // Taking the lock waits for a running load, which may have read the
-        // state from before this change.
-        if let Some(loaded) = &mut *self.watched.lock().await {
-            loaded.stale |= changes.is_empty();
-            rated = loaded.stale;
-            let items = Arc::make_mut(&mut loaded.items);
-            for change in changes {
-                let Some(id) = change.item_id.as_deref().map(ItemId::new) else {
-                    loaded.stale = true;
-                    rated = true;
-                    continue;
-                };
-                let before = if is_blank(change) {
-                    items.remove(&id)
-                } else {
-                    items.insert(id, change.clone())
-                };
-                rated |= ratings(before.as_ref()) != ratings(Some(change));
-            }
+    fn apply(&self, changes: &[UserData]) {
+        if changes.is_empty() {
+            self.mark_stale();
         }
+        let mut watched = lock(&self.watched);
+        // No load starts or ends while this holds `watched`.
+        if self.loading.try_lock().is_err() {
+            watched.news.extend_from_slice(changes);
+        }
+        // Unless the state is known, there is no telling what changed.
+        let loaded = watched.loaded.as_mut();
+        let rated = loaded.is_none_or(|loaded| loaded.apply(changes));
+        drop(watched);
         self.changed(Topic::UserData);
         if rated {
             self.changed(Topic::Ratings);
         }
     }
 
-    pub(super) async fn mark_stale(&self) {
-        if let Some(loaded) = &mut *self.watched.lock().await {
+    pub(super) fn mark_stale(&self) {
+        let mut watched = lock(&self.watched);
+        watched.missed = true;
+        if let Some(loaded) = &mut watched.loaded {
             loaded.stale = true;
         }
     }
 
     /// A client changed the watched state through the proxy. Readers wait
-    /// until the announcement of that change was taken in.
-    pub(super) async fn expect_change(&self) {
+    /// until the announcement of that change was taken in. Without `item`, any
+    /// announcement can be it.
+    pub(super) fn expect_change(&self, item: Option<ItemId>) {
         if self.is_connected() {
-            self.expecting.send_replace(true);
+            self.expecting.send_modify(|expecting| {
+                let now = Instant::now();
+                let missed = |change: &mut Expected| change.until <= now;
+                if expecting.changes.extract_if(.., missed).count() > 0 {
+                    self.mark_stale();
+                }
+                expecting.last += 1;
+                expecting.changes.push(Expected {
+                    number: expecting.last,
+                    item,
+                    until: now + ANNOUNCED_WITHIN,
+                });
+            });
         } else {
-            self.mark_stale().await;
+            self.mark_stale();
         }
+    }
+
+    /// Wait for what clients changed until now. If that is not announced in
+    /// time, the watched state has to be loaded again.
+    async fn await_announcements(&self) {
+        let mut expecting = self.expecting.subscribe();
+        let (last, until) = {
+            let expecting = expecting.borrow();
+            let until = expecting.changes.iter().map(|change| change.until).max();
+            (expecting.last, until)
+        };
+        let Some(until) = until else { return };
+        let earlier = |change: &Expected| change.number <= last;
+        let announced = expecting.wait_for(|expecting| !expecting.changes.iter().any(earlier));
+        if tokio::time::timeout_at(until.into(), announced)
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        // Whoever gives up first does so for all readers.
+        self.expecting.send_if_modified(|expecting| {
+            let before = expecting.changes.len();
+            expecting.changes.retain(|change| !earlier(change));
+            let missed = expecting.changes.len() != before;
+            if missed {
+                self.mark_stale();
+            }
+            missed
+        });
     }
 
     /// The account's current watched state, loaded if it is not known.
@@ -291,31 +407,32 @@ impl Account {
         server: &Server,
         fresh_for: Duration,
     ) -> Result<Arc<Watched>, ApplicationError> {
-        let mut expecting = self.expecting.subscribe();
-        let announced = expecting.wait_for(|expecting| !expecting);
-        let missed = !matches!(
-            tokio::time::timeout(ANNOUNCED_WITHIN, announced).await,
-            Ok(Ok(_))
-        );
-        if missed {
-            self.expecting.send_replace(false);
-        }
-        let mut watched = self.watched.lock().await;
-        if let Some(loaded) = &*watched {
-            let current = self.is_connected() || loaded.at.elapsed() < fresh_for;
-            if current && !loaded.stale && !missed {
-                return Ok(Arc::clone(&loaded.items));
+        self.await_announcements().await;
+        let _loading = self.loading.lock().await;
+        {
+            let mut watched = lock(&self.watched);
+            if let Some(loaded) = &watched.loaded {
+                let current = self.is_connected() || loaded.at.elapsed() < fresh_for;
+                if current && !loaded.stale {
+                    return Ok(Arc::clone(&loaded.items));
+                }
             }
+            watched.news.clear();
+            watched.missed = false;
         }
         let at = Instant::now();
         let items = Arc::new(self.load(state, server).await?);
-        let changed = watched.as_ref().is_some_and(|loaded| loaded.items != items);
-        *watched = Some(Loaded {
-            items: Arc::clone(&items),
+        let mut watched = lock(&self.watched);
+        let mut loaded = Loaded {
+            items,
             at,
-            stale: false,
-        });
-        if changed {
+            stale: watched.missed,
+        };
+        loaded.apply(&std::mem::take(&mut watched.news));
+        let items = Arc::clone(&loaded.items);
+        let before = watched.loaded.replace(loaded);
+        drop(watched);
+        if before.is_some_and(|before| before.items != items) {
             self.changed(Topic::UserData);
             self.changed(Topic::Ratings);
         }
@@ -331,6 +448,9 @@ impl Account {
             ("IsNotFolder,IsPlayed", None),
             ("IsNotFolder,IsResumable", None),
             ("IsFavorite", None),
+            // There is no such filter for dislikes. They are known once they
+            // are announced.
+            ("Likes", None),
             (
                 "IsFavorite",
                 Some(("IncludeItemTypes", "Person,MusicArtist")),

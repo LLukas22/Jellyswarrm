@@ -73,6 +73,9 @@ pub(crate) enum WriteEffect {
     /// Like `Playback`, and also favorites and ratings, which people and
     /// artists have too.
     UserData,
+    /// Settings of an account. They decide what it may see, and what its
+    /// libraries look like, but change nothing in them.
+    Accounts,
     /// Everything else discards the caller's cached listings.
     Inventory,
 }
@@ -212,6 +215,9 @@ impl WriteEffect {
             ["displaypreferences" | "clientlog" | "sessions" | "syncplay" | "quickconnect", ..]
             | ["items", _, "playbackinfo"]
             | ["videos", "activeencodings", ..] => Self::None,
+            ["users"]
+            | ["users", _]
+            | ["users", _, "policy" | "configuration"] => Self::Accounts,
             _ => Self::Inventory,
         }
     }
@@ -591,6 +597,13 @@ mod tests {
                     "/Collections",
                     "/Playlists/list/Items",
                     "/Library/Refresh",
+                ],
+            ),
+            (
+                WriteEffect::Accounts,
+                &[
+                    "/Users/u",
+                    "/Users/Configuration",
                     "/Users/u/Policy",
                     "/Users/u/Configuration",
                 ],

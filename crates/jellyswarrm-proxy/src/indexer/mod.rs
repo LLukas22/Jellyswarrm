@@ -64,6 +64,9 @@ use sync::Pending;
 /// How often to look for new servers, logins and accounts that went idle.
 /// This asks no backend.
 const TICK: Duration = wait(2);
+/// How long to leave a backend alone after one of its tasks broke down, which
+/// can happen again.
+const RESTART_AFTER: Duration = wait(60);
 
 /// Seconds of waiting for something that is not due yet. Tests wait less.
 pub(crate) const fn wait(seconds: u64) -> Duration {
@@ -79,6 +82,8 @@ pub(crate) struct Indexer {
     backends: RwLock<HashMap<ServerId, Arc<Backend>>>,
     /// Pages in flight against each backend, across all scans.
     scan_permits: Mutex<HashMap<ServerId, Arc<Semaphore>>>,
+    /// Held while a copy is weighed against all others and takes its place.
+    admission: tokio::sync::Mutex<()>,
     /// Ticks when an account's items or watched state changed.
     changed: watch::Sender<()>,
 }
@@ -99,13 +104,15 @@ struct Backend {
     replan: Notify,
     /// Wakes [`sync`]: there is something pending.
     resync: Notify,
-    /// The last client write that the copies reflect.
+    /// The last client write that the copies reflect, except for those that
+    /// say otherwise.
     reflected: AtomicU64,
     /// Ticks when a read that waits should look again.
     progress: watch::Sender<()>,
     /// When all copies were last compared with the backend.
     checked: Mutex<Option<Instant>>,
-    /// The server was removed or changed, so nothing here moves any more.
+    /// The server was removed or changed, or a task broke down. Nothing here
+    /// moves any more.
     retired: AtomicBool,
 }
 
@@ -164,12 +171,14 @@ impl Followed {
         self.account.last_used()
     }
 
-    /// Whether all of the account's items are at hand.
+    /// Whether all of the account's items are at hand, with every change it made.
     pub(crate) fn has_items(&self) -> bool {
         let view = self.account.view().filter(|_| self.account.is_planned());
         view.is_some_and(|view| {
             let mut copies = view.libraries.iter().chain([&view.own]);
-            view.complete && copies.all(|key| self.backend.copy(key).is_some())
+            let write = self.account.last_write();
+            let holds = |copy: Arc<SourceCopy>| !copy.lacks(write);
+            view.complete && copies.all(|key| self.backend.copy(key).is_some_and(holds))
         })
     }
 }
@@ -181,6 +190,7 @@ impl Indexer {
             settings,
             backends: RwLock::default(),
             scan_permits: Mutex::default(),
+            admission: tokio::sync::Mutex::default(),
             changed: watch::channel(()).0,
         }
     }
@@ -261,14 +271,32 @@ impl Indexer {
         backend.expect_changes(&account, removed.iter().map(|id| ItemId::new(id)));
     }
 
-    /// A client changed its watched state. Later reads wait for the result.
-    pub(crate) async fn watched_state_written(
+    /// A client changed its watched state of `item`, named by the backend's ID.
+    /// Later reads wait for the result.
+    pub(crate) fn watched_state_written(
         &self,
         session: &AuthorizationSession,
         server: &Server,
+        item: Option<&str>,
     ) {
         if let Some(backend) = self.backend(server) {
-            backend.account(session).expect_change().await;
+            // For a show, Jellyfin announces its episodes.
+            let item = item.map(ItemId::new).filter(|item| {
+                let copies = backend.copies();
+                let mut copies = copies.values().filter_map(CopyState::ready);
+                copies.any(|copy| copy.is_watched_alone(*item))
+            });
+            backend.account(session).expect_change(item);
+        }
+    }
+
+    /// A client changed the settings of its account or of another one, which
+    /// Jellyfin does not always announce. Later reads of this account wait for
+    /// the result.
+    pub(crate) fn accounts_written(&self, session: &AuthorizationSession, server: &Server) {
+        if let Some(backend) = self.backend(server) {
+            backend.account(session).await_plan();
+            backend.replan.notify_one();
         }
     }
 }
@@ -292,6 +320,12 @@ impl Backend {
         }
     }
 
+    /// Its tasks are gone. Reads that wait for them go to the backend.
+    fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+        self.progress.send_replace(());
+    }
+
     fn account(&self, session: &AuthorizationSession) -> Arc<Account> {
         let id = &session.original_user_id;
         let known = self.accounts.read().unwrap_or_else(PoisonError::into_inner);
@@ -307,15 +341,10 @@ impl Backend {
         Arc::clone(account.or_insert_with(|| Arc::new(Account::new(session.clone(), None))))
     }
 
-    /// Every account, the most recently used first.
+    /// Every account, in no particular order.
     fn accounts(&self) -> Vec<Arc<Account>> {
         let accounts = self.accounts.read().unwrap_or_else(PoisonError::into_inner);
-        let mut accounts: Vec<_> = accounts.values().cloned().collect();
-        accounts.sort_by(|a, b| {
-            let used = b.last_used().cmp(&a.last_used());
-            used.then_with(|| a.id.cmp(&b.id))
-        });
-        accounts
+        accounts.values().cloned().collect()
     }
 
     fn is_in_use(&self) -> bool {
@@ -344,7 +373,26 @@ pub(crate) async fn run(state: Services) {
     }
     let mut followed: HashMap<ServerId, (Arc<Backend>, JoinSet<()>)> = HashMap::new();
     let mut known = None;
+    let mut broken = HashMap::new();
     loop {
+        // The tasks never end by themselves. What a broken one knew is lost, so
+        // start over. Until then, clients read from the backend.
+        let ended = |_: &_, (_, tasks): &mut (_, JoinSet<()>)| tasks.try_join_next().is_some();
+        for (id, (backend, _)) in followed.extract_if(ended) {
+            tracing::error!(server = %backend.server.name, "The library index broke down. Reading everything again soon");
+            backend.retire();
+            let indexer = &state.indexer;
+            let mut backends = indexer
+                .backends
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            backends.remove(&id);
+            broken.insert(id, Instant::now());
+        }
+        let restarts = broken.extract_if(|_, since: &mut Instant| since.elapsed() >= RESTART_AFTER);
+        if restarts.count() > 0 {
+            known = None;
+        }
         let settings = settings_digest(&state).await;
         let current = (epochs::stamp(&[&epochs::SERVERS]), settings);
         if known != Some(current) {
@@ -358,10 +406,15 @@ pub(crate) async fn run(state: Services) {
                             && shape(server) == backend.shape
                     };
                     let same = servers.iter().any(same);
-                    backend.retired.store(!same, Ordering::Release);
+                    if !same {
+                        backend.retire();
+                    }
                     same
                 });
                 for server in servers {
+                    if broken.contains_key(&server.id) {
+                        continue;
+                    }
                     followed.entry(server.id).or_insert_with(|| {
                         let fresh_for = state.indexer.settings.fresh_for;
                         let backend = Backend::new(server.clone(), shape(&server), fresh_for);

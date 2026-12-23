@@ -5,6 +5,7 @@
 //! library. It connects to Jellyfin as every account that reads a library, and
 //! as those in use, because only they hear of their own watched state.
 use std::{
+    cmp::Reverse,
     collections::HashMap,
     sync::{Arc, PoisonError},
     time::{Duration, Instant},
@@ -21,6 +22,7 @@ use super::{
 use crate::{
     auth::{mapping_authentication::UncommittedLogin, service::AuthorizationSession},
     persistence::epochs::{self, Stamp},
+    servers::storage::ServerHealthStatus,
     services::Services,
 };
 
@@ -31,6 +33,9 @@ const RECONNECT_AFTER: Duration = wait(5);
 const MAX_RECONNECT_AFTER: Duration = wait(300);
 /// How often to look for accounts that are no longer in use.
 const REVIEW: Duration = Duration::from_secs(60);
+/// The first version of Jellyfin that tells an account when an administrator
+/// changes what it may see. Older ones only tell when it is renamed.
+const ANNOUNCES_ACCESS: [u32; 2] = [12, 1];
 
 pub(super) async fn run(state: Services, backend: Arc<Backend>) {
     let (report, mut events) = mpsc::unbounded_channel();
@@ -42,6 +47,7 @@ pub(super) async fn run(state: Services, backend: Arc<Backend>) {
         reload_at: Instant::now(),
         reviewed: Instant::now(),
         polled: Instant::now(),
+        asked: None,
         known: None,
         borrowed: None,
         connections: HashMap::new(),
@@ -50,11 +56,8 @@ pub(super) async fn run(state: Services, backend: Arc<Backend>) {
     loop {
         follow.update().await;
         tokio::select! {
-            Some((account, event)) = events.recv() => follow.hear(&account, event).await,
+            Some((account, event)) = events.recv() => follow.hear(&account, event),
             () = follow.backend.replan.notified() => {
-                if follow.rules.is_none() && follow.reload_at > Instant::now() {
-                    follow.give_up();
-                }
                 follow.reload_soon(Reload::Accounts, Duration::ZERO);
             }
             () = tokio::time::sleep(TICK) => {}
@@ -72,6 +75,8 @@ struct Follow {
     reviewed: Instant,
     /// When everything was last looked at without an announcement.
     polled: Instant,
+    /// When the backend was last asked what each account may see.
+    asked: Option<Instant>,
     /// State of the logins when `accounts` was last updated.
     known: Option<Stamp>,
     /// A login of our own, while no client has one. Password logins end with
@@ -105,12 +110,38 @@ impl Drop for Connection {
     }
 }
 
+impl Backend {
+    /// Those with a login the backend accepts. Whoever reads something already
+    /// comes first and goes on, then the most recently used.
+    pub(super) fn usable_accounts(&self) -> Vec<Arc<Account>> {
+        let plan = self.plan();
+        let mut accounts = self.accounts();
+        accounts.retain(|account| !account.is_rejected());
+        // Clients use the accounts meanwhile, so look at each only once.
+        accounts.sort_by_cached_key(|account| {
+            let reads = plan.iter().any(|planned| planned.reader.id == account.id);
+            (!reads, Reverse(account.last_used()), account.id.clone())
+        });
+        accounts
+    }
+}
+
 impl Follow {
-    async fn hear(&mut self, account: &Arc<Account>, event: Event) {
-        let changed = account.hear(&event).await;
+    fn hear(&mut self, account: &Arc<Account>, event: Event) {
+        let changed = account.hear(&event);
         match event {
             // What happened before that was not announced.
-            Event::Connected => self.backend.announcements_missed(Some(account)),
+            Event::Connected => {
+                self.backend.announcements_missed(Some(account));
+                // The first connections follow right after a plan. Later ones
+                // often come together, once the backend is back.
+                if self.asked.is_none_or(|asked| asked.elapsed() >= SETTLE) {
+                    account.await_plan();
+                    if self.reload.is_none() {
+                        self.reload_soon(Reload::Accounts, SETTLE);
+                    }
+                }
+            }
             Event::Permissions => self.reload_soon(Reload::Accounts, SETTLE),
             Event::Library(change) => {
                 let libraries_changed = match change {
@@ -154,15 +185,20 @@ impl Follow {
             return;
         }
         self.return_login();
-        self.poll();
+        self.poll().await;
         let due = self.reload.is_some() && self.reload_at <= Instant::now();
+        if !due && self.rules.is_none() {
+            // The last attempt failed. Nobody should wait for the next one.
+            self.give_up();
+        }
         if due {
             let what = self.reload.take();
-            let accounts = self.usable_accounts();
+            let accounts = self.backend.usable_accounts();
             if accounts.is_empty() {
                 self.give_up();
                 return;
             }
+            self.asked = Some(Instant::now());
             let known = self.rules.take().filter(|_| what == Some(Reload::Accounts));
             match Rules::load(&self.state, &self.backend.server, &accounts, known).await {
                 Ok(rules) => self.rules = Some(rules),
@@ -279,39 +315,47 @@ impl Follow {
         Ok(None)
     }
 
-    /// Those with a login the backend accepts. Whoever reads something already
-    /// comes first and goes on, then the most recently used.
-    fn usable_accounts(&self) -> Vec<Arc<Account>> {
-        let plan = self.backend.plan();
-        let mut accounts = self.backend.accounts();
-        accounts.retain(|account| !account.is_rejected());
-        accounts.sort_by_key(|account| !plan.iter().any(|planned| planned.reader.id == account.id));
-        accounts
+    /// While the backend is in use, look now and then at what it does not
+    /// announce. Without connections, that is everything.
+    async fn poll(&mut self) {
+        let fresh_for = self.state.indexer.settings.fresh_for;
+        let accounts = self.backend.accounts();
+        if self.polled.elapsed() >= fresh_for {
+            let plan = self.backend.plan();
+            let mut active = accounts.iter().filter(|account| account.is_active());
+            let deaf = plan.iter().any(|planned| !planned.reader.is_connected())
+                || active.any(|account| !account.is_connected());
+            if !plan.is_empty() && deaf && self.backend.is_in_use() {
+                self.polled = Instant::now();
+                self.reload_soon(Reload::All, Duration::ZERO);
+                self.backend.announcements_missed(None);
+            }
+        }
+        let outdated = self.asked.is_some_and(|asked| {
+            let used = |account: &Arc<Account>| account.last_used() > Some(asked);
+            asked.elapsed() >= fresh_for && accounts.iter().any(used)
+        });
+        if outdated && self.reload.is_none() && !self.announces_access().await {
+            self.reload_soon(Reload::Accounts, Duration::ZERO);
+        }
     }
 
-    /// Without connections, look at everything now and then while the backend
-    /// is in use.
-    fn poll(&mut self) {
-        if self.polled.elapsed() < self.state.indexer.settings.fresh_for {
-            return;
-        }
-        let plan = self.backend.plan();
-        let accounts = self.backend.accounts();
-        let mut active = accounts.iter().filter(|account| account.is_active());
-        let deaf = plan.iter().any(|planned| !planned.reader.is_connected())
-            || active.any(|account| !account.is_connected());
-        if !plan.is_empty() && deaf && self.backend.is_in_use() {
-            self.polled = Instant::now();
-            self.reload_soon(Reload::All, Duration::ZERO);
-            self.backend.announcements_missed(None);
-        }
+    async fn announces_access(&self) -> bool {
+        let servers = &self.state.server_storage;
+        let status = servers.server_status(self.backend.server.id).await;
+        let ServerHealthStatus::Healthy(info) = status else {
+            return false;
+        };
+        let version = info.version.unwrap_or_default();
+        let numbers = version.split('.').map_while(|number| number.parse().ok());
+        numbers.take(2).collect::<Vec<u32>>().as_slice() >= ANNOUNCES_ACCESS.as_slice()
     }
 
     /// Nobody can tell what the accounts may see. Let reads go to the backend.
     fn give_up(&self) {
         for account in self.backend.accounts() {
             if !account.is_planned() {
-                account.set_view(None);
+                account.forget_view();
             }
         }
         self.backend.progress.send_replace(());
@@ -321,7 +365,7 @@ impl Follow {
         let Some(rules) = &self.rules else {
             return;
         };
-        let accounts = self.usable_accounts();
+        let accounts = self.backend.usable_accounts();
         if accounts.is_empty() {
             // Keep the copies for the next login.
             self.connections.clear();
@@ -330,7 +374,7 @@ impl Follow {
         let (plan, mut views) = rules.assign(&accounts);
         self.publish(plan);
         for account in self.backend.accounts() {
-            account.set_view(views.remove(&account.id));
+            account.set_view(views.remove(&account.id), rules.as_of);
         }
         self.backend.progress.send_replace(());
         self.backend.resync.notify_one();

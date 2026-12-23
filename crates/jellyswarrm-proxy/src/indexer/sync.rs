@@ -3,7 +3,8 @@
 //! A library is read from start to end once. After that a change costs two
 //! requests per library it is in: one for the items saved since the last look,
 //! one for how many there are. The count shows whether something is missing or
-//! was removed without a word, and only then the library is read again.
+//! was removed without a word, and only then the library is read again. One more
+//! makes sure that the account that asked may still speak for the others.
 //!
 //! What to look at comes from [`super::follow`], which hears Jellyfin's
 //! announcements, and from clients that change something through the proxy.
@@ -21,13 +22,13 @@ use super::{
     blocking,
     copy::{Batch, SourceCopy, FIELDS},
     get, lock,
-    plan::{CopyKey, Planned, Source, View, DIRECTORIES},
+    plan::{self, CopyKey, Planned, Source, View, DIRECTORIES},
     socket::LibraryChange,
     wait, Backend, CopyState, ItemId, TICK,
 };
 use crate::{
-    error::ApplicationError, protocol::url::remove_query, services::Services,
-    upstream::execute_json_request,
+    error::ApplicationError, media::storage::ReconciliationGeneration, protocol::url::remove_query,
+    services::Services, upstream::execute_json_request,
 };
 
 /// Jellyfin announces one change to each of its connections, one by one.
@@ -268,12 +269,17 @@ struct Track {
     /// Items the backend has more than the copy. Seen twice, it is an error.
     missing: i64,
     failures: u32,
+    /// Items that were removed according to an announcement or a client, while
+    /// looking failed.
+    removed: HashSet<ItemId>,
 }
 
 /// The outcome of a look at one copy.
 struct Look {
     /// `None` if nothing changed.
     copy: Option<SourceCopy>,
+    /// The copy so far held everything then.
+    current: Option<ReconciliationGeneration>,
     track: Track,
     requests: usize,
 }
@@ -360,6 +366,10 @@ impl Sync {
             let removed = &pending.removed;
             let looks = due.into_iter().map(|planned: Planned| async move {
                 let look = this.look(&planned.key, &planned.reader, removed).await;
+                let look = match look {
+                    Ok(look) => this.confirm(&planned, look).await,
+                    failed => failed,
+                };
                 (planned, look)
             });
             let looks = futures_util::stream::iter(looks).buffer_unordered(CONCURRENT_COPIES);
@@ -371,10 +381,19 @@ impl Sync {
                         if let Some(copy) = look.copy {
                             changed.push((planned.clone(), copy.len()));
                             this.keep(&planned, copy).await;
+                        } else if let Some(as_of) = look.current {
+                            let copy = this.backend.copy(&planned.key);
+                            copy.inspect(|copy| copy.is_current(as_of));
                         }
                         look.track
                     }
-                    Err(error) => this.failed(&planned, &error),
+                    Err(error) => {
+                        let write = pending
+                            .copies
+                            .contains(&planned.key)
+                            .then_some(pending.write);
+                        this.failed(&planned, &error, removed, write)
+                    }
                 };
                 tracks.push((planned.key, track));
                 this.backend.progress.send_replace(());
@@ -438,6 +457,7 @@ impl Sync {
             self.backend.publish(key, CopyState::TooLarge);
             return Ok(Look {
                 copy: None,
+                current: None,
                 track: Track {
                     due: None,
                     looked: Some(Instant::now()),
@@ -450,10 +470,12 @@ impl Sync {
         // that takes too long, look once more afterwards.
         let missed = track.read.is_none() && !reader.await_connection().await;
         let copy = self.backend.copy(key);
+        let removed = &(removed | &track.removed);
         let track = Track {
             due: missed.then(|| Instant::now() + RECOUNT_AFTER),
             looked: Some(Instant::now()),
             failures: 0,
+            removed: HashSet::new(),
             ..track
         };
         let max_age = self.state.indexer.settings.max_age.max(CLOCK_INTERVAL);
@@ -475,6 +497,7 @@ impl Sync {
                     if self.count(request("")).await? == copy.len() {
                         return Ok(Look {
                             copy: None,
+                            current: None,
                             track,
                             requests: 1,
                         });
@@ -495,6 +518,24 @@ impl Sync {
         }
     }
 
+    /// The copy is for everybody with the access its reader had when the plan
+    /// was drawn. Make sure that this is still what the reader has: Jellyfin
+    /// can announce a new access late or not at all.
+    async fn confirm(&self, planned: &Planned, mut look: Look) -> Result<Look, ApplicationError> {
+        let Planned { key, reader, .. } = planned;
+        let differs = look.copy.is_some() || look.track.missing != 0;
+        if !differs || key.source == Source::Own {
+            return Ok(look);
+        }
+        let server = &self.backend.server;
+        if !plan::may_read(&self.state, server, reader, key).await? {
+            self.backend.replan.notify_one();
+            return Err(ApplicationError::Conflict("the reader has another access"));
+        }
+        look.requests += 1;
+        Ok(look)
+    }
+
     async fn read(
         &self,
         request: reqwest::Request,
@@ -505,6 +546,7 @@ impl Sync {
         let requests = batch.requests;
         Ok(Look {
             copy: Some(blocking(move || SourceCopy::new(batch)).await?),
+            current: None,
             track: Track {
                 read: Some(Instant::now()),
                 ..track
@@ -545,6 +587,7 @@ impl Sync {
         });
         Ok(Look {
             copy: Some(copy.await?),
+            current: None,
             track: Track {
                 read: Some(Instant::now()),
                 until,
@@ -575,6 +618,7 @@ impl Sync {
         let batch = Batch::read(&self.state, &self.backend.server, store, changed).await?;
         let count = self.count(self.library(reader, id)).await?;
         let requests = batch.requests + 1;
+        let as_of = batch.as_of;
         let (old, removed) = (Arc::clone(copy), removed.clone());
         let next = blocking(move || old.updated(&removed, batch)).await?;
         let items = next.as_ref().map_or(copy.len(), SourceCopy::len);
@@ -592,6 +636,7 @@ impl Sync {
         }
         Ok(Look {
             copy: next,
+            current: (missing == 0).then_some(as_of),
             track: Track {
                 due: (missing != 0).then(|| Instant::now() + RECOUNT_AFTER),
                 until,
@@ -643,7 +688,14 @@ impl Sync {
         }
     }
 
-    fn failed(&self, planned: &Planned, error: &ApplicationError) -> Track {
+    /// `removed` and the client writes up to `write` are still to be looked at.
+    fn failed(
+        &self,
+        planned: &Planned,
+        error: &ApplicationError,
+        removed: &HashSet<ItemId>,
+        write: Option<u64>,
+    ) -> Track {
         let Planned { key, name, reader } = planned;
         reader.note_failure(error);
         if reader.is_rejected() {
@@ -651,6 +703,7 @@ impl Sync {
         }
         let mut track = self.tracks.get(key).cloned().unwrap_or_default();
         track.failures += 1;
+        track.removed.extend(removed);
         let pause = RETRY_AFTER * 2u32.saturating_pow(track.failures - 1);
         track.due = Some(Instant::now() + pause.min(MAX_RETRY_AFTER));
         tracing::warn!(
@@ -659,8 +712,13 @@ impl Sync {
             copy = name,
             "Could not update the library index"
         );
-        if self.backend.copy(key).is_none() {
-            self.backend.publish(key, CopyState::Failed);
+        let reflected = self.backend.reflected.load(Ordering::Acquire);
+        match self.backend.copy(key) {
+            Some(copy) if write.is_some_and(|write| write > reflected) => {
+                copy.missed(reflected + 1);
+            }
+            Some(_) => {}
+            None => self.backend.publish(key, CopyState::Failed),
         }
         track
     }
@@ -668,6 +726,7 @@ impl Sync {
     /// Use `copy` from now on, if there is room for it.
     async fn keep(&self, planned: &Planned, copy: SourceCopy) {
         let indexer = &self.state.indexer;
+        let _admission = indexer.admission.lock().await;
         let (previous, copy) = (self.backend.copy(&planned.key), Arc::new(copy));
         let mut copies = indexer.copies();
         copies.retain(|other| !previous.as_ref().is_some_and(|p| Arc::ptr_eq(p, other)));

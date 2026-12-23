@@ -870,9 +870,12 @@ async fn check_older_full_catalog(from_index: bool) {
     let mut full = snapshot(observations[..2].to_vec(), true);
     let mut build = older;
     if from_index {
-        let audience = 7;
         let as_of = older;
-        full.indexed = Some(Indexed { as_of, audience });
+        let access = Access {
+            audience: 7,
+            since: None,
+        };
+        full.indexed = Some(Indexed { as_of, access });
         build = service.begin_media_reconciliation().await.unwrap();
     }
     let merged = service
@@ -890,7 +893,7 @@ async fn check_older_full_catalog(from_index: bool) {
     );
     assert!(!merged.contains_key(&observations[3].virtual_media_id));
     let generations: Vec<(String, i64, i64)> = sqlx::query_as(
-        "SELECT mapping.original_media_id, sighting.generation, member.aliases_generation FROM movie_catalog_sightings sighting JOIN media_mappings mapping ON mapping.id = sighting.media_mapping_id JOIN movie_version_members member ON member.media_mapping_id = sighting.media_mapping_id ORDER BY mapping.original_media_id",
+        "SELECT mapping.original_media_id, MAX(sighting.generation), member.aliases_generation FROM movie_catalog_sightings sighting JOIN media_mappings mapping ON mapping.id = sighting.media_mapping_id JOIN movie_version_members member ON member.media_mapping_id = sighting.media_mapping_id GROUP BY mapping.id ORDER BY mapping.original_media_id",
     ).fetch_all(&pool).await.unwrap();
     assert_eq!(
         generations,

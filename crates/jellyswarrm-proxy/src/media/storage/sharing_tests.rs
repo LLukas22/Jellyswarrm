@@ -69,7 +69,11 @@ async fn indexed(
     let as_of = service.begin_media_reconciliation().await.unwrap();
     let mut copies = copies.to_vec();
     for copy in &mut copies {
-        copy.indexed = Some(Indexed { as_of, audience });
+        let access = Access {
+            audience,
+            since: None,
+        };
+        copy.indexed = Some(Indexed { as_of, access });
     }
     copies
 }
@@ -233,8 +237,9 @@ async fn an_indexed_listing_replaces_a_viewers_own_but_not_what_they_saw_since()
         .unwrap();
     let seen: Vec<_> = seen.into_keys().collect();
     assert_eq!(seen, [news.virtual_media_id]);
-    let sources = "SELECT COUNT(*) FROM movie_catalog_sources";
-    assert_eq!(shelf.count(sources).await, 1);
+    // Their own source is left with nothing but the news.
+    let sightings = "SELECT COUNT(*) FROM movie_catalog_sightings";
+    assert_eq!(shelf.count(sightings).await, 1);
 }
 
 #[tokio::test]
@@ -402,4 +407,103 @@ async fn ids_from_when_every_user_had_their_own_still_work() {
         assert_eq!(episode.virtual_media_id.as_str(), "episode-alice");
     }
     assert_no_foreign_key_violations(&pool).await;
+}
+
+#[tokio::test]
+async fn lost_access_counts_even_if_the_other_list_is_older() {
+    let shelf = Shelf::new().await;
+    let mut restricted = indexed(&shelf.service, &shelf.copies, 8).await;
+    restricted[2].observations.clear();
+    let full = indexed(&shelf.service, &shelf.copies, 7).await;
+    shelf.scan("alice", &full).await;
+    shelf.scan("bob", &restricted).await;
+    assert_eq!(shelf.listed("bob").await.len(), 2);
+    assert_eq!(shelf.listed("alice").await.len(), 3);
+    shelf.scan("alice", &restricted).await;
+    assert_eq!(shelf.listed("alice").await, shelf.listed("bob").await);
+}
+
+#[tokio::test]
+async fn what_the_backend_tells_one_viewer_is_not_for_the_others() {
+    let shelf = Shelf::new().await;
+    let mut restricted = indexed(&shelf.service, &shelf.copies, 8).await;
+    restricted[2].observations.clear();
+    shelf.scan("alice", &restricted).await;
+    shelf.scan("bob", &restricted).await;
+    assert_eq!(shelf.listed("bob").await.len(), 2);
+    let generation = shelf.service.begin_media_reconciliation().await.unwrap();
+    // Only Alice gained access and received a new direct result.
+    let update = InventoryUpdate::Observations(shelf.copies[2..].to_vec());
+    shelf
+        .service
+        .apply_inventory_update(SCOPE, "alice", generation, update)
+        .await
+        .unwrap();
+    assert_eq!(shelf.listed("alice").await.len(), 3);
+    assert_eq!(shelf.listed("bob").await.len(), 2);
+
+    // Neither is it once the index lists something for both.
+    let mut partial = restricted[..1].to_vec();
+    partial[0].complete = false;
+    shelf.scan("alice", &partial).await;
+    assert_eq!(shelf.listed("alice").await.len(), 3);
+    assert_eq!(shelf.listed("bob").await.len(), 2);
+    // Until the index knows what Alice may see, too.
+    let full = indexed(&shelf.service, &shelf.copies, 7).await;
+    shelf.scan("alice", &full).await;
+    assert_eq!(shelf.listed("alice").await.len(), 3);
+    let own = "SELECT COUNT(*) FROM movie_catalog_sources WHERE audience LIKE 'viewer:%'";
+    assert_eq!(shelf.count(own).await, 0);
+}
+
+#[tokio::test]
+async fn an_older_index_brings_nothing_back() {
+    let shelf = Shelf::new().await;
+    let old = indexed(&shelf.service, &shelf.copies, 7).await;
+    shelf.scan("bob", &old).await;
+    let mut now = shelf.copies.clone();
+    now[2].observations.clear();
+    shelf.scan("alice", &now).await;
+    assert_eq!(shelf.listed("alice").await.len(), 2);
+    shelf.scan("alice", &old).await;
+    assert_eq!(shelf.listed("alice").await.len(), 2);
+}
+
+#[tokio::test]
+async fn what_a_viewer_saw_before_their_access_changed_does_not_count() {
+    let shelf = Shelf::new().await;
+    let mut restricted = indexed(&shelf.service, &shelf.copies, 8).await;
+    restricted[2].observations.clear();
+    // The backend itself told them more, and later.
+    shelf.scan("alice", &shelf.copies).await;
+    shelf.scan("alice", &restricted).await;
+    assert_eq!(shelf.listed("alice").await.len(), 3);
+    let since = shelf.service.begin_media_reconciliation().await.unwrap();
+    for copy in &mut restricted {
+        copy.indexed.as_mut().unwrap().access.since = Some(since);
+    }
+    shelf.scan("alice", &restricted).await;
+    assert_eq!(shelf.listed("alice").await.len(), 2);
+}
+
+#[tokio::test]
+async fn lost_access_counts_even_if_the_index_lists_only_a_part() {
+    let shelf = Shelf::new().await;
+    let full = indexed(&shelf.service, &shelf.copies, 7).await;
+    shelf.scan("alice", &full).await;
+    assert_eq!(shelf.listed("alice").await.len(), 3);
+    let mut restricted = indexed(&shelf.service, &shelf.copies[..2], 8).await;
+    let mut third = indexed(&shelf.service, &shelf.copies[2..], 8).await;
+    let server = shelf.service.item(shelf.copy(2)).await.unwrap().unwrap();
+    let other = shelf.service.virtual_media_id("other", &server.server);
+    third[0].observations = vec![tmdb_movie_observation(&other.await.unwrap(), "43")];
+    restricted.append(&mut third);
+    let generation = shelf.service.begin_media_reconciliation().await.unwrap();
+    let update = InventoryUpdate::Observations(restricted);
+    shelf
+        .service
+        .apply_inventory_update(SCOPE, "alice", generation, update)
+        .await
+        .unwrap();
+    assert_eq!(shelf.listed("alice").await.len(), 2);
 }

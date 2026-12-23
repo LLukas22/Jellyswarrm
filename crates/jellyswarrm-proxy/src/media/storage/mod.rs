@@ -17,7 +17,7 @@ use moka::future::Cache;
 
 mod models;
 pub(crate) use models::{
-    Indexed, InventorySourceEvidence, InventorySourceStatus, InventoryUpdate, MappedMember,
+    Access, Indexed, InventorySourceEvidence, InventorySourceStatus, InventoryUpdate, MappedMember,
     MediaCatalogSnapshot, MediaMapping, MediaVersionGroup, MediaVersionSourceObservation,
     ReconciliationGeneration, VersionCoverage,
 };

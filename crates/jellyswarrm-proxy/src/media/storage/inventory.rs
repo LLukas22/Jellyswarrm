@@ -3,7 +3,13 @@
 //! A scope is one library view. Its members and groups are the same for every
 //! viewer. What a viewer sees of it follows from the sources they read: lists of
 //! the items a backend reported. Viewers with the same access read the same
-//! source where the library index is its origin, and else have their own.
+//! source where the library index is its origin. What a backend told a viewer
+//! directly goes to a source of their own, which nobody else reads.
+//!
+//! Two questions are kept apart: what a viewer may see, and how new that is. The
+//! first comes first. A viewer never goes on reading a source of the index for
+//! another access, nor what the backend told them before theirs changed. Of
+//! what is left, the generations tell which is newer.
 //!
 //! A group is a title with several copies. Nobody has to see all of them:
 //! whether a viewer gets the copies as one item is decided by those they see.
@@ -23,6 +29,23 @@ struct Scope {
     inventory_revision: i64,
 }
 
+/// A source that the viewer reads.
+#[derive(sqlx::FromRow)]
+struct ReadSource {
+    source_key: String,
+    id: i64,
+    audience: String,
+    /// The viewer's latest build that chose it.
+    generation: i64,
+}
+
+impl ReadSource {
+    /// Lists from before sources were shared name a viewer or their origin.
+    fn is_indexed(&self) -> bool {
+        !self.audience.contains(':')
+    }
+}
+
 /// One part of a scope as an audience sees it.
 struct Source {
     id: i64,
@@ -32,8 +55,8 @@ struct Source {
 }
 
 impl Source {
-    fn covers(&self, kinds: impl IntoIterator<Item = MediaKind>, generation: i64) -> bool {
-        let mut kinds = kinds.into_iter();
+    fn covers(&self, kinds: &BTreeSet<MediaKind>, generation: i64) -> bool {
+        let mut kinds = kinds.iter();
         kinds.all(|kind| self.covered(kind.as_str()) >= generation)
     }
 
@@ -58,7 +81,10 @@ struct SourceWrites<'a> {
     /// The stored source, or a new one without an ID.
     source: Source,
     /// What the viewer read in its place until now.
-    replaces: Option<i64>,
+    replaces: Vec<i64>,
+    /// The viewer's own source next to one of the index. It only holds what
+    /// the index does not know yet, and nothing from before that generation.
+    supplement: Option<(i64, i64)>,
     generation: i64,
     /// Ordered so adjacent inserts land on the same B-tree pages.
     sighted: BTreeSet<i64>,
@@ -350,8 +376,8 @@ impl MediaStorageService {
         .fetch_optional(&mut *reader)
         .await?
         .unwrap_or_default();
-        let reads = sqlx::query_as::<_, (String, i64, i64)>(
-            "SELECT source.source_key, source.id, reads.generation
+        let reads = sqlx::query_as::<_, ReadSource>(
+            "SELECT source.source_key, source.id, source.audience, reads.generation
              FROM movie_catalog_viewers viewer
              JOIN movie_catalog_viewer_sources reads ON reads.viewer_id = viewer.id
              JOIN movie_catalog_sources source ON source.id = reads.source_id
@@ -362,53 +388,69 @@ impl MediaStorageService {
         .fetch_all(&mut *reader)
         .await?;
 
+        let own = format!("viewer:{viewer}");
         let mut sources = Vec::with_capacity(snapshots.len());
-        for snapshot in snapshots {
+        for snapshot in snapshots.iter().filter(|_| generation > pruned_at) {
             let seen_at = snapshot.indexed.map_or(generation, |index| index.as_of.0);
-            let read = reads.iter().find(|(key, ..)| *key == snapshot.source_key);
-            let read = read.map(|(_, id, _)| *id);
             let audience = match snapshot.indexed {
-                Some(index) => format!("{:016x}", index.audience),
-                None => format!("viewer:{viewer}"),
+                Some(index) => format!("{:016x}", index.access.audience),
+                None => own.clone(),
             };
-            let mut stored =
-                Self::load_sources(&mut reader, scope_id, &snapshot.source_key, read, &audience)
-                    .await?;
-            let known = stored.iter().find(|source| Some(source.id) == read);
-            if generation <= pruned_at
-                || known.is_some_and(|source| source.covers(MediaKind::ALL, seen_at))
-            {
+            let mut kinds: BTreeSet<_> = snapshot.observations.iter().map(|o| o.kind).collect();
+            if snapshot.complete {
+                kinds.extend(complete_types);
+            }
+            let mut read: Vec<_> = reads.iter().collect();
+            read.retain(|read| read.source_key == snapshot.source_key);
+            let mut stored = Self::load_sources(
+                &mut reader,
+                scope_id,
+                &snapshot.source_key,
+                &read,
+                &audience,
+            )
+            .await?;
+            read.retain(|read| read.audience != audience);
+            let (own, others): (Vec<_>, Vec<_>) =
+                read.into_iter().partition(|read| read.audience == own);
+            let later = |read: &&ReadSource| read.generation > generation;
+            let covers = |read: &ReadSource, generation| {
+                let mut stored = stored.iter();
+                stored.any(|source| source.id == read.id && source.covers(&kinds, generation))
+            };
+            let since = snapshot.indexed.and_then(|index| index.access.since);
+            let since = since.map_or(0, |since| since.0);
+            let outdated = if snapshot.complete || snapshot.indexed.is_some() {
+                let newer = |read: &&ReadSource| covers(read, seen_at.max(since));
+                others.iter().any(later) || own.iter().any(newer)
+            } else {
+                others.iter().any(|read| covers(read, generation))
+            };
+            if outdated || kinds.is_empty() {
                 continue;
             }
-            // A partial listing adds to what the viewer reads. Others who read it
-            // have the same access, so it is there for them, too. A complete one
-            // takes its place.
-            let kinds = || snapshot.observations.iter().map(|item| item.kind);
-            let intended = |source: &Source| source.audience == audience;
-            let listed = |source: &Source| intended(source) && source.covers(kinds(), seen_at);
-            let source = if snapshot.complete || known.is_none() || stored.iter().any(listed) {
-                stored.iter().position(intended)
-            } else {
-                stored.iter().position(|source| Some(source.id) == read)
-            };
+            let mut replaces = others;
+            if !snapshot.complete {
+                let indexed = snapshot.indexed.is_some();
+                replaces.retain(|read| indexed && read.is_indexed());
+            }
+            let supplement = own.first().map(|read| (read.id, since));
+            let source = stored.iter().position(|source| source.audience == audience);
             let source = source.map(|index| stored.swap_remove(index));
             let source = source.unwrap_or_else(|| Source {
                 id: 0,
                 audience,
                 watermarks: HashMap::new(),
             });
-            let complete_types = complete_types.iter().copied();
-            let current = source.id != 0
-                && source.covers(kinds(), seen_at)
-                && (!snapshot.complete || source.covers(complete_types, seen_at));
             sources.push(SourceWrites {
                 snapshot,
-                replaces: read.filter(|read| *read != source.id),
+                current: source.id != 0 && source.covers(&kinds, seen_at),
                 source,
+                replaces: replaces.into_iter().map(|read| read.id).collect(),
+                supplement,
                 generation: seen_at,
                 sighted: BTreeSet::new(),
                 unseen: Vec::new(),
-                current,
             });
         }
 
@@ -421,8 +463,8 @@ impl MediaStorageService {
         let missing = |key: &str| !snapshots.iter().any(|s| s.source_key == key);
         let unread = reads
             .iter()
-            .filter(|(key, _, read_at)| prune && *read_at <= generation && missing(key));
-        let unread = unread.map(|(_, id, _)| *id).collect();
+            .filter(|read| prune && read.generation <= generation && missing(&read.source_key));
+        let unread = unread.map(|read| read.id).collect();
         let changes = if sources.iter().all(|writes| writes.current) {
             None
         } else {
@@ -439,26 +481,27 @@ impl MediaStorageService {
         })
     }
 
-    /// The source `read` and the one for `audience`, as far as they exist.
+    /// The sources `read` and the one for `audience`, as far as they exist.
     async fn load_sources(
         reader: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         scope_id: Option<i64>,
         source_key: &str,
-        read: Option<i64>,
+        read: &[&ReadSource],
         audience: &str,
     ) -> Result<Vec<Source>, sqlx::Error> {
+        let read: Vec<_> = read.iter().map(|read| read.id).collect();
         let rows = sqlx::query_as::<_, (i64, String, Option<String>, Option<i64>)>(
             "SELECT source.id, source.audience, listed.media_kind, listed.committed_generation
              FROM movie_catalog_sources source
              LEFT JOIN movie_catalog_type_generations listed ON listed.source_id = source.id
              WHERE source.scope_id = ? AND source.source_key = ?
-               AND (source.audience = ? OR source.id = ?)
+               AND (source.audience = ? OR source.id IN (SELECT value FROM json_each(?)))
              ORDER BY source.id",
         )
         .bind(scope_id)
         .bind(source_key)
         .bind(audience)
-        .bind(read)
+        .bind(serde_json::json!(read).to_string())
         .fetch_all(&mut **reader)
         .await?;
         let mut sources: Vec<Source> = Vec::new();
@@ -733,7 +776,7 @@ impl MediaStorageService {
         .fetch_one(&mut **transaction)
         .await?;
         let mut unread = plan.unread.clone();
-        let mut added = false;
+        let mut changed = false;
         for writes in &plan.sources {
             let source_id = writes.source.id;
             let read_before: bool = sqlx::query_scalar(
@@ -744,7 +787,7 @@ impl MediaStorageService {
             .bind(source_id)
             .fetch_one(&mut **transaction)
             .await?;
-            added |= !read_before;
+            changed |= !read_before;
             sqlx::query(
                 "INSERT INTO movie_catalog_viewer_sources (viewer_id, source_id, generation)
                  VALUES (?, ?, ?)
@@ -756,30 +799,21 @@ impl MediaStorageService {
             .bind(generation)
             .execute(&mut **transaction)
             .await?;
-            let Some(replaced) = writes.replaces else {
-                continue;
-            };
-            // Keep what the new source cannot know: items seen since, and kinds
-            // of items it was never asked for.
-            sqlx::query(
-                "INSERT INTO movie_catalog_sightings
-                 SELECT ?1, seen.media_mapping_id, seen.generation
-                 FROM movie_catalog_sightings seen
-                 JOIN movie_version_members member ON member.scope_id = ?3
-                     AND member.media_mapping_id = seen.media_mapping_id
-                 WHERE seen.source_id = ?2 AND NOT EXISTS (
-                     SELECT 1 FROM movie_catalog_type_generations listed
-                     WHERE listed.source_id = ?1 AND listed.media_kind = member.media_kind
-                       AND listed.committed_generation >= seen.generation)
-                 ON CONFLICT (source_id, media_mapping_id) DO UPDATE SET
-                     generation = MAX(generation, excluded.generation)",
-            )
-            .bind(source_id)
-            .bind(replaced)
-            .bind(scope_id)
-            .execute(&mut **transaction)
-            .await?;
-            unread.push(replaced);
+            if let Some((own, since)) = writes.supplement {
+                let (known, empty) =
+                    Self::drop_known(transaction, scope_id, own, source_id, since).await?;
+                changed |= known;
+                unread.extend(empty.then_some(own));
+            }
+            for replaced in &writes.replaces {
+                // The backend was only asked for some kinds of items. Keep the
+                // others in the viewer's own source. One of the index is
+                // complete, and what is not in there can be hidden.
+                if writes.snapshot.indexed.is_none() {
+                    Self::keep_unlisted(transaction, scope_id, *replaced, source_id).await?;
+                }
+                unread.push(*replaced);
+            }
         }
         Self::execute_batches(
             transaction,
@@ -789,7 +823,76 @@ impl MediaStorageService {
             &unread,
         )
         .await?;
-        Ok(added || !unread.is_empty())
+        Ok(changed || !unread.is_empty())
+    }
+
+    /// Copy what `source` lists of kinds that `into` never listed, or saw later.
+    async fn keep_unlisted(
+        transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        scope_id: i64,
+        source: i64,
+        into: i64,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO movie_catalog_sightings
+             SELECT ?1, seen.media_mapping_id, seen.generation
+             FROM movie_catalog_sightings seen
+             JOIN movie_version_members member ON member.scope_id = ?3
+                 AND member.media_mapping_id = seen.media_mapping_id
+             WHERE seen.source_id = ?2 AND NOT EXISTS (
+                 SELECT 1 FROM movie_catalog_type_generations listed
+                 WHERE listed.source_id = ?1 AND listed.media_kind = member.media_kind
+                   AND listed.committed_generation >= seen.generation)
+             ON CONFLICT (source_id, media_mapping_id) DO UPDATE SET
+                 generation = MAX(generation, excluded.generation)",
+        )
+        .bind(into)
+        .bind(source)
+        .bind(scope_id)
+        .execute(&mut **transaction)
+        .await?;
+        Ok(())
+    }
+
+    /// Remove from a viewer's `own` source what is from before `since` and what
+    /// `index` knows better. Returns whether that was anything, and whether
+    /// nothing is left.
+    async fn drop_known(
+        transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        scope_id: i64,
+        own: i64,
+        index: i64,
+        since: i64,
+    ) -> Result<(bool, bool), sqlx::Error> {
+        let known = sqlx::query(
+            "DELETE FROM movie_catalog_sightings AS seen
+             WHERE seen.source_id = ?1 AND (seen.generation < ?4 OR EXISTS (
+                 SELECT 1 FROM movie_version_members member
+                 JOIN movie_catalog_type_generations listed
+                     ON listed.source_id = ?2 AND listed.media_kind = member.media_kind
+                 WHERE member.scope_id = ?3 AND member.media_mapping_id = seen.media_mapping_id
+                   AND listed.committed_generation >= seen.generation))",
+        );
+        let known = known.bind(own).bind(index).bind(scope_id).bind(since);
+        let known = known.execute(&mut **transaction).await?.rows_affected() > 0;
+        sqlx::query(
+            "DELETE FROM movie_catalog_type_generations AS mine
+             WHERE mine.source_id = ?1 AND (mine.committed_generation < ?3 OR EXISTS (
+                 SELECT 1 FROM movie_catalog_type_generations listed
+                 WHERE listed.source_id = ?2 AND listed.media_kind = mine.media_kind
+                   AND listed.committed_generation >= mine.committed_generation))",
+        )
+        .bind(own)
+        .bind(index)
+        .bind(since)
+        .execute(&mut **transaction)
+        .await?;
+        let left = "SELECT EXISTS (SELECT 1 FROM movie_catalog_sightings WHERE source_id = ?)";
+        let left: bool = sqlx::query_scalar(left)
+            .bind(own)
+            .fetch_one(&mut **transaction)
+            .await?;
+        Ok((known, !left))
     }
 
     /// From now on, the IDs of the groups that `viewer` sees as one item are in use.

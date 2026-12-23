@@ -1,5 +1,10 @@
 //! Answer a listing from the copies instead of asking its backend.
-use std::{collections::HashSet, ops::Range, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    ops::Range,
+    sync::{atomic::Ordering, Arc},
+    time::Duration,
+};
 
 use jellyswarrm_catalog::{CatalogEndpoint, CatalogQuery};
 use jellyswarrm_media::MediaItem;
@@ -13,8 +18,11 @@ use super::{
     shape, Backend, CopyState, Indexer,
 };
 use crate::{
-    auth::service::AuthorizationSession, error::ApplicationError, media::storage::Indexed,
-    servers::Server, services::Services,
+    auth::service::AuthorizationSession,
+    error::ApplicationError,
+    media::storage::{Access, Indexed},
+    servers::Server,
+    services::Services,
 };
 
 /// How long a read waits for a copy that is on its way. After that it asks
@@ -114,6 +122,7 @@ impl Indexer {
         }
         let account = backend.account(session);
         let copies = tokio::time::timeout(PATIENCE, backend.find(&account, &question));
+        let access_since = account.access_since();
         let (copies, audience) = copies.await.ok()??;
         let fresh_for = self.settings.fresh_for;
         let watched = account.watched(state, &backend.server, fresh_for).await;
@@ -123,7 +132,11 @@ impl Indexer {
                 account.note_failure(error);
             })
             .ok()?;
-        let answer = blocking(move || question.select(copies, audience, watched)).await;
+        let access = Access {
+            audience,
+            since: access_since,
+        };
+        let answer = blocking(move || question.select(copies, access, watched)).await;
         answer.ok()?
     }
 }
@@ -139,12 +152,19 @@ impl Backend {
         let mut progress = self.progress.subscribe();
         loop {
             progress.borrow_and_update();
+            if self.retired.load(Ordering::Acquire) {
+                return None;
+            }
             if account.is_planned() && !self.is_behind(account) {
                 let (keys, audience) = question.scope.copies(account)?;
                 let copies: Result<Vec<_>, Missing> =
                     keys.iter().map(|key| self.lookup(key)).collect();
                 match copies {
                     Ok(copies) => {
+                        let write = account.last_write();
+                        if copies.iter().any(|copy| copy.lacks(write)) {
+                            return None;
+                        }
                         let grouped = |copy: &Arc<SourceCopy>| copy.groups_collections;
                         let differs = question.may_group && copies.iter().any(grouped);
                         return (!differs).then_some((copies, audience));
@@ -314,7 +334,7 @@ impl Question {
     fn select(
         self,
         copies: Vec<Arc<SourceCopy>>,
-        audience: u64,
+        access: Access,
         watched: Arc<Watched>,
     ) -> Option<Answer> {
         // Jellyfin announces everything that changed so far together, so the last
@@ -349,7 +369,7 @@ impl Question {
             && parts.iter().all(|part| part.rows.is_empty());
         (!elsewhere).then_some(Answer {
             parts,
-            indexed: Indexed { as_of, audience },
+            indexed: Indexed { as_of, access },
             watched,
             fields: self.fields,
         })

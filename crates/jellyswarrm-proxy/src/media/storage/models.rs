@@ -67,9 +67,17 @@ pub(crate) struct MediaCatalogSnapshot {
 pub(crate) struct Indexed {
     /// When it was true. Whatever was seen since then stays.
     pub(crate) as_of: ReconciliationGeneration,
-    /// Digest of the access it reflects. Everybody with this access gets the
-    /// same listing.
+    pub(crate) access: Access,
+}
+
+/// What a viewer may see of a listing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Access {
+    /// Digest of what decides it. Everybody with an equal one gets the same.
     pub(crate) audience: u64,
+    /// When it last changed, as far as that is known. What the viewer saw
+    /// before may be hidden now.
+    pub(crate) since: Option<ReconciliationGeneration>,
 }
 
 /// Issued by the persistent reconciliation clock; cannot be fabricated from an

@@ -40,7 +40,7 @@ from what it holds. The second step asks the servers for no items.
    restrictions, such as an age limit or blocked tags, into one group. 200 users
    without restrictions are one group. An unknown permission separates accounts
    rather than letting one see too much. If a server does not list its accounts,
-   each is read on its own.
+   each is asked for its own permissions.
 2. **Read.** One account of each group [reads](src/indexer/sync.rs) every library
    that somebody in the group can open, and the lists of people, artists, album
    artists, genres, studios and years. Groups that nobody used for a week wait
@@ -161,17 +161,20 @@ WebSocket message. The receiving client starts its own playback request.
 ## 4. Keep the index current
 
 Jellyfin announces changes over a WebSocket. While all connections are up, the
-proxy asks a server for nothing unless it hears of a change.
+proxy asks a server for nothing unless it hears of a change. The one exception
+are permissions, which Jellyfin before 12.1 does not announce.
 
 | What changed | What happens next |
 |---|---|
-| Items were added, edited or removed | `LibraryChanged` names them. For each affected library the [indexer](src/indexer/sync.rs) asks for the items saved since its last look, and for the total. If the total does not fit twice in a row, it reads that library again. |
-| A viewer's permissions | `UserUpdated` makes the indexer ask for the permissions again. The viewer may now share other copies. Listings from before the change are not served any more. |
+| Items were added, edited or removed | `LibraryChanged` names them. For each affected library the [indexer](src/indexer/sync.rs) asks for the items saved since its last look, and for the total. If the total does not fit twice in a row, it reads that library again. Before others get what changed, one `GET /Users/{id}` makes sure that the account that asked still sees the same as they do. |
+| A viewer's permissions | `UserUpdated` makes the indexer ask for the permissions again. The viewer may now share other copies. Listings from before the change are not served any more. If the server does not tell the new permissions, the viewer's reads go to the server until it does. Jellyfin before 12.1 only announces a new name. While somebody uses such a server, one `GET /Users` every `catalog_cache_fresh_secs` finds the rest. |
+| Account settings through the proxy | Jellyfin announces no change of a user's own settings, such as grouped libraries. The indexer asks for the permissions again, and the client's next read waits for that. |
 | A library was added or removed | The indexer asks for the library lists again, and reads only what is new. |
 | Progress, favorite or rating | `UserDataChanged` contains the new state, so nothing has to be asked. The viewer's user-data revision advances. A browse page can refresh just its user data. Reads whose membership or order depends on progress need current data. |
-| A client changes a library through the proxy | The proxy does not wait for the announcement. That client's next read waits until the change is in. |
+| A client changes a library through the proxy | The proxy does not wait for the announcement. That client's next read waits until the change is in. If the server cannot be asked about it, the client's reads go to the server until a later look succeeds. |
 | People, genres, studios and years | Jellyfin never announces these. They are checked after a library changed, at most every 30 minutes. |
-| A connection was lost | After it is back, the indexer looks at everything that account reads. While it is down and somebody uses the server, that happens every `catalog_cache_fresh_secs`. |
+| A connection was lost | After it is back, the indexer looks at everything that account reads, and asks for the permissions again. Until the server tells them, its reads go to the server. While it is down and somebody uses the server, that happens every `catalog_cache_fresh_secs`. |
+| The indexer fails for a server | An error is logged, and reads go to the server. After a minute, the indexer starts over with it. |
 | Restart | The copies are read again. Eligible [disk snapshots](src/index/disk_cache.rs) serve their saved listings until then. |
 
 After a change, a cached listing is rebuilt from the copies when somebody asks

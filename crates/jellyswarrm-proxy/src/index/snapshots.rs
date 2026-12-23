@@ -279,12 +279,14 @@ impl<T: Clone + Send + Sync + 'static> InFlight<T> {
         if let Some(work) = running.get(&key) {
             return work.clone();
         }
-        let slot = Slot {
-            running: Arc::clone(&self.running),
-            key: key.clone(),
-        };
+        let (registry, name) = (Arc::clone(&self.running), key.clone());
         let task = tokio::spawn(async move {
-            let _slot = slot;
+            // Only a task that runs has one. While the runtime shuts down, the
+            // task is dropped right here, where `running` is locked.
+            let _slot = Slot {
+                running: registry,
+                key: name,
+            };
             work.await
         });
         let panicked = self.panicked;
@@ -1249,6 +1251,17 @@ impl ServedPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn work_can_be_asked_for_while_the_runtime_shuts_down() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let handle = runtime.handle().clone();
+        drop(runtime);
+        let _runtime = handle.enter();
+        let work = InFlight::new(|error| error.is_cancelled());
+        let cancelled = work.join("key".into(), async { false });
+        assert_eq!(cancelled.now_or_never(), Some(true));
+    }
 
     #[test]
     fn an_outage_revision_ends_with_a_recovery_or_a_fuller_build() {

@@ -96,6 +96,12 @@ impl PlaybackReport {
         Ok((target, report))
     }
 
+    /// The backend's ID of what is played.
+    pub(crate) async fn backend_item(&self, state: &Services) -> Option<String> {
+        let item = state.media_storage.item(&self.member).await.ok()??;
+        Some(item.mapping.original_media_id.as_str().to_owned())
+    }
+
     /// The backend accepted the report: update what other clients see and which
     /// server the next episode prefers.
     pub(crate) async fn accepted(

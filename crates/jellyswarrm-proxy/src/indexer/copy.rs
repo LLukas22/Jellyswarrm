@@ -5,7 +5,10 @@
 //! from what [`super::account`] knows.
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
 };
 
 use jellyswarrm_catalog::{ItemStore, PreparedItems, StoredListing};
@@ -43,6 +46,9 @@ pub(super) struct SourceCopy {
     pub(super) groups_collections: bool,
     /// When the backend was last known to hold exactly this.
     as_of: Mutex<ReconciliationGeneration>,
+    /// The first client write that is not in here because the backend could
+    /// not be asked about it. The highest number if there is none.
+    lacks: AtomicU64,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -83,7 +89,7 @@ pub(super) struct Batch {
     rows: Vec<Read>,
     pub(super) requests: usize,
     /// From before the first request.
-    as_of: ReconciliationGeneration,
+    pub(super) as_of: ReconciliationGeneration,
 }
 
 struct Read {
@@ -224,11 +230,28 @@ impl SourceCopy {
             folders,
             groups_collections: false,
             as_of: Mutex::new(as_of),
+            lacks: AtomicU64::new(u64::MAX),
         }
     }
 
     pub(super) fn as_of(&self) -> ReconciliationGeneration {
         *lock(&self.as_of)
+    }
+
+    /// The backend still held exactly this at `as_of`.
+    pub(super) fn is_current(&self, as_of: ReconciliationGeneration) {
+        *lock(&self.as_of) = as_of;
+        self.lacks.store(u64::MAX, Ordering::Release);
+    }
+
+    /// The write numbered `write` and later ones are not in here.
+    pub(super) fn missed(&self, write: u64) {
+        self.lacks.fetch_min(write, Ordering::AcqRel);
+    }
+
+    /// Whether it can lack what an account did whose last write was `write`.
+    pub(super) fn lacks(&self, write: u64) -> bool {
+        self.lacks.load(Ordering::Acquire) <= write
     }
 
     /// The version after a change: without `removed` and what was in them, and
@@ -261,7 +284,6 @@ impl SourceCopy {
         };
         let removes = gone.iter().any(|id| self.positions.contains_key(id));
         if !removes && added.iter().enumerate().all(unchanged) {
-            *lock(&self.as_of) = changed.as_of;
             return None;
         }
         gone.extend(added.iter().map(|row| row.id));
@@ -298,6 +320,13 @@ impl SourceCopy {
     /// Whether the item is listed, or has listed items in it.
     pub(super) fn knows(&self, id: ItemId) -> bool {
         self.positions.contains_key(&id) || self.folders.contains(&id)
+    }
+
+    /// Whether the item is listed and has a watched state of its own, unlike a
+    /// show, whose state is that of its episodes.
+    pub(super) fn is_watched_alone(&self, id: ItemId) -> bool {
+        let row = self.positions.get(&id);
+        row.is_some_and(|row| self.rows[*row as usize].state == State::Item)
     }
 
     /// The rows of the kinds that `wanted` accepts.

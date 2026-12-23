@@ -28,7 +28,7 @@ use crate::{
     index::{self, snapshots::DocumentIdentity},
     protocol::{
         media::MediaResource,
-        url::{contains_id, query_list, replace_path_id},
+        url::{contains_id, is_id_like, query_list, replace_path_id},
     },
     request::{
         caller::AuthorizedTarget,
@@ -233,7 +233,9 @@ async fn observe_success(state: &Services, prepared: &Prepared, upstream: &url::
             WriteEffect::None => {}
             WriteEffect::Playback => state.catalog_snapshots.playback_changed(&user.id),
             WriteEffect::UserData => state.catalog_snapshots.user_data_changed(&user.id),
-            WriteEffect::Inventory => state.catalog_snapshots.invalidate_viewer(&user.id),
+            WriteEffect::Accounts | WriteEffect::Inventory => {
+                state.catalog_snapshots.invalidate_viewer(&user.id)
+            }
         }
         tell_indexer(state, prepared, upstream).await;
     }
@@ -255,14 +257,25 @@ async fn tell_indexer(state: &Services, prepared: &Prepared, upstream: &url::Url
         // Jellyfin does not announce progress during playback.
         WriteEffect::Playback if is_progress(upstream.path()) => {}
         WriteEffect::Playback | WriteEffect::UserData => {
-            indexer.watched_state_written(session, server).await
+            let item = match &prepared.report {
+                Some(report) => report.backend_item(state).await,
+                None => written_item(upstream),
+            };
+            indexer.watched_state_written(session, server, item.as_deref())
         }
+        WriteEffect::Accounts => indexer.accounts_written(session, server),
         WriteEffect::Inventory => {
             let deletes = prepared.request.http.method() == Method::DELETE;
             let removed = deletes.then(|| deleted_items(upstream));
             indexer.library_written(session, server, &removed.unwrap_or_default());
         }
     }
+}
+
+/// The item whose watched state a path is about. It is the last ID in there.
+fn written_item(url: &url::Url) -> Option<String> {
+    let mut parts = url.path().rsplit('/');
+    parts.find(|part| is_id_like(part)).map(str::to_owned)
 }
 
 /// The items a `DELETE` removes from the server. Others only take an item out
@@ -394,12 +407,14 @@ async fn update_all_copies(
     }
     let mut result = None;
     for (upstream, target) in updates {
+        let written = written_item(upstream.url());
         let mut data: Value = execute_json_request(&state.reqwest_client, upstream).await?;
         // Also invalidate after a partial write if a later member rejects it.
         state.catalog_snapshots.playback_changed(scope.user_id());
         let server = target.server();
         if let Some(session) = target.session() {
-            state.indexer.watched_state_written(session, server).await;
+            let indexer = &state.indexer;
+            indexer.watched_state_written(session, server, written.as_deref());
         }
         if result.is_some() {
             continue;
