@@ -215,6 +215,14 @@ impl MediaStorageService {
         self.items.get_or_load(id.clone(), load).await
     }
 
+    /// The number of the newest item. It only grows, also when items of a
+    /// removed server go.
+    pub(crate) async fn newest_item(&self) -> Result<i64, sqlx::Error> {
+        let newest = "SELECT seq FROM sqlite_sequence WHERE name = 'media_mappings'";
+        let newest = sqlx::query_scalar(newest).fetch_optional(&self.pool);
+        Ok(newest.await?.unwrap_or_default())
+    }
+
     /// Get media mapping by original media ID and server
     pub(crate) async fn get_media_mapping_by_original(
         &self,

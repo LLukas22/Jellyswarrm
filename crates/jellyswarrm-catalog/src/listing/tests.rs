@@ -1,9 +1,9 @@
 use super::*;
-use crate::CatalogItem;
 use crate::{
-    item_store::{StoreStats, TRAINING_RECORDS},
-    CatalogQuery, ItemPresentation,
+    item_store::{Encoded, StoreStats, TRAINING_RECORDS},
+    CatalogItem, CatalogQuery, ItemPresentation, ResponseShape,
 };
+use jellyswarrm_media::MediaItem;
 use serde_json::json;
 
 fn all() -> Pagination {
@@ -68,16 +68,12 @@ fn raw_pages_are_the_serialized_pages_byte_for_byte() {
             "Zed": [2],
         }))
         .unwrap();
-    // The second viewer's "a" differs only in UserData: an overlay.
-    let other_viewer = store
-        .store_json(json!({
-            "Items": [episode("a", true), episode("b", false), 5],
-            "TotalRecordCount": 3,
-            "StartIndex": 0,
-            "AFirst": 1,
-            "Zed": [2],
-        }))
-        .unwrap();
+    let watched = UserData {
+        played: true,
+        play_count: 1,
+        ..UserData::default()
+    };
+    let other_viewer = shared.for_viewer([(0, Arc::new(watched))]);
     for listing in [&shared, &other_viewer] {
         for pagination in [
             all(),
@@ -92,7 +88,14 @@ fn raw_pages_are_the_serialized_pages_byte_for_byte() {
             );
         }
     }
-    assert_eq!(other_viewer.page(all())["Items"][0], episode("a", true));
+    let watched = &other_viewer.page(all())["Items"][0];
+    assert_eq!(watched["UserData"]["Played"], true);
+    assert_eq!(watched["UserData"]["PlayCount"], 1);
+    assert_eq!(watched["UserData"]["Key"], "key-a");
+    assert_eq!(
+        watched["ImageBlurHashes"],
+        episode("a", true)["ImageBlurHashes"]
+    );
     let bare = store.store_json(json!([episode("a", false)])).unwrap();
     assert_eq!(
         bare.raw_page(all()).into_bytes(),
@@ -127,64 +130,13 @@ fn identical_items_are_stored_once_and_freed_with_their_last_listing() {
         .unwrap();
     let after_one = store.stats();
     // Same items in another order: no new records at all.
-    let reversed = store
-        .store_json(json!([episode("b", false), episode("a", false)]))
-        .unwrap();
+    let reversed = json!([episode("b", false), episode("a", false)]);
+    let reversed_listing = store.store_json(reversed.clone()).unwrap();
     assert_eq!(store.stats(), after_one);
-    assert_eq!(reversed.new_record_bytes(), 0);
-    // Another viewer watched "a": only that UserData record is new.
-    let other_viewer = store
-        .store_json(json!([episode("a", true), episode("b", false)]))
-        .unwrap();
-    assert_eq!(store.stats().records, after_one.records + 1);
-    assert_eq!(
-        other_viewer.page(all()),
-        json!([episode("a", true), episode("b", false)])
-    );
     drop(by_name);
-    drop(reversed);
-    // The unwatched UserData of "a" had no other owner and is gone.
-    assert_eq!(store.stats().records, after_one.records);
-    assert_eq!(
-        other_viewer.page(all()),
-        json!([episode("a", true), episode("b", false)])
-    );
-    drop(other_viewer);
-    assert_eq!(store.stats(), StoreStats::default());
-}
-
-#[test]
-fn a_listing_with_changed_rows_shares_the_others() {
-    let store = Arc::new(ItemStore::default());
-    let old = store
-        .store_json(json!([
-            episode("a", false),
-            episode("b", false),
-            episode("c", false)
-        ]))
-        .unwrap();
-    let changed = store
-        .store_json(json!([
-            episode("c", false),
-            episode("b", true),
-            episode("d", false)
-        ]))
-        .unwrap();
-    assert!(old.same_row(2, &changed, 0));
-    assert!(!old.same_row(1, &changed, 1));
-
-    let mut new = old.retained(|row| row == 0);
-    new.append(changed);
-    assert_eq!(new.referenced_bytes, {
-        let copy = store.store_json(new.page(all())).unwrap();
-        copy.referenced_bytes
-    });
-    let joint = StoredListing::joint_bytes(&[&old, &new]);
-    let own = old.own_bytes() + new.own_bytes();
-    assert_eq!(joint, own + store.stats().bytes);
-    drop(old);
-    assert_ids(new.raw_page(all()), &["a", "c", "b", "d"]);
-    drop(new);
+    assert_eq!(store.stats(), after_one);
+    assert_eq!(reversed_listing.page(all()), reversed);
+    drop(reversed_listing);
     assert_eq!(store.stats(), StoreStats::default());
 }
 
@@ -234,9 +186,9 @@ fn finishing_sorts_rows_and_index_together_and_releases_the_rest() {
         (false, ResponseShape::Counted),
     ] {
         let (sort, scope) = scope("Name");
-        let mut listing = StoredListing::new(store.clone());
+        let mut listing = ItemList::new(store.clone());
         listing
-            .extend_values(items.iter().map(serde_json::to_value))
+            .extend_values(items.iter().map(|item| serde_json::to_value(item).unwrap()))
             .unwrap();
         let mut rows: Vec<_> = [0, 2, 3]
             .map(|position| {
@@ -257,7 +209,7 @@ fn finishing_sorts_rows_and_index_together_and_releases_the_rest() {
         assert_ids(listing.raw_page(all()), &["a", "b", "c"]);
         assert_eq!(store.stats().records, 3);
         assert_eq!(
-            listing.envelope().is_some(),
+            listing.shared.envelope.is_some(),
             shape == ResponseShape::Counted
         );
         let index = listing.index();
@@ -278,12 +230,12 @@ fn labelled_rows_are_indexed_by_their_original_names() {
         presentation: ItemPresentation::Duplicate("Server".into()),
     });
     let (sort, scope) = scope("Name");
-    let mut listing = StoredListing::new(store);
+    let mut listing = ItemList::new(store);
     let mut keys = Vec::new();
     for (position, row) in rows.into_iter().enumerate() {
         keys.push((position, sort.indexed_key(&row, row.merged_names())));
         listing
-            .extend_values(std::iter::once(serde_json::to_value(row.present())))
+            .extend_values([serde_json::to_value(row.present()).unwrap()])
             .unwrap();
     }
     let listing = listing.finish(keys, 2, ResponseShape::Counted, Some(scope));
@@ -307,34 +259,6 @@ fn labelled_rows_are_indexed_by_their_original_names() {
 }
 
 #[test]
-fn overlays_replace_item_fields_when_written() {
-    let merged = |item: Value, overlay: Value| {
-        let mut out = Vec::new();
-        write_merged(
-            &mut out,
-            &serde_json::to_vec(&item).unwrap(),
-            &serde_json::to_vec(&overlay).unwrap(),
-        )
-        .unwrap();
-        serde_json::from_slice::<Value>(&out).unwrap()
-    };
-    let item = json!({
-        "Id": "a", "Name": "Show, \"quoted\" }", "Nested": {"Name": [1, {"x": "]"}]},
-        "Path": "C:\\", "SeriesName": "Show"
-    });
-    let overlay = json!({"Name": "Show [A]", "SeriesName": "Show [A]",
-                         "UserData": {"Played": true}});
-    let mut expected = item.clone();
-    expected
-        .as_object_mut()
-        .unwrap()
-        .extend(overlay.as_object().unwrap().clone());
-    assert_eq!(merged(item, overlay), expected);
-    assert_eq!(merged(json!({}), json!({"A": 1})), json!({"A": 1}));
-    assert_eq!(merged(json!({"A": 1}), json!({})), json!({"A": 1}));
-}
-
-#[test]
 fn records_are_compressed_once_trained_and_read_back_exactly() {
     let store = Arc::new(ItemStore::default());
     let item = |index: usize| {
@@ -346,31 +270,23 @@ fn records_are_compressed_once_trained_and_read_back_exactly() {
             "UserData": {"Played": index.is_multiple_of(2), "Key": format!("key-{index}")},
         })
     };
-    let response = json!((0..TRAINING_RECORDS).map(item).collect::<Vec<_>>());
+    let response = json!((0..=TRAINING_RECORDS).map(item).collect::<Vec<_>>());
     let listing = store.store_json(response.clone()).unwrap();
     assert!(store.dictionary().is_some());
-    // Items after training are compressed, and everything reads back as
-    // stored, also in the form written to disk.
+    // Items after training are compressed, and everything reads back as stored.
     let records = store.read();
-    let last = listing.entries.last().unwrap();
+    let last = *listing.shared.rows.entries().last().unwrap();
     assert!(matches!(records.get(last.item), Encoded::Packed(_)));
     drop(records);
     assert_eq!(listing.page(all()), response);
-    let mut written = Vec::new();
-    listing.write_items(&mut written).unwrap();
-    let written: Value = serde_json::from_slice(&written).unwrap();
-    assert_eq!(written, response);
     // The same items again are the same records.
     let before = store.stats();
-    let again = store.store_json(response).unwrap();
-    assert_eq!(again.new_record_bytes(), 0);
+    let _again = store.store_json(response).unwrap();
     assert_eq!(store.stats().records, before.records);
     // Far smaller than the JSON text.
-    let text = serde_json::to_vec(&item(TRAINING_RECORDS - 1))
-        .unwrap()
-        .len();
+    let text = serde_json::to_vec(&item(TRAINING_RECORDS)).unwrap().len();
     let records = store.read();
-    let last = records.get(listing.entries.last().unwrap().item).len();
+    let last = records.get(last.item).len();
     assert!(last * 2 < text, "{last} of {text} bytes");
 }
 
@@ -401,4 +317,229 @@ fn arranging_sorts_then_starts_at_the_anchor_and_cuts_the_page() {
     // An order only the backends know still finds the anchor.
     let upstream = SortPolicy::PreserveUpstream;
     assert_eq!(arrange(&upstream, Some("a"), all()), (vec![1, 2, 3], 3));
+}
+
+fn request(query: &str) -> SearchRequest {
+    let url = format!("http://localhost/Items?Recursive=true&{query}");
+    let query = CatalogQuery::from_url(&url.parse().unwrap());
+    let sort = SortPolicy::from_query(&query);
+    SearchRequest::new(&query, "viewer", sort, |_| [0; 32]).unwrap()
+}
+
+/// A show with three episodes and two movies, as nobody touched them.
+fn library(store: &Arc<ItemStore>) -> StoredListing {
+    let episode = |number: u8| {
+        json!({"Id": format!("e{number}"), "Type": "Episode", "Name": format!("Part {number}"),
+            "MediaType": "Video", "SeriesId": "show", "ParentIndexNumber": 1, "IndexNumber": number})
+    };
+    let movie = |id: &str, name: &str| json!({"Id": id, "Type": "Movie", "Name": name, "MediaType": "Video"});
+    let items = [
+        movie("m1", "Alpha"),
+        movie("m2", "Beta"),
+        episode(1),
+        episode(2),
+        episode(3),
+        json!({"Id": "show", "Type": "Series", "Name": "Show"}),
+    ];
+    let request = request("SortBy=SortName");
+    let mut list = ItemList::new(Arc::clone(store));
+    let mut keys = Vec::new();
+    for (position, mut item) in items.into_iter().enumerate() {
+        item["UserData"] = json!({"Played": false, "IsFavorite": false, "PlayCount": 0,
+            "PlaybackPositionTicks": 0});
+        let typed = serde_json::from_value(item.clone()).unwrap();
+        keys.push((position, request.scope.sort.indexed_key(&typed, None)));
+        list.extend_values([item]).unwrap();
+    }
+    list.finish(keys, 6, ResponseShape::Counted, Some(request.scope))
+}
+
+/// `library` for a viewer who last played `played` on the given days of a
+/// month and is in the middle of `started`.
+fn viewer(library: &StoredListing, played: &[(&str, u8)], started: &[&str]) -> StoredListing {
+    let index = library.index().unwrap();
+    let started_only = started
+        .iter()
+        .filter(|id| !played.iter().any(|(other, _)| other == *id));
+    let played = played.iter().map(|(id, day)| (*id, Some(*day)));
+    let touched = played.chain(started_only.map(|id| (*id, None)));
+    library.for_viewer(touched.map(|(id, day)| {
+        let started = started.contains(&id);
+        let data = UserData {
+            played: day.is_some() && !started,
+            play_count: day.is_some().into(),
+            playback_position_ticks: if started { 5 } else { 0 },
+            last_played_date: day.map(|day| format!("2026-01-{day:02}T00:00:00Z")),
+            ..UserData::default()
+        };
+        (index.position(id).unwrap(), Arc::new(data))
+    }))
+}
+
+/// The items `query` finds, in order.
+fn found(listing: &StoredListing, query: &str) -> Vec<String> {
+    found_by(listing, request(query))
+}
+
+fn found_by(listing: &StoredListing, request: SearchRequest) -> Vec<String> {
+    assert!(request.accepts(&listing.index().unwrap(), &request.keys));
+    let (rows, total) = listing.search_positions(&request).unwrap();
+    let page = listing.render_search_page(&request, rows, total).unwrap();
+    page.item_ids().into_iter().flatten().collect()
+}
+
+fn next_up(listing: &StoredListing) -> Vec<String> {
+    let mut request = request("SortBy=SortName&Limit=9");
+    request.home_key = Some([0; 32]);
+    request.selection = Some(crate::Selection::NextUp {
+        series: None,
+        cutoff: None,
+        resumable: true,
+    });
+    found_by(listing, request)
+}
+
+#[test]
+fn viewers_share_the_items_but_not_what_they_played() {
+    let store = Arc::new(ItemStore::default());
+    let library = library(&store);
+    let records = store.stats();
+    let first = viewer(&library, &[("e1", 1), ("m1", 3), ("m2", 2)], &["m2"]);
+    let second = viewer(&library, &[("e1", 1), ("e2", 4)], &[]);
+    let third = viewer(&library, &[], &["m1"]);
+    assert_eq!(store.stats(), records);
+
+    let played = "SortBy=SortName&IsPlayed=true";
+    assert_eq!(found(&first, played), ["m1", "e1"]);
+    assert_eq!(found(&second, played), ["e1", "e2"]);
+    assert!(found(&third, played).is_empty());
+
+    let resume = "Filters=IsResumable&SortBy=DatePlayed&SortOrder=Descending";
+    assert_eq!(found(&first, resume), ["m2"]);
+    assert!(found(&second, resume).is_empty());
+    assert_eq!(found(&third, resume), ["m1"]);
+
+    assert_eq!(next_up(&first), ["e2"]);
+    assert_eq!(next_up(&second), ["e3"]);
+    assert!(next_up(&third).is_empty());
+
+    // Pages hold the viewer's own state.
+    for (listing, expected) in [
+        (&library, [0; 6]),
+        (&first, [1, 1, 1, 0, 0, 0]),
+        (&second, [0, 0, 1, 1, 0, 0]),
+    ] {
+        let page = listing.page(all())["Items"].take();
+        let counts = page.as_array().unwrap().iter();
+        let counts: Vec<_> = counts
+            .map(|item| item["UserData"]["PlayCount"].clone())
+            .collect();
+        assert_eq!(counts, expected);
+    }
+}
+
+#[test]
+fn an_order_is_shared_unless_it_depends_on_the_viewer() {
+    let library = library(&Arc::new(ItemStore::default()));
+    let first = viewer(&library, &[("e1", 1), ("m1", 3)], &[]);
+    let second = viewer(&library, &[("e2", 2), ("e3", 9), ("e1", 1)], &[]);
+    for _ in 0..2 {
+        let recent = "SortBy=DatePlayed,Name&SortOrder=Descending&Limit=2";
+        assert_eq!(found(&first, recent), ["m1", "e1"]);
+        assert_eq!(found(&second, recent), ["e3", "e2"]);
+        let by_name = "SortBy=Name&SortOrder=Descending&Limit=2";
+        assert_eq!(found(&first, by_name), ["show", "e3"]);
+        assert_eq!(found(&second, by_name), ["show", "e3"]);
+    }
+}
+
+#[test]
+fn collected_items_keep_what_the_viewer_did_apart() {
+    let store = Arc::new(ItemStore::default());
+    let request = request("SortBy=SortName");
+    let item = |id: &str, played: bool| -> MediaItem {
+        let data = json!({"Played": played, "Key": id, "PlayCount": u8::from(played),
+            "IsFavorite": false, "PlaybackPositionTicks": 0});
+        let item = json!({"Id": id, "Type": "Movie", "Name": id, "UserData": data});
+        serde_json::from_value(item).unwrap()
+    };
+    let collect = |items: [(&str, bool); 3]| {
+        let mut list = ItemList::new(store.clone());
+        let mut keys = Vec::new();
+        for (position, (id, played)) in items.into_iter().enumerate() {
+            let mut item = item(id, played);
+            keys.push((position, request.scope.sort.indexed_key(&item, None)));
+            let data = item.user_data.as_mut().and_then(UserData::take_personal);
+            assert_eq!(data.is_some(), played);
+            list.push(item, data).unwrap();
+        }
+        let total = request.scope.sort.arrange(&mut keys, None, all());
+        let scope = Some(request.scope.clone());
+        list.finish(keys, total, ResponseShape::Counted, scope)
+    };
+    let first = collect([("c", true), ("a", false), ("b", false)]);
+    let records = store.stats().records;
+    let second = collect([("a", true), ("b", true), ("c", false)]);
+    assert_eq!(store.stats().records, records);
+
+    let played = "SortBy=SortName&IsPlayed=true";
+    assert_eq!(found(&first, played), ["c"]);
+    assert_eq!(found(&second, played), ["a", "b"]);
+    assert_eq!(found(&first, "SortBy=SortName&IsPlayed=false"), ["a", "b"]);
+    let page = second.page(all());
+    let expected = [("a", true), ("b", true), ("c", false)];
+    for (row, (id, played)) in expected.into_iter().enumerate() {
+        assert_eq!(
+            page["Items"][row],
+            serde_json::to_value(item(id, played)).unwrap()
+        );
+    }
+}
+
+#[test]
+fn shared_rows_are_charged_once_and_go_with_their_last_listing() {
+    let store = Arc::new(ItemStore::default());
+    let cached = || store.stats().cached_bytes;
+    let library = library(&store);
+    let first = viewer(&library, &[("e1", 1)], &[]);
+    let second = viewer(&library, &[("e1", 1), ("m1", 2)], &[]);
+    drop(library);
+    assert_eq!(cached(), 0);
+    first.mark_cached();
+    let one = cached();
+    assert!(one > first.own_bytes());
+    assert!(first.standalone_bytes() >= one);
+    second.mark_cached();
+    assert_eq!(cached(), one);
+    first.unmark_cached();
+    assert_eq!(cached(), one);
+    drop(first);
+    assert_eq!(
+        found(&second, "SortBy=SortName&IsPlayed=true"),
+        ["m1", "e1"]
+    );
+    second.unmark_cached();
+    assert_eq!(cached(), 0);
+    second.mark_cached();
+    drop(second);
+    assert_eq!(store.stats(), StoreStats::default());
+}
+
+#[test]
+fn listings_built_and_dropped_at_the_same_time_leave_nothing_behind() {
+    let store = Arc::new(ItemStore::default());
+    std::thread::scope(|scope| {
+        for movie in ["m1", "m2"].repeat(4) {
+            let store = &store;
+            scope.spawn(move || {
+                for day in 1..28 {
+                    let listing = viewer(&library(store), &[("e1", day), (movie, day)], &[]);
+                    listing.mark_cached();
+                    let played = found(&listing, "SortBy=SortName&IsPlayed=true");
+                    assert_eq!(played, [movie, "e1"]);
+                }
+            });
+        }
+    });
+    assert_eq!(store.stats(), StoreStats::default());
 }

@@ -43,10 +43,18 @@ const GLOBAL: &[&str] = &[
     "Studios?",
 ];
 
-/// What a viewer's listings were built from.
+/// What a viewer's listings were built from. What the viewer watched is added
+/// when they look.
+const SHAPING: [Topic; 4] = [
+    Topic::Items,
+    Topic::Directories,
+    Topic::Libraries,
+    Topic::Access,
+];
+
 #[derive(PartialEq)]
 struct Basis {
-    accounts: Vec<(ServerId, [u64; Topic::ALL.len()])>,
+    accounts: Vec<(ServerId, [u64; SHAPING.len()])>,
     inventory: u64,
 }
 
@@ -72,6 +80,7 @@ pub(crate) async fn run(state: Services) {
 /// Prepare the listings of everyone who is around and for whom something
 /// changed, for as long as there is room. Who was here last comes first.
 async fn pass(state: &Services, prepared: &mut HashMap<UserId, Basis>) -> Result<(), sqlx::Error> {
+    state.catalog_snapshots.purge_expired();
     let users = state.user_authorization.list_users().await?;
     prepared.retain(|id, _| users.iter().any(|user| user.id == *id));
     let mut around = Vec::new();
@@ -98,7 +107,7 @@ async fn pass(state: &Services, prepared: &mut HashMap<UserId, Basis>) -> Result
     around.sort_unstable_by_key(|(used, ..)| Reverse(*used));
     for (_, user, sessions, accounts) in around {
         let revisions = |(server, account): &(ServerId, Followed)| {
-            (*server, Topic::ALL.map(|topic| account.revision(topic)))
+            (*server, SHAPING.map(|topic| account.revision(topic)))
         };
         let heard = accounts.iter().map(|(_, account)| account);
         let basis = Basis {

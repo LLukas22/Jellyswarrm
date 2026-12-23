@@ -1,21 +1,22 @@
 //! Answer a listing from the copies instead of asking its backend.
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
+    fmt,
     ops::Range,
     sync::{atomic::Ordering, Arc},
     time::Duration,
 };
 
 use jellyswarrm_catalog::{CatalogEndpoint, CatalogQuery};
-use jellyswarrm_media::MediaItem;
+use jellyswarrm_media::{MediaItem, UserData};
 
 use super::{
     account::{Account, Watched},
     blocking,
-    copy::{Kind, Progress, SourceCopy, FIELDS},
-    plan::{CopyKey, DIRECTORIES},
+    copy::{Kind, SourceCopy, FIELDS},
+    plan::{CopyKey, Source, DIRECTORIES},
     scan::PAGE_SIZE,
-    shape, Backend, CopyState, Indexer,
+    shape, Backend, CopyState, Followed, Indexer,
 };
 use crate::{
     auth::service::AuthorizationSession,
@@ -51,18 +52,31 @@ const LISTED_KINDS: &[&str] = &[
     "Video",
 ];
 
-/// A listing the copies hold completely.
+/// A listing that the copies hold completely, for one account.
+pub(crate) struct Found {
+    account: Followed,
+    copies: Vec<Arc<SourceCopy>>,
+    question: Arc<Question>,
+    indexed: Indexed,
+    /// What the copies for everybody with the same access held. A later change
+    /// has a higher number.
+    pub(crate) version: u64,
+    /// Digest of what only this account gets.
+    own: Option<u64>,
+}
+
+/// The items of a [`Found`] listing.
 pub(crate) struct Answer {
     parts: Vec<Part>,
-    indexed: Indexed,
-    watched: Arc<Watched>,
-    fields: Fields,
+    question: Arc<Question>,
 }
 
 struct Part {
     copy: Arc<SourceCopy>,
+    /// Positions in the copy, in its order.
     rows: Vec<u32>,
-    progress: Progress,
+    /// What the reader did with them. Empty if it reads for everybody.
+    touched: HashMap<u32, Arc<UserData>>,
 }
 
 /// A range of [`Answer::items`], small enough to decode at once.
@@ -71,9 +85,40 @@ pub(crate) struct Page {
     rows: Range<usize>,
 }
 
-impl Answer {
+impl Found {
+    pub(crate) fn account(&self) -> &Followed {
+        &self.account
+    }
+
     pub(crate) fn indexed(&self) -> Indexed {
         self.indexed
+    }
+
+    /// The same for everybody who gets this from the same copies.
+    pub(crate) fn identity(&self) -> impl fmt::Debug + '_ {
+        (self.indexed.access.audience, self.own, &*self.question)
+    }
+
+    /// The items as somebody gets them who never touched any.
+    pub(crate) async fn for_everybody(&self) -> Result<Answer, ApplicationError> {
+        let (question, copies) = (Arc::clone(&self.question), self.copies.clone());
+        blocking(move || question.select(copies)).await
+    }
+
+    /// The items as the account gets them.
+    pub(crate) async fn for_account(&self, state: &Services) -> Result<Answer, ApplicationError> {
+        let watched = self.account.watched(state).await?;
+        let mut answer = self.for_everybody().await?;
+        for part in &mut answer.parts {
+            part.touched = part.copy.touched(&watched);
+        }
+        Ok(answer)
+    }
+}
+
+impl Answer {
+    pub(crate) fn len(&self) -> usize {
+        self.parts.iter().map(|part| part.rows.len()).sum()
     }
 
     pub(crate) fn pages(&self) -> Vec<Page> {
@@ -91,30 +136,60 @@ impl Answer {
     /// In no particular order. An item without `UserData` that usually has one
     /// is one whose watched state only the backend knows.
     pub(crate) fn items(&self, page: &Page) -> Result<Vec<MediaItem>, ApplicationError> {
-        let Part {
-            copy,
-            rows,
-            progress,
-        } = &self.parts[page.part];
-        let mut items = copy.read(&rows[page.rows.clone()], &self.watched, progress)?;
-        for item in &mut items {
-            self.fields.apply(item);
+        let part = &self.parts[page.part];
+        let rows = &part.rows[page.rows.clone()];
+        let mut items = part.copy.read(rows)?;
+        for (item, row) in items.iter_mut().zip(rows) {
+            if let (Some(data), Some(own)) = (&mut item.user_data, part.touched.get(row)) {
+                data.put_personal(own);
+            }
+            self.question.fields.apply(item);
         }
         Ok(items)
+    }
+
+    /// What an account with this watched state did with the items. Each comes
+    /// with its number in the order of [`Self::pages`].
+    pub(crate) fn touched(&self, watched: &Watched) -> Vec<(usize, Arc<UserData>)> {
+        let mut touched = Vec::new();
+        if self.question.fields.without_user_data {
+            return touched;
+        }
+        let mut start = 0;
+        for Part { copy, rows, .. } in &self.parts {
+            let part = copy.touched(watched).into_iter();
+            touched.extend(part.filter_map(|(position, data)| {
+                let row = rows.binary_search(&position).ok()?;
+                Some((start + row, data))
+            }));
+            start += rows.len();
+        }
+        touched
+    }
+
+    /// The ID that clients know item `number` by.
+    pub(crate) fn public_id(&self, mut number: usize) -> Result<String, ApplicationError> {
+        for Part { copy, rows, .. } in &self.parts {
+            match rows.get(number) {
+                Some(position) => return copy.public_id(*position),
+                None => number -= rows.len(),
+            }
+        }
+        unreachable!("the answer has fewer items")
     }
 }
 
 impl Indexer {
-    /// What `session` gets for the listing `url` from `server`, if the copies
-    /// hold all of it. `library` is the backend's ID of the parent.
-    pub(crate) async fn read(
+    /// The listing `url` from `server` for `session`, if the copies hold all of
+    /// it. `library` is the backend's ID of the parent.
+    pub(crate) async fn find(
         &self,
         state: &Services,
         server: &Server,
         session: &AuthorizationSession,
         url: &url::Url,
         library: Option<&str>,
-    ) -> Option<Answer> {
+    ) -> Option<Found> {
         let backend = self.backend(server)?;
         let question = Question::parse(url, library)?;
         if backend.shape != shape(state, server).await {
@@ -122,22 +197,25 @@ impl Indexer {
         }
         let account = backend.account(session);
         let copies = tokio::time::timeout(PATIENCE, backend.find(&account, &question));
-        let access_since = account.access_since();
-        let (copies, audience) = copies.await.ok()??;
-        let fresh_for = self.settings.fresh_for;
-        let watched = account.watched(state, &backend.server, fresh_for).await;
-        let watched = watched
-            .inspect_err(|error| {
-                tracing::debug!("Could not load watched state: {error}");
-                account.note_failure(error);
-            })
-            .ok()?;
-        let access = Access {
-            audience,
-            since: access_since,
-        };
-        let answer = blocking(move || question.select(copies, access, watched)).await;
-        answer.ok()?
+        let since = account.access_since();
+        let (keys, audience) = copies.await.ok()??;
+        let (own, shared): (Vec<_>, Vec<_>) =
+            keys.iter().partition(|(key, _)| key.source == Source::Own);
+        let own = own.first().map(|(_, copy)| copy.digest());
+        let version = shared.iter().map(|(_, copy)| copy.version).max()?;
+        let copies: Vec<_> = keys.into_iter().map(|(_, copy)| copy).collect();
+        // Jellyfin announces everything that changed so far together, so the last
+        // answer tells about all copies.
+        let as_of = copies.iter().map(|copy| copy.as_of()).max()?;
+        let access = Access { audience, since };
+        (!question.is_elsewhere(&copies)).then_some(Found {
+            account: Followed { backend, account },
+            copies,
+            question: Arc::new(question),
+            indexed: Indexed { as_of, access },
+            version,
+            own,
+        })
     }
 }
 
@@ -148,7 +226,7 @@ impl Backend {
         &self,
         account: &Account,
         question: &Question,
-    ) -> Option<(Vec<Arc<SourceCopy>>, u64)> {
+    ) -> Option<(Vec<(CopyKey, Arc<SourceCopy>)>, u64)> {
         let mut progress = self.progress.subscribe();
         loop {
             progress.borrow_and_update();
@@ -157,16 +235,18 @@ impl Backend {
             }
             if account.is_planned() && !self.is_behind(account) {
                 let (keys, audience) = question.scope.copies(account)?;
-                let copies: Result<Vec<_>, Missing> =
-                    keys.iter().map(|key| self.lookup(key)).collect();
-                match copies {
+                let copies = keys.into_iter().map(|key| {
+                    let copy = self.lookup(&key)?;
+                    Ok((key, copy))
+                });
+                match copies.collect::<Result<Vec<_>, Missing>>() {
                     Ok(copies) => {
                         let write = account.last_write();
-                        if copies.iter().any(|copy| copy.lacks(write)) {
+                        if copies.iter().any(|(_, copy)| copy.lacks(write)) {
                             return None;
                         }
-                        let grouped = |copy: &Arc<SourceCopy>| copy.groups_collections;
-                        let differs = question.may_group && copies.iter().any(grouped);
+                        let mut grouped = copies.iter().map(|(_, copy)| copy.groups_collections);
+                        let differs = question.may_group && grouped.any(|grouped| grouped);
                         return (!differs).then_some((copies, audience));
                     }
                     Err(Missing::Unavailable) => return None,
@@ -193,6 +273,7 @@ enum Missing {
 }
 
 /// A listing request, if it only asks for what copies hold.
+#[derive(Debug)]
 struct Question {
     scope: Scope,
     kinds: Vec<String>,
@@ -203,6 +284,7 @@ struct Question {
     fields: Fields,
 }
 
+#[derive(Debug)]
 enum Scope {
     /// All of the account's libraries, playlists and channels.
     Everything,
@@ -214,7 +296,6 @@ impl Scope {
     fn copies(&self, account: &Account) -> Option<(Vec<CopyKey>, u64)> {
         let view = account.view()?;
         let key = match self {
-            // An account's own items are never copies of a title.
             Self::Everything => {
                 let copies = view.libraries.iter().chain([&view.own]).cloned();
                 return view.complete.then(|| (copies.collect(), view.access));
@@ -228,7 +309,7 @@ impl Scope {
 }
 
 /// What a request wants of each item. Copies hold more.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Fields {
     path: bool,
     overview: bool,
@@ -331,48 +412,39 @@ impl Question {
             && (self.media.is_empty() || lists(&self.media, media))
     }
 
-    fn select(
-        self,
-        copies: Vec<Arc<SourceCopy>>,
-        access: Access,
-        watched: Arc<Watched>,
-    ) -> Option<Answer> {
-        // Jellyfin announces everything that changed so far together, so the last
-        // answer tells about all copies.
-        let as_of = copies.iter().map(|copy| copy.as_of()).max()?;
-        // One file can be in several libraries. Jellyfin lists it once.
-        let mut seen = HashSet::new();
-        let several = copies.len() > 1;
-        let parts: Vec<_> = copies
-            .into_iter()
-            .map(|copy| {
-                let mut rows = copy.select(|kind| self.accepts(kind));
-                if several {
-                    rows.retain(|row| seen.insert(copy.id(*row)));
-                }
-                Part {
-                    rows,
-                    progress: copy.progress(&watched),
-                    copy,
-                }
-            })
-            .collect();
-        // Asked only for collections or playlists, Jellyfin lists all of
-        // them, whatever library was named.
+    /// Asked only for collections or playlists, Jellyfin lists all of them,
+    /// whatever library was named.
+    fn is_elsewhere(&self, copies: &[Arc<SourceCopy>]) -> bool {
         let linked = |kind: &String| {
             let mut kinds = ["BoxSet", "Playlist"].iter();
             kinds.any(|linked| kind.eq_ignore_ascii_case(linked))
         };
-        let elsewhere = matches!(self.scope, Scope::Library(_))
+        let listed = |copy: &Arc<SourceCopy>| !copy.select(|kind| self.accepts(kind)).is_empty();
+        matches!(self.scope, Scope::Library(_))
             && !self.kinds.is_empty()
             && self.kinds.iter().all(linked)
-            && parts.iter().all(|part| part.rows.is_empty());
-        (!elsewhere).then_some(Answer {
-            parts,
-            indexed: Indexed { as_of, access },
-            watched,
-            fields: self.fields,
-        })
+            && !copies.iter().any(listed)
+    }
+
+    fn select(self: Arc<Self>, copies: Vec<Arc<SourceCopy>>) -> Answer {
+        // One file can be in several libraries. Jellyfin lists it once.
+        let mut seen = HashSet::new();
+        let several = copies.len() > 1;
+        let parts = copies.into_iter().map(|copy| {
+            let mut rows = copy.select(|kind| self.accepts(kind));
+            if several {
+                rows.retain(|row| seen.insert(copy.id(*row)));
+            }
+            Part {
+                copy,
+                rows,
+                touched: HashMap::new(),
+            }
+        });
+        Answer {
+            parts: parts.collect(),
+            question: self,
+        }
     }
 }
 

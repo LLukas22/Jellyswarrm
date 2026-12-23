@@ -310,94 +310,6 @@ async fn shared_listings_give_each_session_its_own_delivery_token() {
     }
 }
 
-fn saved_listings(dir: &std::path::Path) -> usize {
-    std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|viewer| !viewer.file_name().to_string_lossy().starts_with('.'))
-        .flat_map(|viewer| {
-            std::fs::read_dir(viewer.path())
-                .into_iter()
-                .flatten()
-                .flatten()
-        })
-        .filter(|file| file.path().extension().is_some_and(|ext| ext == "snap"))
-        .count()
-}
-
-#[tokio::test]
-async fn listings_survive_a_restart_and_leave_with_the_viewers_inventory() {
-    use crate::libraries::service::VirtualLibraryAccessScope;
-    use crate::protocol::caller::JellyfinAuthorization;
-    let (mut state, _, sessions, upstreams) = setup().await;
-    mount_catalog(&upstreams, "SortName").await;
-    let dir = tempfile::tempdir().unwrap();
-    let start = || {
-        std::sync::Arc::new(
-            crate::index::snapshots::CatalogSnapshots::new(
-                crate::config::CatalogCacheSettings::default(),
-            )
-            .with_disk(dir.path().to_owned()),
-        )
-    };
-    let request_as = |token: &str| {
-        let mut req = request("/Items?Recursive=true&SortBy=SortName", &sessions);
-        req.http
-            .headers_mut()
-            .insert("X-Emby-Token", token.parse().unwrap());
-        req.context = crate::request::caller::RequestContext::new(
-            &req.http,
-            Some(JellyfinAuthorization::XEmbyToken(token.to_string())),
-            None,
-            Some(sessions.clone()),
-            Some(VirtualLibraryAccessScope::new(
-                "viewer",
-                sessions.iter().map(|(_, server)| server.id),
-            )),
-        );
-        req
-    };
-    state.services.catalog_snapshots = start();
-    let first = get_catalog(&state.services, request_as("token-a"))
-        .await
-        .unwrap();
-    assert_eq!(first["TotalRecordCount"], 12);
-    for _ in 0..250 {
-        if saved_listings(dir.path()) == 1 {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    assert_eq!(saved_listings(dir.path()), 1);
-
-    // After a restart, with every backend unreachable, another session is
-    // still served the listing. Its refresh fails and keeps it.
-    state.services.catalog_snapshots = start();
-    for upstream in &upstreams {
-        upstream.reset().await;
-    }
-    let restored = get_catalog(&state.services, request_as("token-b"))
-        .await
-        .unwrap();
-    assert_eq!(restored, first);
-    state.catalog_snapshots.settle().await;
-    assert_eq!(
-        get_catalog(&state.services, request_as("token-b"))
-            .await
-            .unwrap(),
-        first
-    );
-
-    // A change to what the viewer may see removes their saved listings.
-    state.catalog_snapshots.invalidate_viewer("viewer");
-    assert_eq!(saved_listings(dir.path()), 0);
-    state.services.catalog_snapshots = start();
-    assert!(get_catalog(&state.services, request_as("token-b"))
-        .await
-        .is_err());
-}
-
 /// The same movie on every server, under one ID per server.
 fn shared_movie() -> ResponseTemplate {
     ResponseTemplate::new(200).set_body_json(json!({
@@ -407,8 +319,8 @@ fn shared_movie() -> ResponseTemplate {
 }
 
 #[tokio::test]
-async fn a_listing_built_during_an_outage_is_never_restored_from_disk() {
-    let (mut state, _, sessions, upstreams) = setup().await;
+async fn a_listing_built_during_an_outage_is_not_served_in_a_later_one() {
+    let (state, _, sessions, upstreams) = setup().await;
     state.config.write().await.merge_libraries = true;
     for upstream in &upstreams {
         Mock::given(path("/Items"))
@@ -416,25 +328,7 @@ async fn a_listing_built_during_an_outage_is_never_restored_from_disk() {
             .mount(upstream)
             .await;
     }
-    let dir = tempfile::tempdir().unwrap();
-    let start = || {
-        std::sync::Arc::new(
-            crate::index::snapshots::CatalogSnapshots::default().with_disk(dir.path().to_owned()),
-        )
-    };
-    let saved = || async {
-        for _ in 0..250 {
-            if saved_listings(dir.path()) > 0 {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        // Leave time for a write that should not happen.
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        saved_listings(dir.path())
-    };
     let query = "/Items?Recursive=true";
-    state.services.catalog_snapshots = start();
     let alone = get_catalog(&state.services, outage_request(query, &sessions, 1))
         .await
         .unwrap();
@@ -443,17 +337,11 @@ async fn a_listing_built_during_an_outage_is_never_restored_from_disk() {
         .unwrap();
     assert_eq!(merged["TotalRecordCount"], 1);
     assert_ne!(alone["Items"][0]["Id"], merged["Items"][0]["Id"]);
-    assert_eq!(saved().await, 1, "only the complete listing is saved");
-    // Neither the next outage nor a restart brings the earlier ID back.
-    for restart in [false, true] {
-        if restart {
-            state.services.catalog_snapshots = start();
-        }
-        let again = get_catalog(&state.services, outage_request(query, &sessions, 1))
-            .await
-            .unwrap();
-        assert_eq!(again["Items"][0]["Id"], merged["Items"][0]["Id"]);
-    }
+    // The next outage does not bring the earlier ID back.
+    let again = get_catalog(&state.services, outage_request(query, &sessions, 1))
+        .await
+        .unwrap();
+    assert_eq!(again["Items"][0]["Id"], merged["Items"][0]["Id"]);
 }
 
 #[tokio::test]

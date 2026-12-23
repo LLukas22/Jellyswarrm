@@ -1,11 +1,12 @@
 //! The records behind an [`ItemStore`](super::ItemStore): reference-counted
 //! slots, found again by content.
 use super::Encoded;
-use std::{collections::HashMap, num::NonZeroU32};
+use crate::search::Title;
+use std::{collections::HashMap, num::NonZeroU32, sync::Arc};
 
 /// Index of an occupied slot. Debug builds also check the slot's generation,
 /// so a released record can never be read through a stale handle.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Handle {
     index: NonZeroU32,
     #[cfg(debug_assertions)]
@@ -29,6 +30,8 @@ struct Slot {
     next: Option<NonZeroU32>,
     bytes: usize,
     value: Option<Encoded>,
+    /// What indexes hold of the item, once one lists it.
+    title: Option<Arc<Title>>,
 }
 
 /// Accounted per record in addition to its value: the slot and its share of
@@ -43,8 +46,9 @@ pub(crate) struct Records {
     index: HashMap<u64, NonZeroU32>,
     pub(super) bytes: usize,
     pub(super) records: usize,
-    /// Bytes of the records referenced by at least one cached listing.
-    pub(super) cached_bytes: usize,
+    /// Bytes of the records referenced by at least one cached listing, and of
+    /// the rows that cached listings share.
+    pub(crate) cached_bytes: usize,
 }
 
 /// Slots in fixed-size chunks. A large store grows by one chunk at a time
@@ -115,14 +119,13 @@ impl Records {
     }
 
     /// Reference an existing record with this exact content or add it.
-    /// Returns the handle and the bytes newly allocated for it.
     /// `same` compares the content of records in different encodings.
     pub(crate) fn acquire(
         &mut self,
         value: Encoded,
         hash: u64,
         same: impl Fn(&Encoded, &Encoded) -> bool,
-    ) -> (Handle, usize) {
+    ) -> Handle {
         let mut cursor = self.index.get(&hash).copied();
         while let Some(index) = cursor {
             let slot = &mut self.slots[index.get() as usize - 1];
@@ -132,22 +135,19 @@ impl Records {
                 .is_some_and(|stored| *stored == value || same(stored, &value))
             {
                 slot.references += 1;
-                return (
-                    Handle {
-                        index,
-                        #[cfg(debug_assertions)]
-                        generation: slot.generation,
-                    },
-                    0,
-                );
+                return Handle {
+                    index,
+                    #[cfg(debug_assertions)]
+                    generation: slot.generation,
+                };
             }
             cursor = slot.next;
         }
-        let bytes = SLOT_OVERHEAD + value.len();
-        self.allocate(value, hash, bytes)
+        self.allocate(value, hash)
     }
 
-    fn allocate(&mut self, value: Encoded, hash: u64, bytes: usize) -> (Handle, usize) {
+    fn allocate(&mut self, value: Encoded, hash: u64) -> Handle {
+        let bytes = SLOT_OVERHEAD + value.len();
         let next = self.index.get(&hash).copied();
         let position = match self.free.pop() {
             Some(position) => position as usize,
@@ -160,6 +160,7 @@ impl Records {
                     next: None,
                     bytes: 0,
                     value: None,
+                    title: None,
                 });
                 self.slots.len() - 1
             }
@@ -178,14 +179,11 @@ impl Records {
         self.index.insert(hash, index);
         self.bytes += bytes;
         self.records += 1;
-        (
-            Handle {
-                index,
-                #[cfg(debug_assertions)]
-                generation: slot.generation,
-            },
-            bytes,
-        )
+        Handle {
+            index,
+            #[cfg(debug_assertions)]
+            generation: slot.generation,
+        }
     }
 
     pub(crate) fn get(&self, handle: Handle) -> &Encoded {
@@ -196,6 +194,29 @@ impl Records {
         slot.value
             .as_ref()
             .expect("referenced records are occupied")
+    }
+
+    /// Keep `title` with the item it describes, so that every index over the
+    /// item shares it. Also returns the bytes of a title that is not kept there
+    /// because the item has a different one: merged items can look the same but
+    /// be found by other names, those of their copies.
+    pub(crate) fn describe(&mut self, handle: Handle, title: Title) -> (Arc<Title>, usize) {
+        let slot = &mut self.slots[handle.slot()];
+        match &slot.title {
+            Some(known) if **known == title => return (Arc::clone(known), 0),
+            Some(_) => {
+                let bytes = title.bytes();
+                return (Arc::new(title), bytes);
+            }
+            None => {}
+        }
+        let bytes = title.bytes();
+        slot.bytes += bytes;
+        self.bytes += bytes;
+        if slot.cached > 0 {
+            self.cached_bytes += bytes;
+        }
+        (Arc::clone(slot.title.insert(Arc::new(title))), 0)
     }
 
     pub(crate) fn release(&mut self, handle: Handle) {
@@ -215,6 +236,7 @@ impl Records {
         self.bytes -= slot.bytes;
         self.records -= 1;
         slot.value = None;
+        slot.title = None;
         slot.bytes = 0;
         slot.generation = slot.generation.wrapping_add(1);
         self.unlink(hash, handle.index, next);
@@ -275,15 +297,15 @@ mod tests {
         let values = ["a", "b", "c"].map(text);
         let handles = values
             .into_iter()
-            .map(|value| records.acquire(value, 7, |_, _| false).0)
+            .map(|value| records.acquire(value, 7, |_, _| false))
             .collect::<Vec<_>>();
         records.release(handles[1]);
         assert_eq!(records.records, 2);
         assert_eq!(records.get(handles[0]), &text("a"));
         assert_eq!(records.get(handles[2]), &text("c"));
-        let (again, _) = records.acquire(text("a"), 7, |_, _| false);
+        let again = records.acquire(text("a"), 7, |_, _| false);
         assert_eq!(again.index, handles[0].index);
-        let (reused, _) = records.acquire(text("d"), 7, |_, _| false);
+        let reused = records.acquire(text("d"), 7, |_, _| false);
         assert_eq!(reused.index, handles[1].index, "the freed slot is reused");
         assert_ne!(reused, handles[1], "with a new generation");
         for handle in [handles[0], again, handles[2], reused] {
@@ -300,8 +322,8 @@ mod tests {
     fn a_stale_handle_cannot_read_a_reused_slot() {
         let mut records = Records::default();
         let text = |name: &str| Encoded::Json(name.as_bytes().into());
-        let (old, _) = records.acquire(text("old"), 1, |_, _| false);
-        let (_keep, _) = records.acquire(text("keep"), 2, |_, _| false);
+        let old = records.acquire(text("old"), 1, |_, _| false);
+        let _keep = records.acquire(text("keep"), 2, |_, _| false);
         records.release(old);
         let _ = records.acquire(text("new"), 3, |_, _| false);
         let _ = records.get(old);

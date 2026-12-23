@@ -123,7 +123,52 @@ pub(crate) enum InventoryUpdate {
     CompleteInventory(CompleteInventory),
 }
 
+/// An [`InventoryUpdate`] that is stored, without its items.
+#[derive(Clone)]
+pub(crate) struct PublishedInventory {
+    /// Without observations.
+    pub(super) snapshots: Vec<MediaCatalogSnapshot>,
+    /// The kinds that it lists all of or, if incomplete, any of.
+    pub(super) kinds: BTreeSet<MediaKind>,
+    pub(super) prune_missing_sources: bool,
+}
+
+impl PublishedInventory {
+    /// The same as it is for a viewer with this access to each source.
+    pub(crate) fn seen_with(mut self, access: impl IntoIterator<Item = Access>) -> Self {
+        for (snapshot, access) in self.snapshots.iter_mut().zip(access) {
+            if let Some(indexed) = &mut snapshot.indexed {
+                indexed.access = access;
+            }
+        }
+        self
+    }
+}
+
 impl InventoryUpdate {
+    pub(crate) fn published(&self) -> PublishedInventory {
+        let (snapshots, coverage, prune_missing_sources) = match self {
+            Self::Observations(snapshots) => (snapshots, None, false),
+            Self::CompleteInventory(inventory) => (
+                &inventory.snapshots,
+                Some(&inventory.coverage),
+                inventory.prune_missing_sources,
+            ),
+        };
+        let observed = snapshots.iter().flat_map(|source| &source.observations);
+        let observed = || observed.map(|item| item.kind).collect();
+        let without_items = |source: &MediaCatalogSnapshot| MediaCatalogSnapshot {
+            source_key: source.source_key.clone(),
+            observations: Vec::new(),
+            ..*source
+        };
+        PublishedInventory {
+            kinds: coverage.cloned().unwrap_or_else(observed),
+            snapshots: snapshots.iter().map(without_items).collect(),
+            prune_missing_sources,
+        }
+    }
+
     pub(crate) fn validated_inventory(
         mut snapshots: Vec<MediaCatalogSnapshot>,
         coverage: BTreeSet<MediaKind>,

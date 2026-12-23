@@ -11,11 +11,11 @@ use crate::{
 fn wanted(cache: &CatalogSnapshots, key: &str, user_data_revision: u64) -> Wanted {
     Wanted {
         key: key.into(),
+        keys: None,
         user_data_revision,
         current_user_data: false,
         windowed: false,
         freshness: cache.listing_freshness(),
-        persist: None,
         follows: None,
         prepares: false,
     }
@@ -278,12 +278,12 @@ async fn rendered_pages_are_charged_replaced_and_released_with_their_listing() {
         ServedPage::new(id, snapshot.listing.raw_page(range), None)
     };
     for page in [render(2), render(5)] {
-        cache.remember_page("movies", &page);
+        cache.remember_page("movies", snapshot.id, &page);
         assert_eq!(cache.retained_bytes(), initial + page.json.len());
     }
     cache.invalidate_all();
     build(&cache, "movies", listing(0..10)).await;
-    cache.remember_page("movies", &render(3));
+    cache.remember_page("movies", snapshot.id, &render(3));
     assert_eq!(
         cache.cache().page_bytes,
         0,
@@ -379,8 +379,11 @@ async fn a_prepared_listing_never_displaces_one_in_use() {
         ..CatalogCacheSettings::default()
     }));
     let prepare = |key: &str, ids| {
+        let SnapshotBody::Json(items) = listing(ids).response else {
+            unreachable!("test listings are JSON")
+        };
         let snapshot = Arc::new(Snapshot::new(
-            listing(ids).response.store(&cache.store).unwrap(),
+            cache.store.store_json(items).unwrap(),
             result(FetchOutcome::Complete).report,
             0,
             HOUR,

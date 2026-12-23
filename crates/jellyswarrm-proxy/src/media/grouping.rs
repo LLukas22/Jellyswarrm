@@ -211,7 +211,7 @@ pub(crate) fn merge_media_group(mut members: Vec<TaggedMediaItem>, group_id: &st
 
     let best_index = best_route(&members, |_| true).expect("media group is never empty");
 
-    let mut best = members.swap_remove(best_index);
+    let mut best = members.remove(best_index);
     if advertises_versions {
         merge_playback_user_data(
             &mut best.item.user_data,

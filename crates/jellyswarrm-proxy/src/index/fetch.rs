@@ -3,7 +3,9 @@
 use std::{future::Future, sync::Arc, time::Duration};
 
 use futures_util::StreamExt;
-use jellyswarrm_catalog::{CatalogEndpoint, Pagination, ResponseShape, SortPolicy, StoredListing};
+use jellyswarrm_catalog::{
+    CatalogEndpoint, ItemList, ItemStore, Pagination, ResponseShape, SortPolicy,
+};
 use jellyswarrm_media::{ItemsResponseVariants, ServerId, VirtualItemId};
 use tokio::task::JoinSet;
 use tracing::{error, info, warn};
@@ -25,7 +27,7 @@ use crate::{
     indexer::{
         blocking,
         scan::{self, Pages, PartialReason, Scan},
-        Answer,
+        Answer, Found,
     },
     libraries::service::DiscoveredLibrary,
     protocol::{
@@ -50,19 +52,33 @@ pub(super) struct FetchedSource<T> {
     pub(super) parent: Option<BackendItemId>,
     pub(super) items: T,
     pub(super) outcome: FetchOutcome,
-    shape: ResponseShape,
+    pub(super) shape: ResponseShape,
 }
 
 /// The items of one source, the shape they came in and how complete they are.
 type SourceItems<T> = (T, ResponseShape, FetchOutcome);
 
+/// The request for each source of a listing.
+pub(super) struct Requests {
+    sources: Vec<SourceRequest>,
+    /// Of every source, whether it is asked or not.
+    outcomes: Vec<SourceOutcome>,
+    skipped: usize,
+    /// How long to wait for the others once one source has answered.
+    patience: Option<Duration>,
+}
+
 /// One source's part of a listing, owned by its fetch task.
 struct SourceRequest {
+    /// Its position in [`Requests::outcomes`].
+    index: usize,
     state: Services,
     request: reqwest::Request,
     target: CatalogFetchTarget,
     /// Set if the source's first items are enough. Otherwise all are scanned.
     window: Option<Window>,
+    /// The listing in the indexer's copies, if they hold it.
+    found: Option<Arc<Found>>,
 }
 
 /// The first items of a source, in one request.
@@ -87,8 +103,8 @@ impl SourceRequest {
         answer.map(Some).map_err(ApplicationError::Shared)
     }
 
-    /// The listing as the indexer's copies have it, if they do.
-    async fn indexed(&self, sort: &SortPolicy) -> Option<Answer> {
+    /// Look for the listing in the indexer's copies.
+    async fn find(&self, sort: &SortPolicy) -> Option<Found> {
         // Copies are in no order of the backend's own.
         if !matches!(sort, SortPolicy::Fields(_) | SortPolicy::Random)
             || self.request.method() != reqwest::Method::GET
@@ -104,7 +120,7 @@ impl SourceRequest {
         let library = parent.as_ref().map(|parent| parent.backend.as_str());
         let (state, url) = (&self.state, self.request.url());
         let indexer = &state.indexer;
-        indexer.read(state, server, session, url, library).await
+        indexer.find(state, server, session, url, library).await
     }
 
     /// Read the listing from the backend to its end.
@@ -139,7 +155,8 @@ pub(super) async fn fetch_items(
     policy: &CatalogRequestPolicy,
     sources: Sources,
 ) -> Result<Fetched<ItemsResponseVariants>, ApplicationError> {
-    fetch_sources(state, request, policy, sources, |mut source| async move {
+    let requests = address(state, request, policy, sources).await?;
+    fetch_sources(requests, |mut source| async move {
         if let Some(items) = source.window().await? {
             let shape = ResponseShape::of(&items);
             return Ok((items, shape, FetchOutcome::BoundedFeed));
@@ -151,14 +168,50 @@ pub(super) async fn fetch_items(
     .await
 }
 
+/// What everybody gets from one source who has the same access to it.
+#[derive(Clone)]
+pub(super) struct SharedSource {
+    pub(super) server: Server,
+    pub(super) parent: Option<BackendItemId>,
+    pub(super) found: Arc<Found>,
+}
+
+impl Requests {
+    /// Look for every source in the indexer's copies.
+    pub(super) async fn find(&mut self, sort: &SortPolicy) {
+        let found = self.sources.iter().map(|source| source.find(sort));
+        let found = futures_util::future::join_all(found).await;
+        for (source, found) in self.sources.iter_mut().zip(found) {
+            source.found = found.map(Arc::new);
+        }
+    }
+
+    /// The sources, if the copies hold all of them.
+    pub(super) fn shared(&self) -> Option<Vec<SharedSource>> {
+        let shared = |source: &SourceRequest| {
+            let CatalogFetchTarget { server, parent, .. } = &source.target;
+            Some(SharedSource {
+                server: server.clone(),
+                parent: parent.as_ref().map(|parent| parent.backend.clone()),
+                found: Arc::clone(source.found.as_ref()?),
+            })
+        };
+        let asks_all = !self.sources.is_empty() && self.sources.len() == self.outcomes.len();
+        asks_all.then(|| self.sources.iter().map(shared).collect())?
+    }
+
+    /// Sources that are missing because their server is unavailable.
+    pub(super) fn skipped(&self) -> usize {
+        self.skipped
+    }
+}
+
 /// Fetch sources as rows of a stored listing, page by page.
 pub(super) async fn fetch_rows(
-    state: &Services,
-    request: &reqwest::Request,
-    sources: Sources,
+    requests: Requests,
     reader: &Arc<RowReader>,
 ) -> Result<Fetched<Rows>, ApplicationError> {
-    fetch_sources(state, request, &reader.policy, sources, |source| {
+    fetch_sources(requests, |source| {
         fetch_source_rows(source, Arc::clone(reader))
     })
     .await
@@ -167,28 +220,42 @@ pub(super) async fn fetch_rows(
 /// Pages of an indexed listing that are decoded at the same time.
 const CONCURRENT_PAGES: usize = 4;
 
+/// The rows of an indexed listing.
+pub(super) async fn read_answer(
+    answer: Arc<Answer>,
+    server: &str,
+    store: Arc<ItemStore>,
+    reader: &RowReader,
+) -> Result<Rows, ApplicationError> {
+    let reader = Arc::new(reader.clone());
+    let mut rows = Rows::new(ItemList::new(Arc::clone(&store)));
+    let pages = futures_util::stream::iter(answer.pages()).map(|page| {
+        let (answer, reader) = (Arc::clone(&answer), Arc::clone(&reader));
+        let (store, server) = (Arc::clone(&store), server.to_owned());
+        blocking(move || reader.read(&store, &server, answer.items(&page)?))
+    });
+    let mut pages = std::pin::pin!(pages.buffered(CONCURRENT_PAGES));
+    while let Some(page) = pages.next().await {
+        rows.extend(page??);
+    }
+    Ok(rows)
+}
+
 async fn fetch_source_rows(
     mut source: SourceRequest,
     reader: Arc<RowReader>,
 ) -> Result<SourceItems<Rows>, ApplicationError> {
     let store = source.state.catalog_snapshots.store.clone();
-    let mut rows = Rows::new(StoredListing::new(Arc::clone(&store)));
     let server = source.target.server.name.clone();
-    if let Some(answer) = source.indexed(&reader.policy.sort).await {
-        let outcome = FetchOutcome::Indexed(answer.indexed());
-        let pages = answer.pages();
-        let answer = Arc::new(answer);
-        let pages = futures_util::stream::iter(pages).map(|page| {
-            let (answer, reader) = (Arc::clone(&answer), Arc::clone(&reader));
-            let (store, server) = (Arc::clone(&store), server.clone());
-            blocking(move || reader.read(&store, &server, answer.items(&page)?))
-        });
-        let mut pages = std::pin::pin!(pages.buffered(CONCURRENT_PAGES));
-        while let Some(page) = pages.next().await {
-            rows.extend(page??);
+    if let Some(found) = source.found.take() {
+        // Without the watched state, let the backend answer.
+        if let Ok(answer) = found.for_account(&source.state).await {
+            let rows = read_answer(Arc::new(answer), &server, store, &reader).await?;
+            let outcome = FetchOutcome::Indexed(found.indexed());
+            return Ok((rows, ResponseShape::Counted, outcome));
         }
-        return Ok((rows, ResponseShape::Counted, outcome));
     }
+    let mut rows = Rows::new(ItemList::new(Arc::clone(&store)));
     if reader.policy.only_indexed {
         return Err(ApplicationError::NotIndexed);
     }
@@ -222,7 +289,8 @@ pub(super) async fn fetch_inventory(
     policy: &CatalogRequestPolicy,
     sources: Sources,
 ) -> Result<Fetched<ItemsResponseVariants>, ApplicationError> {
-    fetch_sources(state, request, policy, sources, |source| async move {
+    let requests = address(state, request, policy, sources).await?;
+    fetch_sources(requests, |source| async move {
         let items = fetch_library_inventory(source).await?;
         let shape = ResponseShape::of(&items);
         Ok((items, shape, FetchOutcome::Complete))
@@ -230,19 +298,13 @@ pub(super) async fn fetch_inventory(
     .await
 }
 
-/// Address `original` to each source and run `fetch` for all of them at once.
-async fn fetch_sources<T, F, Fut>(
+/// Address `original` to each source.
+pub(super) async fn address(
     state: &Services,
     original: &reqwest::Request,
     policy: &CatalogRequestPolicy,
     sources: Sources,
-    fetch: F,
-) -> Result<Fetched<T>, ApplicationError>
-where
-    T: Send + 'static,
-    F: Fn(SourceRequest) -> Fut,
-    Fut: Future<Output = Result<SourceItems<T>, ApplicationError>> + Send + 'static,
-{
+) -> Result<Requests, ApplicationError> {
     let Sources {
         targets,
         skipped,
@@ -261,14 +323,13 @@ where
             .map(|target| target.session.user_id.as_str());
         seasons = Some(state.media_storage.copies(&id, viewer).await?);
     }
-    let mut tasks = JoinSet::new();
+    let mut requests = Vec::with_capacity(targets.len());
     let mut outcomes = Vec::with_capacity(targets.len());
     for (index, target) in targets.into_iter().enumerate() {
-        let server = target.server.clone();
-        let parent = target.parent.as_ref().map(|parent| parent.backend.clone());
+        let server = target.server.id;
         outcomes.push(SourceOutcome {
-            server_id: server.id,
-            parent_id: parent.clone(),
+            server_id: server,
+            parent_id: target.parent.as_ref().map(|parent| parent.backend.clone()),
             outcome: FetchOutcome::Partial(PartialReason::Failed),
         });
         let mut request = original
@@ -278,7 +339,7 @@ where
             ))?;
         let url = request.url_mut();
         if let Some(seasons) = &seasons {
-            let Some(season) = seasons.iter().find(|copy| copy.server.id == server.id) else {
+            let Some(season) = seasons.iter().find(|copy| copy.server.id == server) else {
                 continue;
             };
             rewrite_query(url, |key, value| {
@@ -291,11 +352,11 @@ where
         }
         // Discovering the library root takes the client's request as it is.
         if !matches!(combine, Combine::Root { .. }) {
-            if !show && !restrict_named_ids(state, url, server.id).await? {
+            if !show && !restrict_named_ids(state, url, server).await? {
                 continue;
             }
             let merged = matches!(combine, Combine::Copies { .. });
-            policy.prepare_upstream(url, merged || parent.is_some());
+            policy.prepare_upstream(url, merged || target.parent.is_some());
         }
         if let Some(parent) = &target.parent {
             if show {
@@ -306,7 +367,8 @@ where
                 *url = replace_aggregate_parent_id(url, &parent.requested, &parent.member);
             }
         }
-        let fetch = fetch(SourceRequest {
+        requests.push(SourceRequest {
+            index,
             state: state.clone(),
             request,
             target,
@@ -317,7 +379,40 @@ where
                     .as_ref()
                     .map(|feed| format!("{feed}|{index}")),
             }),
+            found: None,
         });
+    }
+    Ok(Requests {
+        sources: requests,
+        outcomes,
+        skipped,
+        patience: policy.cold_feed.is_some().then_some(FEED_WAIT),
+    })
+}
+
+/// Run `fetch` for all sources at once.
+async fn fetch_sources<T, F, Fut>(
+    requests: Requests,
+    fetch: F,
+) -> Result<Fetched<T>, ApplicationError>
+where
+    T: Send + 'static,
+    F: Fn(SourceRequest) -> Fut,
+    Fut: Future<Output = Result<SourceItems<T>, ApplicationError>> + Send + 'static,
+{
+    let Requests {
+        sources,
+        mut outcomes,
+        skipped,
+        patience,
+    } = requests;
+    let mut tasks = JoinSet::new();
+    for source in sources {
+        let index = source.index;
+        let server = source.target.server.clone();
+        let parent = source.target.parent.as_ref();
+        let parent = parent.map(|parent| parent.backend.clone());
+        let fetch = fetch(source);
         tasks.spawn(async move {
             let fetched = fetch.await.map(|(items, shape, outcome)| FetchedSource {
                 server,
@@ -337,7 +432,6 @@ where
             report: CatalogReport::new(outcomes, skipped),
         });
     }
-    let patience = policy.cold_feed.is_some().then_some(FEED_WAIT);
     let sources = collect_sources(tasks, skipped, &mut outcomes, patience).await?;
     let counted = |source: &FetchedSource<T>| source.shape == ResponseShape::Counted;
     Ok(Fetched {

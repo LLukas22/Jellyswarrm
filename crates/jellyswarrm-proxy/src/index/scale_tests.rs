@@ -156,32 +156,6 @@ fn query_value(request: &wiremock::Request, name: &str) -> Option<String> {
         .map(|(_, value)| value.into_owned())
 }
 
-fn walk_snapshots(dir: &std::path::Path) -> usize {
-    snapshot_files(dir).count()
-}
-
-fn walk_snapshot_bytes(dir: &std::path::Path) -> u64 {
-    snapshot_files(dir)
-        .map(|file| file.metadata().unwrap().len())
-        .sum()
-}
-
-fn snapshot_files(dir: &std::path::Path) -> impl Iterator<Item = std::fs::DirEntry> {
-    std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .flat_map(|viewer| {
-            std::fs::read_dir(viewer.path())
-                .into_iter()
-                .flatten()
-                .flatten()
-        })
-        .filter(|file| file.path().extension().is_some_and(|ext| ext == "snap"))
-        .collect::<Vec<_>>()
-        .into_iter()
-}
-
 fn mib(bytes: isize) -> String {
     format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
 }
@@ -471,53 +445,6 @@ async fn scale_listing_memory() {
         mib(stats.bytes as isize)
     );
 
-    // A restart: listings kept on disk are served without scanning.
-    let dir = tempfile::tempdir().unwrap();
-    let with_disk = || {
-        std::sync::Arc::new(
-            snapshots::CatalogSnapshots::new(crate::config::CatalogCacheSettings {
-                max_bytes: 8 << 30,
-                ..crate::config::CatalogCacheSettings::default()
-            })
-            .with_disk(dir.path().to_owned()),
-        )
-    };
-    state.services.catalog_snapshots = with_disk();
-    let listing = format!("{base}&SortBy=SortName");
-    let began = Instant::now();
-    get_catalog(&state.services, request(&listing, &sessions))
-        .await
-        .unwrap();
-    eprintln!("cold build with disk enabled: {:?}", began.elapsed());
-    let began = Instant::now();
-    loop {
-        let saved = walk_snapshots(dir.path());
-        if saved > 0 || began.elapsed() > std::time::Duration::from_secs(60) {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    eprintln!(
-        "saved to disk: {} in {:?}",
-        mib(walk_snapshot_bytes(dir.path()) as isize),
-        began.elapsed()
-    );
-    state.services.catalog_snapshots = with_disk();
-    let mut before = 0;
-    for upstream in &upstreams {
-        before += upstream.received_requests().await.unwrap().len();
-    }
-    let began = Instant::now();
-    let page = get_catalog(&state.services, request(&listing, &sessions))
-        .await
-        .unwrap();
-    eprintln!("first page after restart: {:?}", began.elapsed());
-    assert_eq!(page["TotalRecordCount"], 2 * episodes_per_server());
-    let mut after = 0;
-    for upstream in &upstreams {
-        after += upstream.received_requests().await.unwrap().len();
-    }
-    eprintln!("upstream requests before serving it: {}", after - before);
     state.catalog_snapshots.settle().await;
     state.catalog_snapshots.expire();
     tokio::task::yield_now().await;

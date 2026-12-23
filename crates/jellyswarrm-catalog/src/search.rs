@@ -1,21 +1,34 @@
 //! Search only complete, compatible listings. The index follows the final
 //! item order and contains no credentials, item payloads or independent cache.
+//! What a search finds can depend on the viewer, the index itself does not.
 mod facets;
 mod home;
 mod relations;
-use crate::{CatalogEndpoint, CatalogQuery, Pagination, Projection, SortPolicy};
+use crate::{
+    personal::Personal, rows::Rows, CatalogEndpoint, CatalogQuery, Pagination, Projection,
+    SortPolicy,
+};
 pub use home::MAX_BOUNDED_ROW_LIMIT;
-use jellyswarrm_media::{BaseItemKind, MediaItem};
+use jellyswarrm_media::{BaseItemKind, ItemId, MediaItem, UserData};
+pub(crate) use relations::NextEpisode;
 pub use relations::Selection;
-use std::collections::HashMap;
+
+/// For whom an inventory was built, and from which sources. Viewers can share
+/// the inventory itself, so the caller keeps this next to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScopeKeys {
+    /// Digest of the viewer, the sources and every parameter that selects
+    /// items. An inventory only answers requests with the same key.
+    pub items: [u8; 32],
+    /// Digest of the viewer and all of their sources. Inventories that share
+    /// it agree on what an item ID stands for, whatever part they list.
+    pub ids: Option<[u8; 32]>,
+}
 
 /// What an inventory holds, or what a request needs it to hold: which items,
 /// which of their fields, and in which order.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct SearchScope {
-    /// Digest of the viewer, the sources and every parameter that selects
-    /// items. An inventory only answers requests with the same key.
-    key: [u8; 32],
     /// Copies of one title on several servers are listed as separate items.
     pub separate_copies: bool,
     has_parent: bool,
@@ -23,9 +36,6 @@ pub struct SearchScope {
     /// A typed listing that includes every leaf kind of its libraries, so it
     /// also covers their untyped Latest feed.
     pub library_feed: bool,
-    /// Digest of the viewer and all of their sources. Inventories that share
-    /// it agree on what an item ID stands for, whatever part they list.
-    pub id_key: Option<[u8; 32]>,
     kinds: Vec<String>,
     fields: Vec<String>,
     image_limit: Option<usize>,
@@ -68,7 +78,8 @@ impl Filters {
             || !self.tags.is_empty()
     }
 
-    fn matches(&self, title: &Title) -> Option<bool> {
+    fn matches(&self, index: &Index, row: usize) -> Option<bool> {
+        let title = index.rows.title(row);
         if self.uses_facets()
             && !title
                 .facets
@@ -78,10 +89,10 @@ impl Filters {
             return Some(false);
         }
         if self.user_state() {
-            let (favorite, played, resumable) = title.state?;
-            if self.favorite.is_some_and(|v| v != favorite)
-                || self.played.is_some_and(|v| v != played)
-                || (self.resumable && !resumable)
+            let state = index.state(row)?;
+            if self.favorite.is_some_and(|v| v != state.favorite)
+                || self.played.is_some_and(|v| v != state.played)
+                || (self.resumable && !state.resumable)
             {
                 return Some(false);
             }
@@ -131,6 +142,8 @@ pub struct SearchRequest {
     pub excluded_kinds: Vec<String>,
     filters: Filters,
     pub scope: SearchScope,
+    /// An inventory with other ones is not for this request.
+    pub keys: ScopeKeys,
     pub page: Pagination,
     term: Option<String>,
     ranked: bool,
@@ -139,7 +152,7 @@ pub struct SearchRequest {
 impl SearchRequest {
     /// `None` when the query uses an endpoint, option or order that the index
     /// does not implement. `fingerprint` turns the parameters that select
-    /// items into [`SearchScope`]'s key. It has to add the viewer and sources.
+    /// items into [`ScopeKeys::items`]. It has to add the viewer and sources.
     pub fn new(
         query: &CatalogQuery,
         viewer: &str,
@@ -300,15 +313,14 @@ impl SearchRequest {
         if !directory && !recursive {
             return None;
         }
-        let key = fingerprint(&params.finish());
+        let items = fingerprint(&params.finish());
         Some(Self {
+            keys: ScopeKeys { items, ids: None },
             scope: SearchScope {
-                key,
                 separate_copies: false,
                 has_parent: query.parent_id().is_some(),
                 library_feed: false,
                 complete_links: exclusions.is_empty(),
-                id_key: None,
                 kinds,
                 fields,
                 image_limit,
@@ -385,11 +397,9 @@ impl SearchRequest {
             && self.scope.sort != SortPolicy::Random
     }
 
-    /// Whether an inventory can supply items by ID.
-    pub fn accepts_ids(&self, inventory: &SearchScope) -> bool {
-        self.scope.id_key.is_some()
-            && self.scope.id_key == inventory.id_key
-            && self.accepts_projection(inventory)
+    /// Whether an inventory with these `keys` can supply items by ID.
+    pub fn accepts_ids(&self, index: &Index, keys: &ScopeKeys) -> bool {
+        self.keys.ids.is_some() && self.keys.ids == keys.ids && self.accepts_projection(index.scope)
     }
 
     fn accepts_projection(&self, inventory: &SearchScope) -> bool {
@@ -424,14 +434,14 @@ impl SearchRequest {
                 || (inventory.missing.is_none() && self.scope.missing == Some(false)))
     }
 
-    /// Whether `index` covers this request. An empty page of a covering index
-    /// is an answer, not a miss.
-    pub fn accepts(&self, index: &Index) -> bool {
-        let inventory = &index.scope;
+    /// Whether `index` covers this request, if it was built for `keys`. An empty
+    /// page of a covering index is an answer, not a miss.
+    pub fn accepts(&self, index: &Index, keys: &ScopeKeys) -> bool {
+        let inventory = index.scope;
         let coverage = if let Some(selection) = &self.selection {
-            selection.accepts(index, self)
+            selection.accepts(index, keys, self)
         } else {
-            self.scope.key == inventory.key
+            self.keys.items == keys.items
                 && self.scope.separate_copies == inventory.separate_copies
                 && (inventory.kinds.is_empty()
                     || !self.scope.kinds.is_empty()
@@ -451,20 +461,26 @@ impl SearchRequest {
     }
 }
 
-struct Title {
+/// What the index knows of an item. The same for every viewer, so it is kept
+/// once, with the item.
+#[derive(PartialEq, Eq)]
+pub(crate) struct Title {
+    pub(crate) id: ItemId,
     facets: Option<Box<facets::Facets>>,
-    link: Option<Box<relations::Link>>,
+    pub(crate) link: Option<Box<relations::Link>>,
     created: Option<i64>,
     premiere: Option<i64>,
-    state: Option<(bool, bool, bool)>,
     media_type: Option<Box<str>>,
     year: Option<i32>,
     rating: Option<Box<str>>,
     genres: Box<[String]>,
     tags: Box<[String]>,
-    kind: BaseItemKind,
+    pub(crate) kind: BaseItemKind,
     names: Box<str>,
     missing: bool,
+    /// How the item is stored: as nobody touched it. `None` if it has no
+    /// watched state, or only the backend knows it.
+    pub(crate) state: Option<State>,
 }
 
 impl Title {
@@ -472,17 +488,41 @@ impl Title {
         use BaseItemKind::{BoxSet, Folder, Playlist, Season, Series};
         matches!(self.kind, Series | Season | BoxSet | Playlist | Folder)
     }
+
+    pub(crate) fn bytes(&self) -> usize {
+        let text = |text: &Option<Box<str>>| text.as_ref().map_or(0, |text| text.len());
+        let labels = self.genres.iter().chain(&self.tags);
+        std::mem::size_of::<Self>()
+            + self.facets.as_ref().map_or(0, |facets| facets.bytes())
+            + self.link.as_deref().map_or(0, std::mem::size_of_val)
+            + text(&self.media_type)
+            + text(&self.rating)
+            + labels
+                .map(|label| std::mem::size_of::<String>() + label.capacity())
+                .sum::<usize>()
+            + self.names.len()
+    }
 }
 
-/// Build-only fields. Once the index is published, the ID belongs to
-/// positions and the order of in-progress items encodes their play dates.
-pub(crate) struct PendingTitle {
-    id: Box<str>,
-    played: Option<Box<str>>,
-    title: Title,
+/// What a viewer did with an item, as far as filters ask.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct State {
+    pub(crate) favorite: bool,
+    pub(crate) played: bool,
+    pub(crate) resumable: bool,
 }
 
-impl PendingTitle {
+impl From<&UserData> for State {
+    fn from(data: &UserData) -> Self {
+        Self {
+            favorite: data.is_favorite,
+            played: data.played,
+            resumable: data.playback_position_ticks > 0,
+        }
+    }
+}
+
+impl Title {
     pub(crate) fn new(item: &MediaItem, aliases: Option<&[String]>) -> Self {
         let mut names = String::new();
         for name in item
@@ -500,209 +540,105 @@ impl PendingTitle {
             }
         }
         Self {
-            id: item.id.as_str().into(),
-            played: item
-                .user_data
-                .as_ref()
-                .filter(|data| data.playback_position_ticks > 0)
-                .and_then(|data| data.last_played_date.as_deref())
+            id: ItemId::new(&item.id),
+            state: item.user_data.as_ref().map(State::from),
+            facets: facets::Facets::new(item, aliases.is_some()),
+            link: relations::Link::new(item),
+            premiere: item
+                .premiere_date
+                .as_deref()
+                .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
+                .map(|date| date.timestamp()),
+            created: item
+                .date_created
+                .as_deref()
+                .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
+                .map(|date| date.timestamp_millis()),
+            media_type: item
+                .extra
+                .get("MediaType")
+                .and_then(|v| v.as_str())
                 .map(Into::into),
-            title: Title {
-                facets: facets::Facets::new(item, aliases.is_some()),
-                link: relations::Link::new(item),
-                premiere: item
-                    .premiere_date
-                    .as_deref()
-                    .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
-                    .map(|date| date.timestamp()),
-                created: item
-                    .date_created
-                    .as_deref()
-                    .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
-                    .map(|date| date.timestamp_millis()),
-                state: item
-                    .user_data
-                    .as_ref()
-                    .map(|d| (d.is_favorite, d.played, d.playback_position_ticks > 0)),
-                media_type: item
-                    .extra
-                    .get("MediaType")
-                    .and_then(|v| v.as_str())
-                    .map(Into::into),
-                year: item.production_year,
-                rating: item.official_rating.as_deref().map(Into::into),
-                genres: item
-                    .extra
-                    .get("Genres")
-                    .and_then(|v| v.as_array())
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect(),
-                tags: item.tags.clone().unwrap_or_default().into(),
-                kind: item.item_type.clone(),
-                missing: item
-                    .extra
-                    .get("IsMissing")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or_else(|| {
-                        item.extra.get("LocationType").and_then(|v| v.as_str()) == Some("Virtual")
-                            && item.item_type.as_str() == "Episode"
-                    }),
-                names: names.into(),
-            },
+            year: item.production_year,
+            rating: item.official_rating.as_deref().map(Into::into),
+            genres: item
+                .extra
+                .get("Genres")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect(),
+            tags: item.tags.clone().unwrap_or_default().into(),
+            kind: item.item_type.clone(),
+            missing: item
+                .extra
+                .get("IsMissing")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| {
+                    item.extra.get("LocationType").and_then(|v| v.as_str()) == Some("Virtual")
+                        && item.item_type.as_str() == "Episode"
+                }),
+            names: names.into(),
         }
     }
 }
 
-/// The index over the rows of one listing.
-pub struct Index {
-    pub scope: SearchScope,
-    titles: Vec<Title>,
-    resume: Option<Box<[usize]>>,
-    video_resume: Option<Box<[usize]>>,
-    next_up: Option<Box<[relations::NextEpisode]>>,
+/// What an index knows besides its rows.
+pub(crate) struct Inventory {
+    pub(crate) scope: SearchScope,
+    /// Every item that plays has a watched state.
+    knows_states: bool,
     latest: Option<(Box<[usize]>, usize)>,
-    positions: HashMap<Box<str>, usize>,
-    children: HashMap<usize, Vec<usize>>,
-    unlinked: std::collections::HashSet<String>,
-    // A Vec collected from sort keys can reuse their much larger buffer.
-    // Charge and retain exactly one position per item.
-    pub(crate) order: std::sync::Mutex<Option<(SortPolicy, Box<[usize]>)>>,
 }
 
-impl Index {
-    pub(crate) fn new(
-        scope: SearchScope,
-        pending: impl ExactSizeIterator<Item = PendingTitle>,
-    ) -> Self {
-        let mut positions = HashMap::with_capacity(pending.len());
-        let mut titles = Vec::with_capacity(pending.len());
-        let mut resume = Some(Vec::new());
-        for (i, row) in pending.enumerate() {
-            match row.title.state {
-                Some((_, _, true)) => {
-                    if let Some(resume) = &mut resume {
-                        resume.push((i, row.played, row.id.clone()));
-                    }
-                }
-                // Only what plays can be resumed.
-                None if row.title.is_container() => {}
-                // A narrower request may still be answerable. Let normal
-                // filtering decide whether the unknown row is relevant.
-                None => resume = None,
-                _ => {}
-            }
-            positions.insert(row.id, i);
-            titles.push(row.title);
-        }
-        let resume = resume.map(|mut rows| {
-            rows.sort_by(|(_, a, aid), (_, b, bid)| {
-                jellyswarrm_media::compare_dates(b.as_deref(), a.as_deref())
-                    .then_with(|| aid.cmp(bid))
-            });
-            rows.iter().map(|(pos, _, _)| *pos).collect()
-        });
-        // Retain positions, never another copy of a series or album DTO.
-        let mut children = HashMap::<usize, Vec<usize>>::new();
-        let mut unlinked = std::collections::HashSet::new();
-        for (i, title) in titles.iter().enumerate() {
-            if let Some(link) = &title.link {
-                if let Some(parent) = positions.get(&link.parent) {
-                    children.entry(*parent).or_default().push(i);
-                }
-            } else if matches!(
-                title.kind,
-                BaseItemKind::Episode | BaseItemKind::Season | BaseItemKind::Audio
-            ) {
-                unlinked.insert(title.kind.as_str().to_ascii_lowercase());
-            }
-        }
-        let mut index = Self {
-            resume,
-            video_resume: None,
-            next_up: None,
-            latest: None,
-            children,
-            unlinked,
+impl Inventory {
+    pub(crate) fn new(scope: SearchScope, rows: &Rows) -> Self {
+        // Without its state, an item that plays may be one to resume. A
+        // narrower request may still be answerable, so let normal filtering
+        // decide whether the row is relevant.
+        let unknown = |title: &Title| title.state.is_none() && !title.is_container();
+        let mut inventory = Self {
             scope,
-            titles,
-            positions,
-            order: Default::default(),
+            knows_states: !(0..rows.len()).any(|row| unknown(rows.title(row))),
+            latest: None,
         };
-        index.build_home_rows();
-        index
+        let index = Index {
+            scope: &inventory.scope,
+            inventory: &inventory,
+            rows,
+            personal: &Personal::default(),
+        };
+        inventory.latest = index.find_latest();
+        inventory
+    }
+}
+
+/// The index over the rows of one listing, as one viewer searches it.
+#[derive(Clone, Copy)]
+pub struct Index<'a> {
+    pub scope: &'a SearchScope,
+    pub(crate) inventory: &'a Inventory,
+    pub(crate) rows: &'a Rows,
+    pub(crate) personal: &'a Personal,
+}
+
+impl Index<'_> {
+    pub(crate) fn state(&self, row: usize) -> Option<State> {
+        let personal = self.personal.get(row).map(State::from);
+        personal.or(self.rows.title(row).state)
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.titles.len()
-    }
-
-    pub(crate) fn resume_order(&self) -> Option<&[usize]> {
-        self.resume.as_deref()
+    /// Unix time in milliseconds.
+    fn played_at(&self, row: usize) -> Option<i64> {
+        let date = self.personal.get(row)?.last_played_date.as_deref()?;
+        let date = chrono::DateTime::parse_from_rfc3339(date).ok()?;
+        Some(date.timestamp_millis())
     }
 
     /// The row that shows the item `id`.
     pub fn position(&self, id: &str) -> Option<usize> {
-        self.positions.get(id).copied()
-    }
-
-    pub(crate) fn bytes(&self) -> usize {
-        std::mem::size_of::<Self>()
-            + self
-                .video_resume
-                .as_deref()
-                .map_or(0, std::mem::size_of_val)
-            + self.resume.as_deref().map_or(0, std::mem::size_of_val)
-            + self.next_up.as_deref().map_or(0, std::mem::size_of_val)
-            + self
-                .latest
-                .as_ref()
-                .map_or(0, |(rows, _)| std::mem::size_of_val(&**rows))
-            + self.titles.len() * std::mem::size_of::<usize>()
-            + self.titles.capacity() * std::mem::size_of::<Title>()
-            + self.scope.image_types.capacity() * std::mem::size_of::<String>()
-            + self
-                .scope
-                .image_types
-                .iter()
-                .map(String::capacity)
-                .sum::<usize>()
-            + self.scope.fields.capacity() * std::mem::size_of::<String>()
-            + self
-                .scope
-                .fields
-                .iter()
-                .map(String::capacity)
-                .sum::<usize>()
-            + self.scope.kinds.capacity() * std::mem::size_of::<String>()
-            + self.scope.kinds.iter().map(String::capacity).sum::<usize>()
-            + self.children.capacity() * (std::mem::size_of::<(usize, Vec<usize>)>() + 1)
-            + self
-                .children
-                .values()
-                .map(|rows| rows.capacity() * std::mem::size_of::<usize>())
-                .sum::<usize>()
-            + self.unlinked.capacity() * (std::mem::size_of::<String>() + 1)
-            + self.unlinked.iter().map(String::capacity).sum::<usize>()
-            + self.positions.capacity() * (std::mem::size_of::<(Box<str>, usize)>() + 1)
-            + self.positions.keys().map(|id| id.len()).sum::<usize>()
-            + self
-                .titles
-                .iter()
-                .map(|t| {
-                    t.names.len()
-                        + t.facets.as_ref().map_or(0, |f| f.bytes())
-                        + t.link.as_ref().map_or(0, |link| link.bytes())
-                        + t.media_type.as_ref().map_or(0, |v| v.len())
-                        + t.rating.as_ref().map_or(0, |r| r.len())
-                        + t.genres
-                            .iter()
-                            .chain(t.tags.iter())
-                            .map(|v| std::mem::size_of::<String>() + v.capacity())
-                            .sum::<usize>()
-                })
-                .sum::<usize>()
+        self.rows.position(ItemId::new(id))
     }
 
     /// Count the matching rows, or collect the filter options they offer.
@@ -715,13 +651,13 @@ impl Index {
         use std::collections::BTreeSet;
         let (positions, total) = self.page(request, None)?;
         if projection == Projection::Filters2 {
-            return facets::options(positions.into_iter().map(|i| &self.titles[i]));
+            return facets::options(positions.into_iter().map(|i| self.rows.title(i)));
         }
         if projection == Projection::Counts {
             let mut counts = json!({"MovieCount":0,"SeriesCount":0,"EpisodeCount":0,"ArtistCount":0,"ProgramCount":0,"TrailerCount":0,"SongCount":0,"AlbumCount":0,"MusicVideoCount":0,"BoxSetCount":0,"BookCount":0,"ItemCount":total});
             for i in positions {
                 use BaseItemKind::*;
-                let field = match self.titles[i].kind {
+                let field = match self.rows.title(i).kind {
                     Movie => "MovieCount",
                     Series => "SeriesCount",
                     Episode => "EpisodeCount",
@@ -746,7 +682,7 @@ impl Index {
             BTreeSet::new(),
         );
         for i in positions {
-            let title = &self.titles[i];
+            let title = self.rows.title(i);
             genres.extend(title.genres.iter().map(String::as_str));
             tags.extend(title.tags.iter().map(String::as_str));
             ratings.extend(title.rating.as_deref());
@@ -758,7 +694,7 @@ impl Index {
     pub(crate) fn page(
         &self,
         request: &SearchRequest,
-        order: Option<&[usize]>,
+        order: Option<&[u32]>,
     ) -> Option<(Vec<usize>, usize)> {
         self.window(request, order, request.page)
     }
@@ -766,7 +702,7 @@ impl Index {
     pub(crate) fn window(
         &self,
         request: &SearchRequest,
-        order: Option<&[usize]>,
+        order: Option<&[u32]>,
         page: Pagination,
     ) -> Option<(Vec<usize>, usize)> {
         if let Some(window) = self.home_window(request, page) {
@@ -778,23 +714,29 @@ impl Index {
             && request.scope.kinds == self.scope.kinds
             && request.scope.missing == self.scope.missing
         {
-            let total = self.titles.len();
+            let total = self.rows.len();
             let start = page.start_index.min(total);
             let end = start.saturating_add(page.limit.unwrap_or(total)).min(total);
             let positions = match order {
-                Some(order) => order[start..end].to_vec(),
+                Some(order) => order[start..end].iter().map(|row| *row as usize).collect(),
                 None => (start..end).collect(),
             };
             return Some((positions, total));
         }
         let order = match request.selection.as_ref().and_then(Selection::parent) {
-            Some(id) => Some(self.children.get(&self.position(id)?)?.as_slice()),
+            Some(id) => {
+                let children = self.rows.children(self.position(id)?);
+                if children.is_empty() {
+                    return None;
+                }
+                Some(children)
+            }
             None => order,
         };
         let mut buckets = [Vec::new(), Vec::new(), Vec::new()];
-        for i in 0..order.map_or(self.titles.len(), |rows| rows.len()) {
-            let position = order.map_or(i, |order| order[i]);
-            let title = &self.titles[position];
+        for i in 0..order.map_or(self.rows.len(), |rows| rows.len()) {
+            let position = order.map_or(i, |order| order[i] as usize);
+            let title = self.rows.title(position);
             if request.scope.missing == Some(false) && self.scope.missing.is_none() && title.missing
             {
                 continue;
@@ -820,7 +762,7 @@ impl Index {
                     continue;
                 }
             }
-            if !request.filters.matches(title)? {
+            if !request.filters.matches(self, position)? {
                 continue;
             }
             if request.exact_name && title.names.split('\0').next() != Some(term) {
@@ -865,8 +807,13 @@ impl Index {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ItemStore, ResponseShape, StoredListing};
+    use crate::{ItemList, ItemStore, ResponseShape, StoredListing};
     use std::sync::Arc;
+
+    const KEYS: ScopeKeys = ScopeKeys {
+        items: [1; 32],
+        ids: None,
+    };
 
     fn request(query: &str, viewer: u8) -> SearchRequest {
         let url = format!("http://proxy/Items?Recursive=true&SortBy=SortName&{query}");
@@ -877,13 +824,13 @@ mod tests {
 
     fn listing(query: &str) -> StoredListing {
         let scope = request(query, 1).scope;
-        let mut listing = StoredListing::new(Arc::<ItemStore>::default());
+        let mut listing = ItemList::new(Arc::<ItemStore>::default());
         let mut rows = Vec::new();
         for (id, name, kind) in [("a", "Alpha", "Movie"), ("b", "Beta", "Series")] {
             let item = serde_json::json!({"Id": id, "Name": name, "Type": kind});
             let typed = serde_json::from_value(item.clone()).unwrap();
             rows.push((rows.len(), scope.sort.indexed_key(&typed, None)));
-            listing.extend_values(std::iter::once(Ok(item))).unwrap();
+            listing.extend_values(std::iter::once(item)).unwrap();
         }
         listing.finish(rows, 2, ResponseShape::Counted, Some(scope))
     }
@@ -892,45 +839,45 @@ mod tests {
     fn an_index_answers_only_the_viewer_and_sources_it_was_built_for() {
         let listing = listing("");
         let index = listing.index().unwrap();
+        let mut keys = KEYS;
         let search = request("SearchTerm=beta", 1);
-        assert!(search.accepts(index));
+        assert!(search.accepts(&index, &keys));
         assert_eq!(listing.search_positions(&search), Some((vec![1], 1)));
-        assert!(!request("SearchTerm=beta", 2).accepts(index));
+        assert!(!request("SearchTerm=beta", 2).accepts(&index, &keys));
 
         // Reading by ID needs the same viewer and sources as well.
         let mut by_id = request("", 1);
-        assert!(!by_id.accepts_ids(&index.scope));
-        let mut inventory = index.scope.clone();
-        inventory.id_key = Some([1; 32]);
-        by_id.scope.id_key = Some([2; 32]);
-        assert!(!by_id.accepts_ids(&inventory));
-        by_id.scope.id_key = Some([1; 32]);
-        assert!(by_id.accepts_ids(&inventory));
+        assert!(!by_id.accepts_ids(&index, &keys));
+        keys.ids = Some([1; 32]);
+        by_id.keys.ids = Some([2; 32]);
+        assert!(!by_id.accepts_ids(&index, &keys));
+        by_id.keys.ids = Some([1; 32]);
+        assert!(by_id.accepts_ids(&index, &keys));
     }
 
     #[test]
     fn an_index_answers_only_the_kinds_and_fields_it_holds() {
         let movies = listing("IncludeItemTypes=Movie");
-        let movies = movies.index().unwrap();
-        assert!(request("IncludeItemTypes=movie", 1).accepts(movies));
-        assert!(!request("IncludeItemTypes=Movie,Series", 1).accepts(movies));
-        assert!(!request("", 1).accepts(movies));
-        assert!(!request("IncludeItemTypes=Movie&Fields=Overview", 1).accepts(movies));
-        assert!(!request("IncludeItemTypes=Movie&Genres=Drama", 1).accepts(movies));
+        let movies = &movies.index().unwrap();
+        assert!(request("IncludeItemTypes=movie", 1).accepts(movies, &KEYS));
+        assert!(!request("IncludeItemTypes=Movie,Series", 1).accepts(movies, &KEYS));
+        assert!(!request("", 1).accepts(movies, &KEYS));
+        assert!(!request("IncludeItemTypes=Movie&Fields=Overview", 1).accepts(movies, &KEYS));
+        assert!(!request("IncludeItemTypes=Movie&Genres=Drama", 1).accepts(movies, &KEYS));
     }
 
     #[test]
     fn an_index_adds_no_large_fields_and_drops_none_that_merging_needs() {
         let rich = listing("Fields=Overview,Path,ProviderIds,SortName");
-        let scope = &rich.index().unwrap().scope;
+        let index = rich.index().unwrap();
         let search = request("Fields=Path", 1);
-        assert!(search.accepts(rich.index().unwrap()));
+        assert!(search.accepts(&index, &KEYS));
         let mut item = serde_json::json!({
             "Id": "a", "Overview": "Plot", "Path": "/a", "ProviderIds": {"Tmdb": "1"}, "SortName": "alpha"
         });
         let mut expected = item.clone();
         expected.as_object_mut().unwrap().remove("Overview");
-        search.project_item(&mut item, scope);
+        search.project_item(&mut item, index.scope);
         assert_eq!(item, expected);
     }
 }

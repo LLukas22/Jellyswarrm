@@ -31,11 +31,34 @@ use crate::{
 /// How long after its last use an account counts as active. Its watched state
 /// is followed until then.
 pub(super) const ACTIVE_FOR: Duration = Duration::from_secs(3600);
+/// How long after a failure to ask for the watched state again.
+const RETRY_AFTER: Duration = Duration::from_secs(10);
 /// Jellyfin announces a change of the watched state within half a second.
 const ANNOUNCED_WITHIN: Duration = Duration::from_secs(3);
 
-/// Watched state by item. Items without any are left out.
-pub(super) type Watched = HashMap<ItemId, UserData>;
+/// What an account did with the items of its backend.
+#[derive(Clone)]
+pub(crate) struct Watched {
+    /// Another one means that something changed.
+    pub(crate) version: u64,
+    /// Without `Key` and `ItemId`, which are the item's. Items that the account
+    /// never touched are left out.
+    items: HashMap<ItemId, Arc<UserData>>,
+}
+
+impl Watched {
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&ItemId, &Arc<UserData>)> {
+        self.items.iter()
+    }
+}
+
+fn state_only(state: UserData) -> Arc<UserData> {
+    Arc::new(UserData {
+        key: None,
+        item_id: None,
+        ..state
+    })
+}
 
 /// What of an account can change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,10 +138,12 @@ struct WatchedState {
     news: Vec<UserData>,
     /// Something may have been missed during a load.
     missed: bool,
+    /// When the last load failed.
+    failed: Option<Instant>,
 }
 
 struct Loaded {
-    items: Arc<Watched>,
+    watched: Arc<Watched>,
     at: Instant,
     /// A change may have been missed.
     stale: bool,
@@ -128,7 +153,10 @@ impl Loaded {
     /// Returns whether favorites or ratings are among the changes.
     fn apply(&mut self, changes: &[UserData]) -> bool {
         let mut rated = false;
-        let items = Arc::make_mut(&mut self.items);
+        if !changes.is_empty() {
+            Arc::make_mut(&mut self.watched).version = next_revision();
+        }
+        let items = &mut Arc::make_mut(&mut self.watched).items;
         for change in changes {
             let Some(id) = change.item_id.as_deref().map(ItemId::new) else {
                 self.stale = true;
@@ -137,9 +165,9 @@ impl Loaded {
             let before = if is_blank(change) {
                 items.remove(&id)
             } else {
-                items.insert(id, change.clone())
+                items.insert(id, state_only(change.clone()))
             };
-            rated |= ratings(before.as_ref()) != ratings(Some(change));
+            rated |= ratings(before.as_deref()) != ratings(Some(change));
         }
         // There is no telling what else changed.
         rated || self.stale
@@ -175,6 +203,7 @@ impl Account {
     pub(super) fn sign_in(&self, session: AuthorizationSession) {
         *self.session.write().unwrap_or_else(PoisonError::into_inner) = session;
         self.rejected.store(false, Ordering::Release);
+        lock(&self.watched).failed = None;
     }
 
     pub(super) fn is_rejected(&self) -> bool {
@@ -346,6 +375,15 @@ impl Account {
         }
     }
 
+    /// Free the watched state. Whoever needs it again loads it.
+    pub(super) fn forget_watched(&self) {
+        if lock(&self.watched).loaded.take().is_some() {
+            // Nobody hears of changes from now on.
+            self.changed(Topic::UserData);
+            self.changed(Topic::Ratings);
+        }
+    }
+
     /// A client changed the watched state through the proxy. Readers wait
     /// until the announcement of that change was taken in. Without `item`, any
     /// announcement can be it.
@@ -414,35 +452,53 @@ impl Account {
             if let Some(loaded) = &watched.loaded {
                 let current = self.is_connected() || loaded.at.elapsed() < fresh_for;
                 if current && !loaded.stale {
-                    return Ok(Arc::clone(&loaded.items));
+                    return Ok(Arc::clone(&loaded.watched));
                 }
+            }
+            // Many can be waiting for the load that failed.
+            let failed = watched.failed.take_if(|at| at.elapsed() >= RETRY_AFTER);
+            if failed.is_none() && watched.failed.is_some() {
+                return Err(ApplicationError::NotIndexed);
             }
             watched.news.clear();
             watched.missed = false;
         }
         let at = Instant::now();
-        let items = Arc::new(self.load(state, server).await?);
+        let items = self.load(state, server).await.inspect_err(|error| {
+            tracing::debug!(server = %server.name, "Could not load watched state: {error}");
+            lock(&self.watched).failed = Some(Instant::now());
+            self.note_failure(error);
+        })?;
         let mut watched = lock(&self.watched);
+        // What is already known keeps its version.
+        let known = watched.loaded.as_ref().map(|loaded| &loaded.watched);
+        let known = known.filter(|known| known.items == items).cloned();
         let mut loaded = Loaded {
-            items,
+            watched: known.unwrap_or_else(|| {
+                let version = next_revision();
+                Arc::new(Watched { version, items })
+            }),
             at,
             stale: watched.missed,
         };
         loaded.apply(&std::mem::take(&mut watched.news));
-        let items = Arc::clone(&loaded.items);
+        let current = Arc::clone(&loaded.watched);
         let before = watched.loaded.replace(loaded);
         drop(watched);
-        if before.is_some_and(|before| before.items != items) {
+        if before.is_some_and(|before| before.watched.version != current.version) {
             self.changed(Topic::UserData);
             self.changed(Topic::Ratings);
         }
-        Ok(items)
+        Ok(current)
     }
 
     /// Ask only for items with a state. Few of a large library have one.
-    async fn load(&self, state: &Services, server: &Server) -> Result<Watched, ApplicationError> {
-        let session = self.session();
-        let mut watched = Watched::new();
+    async fn load(
+        &self,
+        state: &Services,
+        server: &Server,
+    ) -> Result<HashMap<ItemId, Arc<UserData>>, ApplicationError> {
+        let session = &self.session();
         // Jellyfin only lists people when asked for them.
         let queries = [
             ("IsNotFolder,IsPlayed", None),
@@ -456,7 +512,7 @@ impl Account {
                 Some(("IncludeItemTypes", "Person,MusicArtist")),
             ),
         ];
-        for (filter, kinds) in queries {
+        let queries = queries.map(|(filter, kinds)| async move {
             let mut query = vec![
                 ("Recursive", "true"),
                 ("Filters", filter),
@@ -466,7 +522,7 @@ impl Account {
                 ("EnableUserData", "true"),
             ];
             query.extend(kinds);
-            let request = super::get(&session, server, "Items", &query);
+            let request = super::get(session, server, "Items", &query);
             let scan = Scan {
                 state,
                 server,
@@ -476,14 +532,20 @@ impl Account {
             };
             let states = |page: jellyswarrm_media::ItemsResponseVariants| {
                 let items = page.into_items().into_iter();
-                Ok(items.map(|item| item.user_data).collect::<Vec<_>>())
+                let states = items.map(|item| item.user_data.map(state_only));
+                Ok(states.collect::<Vec<_>>())
             };
+            let mut found = Vec::new();
             scan.run(states, |ids, states| {
                 let items = ids.iter().map(|item| ItemId::new(&item.id)).zip(states);
-                watched.extend(items.filter_map(|(id, state)| Some((id, state?))));
+                found.extend(items.filter_map(|(id, state)| Some((id, state?))));
             })
             .await?;
-        }
+            Ok::<_, ApplicationError>(found)
+        });
+        // Somebody waits for this.
+        let found = futures_util::future::try_join_all(queries).await?;
+        let watched: HashMap<_, _> = found.into_iter().flatten().collect();
         tracing::debug!(server = %server.name, items = watched.len(), "Loaded an account's watched state");
         Ok(watched)
     }

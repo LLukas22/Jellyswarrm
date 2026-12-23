@@ -1,5 +1,7 @@
 //! Own permanent background tasks. Dropping the runtime aborts them on
 //! startup/serve errors.
+use std::path::PathBuf;
+
 use tokio::task::JoinSet;
 use tower_sessions::ExpiredDeletion;
 use tower_sessions_sqlx_store::SqliteStore;
@@ -11,7 +13,12 @@ pub(super) struct ApplicationRuntime {
 }
 
 impl ApplicationRuntime {
-    pub(super) fn start(services: Services, store: SqliteStore, startup: &StartupConfig) -> Self {
+    pub(super) fn start(
+        services: Services,
+        store: SqliteStore,
+        startup: &StartupConfig,
+        index_dir: PathBuf,
+    ) -> Self {
         let health_interval = startup.server_background_check_interval_secs;
         let login_expiry_days = startup.login_idle_expiry_days;
         let mut tasks = JoinSet::new();
@@ -24,7 +31,7 @@ impl ApplicationRuntime {
             state.server_storage.check_servers_health().await;
             tokio::join!(
                 state.server_storage.health_check_loop(health_interval),
-                crate::indexer::run(state.clone()),
+                crate::indexer::run(state.clone(), index_dir),
                 crate::index::prepare::run(state.clone()),
             );
         });

@@ -1,7 +1,7 @@
 //! Serve the page a plan selects: from the index, from the listing's cached
 //! snapshot, or from a build that the snapshot cache shares between readers.
 //! Pages of shared listings carry [`SHARED_TOKEN`] until each caller gets its own.
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use futures_util::FutureExt;
 use hyper::body::Bytes;
@@ -13,6 +13,7 @@ use crate::{
     index::{
         item_lookup,
         read::plan::ListingPlan,
+        shared::WATCHED_WITHIN,
         snapshots::{ServedPage, Snapshot, SnapshotResponse, FEED_WAIT, SHARED_TOKEN},
         CatalogResponse,
     },
@@ -56,6 +57,7 @@ impl ListingPlan {
         }
         let token = index.token.as_deref();
         let (lookup, refresh_page) = (index.lookup, index.refresh);
+        let in_use = index.in_use;
         // The build can contain an entire discovery and merge workflow.
         // Keep it off the stack as it moves through refresh scheduling.
         let build = {
@@ -76,28 +78,37 @@ impl ListingPlan {
         let serve_page = |snapshot: Arc<Snapshot>| async move {
             // Sample before rendering. An edit during assembly will also
             // invalidate this page on the next read.
+            let current = snapshots.revisions(&viewer).user_data;
+            // A larger page cannot be refreshed, so it has to wait.
+            let within = if refresh_page {
+                WATCHED_WITHIN
+            } else {
+                Duration::MAX
+            };
+            let view = match in_use {
+                true => snapshot.view(state, current, within).await,
+                false => snapshot.built(),
+            };
             let id = PageId {
-                snapshot: snapshot.id,
+                snapshot: view.id,
                 start: pagination.start_index,
                 limit: pagination.limit,
             };
-            let current = snapshots.revisions(&viewer).user_data;
             let refreshed_at = lookup.is_some().then_some(current);
             if let Some(page) = snapshots.rendered_page(key, id, refreshed_at) {
                 return page;
             }
-            let mut raw = snapshot.listing.raw_page(pagination);
+            let mut raw = view.listing.raw_page(pagination);
             let complete = match lookup {
                 Some(lookup) => {
-                    let outdated = refresh_page
-                        && (snapshot.user_data_revision < current || snapshot.restored);
+                    let outdated = refresh_page && view.reflects < Some(current);
                     refresh_user_data(state, lookup, &snapshot, current, outdated, &mut raw).await
                 }
-                None => true,
+                None => view.reflects.is_some(),
             };
             let page = ServedPage::new(id, raw, refreshed_at);
             if complete {
-                snapshots.remember_page(key, &page);
+                snapshots.remember_page(key, snapshot.id, &page);
             }
             page
         };

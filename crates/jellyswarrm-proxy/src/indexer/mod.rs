@@ -12,14 +12,16 @@
 //!   one account to read each library for everyone with the same access, and
 //!   listens to what Jellyfin announces ([`socket`]).
 //! - [`sync`] keeps a [`copy`] of each library. It reads a library once from
-//!   start to end ([`scan`]) and from then on only what changed.
+//!   start to end ([`scan`]) and from then on only what changed, also after a
+//!   restart, because the copies are kept on [`disk`].
 //!
-//! [`crate::index`] builds each viewer's listings from the copies through
-//! [`Indexer::read`], which adds what the viewer has watched ([`account`]).
-//! Without a copy it asks the backend itself, so nothing here has to work for
-//! a client to get an answer.
+//! [`crate::index`] builds its listings from the copies through
+//! [`Indexer::find`]. What the viewer has watched is added when somebody looks at
+//! them ([`Followed::watched`]). Without a copy it asks the backend itself, so
+//! nothing here has to work for a client to get an answer.
 mod account;
 mod copy;
+mod disk;
 mod follow;
 mod plan;
 mod read;
@@ -32,6 +34,7 @@ mod tests;
 use std::{
     collections::HashMap,
     hash::{DefaultHasher, Hash, Hasher},
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, PoisonError, RwLock, RwLockReadGuard,
@@ -41,16 +44,15 @@ use std::{
 
 use http::header::{self, HeaderValue};
 use jellyswarrm_catalog::ItemStore;
-use jellyswarrm_media::{normalize_media_id, ServerId};
-use sha2::{Digest, Sha256};
+use jellyswarrm_media::{ItemId, ServerId};
 use tokio::{
     sync::{watch, Notify, Semaphore},
     task::JoinSet,
 };
 
-pub(crate) use account::Topic;
+pub(crate) use account::{Topic, Watched};
 pub(crate) use copy::FIELDS;
-pub(crate) use read::Answer;
+pub(crate) use read::{Answer, Found};
 
 use crate::{
     auth::service::AuthorizationSession, config::CatalogCacheSettings, error::ApplicationError,
@@ -58,6 +60,7 @@ use crate::{
 };
 use account::Account;
 use copy::SourceCopy;
+use disk::Disk;
 use plan::{CopyKey, Plan};
 use sync::Pending;
 
@@ -169,6 +172,38 @@ impl Followed {
 
     pub(crate) fn last_used(&self) -> Option<Instant> {
         self.account.last_used()
+    }
+
+    /// Whether this is no longer how the indexer knows the account, because the
+    /// server was changed or everybody signed out. Then it never tells of a
+    /// change again.
+    pub(crate) fn is_gone(&self) -> bool {
+        let accounts = self.backend.accounts.read();
+        let accounts = accounts.unwrap_or_else(PoisonError::into_inner);
+        let known = accounts.get(&self.account.id);
+        self.backend.retired.load(Ordering::Acquire)
+            || known.is_none_or(|known| !Arc::ptr_eq(known, &self.account))
+    }
+
+    /// What the account has watched. It is loaded when somebody asks, and then
+    /// followed for as long as the account is in use.
+    pub(crate) async fn watched(&self, state: &Services) -> Result<Arc<Watched>, ApplicationError> {
+        if self.is_gone() {
+            return Err(ApplicationError::NotIndexed);
+        }
+        let (Self { backend, account }, state) = (self.clone(), state.clone());
+        // It is loaded to the end, whoever still waits for it.
+        let watched = tokio::spawn(async move {
+            let watched = account.watched(&state, &backend.server, backend.fresh_for);
+            watched.await
+        });
+        watched
+            .await
+            .map_err(|error| ApplicationError::Internal(error.into()))?
+    }
+
+    pub(crate) fn session(&self) -> AuthorizationSession {
+        self.account.session()
     }
 
     /// Whether all of the account's items are at hand, with every change it made.
@@ -366,11 +401,12 @@ impl Backend {
     }
 }
 
-/// Follow every server until the proxy stops.
-pub(crate) async fn run(state: Services) {
+/// Follow every server until the proxy stops. The copies are kept in `dir`.
+pub(crate) async fn run(state: Services, dir: PathBuf) {
     if state.indexer.settings.max_bytes == 0 {
         return;
     }
+    let disk = open_disk(&state, dir).await;
     let mut followed: HashMap<ServerId, (Arc<Backend>, JoinSet<()>)> = HashMap::new();
     let mut known = None;
     let mut broken = HashMap::new();
@@ -379,7 +415,7 @@ pub(crate) async fn run(state: Services) {
         // start over. Until then, clients read from the backend.
         let ended = |_: &_, (_, tasks): &mut (_, JoinSet<()>)| tasks.try_join_next().is_some();
         for (id, (backend, _)) in followed.extract_if(ended) {
-            tracing::error!(server = %backend.server.name, "The library index broke down. Reading everything again soon");
+            tracing::error!(server = %backend.server.name, "The library index broke down. Starting it again soon");
             backend.retire();
             let indexer = &state.indexer;
             let mut backends = indexer
@@ -411,6 +447,10 @@ pub(crate) async fn run(state: Services) {
                     }
                     same
                 });
+                if let Some(disk) = disk.clone() {
+                    let servers: Vec<_> = servers.iter().map(|server| server.id).collect();
+                    let _ = blocking(move || disk.retain_servers(&servers)).await;
+                }
                 for server in servers {
                     if broken.contains_key(&server.id) {
                         continue;
@@ -421,7 +461,7 @@ pub(crate) async fn run(state: Services) {
                         let backend = Arc::new(backend);
                         let mut tasks = JoinSet::new();
                         tasks.spawn(follow::run(state.clone(), Arc::clone(&backend)));
-                        tasks.spawn(sync::run(state.clone(), Arc::clone(&backend)));
+                        tasks.spawn(sync::run(state.clone(), Arc::clone(&backend), disk.clone()));
                         (backend, tasks)
                     });
                 }
@@ -437,6 +477,24 @@ pub(crate) async fn run(state: Services) {
         }
         tokio::time::sleep(TICK).await;
     }
+}
+
+/// Keep the copies in `dir`, unless that is disabled or fails.
+async fn open_disk(state: &Services, dir: PathBuf) -> Option<Arc<Disk>> {
+    let budget = state.indexer.settings.disk_bytes;
+    if budget == 0 {
+        return None;
+    }
+    let opened = async {
+        let newest = state.media_storage.newest_item().await?;
+        let disk = blocking(move || Disk::open(dir, budget, newest)).await?;
+        disk.map_err(|error| ApplicationError::Internal(error.into()))
+    };
+    opened
+        .await
+        .map(Arc::new)
+        .inspect_err(|error| tracing::warn!("The library index is not kept on disk: {error}"))
+        .ok()
 }
 
 /// Digest of everything besides the backend's answer that shapes an item.
@@ -491,35 +549,6 @@ fn authorization(session: &AuthorizationSession) -> Option<HeaderValue> {
 fn next_revision() -> u64 {
     static LAST: AtomicU64 = AtomicU64::new(0);
     LAST.fetch_add(1, Ordering::AcqRel) + 1
-}
-
-/// A backend's ID of an item. Jellyfin's are 128 bits written in hex, and a
-/// large library holds four for each item.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-struct ItemId(u128);
-
-impl ItemId {
-    /// Stands for a link an item does not have.
-    const NONE: Self = Self(0);
-
-    fn new(id: &str) -> Self {
-        let id = normalize_media_id(id);
-        let parsed = u128::from_str_radix(&id, 16).ok();
-        Self(parsed.filter(|_| id.len() == 32).unwrap_or_else(|| {
-            let hash = Sha256::digest(id.as_bytes());
-            u128::from_be_bytes(hash[..16].try_into().expect("the slice has 16 bytes"))
-        }))
-    }
-
-    fn of(id: Option<&str>) -> Self {
-        id.map_or(Self::NONE, Self::new)
-    }
-}
-
-impl std::fmt::Display for ItemId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:032x}", self.0)
-    }
 }
 
 fn digest(value: impl Hash) -> u64 {

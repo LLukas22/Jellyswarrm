@@ -14,7 +14,6 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     index::{
-        disk_cache::PersistTarget,
         read::page,
         request_policy::CatalogRequestPolicy,
         snapshots::{Follows, Snapshot, ViewerRevisions, Wanted, SHARED_TOKEN},
@@ -47,6 +46,8 @@ pub(in crate::index) struct IndexQuery {
     pub(super) refresh: bool,
     /// The client did not decline user data.
     pub(super) wants_user_data: bool,
+    /// A client asks, not [`crate::index::prepare`].
+    pub(super) in_use: bool,
 }
 
 impl IndexQuery {
@@ -270,6 +271,7 @@ impl<'a> Planner<'a> {
             lookup: None,
             refresh: false,
             wants_user_data: !query.has_value("EnableUserData", "false"),
+            in_use: self.in_use,
         }
     }
 
@@ -330,9 +332,7 @@ impl<'a> Planner<'a> {
             index.refresh = page.limit.is_some_and(|rows| rows <= limit);
         }
         let current_user_data = windowed || (patchable && !index.refresh);
-        let identity = self.listing_identity(&query, scope, windowed.then_some(page));
-        let mut hash = Sha256::new();
-        hash.update(identity.as_bytes());
+        let mut hash = self.listing_identity(&query, scope, windowed.then_some(page));
         hash.update(self.revisions.inventory.to_le_bytes());
         if !patchable && !windowed {
             hash.update(user_data_revision.to_le_bytes());
@@ -343,6 +343,7 @@ impl<'a> Planner<'a> {
         let key = hex::encode(hash.finalize());
         let mut wanted = Wanted {
             key,
+            keys: index.search.as_ref().map(|search| search.keys),
             user_data_revision,
             current_user_data,
             windowed,
@@ -351,7 +352,6 @@ impl<'a> Planner<'a> {
             } else {
                 snapshots.listing_freshness()
             },
-            persist: None,
             follows,
             prepares: !self.in_use,
         };
@@ -376,13 +376,6 @@ impl<'a> Planner<'a> {
             wanted.current_user_data = false;
             wanted.windowed = true;
             wanted.freshness = snapshots.feed_freshness();
-        } else if patchable && self.sources.skipped == 0 {
-            // The outage revision does not survive a restart.
-            wanted.persist = Some(PersistTarget {
-                viewer: self.viewer.clone(),
-                key: identity,
-                inventory: self.revisions.inventory,
-            });
         }
         let page = if wanted.windowed {
             Pagination::unbounded()
@@ -392,14 +385,13 @@ impl<'a> Planner<'a> {
         plan(index, Some(wanted), None, page)
     }
 
-    /// What the listing is, independent of this run's revisions: the key on
-    /// disk. Revisions fence it in memory.
+    /// What the listing is, whatever its revision.
     fn listing_identity(
         &self,
         query: &CatalogQuery,
         scope: &str,
         window: Option<Pagination>,
-    ) -> String {
+    ) -> Sha256 {
         let mut hash = Sha256::new();
         if let Some(page) = window {
             hash.update(format!("feed|{}|{:?}", page.start_index, page.limit));
@@ -420,7 +412,7 @@ impl<'a> Planner<'a> {
             &query.identity(),
         );
         hash.update(&self.identity);
-        hex::encode(hash.finalize())
+        hash
     }
 
     /// What makes the listing out of date.
@@ -496,7 +488,7 @@ impl<'a> Planner<'a> {
         if query.endpoint() == CatalogEndpoint::Items
             && self.request.context.access_scope().is_some()
         {
-            search.scope.id_key = Some(self.item_ids_key(query));
+            search.keys.ids = Some(self.item_ids_key(query));
         }
         search.scope.library_feed = !self.in_use
             && self

@@ -43,7 +43,7 @@ pub(crate) struct StartupConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CatalogCacheSettings {
     pub(crate) max_bytes: u64,
-    /// Budget for listings kept on disk. 0 disables it.
+    /// Budget for the library copies kept on disk. 0 disables it.
     pub(crate) disk_bytes: u64,
     pub(crate) fresh_for: std::time::Duration,
     /// Never shorter than `fresh_for`.

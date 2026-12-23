@@ -217,6 +217,9 @@ impl Follow {
         if due || self.reviewed.elapsed() >= REVIEW {
             self.reviewed = Instant::now();
             self.assign();
+            let accounts = self.backend.accounts();
+            let idle = accounts.iter().filter(|account| !account.is_active());
+            idle.for_each(|account| account.forget_watched());
         }
     }
 

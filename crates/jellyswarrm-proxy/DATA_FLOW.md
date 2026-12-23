@@ -1,8 +1,9 @@
 # How Jellyswarrm serves media requests
 
-Jellyswarrm keeps **one copy of every library** and builds a **local catalog
-for each viewer** from the copies they can see. One scan serves all users with
-the same access, and one catalog can answer many different requests. Once a TV
+Jellyswarrm keeps **one copy of every library** and builds **one local catalog**
+from the copies for all users with the same access. What a single user watched
+is a thin layer on top, added when they look at something. One scan serves all
+of these users, and one catalog can answer many different requests. Once a TV
 library is indexed, listing seasons, browsing episodes and finding the next
 episode all use the same local data.
 
@@ -13,11 +14,12 @@ to the right server.
 ```mermaid
 flowchart TD
     Servers[Jellyfin servers] -->|one user per library, then only changes| Copies[One copy of every library]
-    Copies -->|plus what the viewer has watched| Merge[Group copies of a title across servers]
-    Merge --> Index[Local catalog for this viewer]
+    Copies --> Merge[Group copies of a title across servers]
+    Merge --> Index[Local catalog for everybody with the same access]
     Client[Client request] --> Access[Authenticate and check access]
     Access -->|Catalog read| Read{Does the index cover the request?}
     Index --> Read
+    Watched[What the viewer watched] -->|loaded when they visit| Page
     Read -->|Yes| Page[Select and render the requested results]
     Read -->|Missing data| Fetch[Reuse a saved response or query Jellyfin]
     Fetch -->|Complete inventory| Merge
@@ -30,8 +32,8 @@ flowchart TD
 ## 1. Build the index
 
 Two steps lead to a viewer's catalog. The [indexer](src/indexer/mod.rs) reads
-the servers, and [`prepare`](src/index/prepare.rs) builds each viewer's listings
-from what it holds. The second step asks the servers for no items.
+the servers, and [`prepare`](src/index/prepare.rs) builds the listings from what
+it holds. The second step asks the servers for no items.
 
 ### Read each library once
 
@@ -46,20 +48,19 @@ from what it holds. The second step asks the servers for no items.
    artists, genres, studios and years. Groups that nobody used for a week wait
    until they are used again.
 3. **Keep one copy.** The [copy](src/indexer/copy.rs) has translated IDs and no
-   watched state. Copies that share an item store it once.
-4. **Add the viewer.** For accounts in use, the indexer loads
-   [what they have watched](src/indexer/account.rs), and adds it whenever items
-   are read from a copy.
+   watched state. Copies that share an item store it once. It is also saved
+   [on disk](src/indexer/disk.rs), in one file for everybody.
 
 If nobody is signed in yet, the indexer signs in with a saved mapping, reads
 everything once and signs out again. The copies also supply the
 [admin statistics](src/statistics/mod.rs) with the items each server has.
 
-### Build each viewer's listings
+### Build the listings
 
 A [listing](src/index/build.rs) is built when a client asks for it. For viewers
 who were here in the last ten minutes it is also built ahead of time, and again
-after a change, as long as the cache has room.
+after a change, as long as the cache has room. The first viewer who needs a
+listing builds it for everybody with the same access.
 
 1. **Discover libraries.** The proxy reads the viewer's folders and resolves
    [library groups](src/index/library_root.rs). A compatible
@@ -73,6 +74,30 @@ after a change, as long as the cache has room.
    the [same ID for every viewer](src/media/storage/inventory.rs), also for those
    who may only use some of its copies. The database holds it once, and for each
    viewer only which lists of items apply to them.
+4. **Share it.** Another viewer gets the [same listing](src/index/shared.rs) if
+   they would build exactly that: the same libraries with the same access, in the
+   same version, and the same copies merged. Otherwise they get one of their own.
+   Private playlists are an example, as only their owner has them.
+
+### Add what the viewer watched
+
+A listing shows its items as if nobody had touched them. When a viewer opens
+something, the indexer loads [what they did](src/indexer/account.rs) on each
+server: watched, started, favorite and rated items. That takes five small
+requests per server, sent at once. From then on Jellyfin announces the changes.
+
+The [layer](src/index/shared.rs) for a listing is worked out from that, without
+another request, and again only after the viewer did something else. It holds
+the rows that differ and what follows from them, such as Continue Watching. A
+page is then cut from the listing, and only its own rows are looked up in the
+layer.
+
+If a server takes longer than two seconds to tell what the viewer watched, the
+page does not wait any longer. It shows what was known before, or asks for the
+items on the page alone. Layers that nobody used for ten minutes are freed at
+the next cleanup, and what a viewer watched an hour after their last request.
+
+### What is kept
 
 The local catalog consists of **complete listings and their indexes**.
 The [item store](../jellyswarrm-catalog/src/item_store.rs) holds translated
@@ -80,8 +105,9 @@ metadata. The [index](../jellyswarrm-catalog/src/search.rs) points into a listin
 by ID, searchable name and parent relationship. A series lookup can go
 straight to its children without scanning every title.
 
-Devices signed in as the same viewer share listings. Different viewers share
-the stored items and keep separate visibility, progress, favorites and counts.
+Devices signed in as the same viewer share everything. Viewers with the same
+access share the items, the [rows and the index](../jellyswarrm-catalog/src/rows.rs)
+over them. Viewers with different access still share the items both of them see.
 The proxy adds the caller's token to delivery URLs when it serves the response.
 
 ## 2. Answer a read
@@ -170,12 +196,12 @@ are permissions, which Jellyfin before 12.1 does not announce.
 | A viewer's permissions | `UserUpdated` makes the indexer ask for the permissions again. The viewer may now share other copies. Listings from before the change are not served any more. If the server does not tell the new permissions, the viewer's reads go to the server until it does. Jellyfin before 12.1 only announces a new name. While somebody uses such a server, one `GET /Users` every `catalog_cache_fresh_secs` finds the rest. |
 | Account settings through the proxy | Jellyfin announces no change of a user's own settings, such as grouped libraries. The indexer asks for the permissions again, and the client's next read waits for that. |
 | A library was added or removed | The indexer asks for the library lists again, and reads only what is new. |
-| Progress, favorite or rating | `UserDataChanged` contains the new state, so nothing has to be asked. The viewer's user-data revision advances. A browse page can refresh just its user data. Reads whose membership or order depends on progress need current data. |
+| Progress, favorite or rating | `UserDataChanged` contains the new state, so nothing has to be asked and no listing is rebuilt. The viewer's next page is drawn with a new layer. After a change through the proxy, that page waits for the announcement. A listing that was read from a server instead of the copies has no such layer: a browse page refreshes the user data of its own items, and reads whose membership or order depends on progress need current data. |
 | A client changes a library through the proxy | The proxy does not wait for the announcement. That client's next read waits until the change is in. If the server cannot be asked about it, the client's reads go to the server until a later look succeeds. |
 | People, genres, studios and years | Jellyfin never announces these. They are checked after a library changed, at most every 30 minutes. |
 | A connection was lost | After it is back, the indexer looks at everything that account reads, and asks for the permissions again. Until the server tells them, its reads go to the server. While it is down and somebody uses the server, that happens every `catalog_cache_fresh_secs`. |
 | The indexer fails for a server | An error is logged, and reads go to the server. After a minute, the indexer starts over with it. |
-| Restart | The copies are read again. Eligible [disk snapshots](src/index/disk_cache.rs) serve their saved listings until then. |
+| Restart | The [saved copies](src/indexer/disk.rs) are loaded, and the servers are only asked for what changed since. A saved copy is used once the server has told who may see it and what changed. Listings and watched states are not saved. Listings are built again when somebody is there, and what they watched is loaded when they open something. |
 
 After a change, a cached listing is rebuilt from the copies when somebody asks
 for it. The request waits up to one second for that. If it takes longer, the

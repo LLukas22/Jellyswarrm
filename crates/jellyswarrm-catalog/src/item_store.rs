@@ -1,11 +1,10 @@
 //! Shared storage for the items of cached catalog listings.
 //!
-//! A [`StoredListing`](crate::StoredListing) keeps an ordered list of handles instead of its own
+//! An [`ItemList`](crate::ItemList) keeps an ordered list of handles instead of its own
 //! copy of every item. Items are stored once as records in a reference-counted
-//! slab, so two sorts of one library, two devices of one
-//! viewer, or two viewers who see the same episode share its record. What
-//! belongs to the viewer, such as `UserData`, is a separate overlay record,
-//! so viewers with different watched state still share the rest of the item.
+//! slab, so two sorts of one library, or the listings of two libraries that
+//! hold the same episode, share its record. What indexes know of the item is
+//! kept with it. What belongs to a viewer is not in here ([`crate::personal`]).
 //!
 //! Records are freed when the last listing referencing them is dropped, which
 //! happens when the cache evicts or replaces it. The store therefore knows its
@@ -24,17 +23,16 @@
 mod records;
 
 use crate::CatalogError;
-use jellyswarrm_media::MediaItem;
+use jellyswarrm_media::{MediaItem, UserData};
 pub(crate) use records::{Handle, Records};
 use serde_json::{Map, Value};
 use std::{
     cell::RefCell,
     hash::{Hash, Hasher},
-    sync::{Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
+    sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 use zstd::zstd_safe::{CCtx, CDict, DCtx, DDict};
 
-pub(crate) const USER_DATA: &str = "UserData";
 /// Records the dictionary is trained on, and its size.
 // Training holds a second copy of the samples and leaves those first
 // records uncompressed. Start packing even on smaller libraries.
@@ -63,10 +61,10 @@ impl Encoded {
 /// by a listing.
 pub(crate) struct PendingEntry {
     pub(crate) item: (Encoded, u64),
-    /// The viewer's part of the item, as a JSON object.
+    /// What this listing shows differently, as a JSON object.
     pub(crate) overlay: Option<(Encoded, u64)>,
-    /// The overlay replaces fields of the item.
-    pub(crate) overrides: bool,
+    /// What the viewer did with it, if anything.
+    pub(crate) personal: Option<Arc<UserData>>,
 }
 
 /// The store's compression dictionary, trained on the first items it saw.
@@ -160,13 +158,17 @@ impl ItemStore {
     }
 
     /// Encode a record, compressed once the store has a dictionary.
-    fn encode(&self, value: &Value) -> Result<(Encoded, u64), serde_json::Error> {
-        let json = serde_json::to_vec(value)?;
-        let hash = content_hash(&json);
-        Ok((self.encode_json(json), hash))
+    pub(crate) fn encode(&self, value: &Value) -> Result<(Encoded, u64), serde_json::Error> {
+        Ok(self.encode_json(serde_json::to_vec(value)?))
     }
 
-    fn encode_json(&self, json: Vec<u8>) -> Encoded {
+    /// Encode a record given as compact JSON text.
+    pub(crate) fn encode_json(&self, json: Vec<u8>) -> (Encoded, u64) {
+        let hash = content_hash(&json);
+        (self.pack(json), hash)
+    }
+
+    fn pack(&self, json: Vec<u8>) -> Encoded {
         let Some(dictionary) = self.dictionary() else {
             self.sample(&json);
             return Encoded::Json(json.into_boxed_slice());
@@ -213,32 +215,6 @@ impl ItemStore {
             packed => self.json(&packed).into_owned(),
         }
     }
-
-    /// Separate an item's `UserData` object, which is personal, from the rest.
-    pub(crate) fn split(&self, item: Value) -> PendingEntry {
-        let (item, user_data) = match item {
-            Value::Object(mut fields) => match fields.remove(USER_DATA) {
-                Some(user_data @ Value::Object(_)) => (Value::Object(fields), Some(user_data)),
-                Some(other) => {
-                    fields.insert(USER_DATA.into(), other);
-                    (Value::Object(fields), None)
-                }
-                None => (Value::Object(fields), None),
-            },
-            other => (other, None),
-        };
-        let encode = |value: &Value| self.encode(value).expect("JSON values always serialize");
-        PendingEntry {
-            item: encode(&item),
-            overlay: user_data.map(|user_data| {
-                encode(&Value::Object(Map::from_iter([(
-                    USER_DATA.into(),
-                    user_data,
-                )])))
-            }),
-            overrides: false,
-        }
-    }
 }
 
 /// Items converted to records, not yet added to a listing. Converting is the
@@ -247,29 +223,25 @@ impl ItemStore {
 pub struct PreparedItems(pub(crate) Vec<PendingEntry>);
 
 impl ItemStore {
-    /// Convert translated items. `renamed` gives fields this listing presents
-    /// differently. They go to the overlay, next to the viewer's `UserData`,
-    /// so other listings still share the record.
+    /// Convert translated items. With each comes what the viewer did with it,
+    /// if the item itself does not tell. `renamed` gives fields this listing
+    /// presents differently, so that other listings still share the record.
     pub fn prepare(
         &self,
-        items: Vec<MediaItem>,
+        items: impl IntoIterator<Item = (MediaItem, Option<UserData>)>,
         renamed: impl Fn(&MediaItem) -> Map<String, Value>,
     ) -> Result<PreparedItems, CatalogError> {
         items
             .into_iter()
-            .map(|mut item| {
-                let mut overlay = renamed(&item);
-                let overrides = !overlay.is_empty();
-                if let Some(user_data) = item.user_data.take() {
-                    overlay.insert(USER_DATA.into(), serde_json::to_value(user_data)?);
-                }
+            .map(|(item, personal)| {
+                let overlay = renamed(&item);
                 let overlay = (!overlay.is_empty())
                     .then(|| self.encode(&Value::Object(overlay)))
                     .transpose()?;
                 Ok(PendingEntry {
                     item: self.encode(&serde_json::to_value(item)?)?,
                     overlay,
-                    overrides,
+                    personal: personal.map(Arc::new),
                 })
             })
             .collect::<Result<_, serde_json::Error>>()

@@ -13,6 +13,7 @@ use crate::{
             page::{refresh_user_data, restore_token_text},
             plan::{IndexQuery, Planner},
         },
+        shared::{View, WATCHED_WITHIN},
         snapshots::{next_id, ServedPage, Snapshot},
         sources::{resolve_plan, CatalogPlan, Sources},
     },
@@ -304,9 +305,10 @@ impl IndexQuery {
             Projection::Counts | Projection::Filters | Projection::Filters2
         ) {
             let snapshot = self.candidates(state, false).into_iter().next()?;
+            let View { listing, .. } = self.view(state, &snapshot, true).await?;
             let search = self.search.take()?;
             return tokio::task::spawn_blocking(move || {
-                snapshot.listing.index()?.summary(&search, projection)
+                listing.index()?.summary(&search, projection)
             })
             .await
             .ok()?;
@@ -347,9 +349,10 @@ impl IndexQuery {
             {
                 continue;
             }
-            let source = snapshot.clone();
-            let Ok(Some(raw)) =
-                tokio::task::spawn_blocking(move || source.listing.by_ids(&missing)).await
+            let Some(View { listing, .. }) = self.view(state, &snapshot, true).await else {
+                continue;
+            };
+            let Ok(Some(raw)) = tokio::task::spawn_blocking(move || listing.by_ids(&missing)).await
             else {
                 continue;
             };
@@ -374,7 +377,7 @@ impl IndexQuery {
                     }
                     if let Some(search) = &self.search {
                         if let Some(index) = snapshot.listing.index() {
-                            search.project_item(&mut item, &index.scope);
+                            search.project_item(&mut item, index.scope);
                         }
                     }
                     if let Some(id) = item["Id"].as_str() {
@@ -408,22 +411,26 @@ impl IndexQuery {
         // the HTTP worker and never hold the listing cache lock while sorting.
         let search = self.search.take()?;
         let page = search.page;
-        let source = snapshot.clone();
+        let View {
+            id,
+            listing,
+            reflects,
+        } = self.view(state, &snapshot, !self.refresh).await?;
         // Candidate selection above checks viewer, sources, playback and
-        // freshness on every hit. A rebuilt snapshot gets a new ID. Coalesce
+        // freshness on every hit. Another view gets a new ID. Coalesce
         // simultaneous loads, including known coverage misses, per window.
         let rows = snapshots.home_rows.clone();
         let mut raw = tokio::task::spawn_blocking(move || {
-            let select = || source.listing.search_positions(&search);
+            let select = || listing.search_positions(&search);
             let (positions, total) = match search.home_key {
-                Some(key) => rows.get_with((source.id, key), select),
+                Some(key) => rows.get_with((id, key), select),
                 None => select(),
             }?;
-            source.listing.render_search_page(&search, positions, total)
+            listing.render_search_page(&search, positions, total)
         })
         .await
         .ok()??;
-        let outdated = snapshot.user_data_revision < self.user_data_revision;
+        let outdated = reflects < Some(self.user_data_revision);
         match self.lookup.take() {
             Some(lookup) => {
                 let revision = self.user_data_revision;
@@ -443,6 +450,17 @@ impl IndexQuery {
             limit: page.limit,
         };
         Some(ServedPage::new(id, raw, None))
+    }
+
+    /// The listing of `snapshot` with what the viewer did. `None` if it has to
+    /// be `current` and is not. Then the backend can still tell.
+    async fn view(&self, state: &Services, snapshot: &Snapshot, current: bool) -> Option<View> {
+        if !self.in_use {
+            return Some(snapshot.built());
+        }
+        let revision = self.user_data_revision;
+        let view = snapshot.view(state, revision, WATCHED_WITHIN).await;
+        (!current || view.reflects >= Some(revision)).then_some(view)
     }
 
     /// Fresh listings whose index may answer this query, newest first.

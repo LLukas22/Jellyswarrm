@@ -1,13 +1,13 @@
 //! Catalog workflows. Start with [`read`]: it answers from the index or picks
 //! the fallback. [`sources`] decides which backends a listing reads, [`build`]
 //! builds a listing that is not cached, and [`snapshots`] keeps it and shares
-//! one build between readers.
+//! one build between readers. Everybody with the same access uses the same
+//! listing, with their own watched state on top ([`shared`]).
 //!
 //! What a query means, how listings are stored and how the index answers from
 //! them is the `jellyswarrm-catalog` crate, which knows nothing of servers or
 //! requests. See `../../DATA_FLOW.md`.
 mod build;
-mod disk_cache;
 mod episode_queue;
 mod fetch;
 mod filters;
@@ -24,6 +24,7 @@ pub(crate) mod report;
 mod request_policy;
 #[cfg(test)]
 mod scale_tests;
+mod shared;
 #[cfg(test)]
 mod snapshot_tests;
 pub(crate) mod snapshots;

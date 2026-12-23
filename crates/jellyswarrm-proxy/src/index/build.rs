@@ -1,27 +1,33 @@
-//! Build the listing a read could not find: scan the sources, put their rows
-//! in order and finish the listing for the snapshot cache. Listings that merge
-//! copies are built in [`super::merge`], the library root in
+//! Build the listing a read could not find: get the rows of its sources, put
+//! them in order and finish the listing for the snapshot cache. Rows of copies
+//! are merged in [`super::merge`], the library root is built in
 //! [`super::library_root`].
+//!
+//! If the library index holds all sources, the listing is the same for everybody
+//! with the same access and built only once ([`super::shared`]).
 //!
 //! [`super::read`] decides which listing a request needs and whether it is
 //! already cached; [`super::snapshots`] runs one build per listing and keeps
 //! the result.
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
-use jellyswarrm_catalog::{ItemNamePolicy, ResponseShape, SortKey, StoredListing};
+use jellyswarrm_catalog::{ItemList, ItemNamePolicy, ResponseShape, SortKey, StoredListing};
 
 use crate::{
     error::ApplicationError,
     index::{
-        fetch::{fetch_rows, Fetched},
+        fetch::{address, fetch_rows, Fetched},
         library_root,
-        merge::{self, RowReader},
+        merge::{self, Merging, RowReader, Rows},
         postprocessing::interleave_sources,
+        report::CatalogReport,
         request_policy::CatalogRequestPolicy,
+        shared::{self, Published},
         snapshots::{SnapshotBody, SnapshotResponse},
         sources::{Combine, Sources},
     },
     indexer::blocking,
+    media::storage::ReconciliationGeneration,
     request::ClientRequest,
     services::Services,
 };
@@ -30,47 +36,97 @@ pub(super) async fn listing(
     state: &Services,
     request: ClientRequest,
     sources: Sources,
-    policy: CatalogRequestPolicy,
+    mut policy: CatalogRequestPolicy,
 ) -> Result<SnapshotResponse, ApplicationError> {
-    let names = match &sources.combine {
+    let mut names = ItemNamePolicy::Preserve;
+    let mut merging = None;
+    match &sources.combine {
         Combine::Root { automatic } => {
             let automatic = *automatic;
             return library_root::build(state, request, sources, policy, automatic).await;
         }
         Combine::Copies { scope, show } => {
-            let (scope, show) = (scope.clone(), show.clone());
-            return merge::build(state, request, sources, scope, show, policy).await;
+            let deduplicate = state.deduplicate_media_enabled().await;
+            policy.reconcile_playback = deduplicate;
+            merging = Some(Merging {
+                scope: scope.clone(),
+                deduplicate,
+                series_group: show.clone(),
+            });
         }
-        Combine::Owner => ItemNamePolicy::Preserve,
-        Combine::Interleave => name_policy(state).await,
-    };
-    let policy = Arc::new(policy);
-    let reader = Arc::new(RowReader {
-        policy: policy.clone(),
+        Combine::Owner => {}
+        Combine::Interleave => names = name_policy(state).await,
+    }
+    // Taken before the scan, so a scan that started later wins.
+    let generation = state.media_storage.begin_media_reconciliation().await?;
+    let mut requests = address(state, &request.http, &policy, sources).await?;
+    requests.find(&policy.sort).await;
+    let reader = RowReader {
+        policy: Arc::new(policy),
         names,
-        merging: None,
-    });
+        merging,
+        for_everybody: false,
+    };
+    if let Some(shared) = shared::listing(state, &request, &requests, &reader, generation).await? {
+        return Ok(shared);
+    }
+    let fetched = fetch_rows(requests, &Arc::new(reader.clone())).await?;
+    let built = build(state, &request, fetched, reader, generation).await?;
+    Ok(SnapshotResponse {
+        response: SnapshotBody::Stored(built.listing),
+        report: built.report,
+    })
+}
+
+/// A finished listing, and where its rows come from. The items of all sources
+/// are numbered in their order. Further numbers are those of merged items.
+pub(super) struct Built {
+    pub(super) listing: StoredListing,
+    pub(super) report: CatalogReport,
+    /// By row.
+    pub(super) order: Vec<usize>,
+    /// The items that decide the watched state of a merged one, the best first.
+    pub(super) copies: HashMap<usize, Vec<usize>>,
+    /// Set if this is for everybody and copies were merged.
+    pub(super) published: Option<Published>,
+}
+
+/// Make one listing of what the sources returned.
+pub(super) async fn build(
+    state: &Services,
+    request: &ClientRequest,
+    fetched: Fetched<Rows>,
+    reader: RowReader,
+    generation: ReconciliationGeneration,
+) -> Result<Built, ApplicationError> {
+    if let Some(merging) = reader.merging.clone() {
+        return merge::build(state, request, fetched, reader, merging, generation).await;
+    }
     let Fetched {
         sources,
         shape,
         report,
-    } = fetch_rows(state, &request.http, sources, &reader).await?;
-    let mut listing = StoredListing::new(state.catalog_snapshots.store.clone());
+    } = fetched;
+    let mut items = ItemList::new(state.catalog_snapshots.store.clone());
     // Sorting and indexing can take seconds on large inventories.
     blocking(move || {
         let rows = sources
             .into_iter()
             .map(|source| {
-                let start = listing.len();
-                listing.append(source.items.listing);
+                let start = items.len();
+                items.append(source.items.list);
                 (start..).zip(source.items.keys).collect()
             })
             .collect();
         let rows = interleave_sources(rows, |(_, key): &(_, SortKey)| key.is_live_tv_view());
-        let start_id = policy.episode_start_id.as_deref();
-        SnapshotResponse {
-            response: SnapshotBody::Stored(finish(listing, rows, &policy, start_id, shape)),
+        let start_id = reader.policy.episode_start_id.as_deref();
+        let (listing, order) = finish(items, rows, &reader.policy, start_id, shape);
+        Built {
+            listing,
             report,
+            order,
+            copies: HashMap::new(),
+            published: None,
         }
     })
     .await
@@ -85,14 +141,17 @@ pub(super) async fn name_policy(state: &Services) -> ItemNamePolicy {
 }
 
 /// Order the collected `rows`, apply the window the build itself is limited
-/// to and index them if the listing can answer other reads.
+/// to and index them if the listing can answer other reads. Returns the item in
+/// each row, too.
 pub(super) fn finish(
-    listing: StoredListing,
+    items: ItemList,
     mut rows: Vec<(usize, SortKey)>,
     policy: &CatalogRequestPolicy,
     start_id: Option<&str>,
     shape: ResponseShape,
-) -> StoredListing {
+) -> (StoredListing, Vec<usize>) {
     let total = policy.sort.arrange(&mut rows, start_id, policy.pagination);
-    listing.finish(rows, total, shape, policy.search.clone())
+    let order = rows.iter().map(|(item, _)| *item).collect();
+    let listing = items.finish(rows, total, shape, policy.search.clone());
+    (listing, order)
 }

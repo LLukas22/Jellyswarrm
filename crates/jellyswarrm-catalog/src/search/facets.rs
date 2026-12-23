@@ -5,6 +5,7 @@ use jellyswarrm_media::normalize_media_id;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
+#[derive(PartialEq, Eq)]
 pub(super) struct Facets {
     genres: Option<Box<[(String, String)]>>,
     languages: Option<Box<[(bool, String)]>>,

@@ -123,6 +123,49 @@ async fn everybody_gets_the_same_id_but_only_the_copies_they_may_see() {
 }
 
 #[tokio::test]
+async fn whoever_has_the_same_access_adopts_what_is_stored() {
+    let shelf = Shelf::new().await;
+    let copies = indexed(&shelf.service, &shelf.copies, 7).await;
+    let adopt = async |copies: &[MediaCatalogSnapshot]| {
+        let generation = shelf.service.begin_media_reconciliation();
+        let (generation, published) = (generation.await.unwrap(), complete(copies).published());
+        let service = &shelf.service;
+        let adopted = service.adopt_inventory(SCOPE, "bob", generation, &published);
+        adopted.await.unwrap()
+    };
+    assert!(!adopt(&copies).await, "nothing is stored yet");
+    assert!(shelf.listed("bob").await.is_empty());
+
+    let generation = shelf.service.begin_media_reconciliation().await.unwrap();
+    let service = &shelf.service;
+    let stored = service.apply_inventory_update(SCOPE, "alice", generation, complete(&copies));
+    stored.await.unwrap();
+    let sightings = "SELECT COUNT(*) FROM movie_catalog_sightings";
+    assert_eq!(shelf.count(sightings).await, 3);
+    assert!(adopt(&copies).await);
+    assert_eq!(shelf.listed("bob").await, shelf.listed("alice").await);
+    assert_eq!(shelf.listed("bob").await.len(), 3);
+    assert_eq!(shelf.count(sightings).await, 3, "bob adds no items");
+
+    // Alice's list of the titles says nothing about another access.
+    let other = indexed(&shelf.service, &shelf.copies, 8).await;
+    assert!(!adopt(&other).await);
+    assert_no_foreign_key_violations(&shelf.pool).await;
+}
+
+/// `copies` as all movies of their sources.
+fn complete(copies: &[MediaCatalogSnapshot]) -> InventoryUpdate {
+    let evidence = copies.iter().map(|copy| InventorySourceEvidence {
+        source_key: copy.source_key.clone(),
+        server_id: copy.server_id,
+        status: InventorySourceStatus::Complete,
+    });
+    let evidence: Vec<_> = evidence.collect();
+    let kinds = [MediaKind::Movie].into();
+    InventoryUpdate::validated_inventory(copies.to_vec(), kinds, &evidence, 0).unwrap()
+}
+
+#[tokio::test]
 async fn copies_on_one_server_are_apart_only_for_those_who_see_both() {
     let mut shelf = Shelf::new().await;
     let server = shelf.service.item(shelf.copy(1)).await.unwrap().unwrap();

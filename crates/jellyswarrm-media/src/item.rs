@@ -398,7 +398,7 @@ pub struct ExternalUrl {
 
 #[skip_serializing_none]
 #[multi_case_struct(pascal, camel)]
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+#[derive(Debug, Default, Serialize, Deserialize, Clone, PartialEq)]
 pub struct UserData {
     pub rating: Option<f64>,
     pub likes: Option<bool>,
@@ -411,6 +411,29 @@ pub struct UserData {
     pub played_percentage: Option<f64>,
     pub last_played_date: Option<String>,
     pub unplayed_item_count: Option<i32>,
+}
+
+impl UserData {
+    /// Leave this as it is for somebody who never touched the item, and return
+    /// what is different. `Key` and `ItemId` are the item's and stay.
+    pub fn take_personal(&mut self) -> Option<Self> {
+        let untouched = Self {
+            key: self.key.take(),
+            item_id: self.item_id.take(),
+            ..Self::default()
+        };
+        let personal = std::mem::replace(self, untouched);
+        (personal != Self::default()).then_some(personal)
+    }
+
+    /// Undo [`Self::take_personal`].
+    pub fn put_personal(&mut self, personal: &Self) {
+        *self = Self {
+            key: self.key.take(),
+            item_id: self.item_id.take(),
+            ..personal.clone()
+        };
+    }
 }
 
 pub type ImageTags = std::collections::HashMap<String, String>;

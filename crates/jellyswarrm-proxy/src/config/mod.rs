@@ -218,8 +218,8 @@ pub(crate) struct AppConfig {
     #[serde(deserialize_with = "lenient::catalog_cache_max_age_secs")]
     pub(crate) catalog_cache_max_age_secs: u64,
 
-    /// Disk budget, in MiB, for catalog listings kept across restarts. 0
-    /// keeps listings in memory only.
+    /// Disk budget, in MiB, for the copies of the libraries kept across
+    /// restarts. 0 keeps them in memory only.
     #[serde(deserialize_with = "lenient::catalog_cache_disk_mb")]
     pub(crate) catalog_cache_disk_mb: u64,
 

@@ -1,6 +1,6 @@
 //! The order of a listing: which criteria a query asks for and how items
 //! compare under them.
-use crate::{search::PendingTitle, CatalogEndpoint, CatalogItem, CatalogQuery, Pagination};
+use crate::{search::Title, CatalogEndpoint, CatalogItem, CatalogQuery, Pagination};
 use jellyswarrm_media::{ItemSortBy, MediaItem, MediaSortValue, SortOrder};
 use std::{cmp::Ordering, str::FromStr};
 
@@ -25,7 +25,7 @@ pub enum SortPolicy {
 /// What is kept of an item to order it, and to index it if the listing is
 /// searchable, after its record went to the store.
 pub struct SortKey {
-    pub(crate) title: Option<PendingTitle>,
+    pub(crate) title: Option<Title>,
     values: Box<[MediaSortValue<'static>]>,
     id: String,
     live_tv_view: bool,
@@ -166,7 +166,7 @@ impl SortPolicy {
     /// `aliases`, the names of copies merged into it.
     pub fn indexed_key(&self, item: &MediaItem, aliases: Option<&[String]>) -> SortKey {
         SortKey {
-            title: Some(PendingTitle::new(item, aliases)),
+            title: Some(Title::new(item, aliases)),
             ..self.key(item)
         }
     }
@@ -174,6 +174,15 @@ impl SortPolicy {
     pub(crate) fn is_recently_played(&self) -> bool {
         matches!(self, Self::Fields(fields) if matches!(fields.as_slice(),
             [SortCriterion {field: ItemSortBy::DatePlayed, order: SortOrder::Descending}]))
+    }
+
+    /// Whether the order depends on what the viewer played.
+    pub fn is_personal(&self) -> bool {
+        use ItemSortBy::{DatePlayed, PlayCount};
+        let fields = self.criteria().iter().map(|criterion| criterion.field);
+        fields
+            .into_iter()
+            .any(|field| matches!(field, DatePlayed | PlayCount))
     }
 
     pub(crate) fn sort_compact(&self, items: &mut [(usize, SortKey)]) {

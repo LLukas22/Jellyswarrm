@@ -5,7 +5,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
 use crate::persistence::MIGRATOR;
 
-use super::*;
+use super::{inventory::Evidence, *};
 use crate::config::MediaStreamingMode;
 use crate::servers::url::ServerUrl;
 
@@ -400,9 +400,12 @@ async fn typed_inventory_removals_fence_old_scans_without_pruning_other_types() 
             scope,
             viewer,
             movie_refresh,
-            &[snapshot(vec![], true)],
-            true,
-            &BTreeSet::from([MediaKind::Movie]),
+            Evidence {
+                snapshots: &[snapshot(vec![], true)],
+                prune_missing_sources: true,
+                kinds: &BTreeSet::from([MediaKind::Movie]),
+                is_published: false,
+            },
         )
         .await
         .unwrap();
@@ -453,9 +456,12 @@ async fn typed_inventory_removals_fence_old_scans_without_pruning_other_types() 
             scope,
             viewer,
             delayed,
-            &[snapshot(vec![], true)],
-            false,
-            &BTreeSet::from([MediaKind::Movie]),
+            Evidence {
+                snapshots: &[snapshot(vec![], true)],
+                prune_missing_sources: false,
+                kinds: &BTreeSet::from([MediaKind::Movie]),
+                is_published: false,
+            },
         )
         .await
         .unwrap();
@@ -499,9 +505,12 @@ async fn typed_inventory_migration_preserves_ids_and_backfills_existing_members(
             "configured:library",
             "viewer",
             generation,
-            &snapshots,
-            false,
-            &BTreeSet::from([MediaKind::Movie]),
+            Evidence {
+                snapshots: &snapshots,
+                prune_missing_sources: false,
+                kinds: &BTreeSet::from([MediaKind::Movie]),
+                is_published: false,
+            },
         )
         .await
         .unwrap();

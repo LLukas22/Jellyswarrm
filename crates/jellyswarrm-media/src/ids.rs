@@ -2,6 +2,7 @@
 //! non-UUID strings. Deliberately no `Deref`, `AsRef<str>`, or cross-namespace
 //! conversions: leaving a namespace requires an explicit wire/storage-boundary decision.
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 /// Backend server identifier with transparent wire representation.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, Serialize, Deserialize)]
@@ -68,6 +69,43 @@ pub fn normalize_media_id(value: &str) -> String {
     match uuid::Uuid::parse_str(value) {
         Ok(id) => id.simple().to_string(),
         Err(_) => value.to_owned(),
+    }
+}
+
+/// An item's ID as a number, for indexes that hold millions of them. Jellyfin's
+/// IDs are 128 bits written in hex. Others are hashed.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub struct ItemId(u128);
+
+impl ItemId {
+    /// Stands for a link an item does not have.
+    pub const NONE: Self = Self(0);
+
+    pub fn new(id: &str) -> Self {
+        let id = normalize_media_id(id);
+        let parsed = u128::from_str_radix(&id, 16).ok();
+        Self(parsed.filter(|_| id.len() == 32).unwrap_or_else(|| {
+            let hash = Sha256::digest(id.as_bytes());
+            u128::from_be_bytes(hash[..16].try_into().expect("the slice has 16 bytes"))
+        }))
+    }
+
+    pub fn of(id: Option<&str>) -> Self {
+        id.map_or(Self::NONE, Self::new)
+    }
+}
+
+impl From<u128> for ItemId {
+    fn from(value: u128) -> Self {
+        Self(value)
+    }
+}
+
+impl std::fmt::Display for ItemId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:032x}", self.0)
     }
 }
 

@@ -66,6 +66,18 @@ impl Source {
     }
 }
 
+/// What is known of the sources of a scope.
+pub(super) struct Evidence<'a> {
+    pub(super) snapshots: &'a [MediaCatalogSnapshot],
+    /// The viewer has no other sources.
+    pub(super) prune_missing_sources: bool,
+    /// The kinds that complete snapshots list all of.
+    pub(super) kinds: &'a BTreeSet<MediaKind>,
+    /// Somebody with the same access published the items, which are not in the
+    /// snapshots. Nothing happens unless they are stored.
+    pub(super) is_published: bool,
+}
+
 struct InventoryPlan<'a> {
     scope: Option<Scope>,
     prune: bool,
@@ -174,8 +186,13 @@ impl MediaStorageService {
         snapshots: &[MediaCatalogSnapshot],
         prune_missing_sources: bool,
     ) -> Result<HashMap<VirtualItemId, SeenItem>, sqlx::Error> {
-        let (prune, kinds) = (prune_missing_sources, MediaKind::ALL.into_iter().collect());
-        self.reconcile_inventory(scope_key, viewer, generation, snapshots, prune, &kinds)
+        let evidence = Evidence {
+            snapshots,
+            prune_missing_sources,
+            kinds: &MediaKind::ALL.into_iter().collect(),
+            is_published: false,
+        };
+        self.reconcile_inventory(scope_key, viewer, generation, evidence)
             .await?;
         let items = sqlx::query_as::<_, (String, Option<i64>, Option<String>, bool)>(
             "SELECT DISTINCT mapping.virtual_media_id, g.id, ids.virtual_media_id,
@@ -225,28 +242,56 @@ impl MediaStorageService {
             InventoryUpdate::Observations(snapshots)
                 if snapshots.iter().all(|s| s.observations.is_empty()) =>
             {
-                Ok(())
+                Ok(true)
             }
             InventoryUpdate::Observations(mut snapshots) => {
                 for snapshot in &mut snapshots {
                     snapshot.complete = false;
                 }
-                let kinds = BTreeSet::new();
-                self.reconcile_inventory(scope_key, viewer, generation, &snapshots, false, &kinds)
+                let evidence = Evidence {
+                    snapshots: &snapshots,
+                    prune_missing_sources: false,
+                    kinds: &BTreeSet::new(),
+                    is_published: false,
+                };
+                self.reconcile_inventory(scope_key, viewer, generation, evidence)
                     .await
             }
             InventoryUpdate::CompleteInventory(inventory) => {
-                self.reconcile_inventory(
-                    scope_key,
-                    viewer,
-                    generation,
-                    &inventory.snapshots,
-                    inventory.prune_missing_sources,
-                    &inventory.coverage,
-                )
-                .await
+                let evidence = Evidence {
+                    snapshots: &inventory.snapshots,
+                    prune_missing_sources: inventory.prune_missing_sources,
+                    kinds: &inventory.coverage,
+                    is_published: false,
+                };
+                self.reconcile_inventory(scope_key, viewer, generation, evidence)
+                    .await
             }
+        }?;
+        Ok(())
+    }
+
+    /// Let `viewer` read what was published for somebody with the same access,
+    /// without listing it again. Returns false, and changes nothing, unless all
+    /// of it is still stored.
+    pub(crate) async fn adopt_inventory(
+        &self,
+        scope_key: &str,
+        viewer: &str,
+        generation: ReconciliationGeneration,
+        published: &PublishedInventory,
+    ) -> Result<bool, sqlx::Error> {
+        if published.kinds.is_empty() {
+            return Ok(true);
         }
+        let evidence = Evidence {
+            snapshots: &published.snapshots,
+            prune_missing_sources: published.prune_missing_sources,
+            kinds: &published.kinds,
+            is_published: true,
+        };
+        self.reconcile_inventory(scope_key, viewer, generation, evidence)
+            .await
     }
 
     /// The public ID of each copy that `viewer` sees as part of a merged item.
@@ -287,31 +332,27 @@ impl MediaStorageService {
 
     /// A complete source scan replaces sightings only for the types covered by
     /// the query. Per-type watermarks also fence older full or filtered scans.
+    /// Returns false if nothing was done because published items are missing.
     pub(super) async fn reconcile_inventory(
         &self,
         scope_key: &str,
         viewer: &str,
         generation: ReconciliationGeneration,
-        snapshots: &[MediaCatalogSnapshot],
-        prune_missing_sources: bool,
-        complete_types: &BTreeSet<MediaKind>,
-    ) -> Result<(), sqlx::Error> {
+        evidence: Evidence<'_>,
+    ) -> Result<bool, sqlx::Error> {
         let generation = generation.0;
+        let complete_types = evidence.kinds;
         let _guard = self.media_version_reconciliation.lock().await;
 
         // A WAL reader never needs to upgrade its snapshot to a writer.
         // Another process may publish or delete a server in the gap.
         loop {
             let mut plan = self
-                .plan_inventory(
-                    scope_key,
-                    viewer,
-                    generation,
-                    snapshots,
-                    prune_missing_sources,
-                    complete_types,
-                )
+                .plan_inventory(scope_key, viewer, generation, &evidence)
                 .await?;
+            if evidence.is_published && plan.changes.is_some() {
+                return Ok(false);
+            }
             let mut transaction = self.pool.begin().await?;
             let Some(scope_id) =
                 Self::claim_inventory(&mut transaction, scope_key, plan.scope.as_ref()).await?
@@ -347,7 +388,7 @@ impl MediaStorageService {
                 write_ms = started.elapsed().as_millis(),
                 "Published media inventory"
             );
-            return Ok(());
+            return Ok(true);
         }
     }
 
@@ -356,10 +397,14 @@ impl MediaStorageService {
         scope_key: &str,
         viewer: &str,
         generation: i64,
-        snapshots: &'a [MediaCatalogSnapshot],
-        prune_missing_sources: bool,
-        complete_types: &BTreeSet<MediaKind>,
+        evidence: &Evidence<'a>,
     ) -> Result<InventoryPlan<'a>, sqlx::Error> {
+        let Evidence {
+            snapshots,
+            prune_missing_sources,
+            kinds: complete_types,
+            is_published,
+        } = *evidence;
         let mut reader = self.pool.begin().await?;
         let scope = sqlx::query_as::<_, Scope>(
             "SELECT id, inventory_revision FROM movie_catalog_scopes WHERE scope_key = ?",
@@ -397,7 +442,7 @@ impl MediaStorageService {
                 None => own.clone(),
             };
             let mut kinds: BTreeSet<_> = snapshot.observations.iter().map(|o| o.kind).collect();
-            if snapshot.complete {
+            if snapshot.complete || is_published {
                 kinds.extend(complete_types);
             }
             let mut read: Vec<_> = reads.iter().collect();
@@ -442,9 +487,11 @@ impl MediaStorageService {
                 audience,
                 watermarks: HashMap::new(),
             });
+            // An incomplete list leaves no trace of when it was stored.
+            let trusted = is_published && !snapshot.complete;
             sources.push(SourceWrites {
                 snapshot,
-                current: source.id != 0 && source.covers(&kinds, seen_at),
+                current: source.id != 0 && (trusted || source.covers(&kinds, seen_at)),
                 source,
                 replaces: replaces.into_iter().map(|read| read.id).collect(),
                 supplement,
@@ -467,6 +514,8 @@ impl MediaStorageService {
         let unread = unread.map(|read| read.id).collect();
         let changes = if sources.iter().all(|writes| writes.current) {
             None
+        } else if is_published {
+            Some(Changes::default())
         } else {
             let sources = &mut sources;
             let changes = Self::plan_changes(reader, scope_id, sources, full_scope, complete_types);

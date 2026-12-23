@@ -15,36 +15,39 @@
 //! A failed refresh never extends the lifetime of a degraded listing.
 //!
 //! Listings keep their items in the shared [`ItemStore`], so two listings of
-//! the same items store each item once. The budget charges every record that a
-//! cached listing references once and evicts the least recently used listings
+//! the same items store each item once, and viewers of the same items also share
+//! the index over them. The budget charges what cached listings share once,
+//! plus what each has for itself, and evicts the least recently used listings
 //! until the total fits. Records held only by running scans or by readers of
 //! evicted listings are not charged, so a large scan in progress cannot flush
 //! the cache.
 //!
 //! A snapshot belongs to a viewer, not to a session: every device and login of
 //! the viewer shares it. Builds run with [`SHARED_TOKEN`] in place of the
-//! caller's token, and serving a page writes in the caller's own. Other
-//! viewers get their own snapshots of the same stored items.
+//! caller's token, and serving a page writes in the caller's own. If the
+//! library index holds the whole listing, the snapshot is only a reference to
+//! the one of everybody with the same access, plus what the viewer watched
+//! ([`Viewed`]).
 //!
 //! Bounded home rows and library roots are cached briefly per window. Resume
 //! and Next Up share the merged scan across windows and refresh behind each view.
-//! Complete listings that do not depend on watched state are also kept on
-//! disk ([`super::disk_cache`]), so after a restart they are served at once and
-//! refreshed behind the first view.
+//! Nothing here outlives a restart. The library index does
+//! ([`crate::indexer`]), and listings are built from that.
 //!
 //! Two revisions per viewer fence snapshots. Changes to what a viewer may see
 //! or to the library bump the inventory revision, which is part of every key.
 //! Watched, favorite and progress writes bump only the user-data revision (and
-//! lists of people and artists only follow favorites and ratings):
-//! queries that filter or sort by user data include it in their key. Other
-//! item listings share one snapshot per query: small pages refresh their user
-//! data with batch lookups and remember the result, and larger pages wait for
-//! a rebuild that replaces the snapshot for everyone.
+//! lists of people and artists only follow favorites and ratings). A shared
+//! listing never depends on it, only the view that a page is cut from. For the
+//! other snapshots, queries that filter or sort by user data include it in
+//! their key. The rest share one snapshot per query: small pages refresh their
+//! user data with batch lookups and remember the result, and larger pages wait
+//! for a rebuild that replaces the snapshot for everyone.
 //!
-//! A listing built while some of the viewer's servers are unavailable is
-//! cached in memory only. Its key also holds the viewer's outage revision, so
-//! it is never served in a later outage, after a fuller build may have merged
-//! its items under other IDs.
+//! The key of a listing built while some of the viewer's servers are
+//! unavailable also holds the viewer's outage revision, so it is never served
+//! in a later outage, after a fuller build may have merged its items under
+//! other IDs.
 #[cfg(test)]
 mod materialization_tests;
 use std::{
@@ -59,7 +62,7 @@ use std::{
 use futures_util::future::{BoxFuture, FutureExt, Shared};
 use hyper::body::Bytes;
 use jellyswarrm_catalog::{
-    CatalogQuery, ItemStore, Pagination, RawPage, SearchRequest, StoredListing,
+    CatalogQuery, ItemStore, Pagination, RawPage, ScopeKeys, SearchRequest, StoredListing,
 };
 use jellyswarrm_media::ServerId;
 use sha2::{Digest, Sha256};
@@ -69,9 +72,9 @@ use crate::{
     config::CatalogCacheSettings,
     error::ApplicationError,
     index::{
-        disk_cache::{DiskCache, PersistTarget},
         prepare::READY_FOR,
         report::CatalogReport,
+        shared::{SharedListing, SharedListings, View, Viewed},
     },
     indexer::{Followed, Indexer, Topic},
     protocol::url::matches_case_insensitive,
@@ -106,15 +109,13 @@ pub(crate) struct CatalogSnapshots {
     /// A prepared listing did not find room.
     crowded: AtomicBool,
     builds: InFlight<BuildOutcome>,
+    /// What snapshots of several viewers show.
+    pub(super) shared: SharedListings,
     revisions: Mutex<HashMap<String, ViewerRevisions>>,
     /// Answers to cold feeds by source. A read that gave up on a slow source
     /// leaves its request running, and the next read uses all the answers.
     /// They expire before the complete feed built from them.
     pub(super) feed_sources: moka::future::Cache<String, jellyswarrm_media::ItemsResponseVariants>,
-    /// Listings kept across restarts, if enabled.
-    disk: Option<Arc<DiskCache>>,
-    /// Running loads from disk, so concurrent requests read a file once.
-    restores: InFlight<Option<Arc<Snapshot>>>,
 }
 
 /// Wait this long for a rebuild from the library index before serving the
@@ -155,9 +156,14 @@ pub(super) struct ViewerRevisions {
 }
 
 pub(crate) struct Snapshot {
-    /// Unique per built or restored listing, for remembering served pages.
+    /// Unique per built listing, for remembering served pages.
     pub(super) id: u64,
+    /// Without what its viewer did if it is `viewed`. See [`Self::view`].
     pub(super) listing: StoredListing,
+    /// What the listing answers, if it has an index.
+    pub(super) keys: Option<ScopeKeys>,
+    /// Set if the listing is the same for others.
+    viewed: Option<Viewed>,
     /// Cached results with unavailable sources require synchronous refresh.
     pub(super) report: CatalogReport,
     /// The viewer's user-data revision when the build started.
@@ -171,9 +177,6 @@ pub(crate) struct Snapshot {
     claimed: AtomicU64,
     /// How long the listing is served without a rebuild.
     fresh_for: Duration,
-    /// Loaded from disk rather than built in this run. Its user data may
-    /// predate the viewer's latest changes, so served pages refresh it.
-    pub(super) restored: bool,
     /// `UserData` fetched after the build, by item ID, with the user-data
     /// revision it reflects. Repeated pages reuse it instead of looking the
     /// same items up again.
@@ -184,6 +187,7 @@ pub(crate) struct Snapshot {
 #[derive(Clone)]
 pub(super) struct Wanted {
     pub(super) key: String,
+    pub(super) keys: Option<ScopeKeys>,
     pub(super) user_data_revision: u64,
     /// The key leaves out the user-data revision, but this page cannot be
     /// refreshed item by item: a snapshot older than the viewer's latest
@@ -192,8 +196,6 @@ pub(super) struct Wanted {
     /// The build itself applies the page window.
     pub(super) windowed: bool,
     pub(super) freshness: Freshness,
-    /// Where the listing is kept on disk, for listings that are.
-    pub(super) persist: Option<PersistTarget>,
     /// What makes the listing out of date.
     pub(super) follows: Option<Follows>,
     /// Asked for by [`super::prepare`]: wait for the rebuild of an outdated
@@ -251,18 +253,18 @@ impl Wanted {
     }
 }
 
-type SharedWork<T> = Shared<BoxFuture<'static, T>>;
+pub(super) type SharedWork<T> = Shared<BoxFuture<'static, T>>;
 
 /// Work that everyone who asks for its key while it runs shares. It runs to
 /// completion even if they all go away.
-struct InFlight<T> {
+pub(super) struct InFlight<T> {
     running: Arc<Mutex<HashMap<String, SharedWork<T>>>>,
     /// The result of work that panicked.
     panicked: fn(tokio::task::JoinError) -> T,
 }
 
 impl<T: Clone + Send + Sync + 'static> InFlight<T> {
-    fn new(panicked: fn(tokio::task::JoinError) -> T) -> Self {
+    pub(super) fn new(panicked: fn(tokio::task::JoinError) -> T) -> Self {
         Self {
             running: Arc::default(),
             panicked,
@@ -270,7 +272,7 @@ impl<T: Clone + Send + Sync + 'static> InFlight<T> {
     }
 
     /// Join the work running for `key`, or start `work`.
-    fn join(
+    pub(super) fn join(
         &self,
         key: String,
         work: impl std::future::Future<Output = T> + Send + 'static,
@@ -328,24 +330,49 @@ impl Snapshot {
         Self {
             id: next_id(),
             listing,
+            keys: None,
+            viewed: None,
             report,
             user_data_revision,
             refresh_at: Mutex::new(Instant::now() + fresh_for),
             follows: None,
             claimed: AtomicU64::default(),
             fresh_for,
-            restored: false,
             user_data: Mutex::default(),
         }
     }
 
+    /// The listing with everything that its viewer did until `revision`. If
+    /// that is not known `within` this time, it shows what is.
+    pub(super) async fn view(&self, state: &Services, revision: u64, within: Duration) -> View {
+        let view = match &self.viewed {
+            Some(viewed) => viewed.view(state, revision, within).await,
+            None => None,
+        };
+        view.unwrap_or_else(|| self.built())
+    }
+
+    /// The listing as it was built.
+    pub(super) fn built(&self) -> View {
+        View {
+            id: self.id,
+            listing: self.listing.clone(),
+            reflects: self.viewed.is_none().then_some(self.user_data_revision),
+        }
+    }
+
+    /// Whether it shows what the viewer did until `user_data_revision`.
+    pub(super) fn reflects(&self, user_data_revision: u64) -> bool {
+        self.viewed.is_some() || self.user_data_revision >= user_data_revision
+    }
+
     pub(super) fn is_current(&self, user_data_revision: u64) -> bool {
-        self.user_data_revision >= user_data_revision && !self.is_due()
+        self.reflects(user_data_revision) && !self.is_due()
     }
 
     /// Rows without `UserData` have one that only the backend knows.
     pub(super) fn may_lack_user_data(&self) -> bool {
-        self.restored || self.report.is_indexed()
+        self.report.is_indexed()
     }
 
     /// A rebuild could bring something new.
@@ -355,9 +382,19 @@ impl Snapshot {
                 && !self.follows.as_ref().is_some_and(Follows::hears_changes))
     }
 
-    /// The backends reported a change since the build started.
+    /// The backends reported a change since the build started, or nobody can
+    /// tell any more what the viewer did.
     fn has_changed(&self) -> bool {
         self.follows.as_ref().is_some_and(Follows::changed)
+            || self.viewed.as_ref().is_some_and(Viewed::is_gone)
+    }
+
+    /// Whether `other` is the same listing after a change.
+    fn is_replaced_by(&self, other: &Self) -> bool {
+        match (&self.viewed, &other.viewed) {
+            (Some(this), Some(other)) => this.shared.is_replaced_by(&other.shared),
+            _ => self.user_data_revision < other.user_data_revision,
+        }
     }
 
     fn refresh_at(&self) -> MutexGuard<'_, Instant> {
@@ -455,13 +492,12 @@ impl CatalogSnapshots {
             cache: Mutex::default(),
             crowded: AtomicBool::default(),
             builds: InFlight::new(|error| Err(Arc::new(ApplicationError::Internal(error.into())))),
+            shared: SharedListings::default(),
             revisions: Mutex::default(),
             feed_sources: moka::future::Cache::builder()
                 .max_capacity(256)
                 .time_to_live(FEED_MAX_AGE.min(settings.max_age))
                 .build(),
-            disk: None,
-            restores: InFlight::new(|_| None),
         }
     }
 
@@ -590,15 +626,6 @@ impl CatalogSnapshots {
         usize::try_from(self.settings.max_bytes).unwrap_or(usize::MAX)
     }
 
-    /// Keep complete listings in `dir` across restarts, up to the configured
-    /// disk budget.
-    pub(crate) fn with_disk(mut self, dir: std::path::PathBuf) -> Self {
-        if self.caching_enabled() {
-            self.disk = DiskCache::open(dir, self.settings.disk_bytes, self.settings.max_age);
-        }
-        self
-    }
-
     /// The page last rendered from the listing at `key`, if it shows `id`
     /// with the same user-data refresh.
     pub(super) fn rendered_page(
@@ -616,7 +643,8 @@ impl CatalogSnapshots {
     }
 
     /// Fresh cached listings whose index can answer `search`, newest first.
-    /// With `user_data`, only listings built at that user-data revision.
+    /// With `user_data`, only listings that show the viewer's state at that
+    /// user-data revision.
     pub(super) fn indexed(
         &self,
         search: &SearchRequest,
@@ -630,14 +658,15 @@ impl CatalogSnapshots {
                 .values_mut()
                 .filter_map(|entry| {
                     let s = &entry.snapshot;
-                    let index = s.listing.index()?;
+                    let (index, keys) = (s.listing.index()?, s.keys.as_ref()?);
                     let compatible = if by_id {
-                        search.accepts_ids(&index.scope)
+                        search.accepts_ids(&index, keys)
                     } else {
-                        search.accepts(index)
+                        search.accepts(&index, keys)
                     };
+                    let shows = |revision| s.viewed.is_some() || s.user_data_revision == revision;
                     (compatible
-                        && user_data.is_none_or(|revision| s.user_data_revision == revision)
+                        && user_data.is_none_or(shows)
                         && entry.inserted.elapsed() < entry.max_age
                         && !s.has_changed()
                         && ((search.home_key.is_some() && entry.inserted.elapsed() < FEED_MAX_AGE)
@@ -683,7 +712,7 @@ impl CatalogSnapshots {
 
     /// Keep a small rendered page only in spare space. A concurrent rebuild
     /// may have replaced the listing while this page was being assembled.
-    pub(super) fn remember_page(&self, key: &str, page: &ServedPage) {
+    pub(super) fn remember_page(&self, key: &str, snapshot: u64, page: &ServedPage) {
         let budget = self.budget();
         if page.json.len() > (256 * 1024).min(budget / 32) {
             return;
@@ -698,7 +727,7 @@ impl CatalogSnapshots {
         let Some(entry) = entries.get_mut(key) else {
             return;
         };
-        if entry.snapshot.id != page.id.snapshot {
+        if entry.snapshot.id != snapshot {
             return;
         }
         let old = entry.page.as_ref().map_or(0, |p| p.json.len());
@@ -737,11 +766,10 @@ impl CatalogSnapshots {
         snapshot.listing.mark_cached();
         let replaced = {
             let mut cache = self.cache();
-            // A build that started before a user-data change can finish after
-            // one that started later. Keep the newer listing.
-            if cache.entries.get(&key).is_some_and(|existing| {
-                existing.snapshot.user_data_revision > snapshot.user_data_revision
-            }) {
+            // A build that started before a change can finish after one that
+            // started later. Keep the newer listing.
+            let existing = cache.entries.get(&key);
+            if existing.is_some_and(|existing| snapshot.is_replaced_by(&existing.snapshot)) {
                 drop(cache);
                 snapshot.listing.unmark_cached();
                 return;
@@ -766,6 +794,7 @@ impl CatalogSnapshots {
         let stats = self.store.stats();
         tracing::debug!(
             items,
+            own_bytes = bytes,
             shared_records = stats.records,
             shared_bytes = stats.bytes,
             cached_bytes = stats.cached_bytes,
@@ -799,9 +828,36 @@ impl CatalogSnapshots {
         }
     }
 
-    fn purge_expired(&self) {
+    /// Hand out `listing` from now on. Viewers who are around get it when they
+    /// ask or are prepared for, and use the one from before the change until
+    /// then. Nobody else keeps that.
+    pub(super) fn share(&self, listing: &Arc<SharedListing>) {
+        self.shared.insert(listing);
+        let outdated: Vec<_> = {
+            let mut cache = self.cache();
+            let keys = cache.entries.iter().filter(|(_, entry)| {
+                let viewed = entry.snapshot.viewed.as_ref();
+                viewed.is_some_and(|viewed| viewed.shared.is_replaced_by(listing))
+                    && entry.last_used.elapsed() >= READY_FOR
+            });
+            let keys: Vec<_> = keys.map(|(key, _)| key.clone()).collect();
+            let outdated = keys.iter().filter_map(|key| cache.remove(key));
+            outdated.collect()
+        };
+        release(outdated);
+    }
+
+    /// Drop what is too old, and what viewers did who left. The latter is
+    /// worked out again when they come back.
+    pub(super) fn purge_expired(&self) {
         let expired = {
             let mut cache = self.cache();
+            for entry in cache.entries.values() {
+                let viewed = entry.snapshot.viewed.as_ref();
+                if let Some(viewed) = viewed.filter(|_| entry.last_used.elapsed() >= READY_FOR) {
+                    viewed.forget_view();
+                }
+            }
             let keys = cache
                 .entries
                 .iter()
@@ -826,12 +882,9 @@ impl CatalogSnapshots {
             + 'static,
     ) -> Result<(Arc<Snapshot>, Option<PendingRefresh>), ApplicationError> {
         let revision = wanted.user_data_revision;
-        let mut hit = self.cached(&wanted.key).filter(|snapshot| {
-            !wanted.current_user_data || snapshot.user_data_revision >= revision
-        });
-        if hit.is_none() {
-            hit = self.restore(wanted).await;
-        }
+        let hit = self
+            .cached(&wanted.key)
+            .filter(|snapshot| !wanted.current_user_data || snapshot.reflects(revision));
         if let Some(snapshot) = hit {
             let outdated = wanted.prepares && snapshot.is_due();
             if snapshot.report.failure_count() == 0 && !outdated {
@@ -884,37 +937,6 @@ impl CatalogSnapshots {
         })))
     }
 
-    /// Load the listing from disk and cache it. Concurrent requests share one
-    /// load.
-    async fn restore(self: &Arc<Self>, wanted: &Wanted) -> Option<Arc<Snapshot>> {
-        let disk = Arc::clone(self.disk.as_ref()?);
-        let target = wanted.persist.clone()?;
-        let snapshots = Arc::clone(self);
-        let key = wanted.key.clone();
-        let (revision, freshness) = (wanted.user_data_revision, wanted.freshness);
-        let load = move || {
-            let began = Instant::now();
-            let (listing, remaining) = disk.load(&target, freshness.max_age, &snapshots.store)?;
-            let remaining = remaining.checked_sub(began.elapsed())?;
-            tracing::debug!(
-                items = listing.len(),
-                elapsed = ?began.elapsed(),
-                "Loaded catalog listing from disk"
-            );
-            let report = CatalogReport::new(Vec::new(), 0);
-            let snapshot = Arc::new(Snapshot {
-                restored: true,
-                // Due at once: the request that loads it also refreshes it.
-                refresh_at: Mutex::new(Instant::now()),
-                ..Snapshot::new(listing, report, revision, freshness.fresh_for)
-            });
-            snapshots.admit(key, Arc::clone(&snapshot), remaining, false);
-            Some(snapshot)
-        };
-        let load = async { tokio::task::spawn_blocking(load).await.ok().flatten() };
-        self.restores.join(wanted.key.clone(), load).await
-    }
-
     pub(super) fn listing_freshness(&self) -> Freshness {
         Freshness {
             fresh_for: self.settings.fresh_for,
@@ -955,7 +977,11 @@ impl CatalogSnapshots {
         SnapshotResponse { response, report }: SnapshotResponse,
     ) -> Result<Arc<Snapshot>, ApplicationError> {
         let freshness = wanted.freshness;
-        let listing = response.store(&self.store)?;
+        let (listing, viewed) = match response {
+            SnapshotBody::Shared(viewed) => (viewed.shared.listing.clone(), Some(viewed)),
+            SnapshotBody::Stored(listing) => (listing, None),
+            SnapshotBody::Json(value) => (self.store.store_json(value)?, None),
+        };
         let cacheable = if freshness.bounded {
             report.can_cache_window()
         } else {
@@ -964,6 +990,8 @@ impl CatalogSnapshots {
         let revision = wanted.user_data_revision;
         let known = |follows: &Follows| follows.announced || report.is_only_indexed();
         let snapshot = Snapshot {
+            keys: wanted.keys,
+            viewed,
             follows: wanted.follows.filter(known),
             ..Snapshot::new(listing, report, revision, freshness.fresh_for)
         };
@@ -971,32 +999,8 @@ impl CatalogSnapshots {
         if cacheable && self.caching_enabled() {
             let (kept, yields) = (Arc::clone(&snapshot), wanted.prepares);
             self.admit(wanted.key, kept, freshness.max_age, yields);
-            if let Some(target) = wanted.persist {
-                self.persist(target, Arc::clone(&snapshot));
-            }
         }
         Ok(snapshot)
-    }
-
-    /// Write a freshly built listing to disk in the background. Skipped if
-    /// the viewer's inventory changed since the build started.
-    fn persist(self: &Arc<Self>, target: PersistTarget, snapshot: Arc<Snapshot>) {
-        let Some(disk) = self.disk.clone() else {
-            return;
-        };
-        let snapshots = Arc::clone(self);
-        drop(tokio::task::spawn_blocking(move || {
-            let began = Instant::now();
-            let current = || snapshots.revisions(&target.viewer).inventory == target.inventory;
-            match disk.store(&target, &snapshot.listing, current) {
-                Ok(()) => tracing::debug!(
-                    items = snapshot.listing.len(),
-                    elapsed = ?began.elapsed(),
-                    "Saved catalog listing to disk"
-                ),
-                Err(error) => tracing::warn!("Could not save catalog listing to disk: {error}"),
-            }
-        }));
     }
 
     pub(super) fn revisions(&self, viewer: &str) -> ViewerRevisions {
@@ -1061,17 +1065,11 @@ impl CatalogSnapshots {
     /// The viewer's inventory or access changed. A revision also fences off
     /// builds that were in flight during the write.
     pub(crate) fn invalidate_viewer(&self, viewer: &str) {
-        // Writes commit under the same fence, so none that started before
-        // this change can land after its files are gone.
-        let _fence = self.disk.as_ref().map(|disk| disk.fence());
         self.viewer(viewer, |revisions| {
             revisions.inventory += 1;
             revisions.user_data += 1;
             revisions.ratings += 1;
         });
-        if let Some(disk) = &self.disk {
-            disk.remove_viewer(viewer);
-        }
     }
 
     /// Only the viewer's watched, favorite or progress state changed. Listings
@@ -1092,7 +1090,6 @@ impl CatalogSnapshots {
     /// also fences builders that started before this mutation, not just entries
     /// already present in the cache.
     pub(crate) fn invalidate_all(&self) {
-        let fence = self.disk.as_ref().map(|disk| disk.fence());
         let mut revisions = self.revisions.lock().expect("snapshot revisions poisoned");
         for revision in revisions.values_mut() {
             revision.inventory += 1;
@@ -1100,15 +1097,12 @@ impl CatalogSnapshots {
             revision.ratings += 1;
         }
         drop(revisions);
-        if let Some(disk) = &self.disk {
-            disk.clear();
-        }
-        drop(fence);
         self.metadata.invalidate_all();
         self.clear();
     }
 
     fn clear(&self) {
+        self.shared.clear();
         let dropped = std::mem::take(&mut *self.cache());
         release(dropped.entries.into_values().map(|entry| entry.snapshot));
     }
@@ -1154,6 +1148,17 @@ impl CatalogSnapshots {
         snapshots.map(|snapshot| snapshot.listing.len()).collect()
     }
 
+    /// How many snapshots show each shared listing.
+    pub(crate) fn viewers_by_listing(&self) -> Vec<usize> {
+        let mut viewers = HashMap::<_, usize>::new();
+        for snapshot in self.cached_snapshots() {
+            if let Some(viewed) = &snapshot.viewed {
+                *viewers.entry(Arc::as_ptr(&viewed.shared)).or_default() += 1;
+            }
+        }
+        viewers.into_values().collect()
+    }
+
     pub(super) fn cached_snapshots(&self) -> Vec<Arc<Snapshot>> {
         let cache = self.cache();
         cache.entries.values().map(|e| e.snapshot.clone()).collect()
@@ -1190,21 +1195,19 @@ impl CatalogSnapshots {
 pub(crate) enum SnapshotBody {
     Json(serde_json::Value),
     Stored(StoredListing),
+    /// Others with the same access get the same.
+    Shared(Viewed),
 }
 
 impl SnapshotBody {
-    fn store(self, store: &Arc<ItemStore>) -> Result<StoredListing, ApplicationError> {
-        match self {
-            Self::Stored(listing) => Ok(listing),
-            Self::Json(value) => Ok(store.store_json(value)?),
-        }
-    }
-
+    /// The whole response. Shared listings are only built to be kept.
     pub(super) fn into_json(self) -> serde_json::Value {
-        match self {
-            Self::Json(value) => value,
-            Self::Stored(listing) => listing.page(Pagination::unbounded()),
-        }
+        let listing = match self {
+            Self::Json(value) => return value,
+            Self::Stored(listing) => listing,
+            Self::Shared(viewed) => viewed.shared.listing.clone(),
+        };
+        listing.page(Pagination::unbounded())
     }
 }
 

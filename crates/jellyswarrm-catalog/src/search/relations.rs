@@ -1,14 +1,16 @@
 //! Navigation is indexed after reconciliation, so all keys here are the
 //! client-visible IDs of this viewer's actual copies and groups.
-use super::{BaseItemKind, Index, MediaItem, SearchRequest};
-use jellyswarrm_media::normalize_media_id;
+use super::{BaseItemKind, Index, MediaItem, ScopeKeys, SearchRequest};
+use jellyswarrm_media::ItemId;
 use std::collections::HashMap;
 
-pub(super) struct Link {
-    pub(super) parent: Box<str>,
-    season: Option<Box<str>>,
+/// Where an episode, season or track belongs.
+#[derive(PartialEq, Eq)]
+pub(crate) struct Link {
+    pub(crate) parent: ItemId,
+    /// [`ItemId::NONE`] if it does not say.
+    season: ItemId,
     number: Option<(i64, i64)>,
-    played_at: Option<i64>,
 }
 
 impl Link {
@@ -30,27 +32,11 @@ impl Link {
             _ => season.or(Some(i64::MAX)),
         };
         let number = season.zip(item.number("IndexNumber"));
-        let played_at = item
-            .user_data
-            .as_ref()
-            .and_then(|d| d.last_played_date.as_deref())
-            .and_then(|date| chrono::DateTime::parse_from_rfc3339(date).ok())
-            .map(|date| date.timestamp_millis());
         Some(Box::new(Self {
-            parent: normalize_media_id(parent).into(),
-            season: item
-                .season_id
-                .as_deref()
-                .map(|id| normalize_media_id(id).into()),
+            parent: ItemId::new(parent),
+            season: ItemId::of(item.season_id.as_deref()),
             number,
-            played_at,
         }))
-    }
-
-    pub(super) fn bytes(&self) -> usize {
-        std::mem::size_of::<Self>()
-            + self.parent.len()
-            + self.season.as_ref().map_or(0, |s| s.len())
     }
 }
 
@@ -84,8 +70,8 @@ impl Selection {
         }
     }
 
-    pub(super) fn accepts(&self, index: &Index, request: &SearchRequest) -> bool {
-        let inventory = &index.scope;
+    pub(super) fn accepts(&self, index: &Index, keys: &ScopeKeys, request: &SearchRequest) -> bool {
+        let inventory = index.scope;
         if let Some(id) = self.parent() {
             // Different library scopes can publish different parent IDs. A
             // match requires the requested series in this very inventory.
@@ -99,16 +85,16 @@ impl Selection {
                     .scope
                     .kinds
                     .iter()
-                    .any(|kind| index.unlinked.contains(kind))
-                || (request.scope.has_parent && request.scope.key != inventory.key)
-                || !request.accepts_ids(inventory)
+                    .any(|kind| index.rows.has_unlinked(kind))
+                || (request.scope.has_parent && request.keys.items != keys.items)
+                || !request.accepts_ids(index, keys)
                 || !index
                     .position(id)
-                    .is_some_and(|p| index.titles[p].kind == expected)
+                    .is_some_and(|p| index.rows.title(p).kind == expected)
             {
                 return false;
             }
-        } else if request.scope.key != inventory.key
+        } else if request.keys.items != keys.items
             || request.scope.separate_copies != inventory.separate_copies
         {
             return false;
@@ -145,20 +131,21 @@ impl Selection {
     pub(super) fn select(&self, index: &Index, rows: Vec<usize>) -> Option<Vec<usize>> {
         match self {
             Self::Children {
-                parent,
                 album,
                 season,
                 number,
                 anchor,
+                ..
             } => {
+                let season = season.as_deref().map(ItemId::new);
                 let mut children = Vec::new();
                 for pos in rows {
-                    let link = index.titles[pos].link.as_ref()?;
-                    if &*link.parent != parent {
-                        continue;
-                    }
+                    let link = index.rows.title(pos).link.as_ref()?;
                     if let Some(season) = season {
-                        if link.season.as_deref()? != season {
+                        if link.season == ItemId::NONE {
+                            return None;
+                        }
+                        if link.season != season {
                             continue;
                         }
                     }
@@ -187,16 +174,16 @@ impl Selection {
                 let mut newest = HashMap::new();
                 for pos in rows {
                     use BaseItemKind::*;
-                    let title = &index.titles[pos];
+                    let title = index.rows.title(pos);
                     let target = match title.kind {
                         Episode | Audio => {
-                            let parent = index.position(&title.link.as_ref()?.parent)?;
+                            let parent = index.rows.parent(pos)?;
                             let expected = if title.kind == Episode {
                                 Series
                             } else {
                                 MusicAlbum
                             };
-                            if index.titles[parent].kind != expected {
+                            if index.rows.title(parent).kind != expected {
                                 return None;
                             }
                             parent
@@ -228,41 +215,40 @@ impl Selection {
                 cutoff,
                 resumable,
             } => {
-                let next = next_episodes(index, rows, series.as_deref(), *cutoff, *resumable)?;
+                let one_series = series.is_some();
+                let next = next_episodes(index, rows, one_series, *cutoff, *resumable)?;
                 Some(next.into_iter().map(|(_, pos)| pos).collect())
             }
         }
     }
 }
 
-pub(super) type NextEpisode = (std::cmp::Reverse<Option<i64>>, usize);
+pub(crate) type NextEpisode = (std::cmp::Reverse<Option<i64>>, usize);
 
+/// `rows` are the episodes of all series, or of `one_series`.
 pub(super) fn next_episodes(
     index: &Index,
     rows: impl IntoIterator<Item = usize>,
-    series: Option<&str>,
+    one_series: bool,
     cutoff: Option<i64>,
     resumable: bool,
 ) -> Option<Vec<NextEpisode>> {
-    let mut shows = HashMap::<&str, Vec<_>>::new();
+    let mut shows = HashMap::<ItemId, Vec<_>>::new();
     for pos in rows {
-        let title = &index.titles[pos];
+        let title = index.rows.title(pos);
         if title.missing {
             continue;
         }
         let link = title.link.as_ref()?;
-        if series.is_some_and(|s| s != &*link.parent) {
-            continue;
-        }
         let number = link.number?;
         if number.0 <= 0 || number.1 <= 0 {
             continue;
         }
-        let (_, played, started) = title.state?;
+        let state = index.state(pos)?;
         shows
-            .entry(&link.parent)
+            .entry(link.parent)
             .or_default()
-            .push((number, pos, played, started, link.played_at));
+            .push((number, pos, state.played, state.resumable));
     }
     // An inventory without regular episodes cannot establish
     // coverage of the server's Next Up feed.
@@ -276,7 +262,7 @@ pub(super) fn next_episodes(
             return None;
         }
         let Some(last) = episodes.iter().rposition(|e| e.2) else {
-            if series.is_some() || episodes.iter().any(|e| e.3) {
+            if one_series || episodes.iter().any(|e| e.3) {
                 return None;
             }
             continue;
@@ -292,13 +278,13 @@ pub(super) fn next_episodes(
         if !resumable && candidate.3 {
             continue;
         }
-        let date = episodes[last].4;
+        let date = index.played_at(episodes[last].1);
         if let Some(minimum) = cutoff {
             if date? < minimum {
                 continue;
             }
         }
-        if date.is_none() && series.is_none() {
+        if date.is_none() && !one_series {
             return None;
         }
         next.push((std::cmp::Reverse(date), candidate.1));

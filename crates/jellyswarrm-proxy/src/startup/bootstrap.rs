@@ -34,8 +34,7 @@ async fn serve(paths: Paths) -> Result<(), Box<dyn Error>> {
     let startup = config.startup_config();
     let pool = crate::persistence::database::connect(&paths).await?;
     let users = UserAuthorizationService::from_config(pool.clone(), &config).await?;
-    let snapshots = CatalogSnapshots::new(startup.catalog_cache)
-        .with_disk(paths.data.join("cache").join("catalog"));
+    let snapshots = CatalogSnapshots::new(startup.catalog_cache);
     let config = Arc::new(RwLock::new(config));
     let services = Services::new(pool.clone(), config.clone(), &startup, users, snapshots)?;
 
@@ -54,7 +53,9 @@ async fn serve(paths: Paths) -> Result<(), Box<dyn Error>> {
 
     let session_store = SqliteStore::new(pool.clone());
     session_store.migrate().await?;
-    let runtime = ApplicationRuntime::start(services.clone(), session_store.clone(), &startup);
+    let index_dir = paths.data.join("cache").join("catalog");
+    let store = session_store.clone();
+    let runtime = ApplicationRuntime::start(services.clone(), store, &startup, index_dir);
 
     let configuration = ConfigurationService::new(config, paths);
     let management = ManagementState::new(services.clone(), configuration, &startup);

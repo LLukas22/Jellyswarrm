@@ -19,7 +19,7 @@ mod models;
 pub(crate) use models::{
     Access, Indexed, InventorySourceEvidence, InventorySourceStatus, InventoryUpdate, MappedMember,
     MediaCatalogSnapshot, MediaMapping, MediaVersionGroup, MediaVersionSourceObservation,
-    ReconciliationGeneration, VersionCoverage,
+    PublishedInventory, ReconciliationGeneration, VersionCoverage,
 };
 
 /// The backend items behind one virtual ID.

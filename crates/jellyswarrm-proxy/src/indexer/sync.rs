@@ -8,6 +8,9 @@
 //!
 //! What to look at comes from [`super::follow`], which hears Jellyfin's
 //! announcements, and from clients that change something through the proxy.
+//!
+//! After a restart, a copy comes from [`super::disk`] and is brought up to date
+//! in the same way before anybody reads it.
 use std::{
     collections::{HashMap, HashSet},
     sync::{atomic::Ordering, Arc, PoisonError},
@@ -21,6 +24,7 @@ use super::{
     account::{Account, Topic},
     blocking,
     copy::{Batch, SourceCopy, FIELDS},
+    disk::{Disk, Reach},
     get, lock,
     plan::{self, CopyKey, Planned, Source, View, DIRECTORIES},
     socket::LibraryChange,
@@ -45,8 +49,9 @@ const MAX_RETRY_AFTER: Duration = wait(3600);
 const OVERLAP: TimeDelta = TimeDelta::seconds(10);
 /// How long to rely on the measured difference to the backend's clock.
 const CLOCK_INTERVAL: Duration = Duration::from_secs(3600);
-/// Saving the statistics writes the whole index of a server.
-const STATISTICS_INTERVAL: Duration = Duration::from_secs(15 * 60);
+/// Saving a copy or the statistics writes all of it. After a restart, the
+/// backend is asked for what a saved copy lacks.
+const SAVE_INTERVAL: Duration = Duration::from_secs(15 * 60);
 /// Copies that are read at the same time.
 const CONCURRENT_COPIES: usize = 3;
 /// Share of the cache budget the copies may take. The rest is for listings.
@@ -228,10 +233,11 @@ impl Backend {
     }
 }
 
-pub(super) async fn run(state: Services, backend: Arc<Backend>) {
+pub(super) async fn run(state: Services, backend: Arc<Backend>, disk: Option<Arc<Disk>>) {
     let mut sync = Sync {
         state,
         backend,
+        disk,
         tracks: HashMap::new(),
         clock: None,
         statistics_due: None,
@@ -246,6 +252,7 @@ pub(super) async fn run(state: Services, backend: Arc<Backend>) {
 struct Sync {
     state: Services,
     backend: Arc<Backend>,
+    disk: Option<Arc<Disk>>,
     tracks: HashMap<CopyKey, Track>,
     /// How far the backend's clock is ahead, and when that was measured.
     clock: Option<(TimeDelta, Instant)>,
@@ -263,7 +270,7 @@ struct Track {
     due: Option<Instant>,
     looked: Option<Instant>,
     /// When it was last read from start to end.
-    read: Option<Instant>,
+    read: Option<DateTime<Utc>>,
     /// Everything the backend saved until then is in.
     until: DateTime<Utc>,
     /// Items the backend has more than the copy. Seen twice, it is an error.
@@ -272,16 +279,29 @@ struct Track {
     /// Items that were removed according to an announcement or a client, while
     /// looking failed.
     removed: HashSet<ItemId>,
+    /// When to save it, if it changed since the last time.
+    save_due: Option<Instant>,
+    saved: Option<Instant>,
 }
 
 /// The outcome of a look at one copy.
 struct Look {
     /// `None` if nothing changed.
-    copy: Option<SourceCopy>,
+    copy: Option<Arc<SourceCopy>>,
+    /// `copy` is what was on disk. Nothing changed since.
+    restored: bool,
     /// The copy so far held everything then.
     current: Option<ReconciliationGeneration>,
     track: Track,
     requests: usize,
+}
+
+impl Track {
+    fn save_soon(&mut self) {
+        let due = self.saved.map(|saved| saved + SAVE_INTERVAL);
+        self.save_due
+            .get_or_insert_with(|| due.unwrap_or_else(Instant::now));
+    }
 }
 
 impl Sync {
@@ -308,7 +328,10 @@ impl Sync {
                 };
                 pending.since.map(|since| since + settle)
             };
-            let due = self.tracks.values().filter_map(|track| track.due);
+            let tracks = self.tracks.values();
+            let due = tracks
+                .flat_map(|track| [track.due, track.save_due])
+                .flatten();
             let due = due.chain(settled).chain(self.statistics_due).min();
             if due.is_some_and(|due| due <= Instant::now()) {
                 return;
@@ -359,7 +382,7 @@ impl Sync {
         // Libraries first: clients wait for them.
         due.sort_by_key(|planned| matches!(planned.key.source, Source::Directory(_)));
         let mut requests = 0;
-        let mut changed = Vec::new();
+        let (mut changed, mut restored) = (Vec::new(), Vec::new());
         let mut tracks = Vec::new();
         {
             let this = &*self;
@@ -376,10 +399,19 @@ impl Sync {
             let mut looks = std::pin::pin!(looks);
             while let Some((planned, look)) = looks.next().await {
                 let track = match look {
-                    Ok(look) => {
+                    Ok(mut look) => {
                         requests += look.requests;
                         if let Some(copy) = look.copy {
-                            changed.push((planned.clone(), copy.len()));
+                            if look.restored {
+                                restored.push(format!("{} ({})", planned.name, copy.len()));
+                            } else {
+                                changed.push((planned.clone(), copy.len()));
+                                // An account's own items are read again when
+                                // it comes back.
+                                if this.disk.is_some() && planned.key.source != Source::Own {
+                                    look.track.save_soon();
+                                }
+                            }
                             this.keep(&planned, copy).await;
                         } else if let Some(as_of) = look.current {
                             let copy = this.backend.copy(&planned.key);
@@ -400,6 +432,14 @@ impl Sync {
             }
         }
         self.tracks.extend(tracks);
+        if !restored.is_empty() {
+            tracing::info!(
+                server = %self.backend.server.name,
+                copies = restored.join(", "),
+                elapsed_ms = began.elapsed().as_millis(),
+                "Loaded the library index from disk. Nothing changed since"
+            );
+        }
         if !changed.is_empty() {
             let libraries: Vec<_> = changed
                 .iter()
@@ -441,6 +481,7 @@ impl Sync {
         self.backend.progress.send_replace(());
         self.state.indexer.changed.send_replace(());
         self.save_statistics().await;
+        self.save_copies().await;
     }
 
     /// Compare one copy with the backend, or read it for the first time.
@@ -450,13 +491,14 @@ impl Sync {
         reader: &Arc<Account>,
         removed: &HashSet<ItemId>,
     ) -> Result<Look, ApplicationError> {
-        let track = self.tracks.get(key).cloned().unwrap_or_default();
+        let mut track = self.tracks.get(key).cloned().unwrap_or_default();
         let too_large = matches!(self.backend.copies().get(key), Some(CopyState::TooLarge));
         if too_large {
             // Whoever lists it has to read it. Only tell that it changed.
             self.backend.publish(key, CopyState::TooLarge);
             return Ok(Look {
                 copy: None,
+                restored: false,
                 current: None,
                 track: Track {
                     due: None,
@@ -469,7 +511,16 @@ impl Sync {
         // Listen before reading, so that no change falls between the two. If
         // that takes too long, look once more afterwards.
         let missed = track.read.is_none() && !reader.await_connection().await;
-        let copy = self.backend.copy(key);
+        let mut copy = self.backend.copy(key);
+        let restored = match track.read {
+            None => self.restore(key).await,
+            Some(_) => None,
+        };
+        if let Some((reach, restored)) = &restored {
+            track.read = Some(reach.read);
+            track.until = reach.until;
+            copy = Some(Arc::clone(restored));
+        }
         let removed = &(removed | &track.removed);
         let track = Track {
             due: missed.then(|| Instant::now() + RECOUNT_AFTER),
@@ -479,12 +530,14 @@ impl Sync {
             ..track
         };
         let max_age = self.state.indexer.settings.max_age.max(CLOCK_INTERVAL);
-        let current = copy.filter(|_| track.read.is_some_and(|read| read.elapsed() < max_age));
-        match (&key.source, current) {
+        let is_recent =
+            |read: DateTime<Utc>| (self.now() - read).to_std().is_ok_and(|age| age < max_age);
+        let current = copy.filter(|_| track.read.is_some_and(is_recent));
+        let mut look = match (&key.source, current) {
             (Source::Library(id), Some(copy)) => {
-                self.update(reader, id, &copy, removed, track).await
+                self.update(reader, id, &copy, removed, track).await?
             }
-            (Source::Library(id), None) => self.read_library(reader, id, track).await,
+            (Source::Library(id), None) => self.read_library(reader, id, track).await?,
             (Source::Directory(path), copy) => {
                 let parameter = DIRECTORIES.iter().find(|(name, _)| name == path);
                 let parameter = parameter.and_then(|(_, parameter)| *parameter);
@@ -493,17 +546,16 @@ impl Sync {
                     query.extend(parameter);
                     get(&reader.session(), &self.backend.server, path, &query)
                 };
-                if let Some(copy) = copy {
-                    if self.count(request("")).await? == copy.len() {
-                        return Ok(Look {
-                            copy: None,
-                            current: None,
-                            track,
-                            requests: 1,
-                        });
-                    }
+                match copy {
+                    Some(copy) if self.count(request("")).await? == copy.len() => Look {
+                        copy: None,
+                        restored: false,
+                        current: None,
+                        track,
+                        requests: 1,
+                    },
+                    _ => self.read(request(FIELDS), track).await?,
                 }
-                self.read(request(FIELDS), track).await
             }
             (Source::Own, _) => {
                 let query = [
@@ -513,9 +565,25 @@ impl Sync {
                     ("SortBy", "SortName"),
                 ];
                 let request = get(&reader.session(), &self.backend.server, "Items", &query);
-                self.read(request, track).await
+                self.read(request, track).await?
             }
+        };
+        if let (None, Some((_, restored))) = (&look.copy, restored) {
+            look.copy = Some(restored);
+            look.restored = true;
         }
+        Ok(look)
+    }
+
+    /// The copy that an earlier run saved. It is still to be compared.
+    async fn restore(&self, key: &CopyKey) -> Option<(Reach, Arc<SourceCopy>)> {
+        let disk = Arc::clone(self.disk.as_ref()?);
+        let storage = &self.state.media_storage;
+        let as_of = storage.begin_media_reconciliation().await.ok()?;
+        let (backend, key) = (Arc::clone(&self.backend), key.clone());
+        let store = Arc::clone(&self.state.indexer.store);
+        let saved = blocking(move || disk.load(&backend, &key, &store, as_of)).await;
+        saved.ok()?.map(|(reach, copy)| (reach, Arc::new(copy)))
     }
 
     /// The copy is for everybody with the access its reader had when the plan
@@ -545,10 +613,11 @@ impl Sync {
         let batch = Batch::read(&self.state, &self.backend.server, store, request).await?;
         let requests = batch.requests;
         Ok(Look {
-            copy: Some(blocking(move || SourceCopy::new(batch)).await?),
+            copy: Some(blocking(move || Arc::new(SourceCopy::new(batch))).await?),
+            restored: false,
             current: None,
             track: Track {
-                read: Some(Instant::now()),
+                read: Some(self.now()),
                 ..track
             },
             requests,
@@ -583,13 +652,14 @@ impl Sync {
         let copy = blocking(move || {
             let mut copy = SourceCopy::new(batch);
             copy.groups_collections = copy.len() != grouped;
-            copy
+            Arc::new(copy)
         });
         Ok(Look {
             copy: Some(copy.await?),
+            restored: false,
             current: None,
             track: Track {
-                read: Some(Instant::now()),
+                read: Some(until),
                 until,
                 missing: 0,
                 ..track
@@ -635,7 +705,8 @@ impl Sync {
             return Ok(look);
         }
         Ok(Look {
-            copy: next,
+            copy: next.map(Arc::new),
+            restored: false,
             current: (missing == 0).then_some(as_of),
             track: Track {
                 due: (missing != 0).then(|| Instant::now() + RECOUNT_AFTER),
@@ -724,10 +795,10 @@ impl Sync {
     }
 
     /// Use `copy` from now on, if there is room for it.
-    async fn keep(&self, planned: &Planned, copy: SourceCopy) {
+    async fn keep(&self, planned: &Planned, copy: Arc<SourceCopy>) {
         let indexer = &self.state.indexer;
         let _admission = indexer.admission.lock().await;
-        let (previous, copy) = (self.backend.copy(&planned.key), Arc::new(copy));
+        let previous = self.backend.copy(&planned.key);
         let mut copies = indexer.copies();
         copies.retain(|other| !previous.as_ref().is_some_and(|p| Arc::ptr_eq(p, other)));
         copies.push(Arc::clone(&copy));
@@ -768,8 +839,45 @@ impl Sync {
             }
         }
         let saved = self.statistics_saved;
-        let due = saved.map_or_else(Instant::now, |saved| saved + STATISTICS_INTERVAL);
+        let due = saved.map_or_else(Instant::now, |saved| saved + SAVE_INTERVAL);
         self.statistics_due.get_or_insert(due);
+    }
+
+    /// Keep what changed for the next start.
+    async fn save_copies(&mut self) {
+        let Some(disk) = &self.disk else {
+            return;
+        };
+        let now = Instant::now();
+        let mut copies = Vec::new();
+        for (key, track) in &mut self.tracks {
+            if track.save_due.is_none_or(|due| due > now) {
+                continue;
+            }
+            track.save_due = None;
+            track.saved = Some(now);
+            if let (Some(copy), Some(read)) = (self.backend.copy(key), track.read) {
+                let until = track.until;
+                copies.push((key.clone(), copy, Reach { read, until }));
+            }
+        }
+        if copies.is_empty() {
+            return;
+        }
+        let Ok(newest) = self.state.media_storage.newest_item().await else {
+            return;
+        };
+        let (disk, backend) = (Arc::clone(disk), Arc::clone(&self.backend));
+        let saved = blocking(move || {
+            for (key, copy, reach) in copies {
+                if let Err(error) = disk.save(&backend, &key, &copy, reach, newest) {
+                    let (server, items) = (&backend.server.name, copy.len());
+                    tracing::warn!(%server, items, "Could not save a library to disk: {error}");
+                }
+            }
+            disk.retain_planned(&backend);
+        });
+        let _ = saved.await;
     }
 
     /// The statistics count what the libraries hold for anyone.

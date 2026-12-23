@@ -1,23 +1,27 @@
 //! The proxy's copy of one listing of a backend, such as a library.
 //!
 //! It holds what is the same for everyone who sees the listing. The watched
-//! state of the account that read it is dropped, and added for each reader
-//! from what [`super::account`] knows.
+//! state of the account that read it is dropped. What another account did with
+//! the items follows from what [`super::account`] knows ([`SourceCopy::touched`]).
 use std::{
     collections::{HashMap, HashSet},
+    io,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
     },
 };
 
-use jellyswarrm_catalog::{ItemStore, PreparedItems, StoredListing};
+use jellyswarrm_catalog::{ItemList, ItemStore, PreparedItems, SavedItems};
 use jellyswarrm_media::{ItemsResponseVariants, MediaItem, UserData};
+use serde::{Deserialize, Serialize};
 use serde_json::Map;
 
 use super::{
     account::Watched,
-    lock,
+    digest,
+    disk::Reach,
+    lock, next_revision,
     scan::{BackendIds, Pages, Scan, PAGE_SIZE},
     ItemId,
 };
@@ -34,13 +38,17 @@ pub(crate) const FIELDS: &str = "CanDelete,DateCreated,Genres,ItemCounts,MediaSo
 /// A version of a copy. It never changes: updates make a new one, which
 /// shares the unchanged items.
 pub(super) struct SourceCopy {
-    items: StoredListing,
+    /// Later versions have a higher number.
+    pub(super) version: u64,
+    items: ItemList,
     /// In the same order as `items`.
     rows: Vec<Row>,
     kinds: Vec<Kind>,
     positions: HashMap<ItemId, u32>,
     /// What rows belong to but is not listed itself, such as directories.
     folders: HashSet<ItemId>,
+    /// The number of episodes in each show and season.
+    episodes: HashMap<ItemId, u32>,
     /// This server lists a collection in place of its movies unless told
     /// otherwise, which the copy does not.
     pub(super) groups_collections: bool,
@@ -51,7 +59,7 @@ pub(super) struct SourceCopy {
     lacks: AtomicU64,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(super) struct Kind {
     /// `Movie`, `Episode`, …
     pub(super) name: String,
@@ -59,7 +67,7 @@ pub(super) struct Kind {
     pub(super) media: Option<String>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Hash, Serialize, Deserialize)]
 struct Row {
     id: ItemId,
     series: ItemId,
@@ -73,7 +81,7 @@ struct Row {
 }
 
 /// Where a row's watched state comes from.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(super) enum State {
     /// The account's own state of the item.
     Item,
@@ -85,7 +93,7 @@ pub(super) enum State {
 
 /// Items read from the backend, not yet part of a copy.
 pub(super) struct Batch {
-    items: StoredListing,
+    items: ItemList,
     rows: Vec<Read>,
     pub(super) requests: usize,
     /// From before the first request.
@@ -116,7 +124,7 @@ impl Batch {
         request: reqwest::Request,
     ) -> Result<Self, ApplicationError> {
         let mut batch = Self {
-            items: StoredListing::new(Arc::clone(store)),
+            items: ItemList::new(Arc::clone(store)),
             rows: Vec::new(),
             requests: 0,
             as_of: state.media_storage.begin_media_reconciliation().await?,
@@ -149,6 +157,7 @@ fn prepare(
     mut items: Vec<MediaItem>,
 ) -> Result<(Vec<Facts>, PreparedItems), ApplicationError> {
     let facts = items.iter_mut().map(Facts::take).collect();
+    let items = items.into_iter().map(|item| (item, None));
     Ok((facts, store.prepare(items, |_| Map::new())?))
 }
 
@@ -169,40 +178,29 @@ impl Facts {
                 .as_ref()
                 .and_then(|data| data.unplayed_item_count),
         };
-        if let Some(data) = &mut item.user_data {
-            *data = UserData {
-                key: data.key.take(),
-                item_id: data.item_id.take(),
-                rating: None,
-                likes: None,
-                playback_position_ticks: 0,
-                play_count: 0,
-                is_favorite: false,
-                played: false,
-                played_percentage: None,
-                last_played_date: None,
-                unplayed_item_count: None,
-            };
-        }
+        item.user_data.as_mut().and_then(UserData::take_personal);
         // What a channel shows right now is outdated by the next programme.
         item.extra.remove("CurrentProgram");
         facts
     }
 }
 
-/// Played and all episodes of shows and seasons.
-pub(super) type Progress = HashMap<ItemId, (u32, u32)>;
-
-fn count<'a>(episodes: impl Iterator<Item = (&'a Row, bool)>) -> Progress {
-    let mut progress = Progress::new();
-    for (row, played) in episodes.filter(|(row, _)| row.playable_episode) {
+/// How many of `episodes` are in each show and season.
+fn count<'a>(episodes: impl Iterator<Item = &'a Row>) -> HashMap<ItemId, u32> {
+    let mut count = HashMap::new();
+    for row in episodes.filter(|row| row.playable_episode) {
         for parent in [row.series, row.season] {
-            let (seen, all) = progress.entry(parent).or_default();
-            *seen += u32::from(played);
-            *all += 1;
+            *count.entry(parent).or_default() += 1;
         }
     }
-    progress
+    count
+}
+
+/// The state of a show or season follows from its episodes.
+fn show_progress(data: &mut UserData, played: u32, all: u32) {
+    data.unplayed_item_count = i32::try_from(all - played).ok();
+    data.played = played == all;
+    data.played_percentage = (all > 0).then(|| f64::from(played) / f64::from(all) * 100.0);
 }
 
 impl SourceCopy {
@@ -213,7 +211,7 @@ impl SourceCopy {
     }
 
     fn from_rows(
-        items: StoredListing,
+        items: ItemList,
         rows: Vec<Row>,
         kinds: Vec<Kind>,
         as_of: ReconciliationGeneration,
@@ -223,6 +221,8 @@ impl SourceCopy {
         let parents = rows.iter().flat_map(Row::parents);
         let folders = parents.filter(|id| !positions.contains_key(id)).collect();
         Self {
+            version: next_revision(),
+            episodes: count(rows.iter()),
             items,
             rows,
             kinds,
@@ -232,6 +232,31 @@ impl SourceCopy {
             as_of: Mutex::new(as_of),
             lacks: AtomicU64::new(u64::MAX),
         }
+    }
+
+    /// Write the copy to `file` and return that.
+    pub(super) fn save<W: io::Write>(&self, reach: Reach, file: W) -> io::Result<W> {
+        let about = (reach, self.groups_collections, &self.kinds, &self.rows);
+        self.items.save(&about, file)
+    }
+
+    /// Read a copy that was [saved](Self::save).
+    pub(super) fn load(
+        file: impl io::BufRead,
+        store: &Arc<ItemStore>,
+        as_of: ReconciliationGeneration,
+    ) -> io::Result<(Reach, Self)> {
+        let ((reach, groups_collections, kinds, rows), items) =
+            SavedItems::open::<(_, _, _, Vec<Row>)>(file)?;
+        let items = items.load(store)?;
+        if items.len() != rows.len() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let copy = Self {
+            groups_collections,
+            ..Self::from_rows(items, rows, kinds, as_of)
+        };
+        Ok((reach, copy))
     }
 
     pub(super) fn as_of(&self) -> ReconciliationGeneration {
@@ -306,10 +331,10 @@ impl SourceCopy {
         const ROW: usize = size_of::<Row>() + 2 * size_of::<(ItemId, u32)>();
         let items: Vec<_> = copies.iter().map(|copy| &copy.items).collect();
         let rows: usize = copies.iter().map(|copy| copy.rows.len()).sum();
-        StoredListing::joint_bytes(&items) + rows * ROW
+        ItemList::joint_bytes(&items) + rows * ROW
     }
 
-    pub(super) fn items(&self) -> &StoredListing {
+    pub(super) fn items(&self) -> &ItemList {
         &self.items
     }
 
@@ -338,48 +363,67 @@ impl SourceCopy {
             .collect()
     }
 
-    pub(super) fn progress(&self, watched: &Watched) -> Progress {
-        let played = |row: &Row| watched.get(&row.id).is_some_and(|state| state.played);
-        count(self.rows.iter().map(|row| (row, played(row))))
+    /// Digest of everything the copy holds. Copies with another one differ, for
+    /// as long as they exist.
+    pub(super) fn digest(&self) -> u64 {
+        digest((self.items.digest(), &self.rows, &self.kinds))
     }
 
-    /// The items at `positions` as an account with this watched state gets
-    /// them. Those only the backend knows the state of come without one.
-    pub(super) fn read(
-        &self,
-        positions: &[u32],
-        watched: &Watched,
-        progress: &Progress,
-    ) -> Result<Vec<MediaItem>, ApplicationError> {
+    /// The items at `positions` as somebody gets them who never touched any.
+    /// Those only the backend knows the state of come without one.
+    pub(super) fn read(&self, positions: &[u32]) -> Result<Vec<MediaItem>, ApplicationError> {
         let positions = || positions.iter().map(|position| *position as usize);
         let rows = positions().map(|position| &self.rows[position]);
         let items = self.items.media_items(positions()).zip(rows);
         items
             .map(|(item, row)| {
                 let mut item = item?;
-                if let Some(data) = &mut item.user_data {
-                    if row.state == State::Backend {
-                        item.user_data = None;
-                    } else {
-                        if let Some(own) = watched.get(&row.id) {
-                            *data = UserData {
-                                key: data.key.take(),
-                                item_id: data.item_id.take(),
-                                ..own.clone()
-                            };
-                        }
-                        if row.state == State::Episodes {
-                            let (played, all) = progress.get(&row.id).copied().unwrap_or_default();
-                            data.unplayed_item_count = i32::try_from(all - played).ok();
-                            data.played = played == all;
-                            data.played_percentage =
-                                (all > 0).then(|| f64::from(played) / f64::from(all) * 100.0);
-                        }
+                match (row.state, &mut item.user_data) {
+                    (State::Backend, data) => *data = None,
+                    (State::Episodes, Some(data)) => {
+                        let all = self.episodes.get(&row.id).copied();
+                        show_progress(data, 0, all.unwrap_or_default());
                     }
+                    _ => {}
                 }
                 Ok(item)
             })
             .collect()
+    }
+
+    /// What an account with this watched state did with the items, by their
+    /// position. Those only the backend knows the state of are left out.
+    pub(super) fn touched(&self, watched: &Watched) -> HashMap<u32, Arc<UserData>> {
+        let mut touched = HashMap::new();
+        let mut played = Vec::new();
+        for (id, data) in watched.iter() {
+            let Some(position) = self.positions.get(id) else {
+                continue;
+            };
+            let row = &self.rows[*position as usize];
+            if row.state != State::Backend {
+                touched.insert(*position, Arc::clone(data));
+            }
+            played.extend(data.played.then_some(row));
+        }
+        let progress = count(played.into_iter());
+        let started = progress.keys().filter_map(|id| self.positions.get(id));
+        let mut shows: HashSet<u32> = started.copied().collect();
+        shows.extend(touched.keys());
+        for position in shows {
+            let row = &self.rows[position as usize];
+            if row.state == State::Episodes {
+                let data = Arc::make_mut(touched.entry(position).or_default());
+                let count = |of: &HashMap<_, _>| of.get(&row.id).copied().unwrap_or_default();
+                show_progress(data, count(&progress), count(&self.episodes));
+            }
+        }
+        touched
+    }
+
+    /// The ID that clients know the item at `position` by.
+    pub(super) fn public_id(&self, position: u32) -> Result<String, ApplicationError> {
+        Ok(self.items.media_item(position as usize)?.id)
     }
 
     /// What the admin statistics count.
@@ -422,16 +466,17 @@ impl Batch {
         // Jellyfin counts what it lists as two shows together, and other
         // folders through links that are not listed. Only derive what comes
         // out as it did for the account that read the items.
-        let played = self.rows.iter().map(|read| read.facts.played);
-        let progress = count(rows.iter().zip(played));
+        let all = count(rows.iter());
+        let played = rows.iter().zip(&self.rows);
+        let played = count(played.filter_map(|(row, read)| read.facts.played.then_some(row)));
         for (row, read) in rows.iter_mut().zip(&self.rows) {
             let Some(unplayed) = read.facts.unplayed else {
                 continue;
             };
             row.state = known(row.id).unwrap_or_else(|| {
                 let show = matches!(read.facts.kind.name.as_str(), "Series" | "Season");
-                let (played, all) = progress.get(&row.id).copied().unwrap_or_default();
-                if show && i64::from(unplayed) == i64::from(all - played) {
+                let count = |of: &HashMap<_, _>| of.get(&row.id).copied().unwrap_or_default();
+                if show && i64::from(unplayed) == i64::from(count(&all) - count(&played)) {
                     State::Episodes
                 } else {
                     State::Backend
