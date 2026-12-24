@@ -150,6 +150,10 @@ pub(crate) fn ui_routes() -> axum::Router<AppState> {
             "/statistics/titles/results",
             get(admin::statistics::results),
         )
+        .route(
+            "/statistics/titles/library",
+            post(admin::statistics::move_title),
+        )
         // Settings
         .route("/settings", get(admin::settings::settings_page))
         .route("/settings/form", get(admin::settings::settings_form))

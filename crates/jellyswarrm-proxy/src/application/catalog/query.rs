@@ -42,6 +42,14 @@ pub(crate) enum CatalogEndpoint {
 }
 
 impl CatalogEndpoint {
+    /// Answers with movies, series or episodes, which can be placed in another library.
+    pub(super) fn lists_titles(self) -> bool {
+        matches!(
+            self,
+            Self::Items | Self::Latest | Self::Resume | Self::NextUp
+        )
+    }
+
     pub(super) fn from_url(url: &url::Url) -> Self {
         Self::from_path(url.path())
     }

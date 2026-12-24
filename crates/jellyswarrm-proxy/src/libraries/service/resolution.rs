@@ -26,10 +26,52 @@ impl VirtualLibraryService {
             return Ok(VirtualLibraryResolution::Unknown);
         };
         let viewer = access_scope.map(VirtualLibraryAccessScope::user_id);
-        let automatic = kind == MediaScopeKind::Automatic;
-        if automatic && viewer.is_none() {
+        if kind == MediaScopeKind::Automatic && viewer.is_none() {
             return Ok(VirtualLibraryResolution::Empty { name: name.clone() });
         }
+        let (members, mixed) = self.members(&index, kind, &id, access_scope).await?;
+        let result = if members.is_empty() {
+            VirtualLibraryResolution::Empty { name: name.clone() }
+        } else {
+            let mut sources = Vec::with_capacity(members.len());
+            for member in &members {
+                let library = member.mapping.original_media_id.as_str();
+                sources.push(LibrarySource {
+                    member: member.clone(),
+                    titles: self
+                        .placed_elsewhere(&member.server, library, Some(&id), access_scope)
+                        .await?,
+                });
+            }
+            sources.extend(self.borrowed(&index, &id, access_scope).await?);
+            let key = MediaCatalogScope {
+                kind,
+                viewer: viewer.unwrap_or("anonymous"),
+                resource_id: &id,
+            };
+            VirtualLibraryResolution::Resolved(ResolvedVirtualLibrary {
+                name: name.clone(),
+                mixed,
+                members,
+                sources,
+                catalog_scope_key: key.to_string(),
+            })
+        };
+        self.resolutions.insert(cache_key, stamp, result.clone());
+        Ok(result)
+    }
+
+    /// The folders of a virtual library this viewer can open, and whether
+    /// their types differ.
+    pub(super) async fn members(
+        &self,
+        index: &LibraryIndex,
+        kind: MediaScopeKind,
+        id: &str,
+        access_scope: Option<&VirtualLibraryAccessScope>,
+    ) -> Result<(Vec<MappedMember>, bool), sqlx::Error> {
+        let viewer = access_scope.map(VirtualLibraryAccessScope::user_id);
+        let automatic = kind == MediaScopeKind::Automatic;
 
         // Both kinds use the latest complete viewer inventory, including an
         // empty one. Until that exists configured groups trust the
@@ -52,7 +94,7 @@ impl VirtualLibraryService {
              ORDER BY ordering, 1, 2",
         )
         .bind(automatic)
-        .bind(&id)
+        .bind(id)
         .bind(viewer)
         .fetch_all(&self.pool)
         .await?;
@@ -75,14 +117,7 @@ impl VirtualLibraryService {
             types.extend(collection_type);
             members.push(MappedMember { mapping, server });
         }
-        let key = MediaCatalogScope {
-            kind,
-            viewer: viewer.unwrap_or("anonymous"),
-            resource_id: &id,
-        };
-        let result = resolution(name.clone(), types.len() > 1, members, key.to_string());
-        self.resolutions.insert(cache_key, stamp, result.clone());
-        Ok(result)
+        Ok((members, types.len() > 1))
     }
 
     pub(crate) async fn routing_target(

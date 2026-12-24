@@ -1,6 +1,7 @@
 //! Read every host for the statistics. The catalog index supplies counts and
 //! titles; these scans add what it does not hold: file sizes and video formats.
 mod linked;
+pub(crate) mod placement;
 pub(crate) mod progress;
 
 use crate::{
@@ -17,7 +18,7 @@ use anyhow::Context;
 use futures_util::{stream, StreamExt};
 use jellyfin_api::{
     error::Error as BackendError,
-    models::{IncludeBaseItemFields, IncludeItemTypes, ItemsResponse, MediaFolder},
+    models::{IncludeBaseItemFields, IncludeItemTypes, ItemsResponse, MediaFolder, User},
     JellyfinClient,
 };
 use progress::{HostProgress, HostStage, RunningScan, ScanProgress};
@@ -156,12 +157,10 @@ impl StatisticsAdministration {
     }
 
     /// `None` when the host has no saved account that is still an administrator.
-    async fn scan_as_admin(
+    async fn sign_in_as_admin(
         &self,
         server: &Server,
-        indexed: &HashSet<String>,
-        progress: &(impl Fn(HostStage) + Sync),
-    ) -> Result<Option<Scan>, &'static str> {
+    ) -> Result<Option<(JellyfinClient, User)>, &'static str> {
         let Some(admin) = self
             .servers
             .get_server_admin(server.id)
@@ -182,30 +181,42 @@ impl StatisticsAdministration {
             Err(jellyfin_api::error::Error::AuthenticationFailed(_)) => return Ok(None),
             Err(error) => return Err(failed(error.into())),
         };
-        let result = if user.policy.is_some_and(|p| p.is_administrator) {
-            async {
-                let folders = client.get_media_folders(None).await?;
-                let libraries = folders.into_iter().map(|folder| Library {
-                    client: &client,
-                    user_id: &user.id,
-                    folder,
-                });
-                let types = item_types();
-                collect(
-                    libraries.collect(),
-                    &types,
-                    indexed,
-                    progress,
-                    self.page_timeout,
-                )
-                .await
-            }
-            .await
-            .map(Some)
-            .map_err(failed)
-        } else {
-            Ok(None)
+        if user.policy.as_ref().is_some_and(|p| p.is_administrator) {
+            return Ok(Some((client, user)));
+        }
+        let _ = client.logout().await;
+        Ok(None)
+    }
+
+    async fn scan_as_admin(
+        &self,
+        server: &Server,
+        indexed: &HashSet<String>,
+        progress: &(impl Fn(HostStage) + Sync),
+    ) -> Result<Option<Scan>, &'static str> {
+        let Some((client, user)) = self.sign_in_as_admin(server).await? else {
+            return Ok(None);
         };
+        let result = async {
+            let folders = client.get_media_folders(None).await?;
+            let libraries = folders.into_iter().map(|folder| Library {
+                client: &client,
+                user_id: &user.id,
+                folder,
+            });
+            let types = item_types();
+            collect(
+                libraries.collect(),
+                &types,
+                indexed,
+                progress,
+                self.page_timeout,
+            )
+            .await
+        }
+        .await
+        .map(Some)
+        .map_err(failed);
         let _ = client.logout().await;
         result
     }

@@ -10,6 +10,7 @@ pub(crate) struct LibraryIndex {
     automatic_by_key: HashMap<String, String>,
     pub(super) automatic: HashMap<String, AutomaticVirtualLibrary>,
     by_member: HashMap<(ServerId, String), usize>,
+    placements: Vec<TitlePlacement>,
 }
 
 impl LibraryIndex {
@@ -29,6 +30,34 @@ impl LibraryIndex {
 
     pub(crate) fn assignment(&self, server: ServerId, id: &str) -> Option<&LibraryGroup> {
         Some(&self.groups[self.position(server, id)?].0)
+    }
+
+    /// The library an administrator placed a server's copy of a title in.
+    pub(crate) fn placement(&self, server: ServerId, item: &str) -> Option<&LibraryGroup> {
+        let placement = self
+            .placements
+            .iter()
+            .find(|title| title.server_id == server && title.original_item_id == item)?;
+        self.group(&placement.group_virtual_id)
+    }
+
+    pub(super) fn placed_in<'a>(
+        &'a self,
+        group: &'a str,
+    ) -> impl Iterator<Item = &'a TitlePlacement> {
+        let titles = self.placements.iter();
+        titles.filter(move |title| title.group_virtual_id == group)
+    }
+
+    pub(super) fn placed_from(
+        &self,
+        server: ServerId,
+        library: &str,
+    ) -> impl Iterator<Item = &TitlePlacement> {
+        let library = normalize_library_id(library);
+        self.placements
+            .iter()
+            .filter(move |title| title.server_id == server && title.original_library_id == library)
     }
 }
 
@@ -68,8 +97,25 @@ impl VirtualLibraryService {
         )
         .fetch_all(&mut *tx)
         .await?;
+        let placements: Vec<(i64, String, String, String)> = sqlx::query_as(
+            "SELECT server_id, original_item_id, original_library_id, group_virtual_id
+             FROM title_placements ORDER BY server_id, original_item_id",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
         tx.commit().await?;
-        let mut index = LibraryIndex::default();
+        let placements = placements.into_iter().map(
+            |(server, original_item_id, original_library_id, group_virtual_id)| TitlePlacement {
+                server_id: ServerId::new(server),
+                original_item_id,
+                original_library_id,
+                group_virtual_id,
+            },
+        );
+        let mut index = LibraryIndex {
+            placements: placements.collect(),
+            ..LibraryIndex::default()
+        };
         for library in automatic {
             index
                 .automatic_by_key

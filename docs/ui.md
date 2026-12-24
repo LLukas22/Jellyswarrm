@@ -88,6 +88,19 @@ Titles match across shared TMDb, IMDb or TVDB IDs. Entries without provider IDs 
 
 ![Searchable title list with sample data](./images/statistics-titles.png)
 
+#### Show a title in another library
+
+If a host keeps a title in the wrong library, such as an anime among its shows, you can correct that without access to the host. Under **Statistics → Titles**, expand the title, choose one of your virtual libraries under **Show in**, and save. If several hosts have it, move all copies or only one host's. **Original library** puts the title back.
+
+- A series moves with its seasons and episodes. It leaves its own library and appears in the chosen one, including searches in the library and Latest.
+- Only virtual libraries you created can be chosen. They must hold the same kind of media and have at least one library assigned.
+- Users only see a moved title if their account can open the library its host keeps it in. Users without access to the chosen library still find the title in its original one.
+- Nothing changes on the host. Apps connected to it directly show the title where it was.
+- A move covers the copies that exist at that time. If another host adds the title later, move that copy as well.
+- Lists of genres, studios and people in the chosen library do not include values that only a moved title has.
+
+To find out which library holds a title, Jellyswarrm asks the host with its saved admin account, or else with linked accounts.
+
 ### User Management & Federation
 
 Jellyswarrm allows you to link users across multiple Jellyfin servers into a single unified account. This way, users can log in once and access media from all their connected servers seamlessly.

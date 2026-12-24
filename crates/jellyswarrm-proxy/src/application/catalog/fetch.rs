@@ -10,7 +10,7 @@ use crate::{
     application::request::response::response_json_to_payload,
     auth::service::AuthorizationSession,
     domain::ids::{ServerId, VirtualItemId},
-    libraries::service::DiscoveredLibrary,
+    libraries::service::{DiscoveredLibrary, TitleFilter},
     protocol::caller::JellyfinAuthorization,
     protocol::models::{ItemsResponseVariants, ItemsResponseWithCount},
     servers::storage::Server,
@@ -69,6 +69,54 @@ pub(crate) struct FetchedServerItems<T = ServerItems> {
     pub(crate) server_items: T,
     pub(crate) outcome: FetchOutcome,
     pub(crate) source_parent_id: Option<crate::domain::ids::BackendItemId>,
+}
+
+/// Applied after a source was kept for change checks: those compare it with
+/// what the backend lists.
+pub(super) trait TitleListing {
+    fn retain_titles(&mut self, titles: &TitleFilter) -> Result<(), ApplicationError>;
+}
+
+fn is_shown(titles: &TitleFilter, item: &crate::protocol::models::MediaItem) -> bool {
+    titles.shows(&item.id, super::media_reconciliation::series_parent(item))
+}
+
+impl TitleListing for ServerItems {
+    fn retain_titles(&mut self, titles: &TitleFilter) -> Result<(), ApplicationError> {
+        self.response
+            .items_mut()
+            .retain(|item| is_shown(titles, item));
+        Ok(())
+    }
+}
+
+/// Roots list folders, never titles.
+impl TitleListing for RawServerItems {
+    fn retain_titles(&mut self, _: &TitleFilter) -> Result<(), ApplicationError> {
+        Ok(())
+    }
+}
+
+impl TitleListing for CompactSource {
+    fn retain_titles(&mut self, titles: &TitleFilter) -> Result<(), ApplicationError> {
+        let mut kept = Vec::with_capacity(self.keys.len());
+        for position in 0..self.keys.len() {
+            if is_shown(titles, &self.listing.media_item(position)?) {
+                kept.push(position);
+            }
+        }
+        if kept.len() < self.keys.len() {
+            let mut shown = kept.iter().copied().peekable();
+            let mut position = 0..;
+            self.keys.retain(|_| {
+                position
+                    .next()
+                    .is_some_and(|at| shown.next_if_eq(&at).is_some())
+            });
+            self.listing.select(kept);
+        }
+        Ok(())
+    }
 }
 
 /// A missing SeasonId allows every show member. An unknown one matches none.
@@ -450,7 +498,7 @@ async fn fetch_catalog_operation<T, F, Fut>(
     fetch_source: F,
 ) -> Result<FetchedCatalog<T>, ApplicationError>
 where
-    T: Send + 'static,
+    T: TitleListing + Send + 'static,
     F: Fn(SourceRequest) -> Fut,
     Fut: Future<Output = Result<(FetchedServerItems<T>, ResponseShape), ApplicationError>>
         + Send
@@ -512,6 +560,10 @@ where
             );
         }
         let source_parent_id = target.parent.as_ref().map(|parent| parent.backend.clone());
+        let titles = target
+            .parent
+            .as_ref()
+            .and_then(|parent| parent.titles.clone());
         if let Some(parent) = target.parent.as_ref() {
             if show {
                 if let Some(url) = replace_path_id(request.url(), "Shows", parent.member.as_str()) {
@@ -540,11 +592,21 @@ where
                 .map(|feed| format!("{feed}|{index}")),
         });
         join_set.spawn(async move {
-            let result = fetch.await.map(|(mut fetched, shape)| {
+            let result = async {
+                let (mut fetched, shape) = fetch.await?;
                 fetched.source_parent_id = source_parent_id;
-                (fetched, shape)
-            });
-            (index, result)
+                if let Some(titles) = titles {
+                    // Checking a large library must not block request workers.
+                    fetched = tokio::task::spawn_blocking(move || {
+                        fetched.server_items.retain_titles(&titles)?;
+                        Ok::<_, ApplicationError>(fetched)
+                    })
+                    .await
+                    .map_err(|error| ApplicationError::Internal(error.into()))??;
+                }
+                Ok((fetched, shape))
+            };
+            (index, result.await)
         });
     }
 
@@ -1588,6 +1650,7 @@ mod tests {
                 server,
                 parent: Some(super::super::library_resolution::ResolvedCatalogParent {
                     backend: parent.original_media_id,
+                    titles: None,
                     member: parent.virtual_media_id,
                     requested: "aggregate".into(),
                 }),
