@@ -1464,6 +1464,13 @@ i.danger {
 .stats-nav button { margin: 0; width: auto; padding: .35rem .85rem; }
 .stats-nav [aria-current] { background: var(--pico-primary-background); color: var(--pico-primary-inverse); }
 .stats-filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); gap: 0 1rem; }
+.title-placement { margin: .75rem 0 0; font-weight: 400; white-space: normal; }
+.title-placement-controls { display: flex; flex-wrap: wrap; gap: .5rem 1rem; align-items: end; }
+.title-placement-controls label { flex: 0 1 14rem; }
+.title-placement-controls :is(label, select, button) { margin-bottom: 0; }
+.title-placement-controls button { width: auto; }
+.title-placement [role="status"]:empty { display: none; }
+.title-placement p { margin: .5rem 0; }
 .stats-notes { color: var(--pico-muted-color); font-size: .85rem; }
 #title-results :is(td, th) { vertical-align: baseline; }
 #title-results summary { white-space: normal; }

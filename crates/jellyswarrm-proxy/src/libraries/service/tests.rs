@@ -55,25 +55,12 @@ async fn viewer_inventories_are_isolated_and_fence_delayed_refreshes() {
 #[tokio::test]
 async fn consistency_migration_repairs_empty_groups_and_preserves_populated_groups() {
     let f = Fixture::new(&[(1, 100)]).await;
-    MIGRATOR.undo(&f.pool, 20261011000000).await.unwrap();
-    // The library index reads type overrides; stand in for that table while
-    // the schema is rolled back, and drop it before migrating forward again.
-    sqlx::query(
-        "CREATE TABLE library_type_overrides (server_id INTEGER, \
-         original_library_id TEXT, collection_type TEXT)",
-    )
-    .execute(&f.pool)
-    .await
-    .unwrap();
     let populated = f.service.create_group("Movies").await.unwrap();
     f.assign(&populated, 1, "movies", "movies").await.unwrap();
     let empty = f.service.create_group("Old empty group").await.unwrap();
+    MIGRATOR.undo(&f.pool, 20261011000000).await.unwrap();
     sqlx::query("UPDATE library_groups SET collection_type = 'movies' WHERE virtual_id = ?")
         .bind(&empty.virtual_id)
-        .execute(&f.pool)
-        .await
-        .unwrap();
-    sqlx::query("DROP TABLE library_type_overrides")
         .execute(&f.pool)
         .await
         .unwrap();

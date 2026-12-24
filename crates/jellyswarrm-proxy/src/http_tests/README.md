@@ -43,6 +43,7 @@ regressions; use `just http-test` for the complete HTTP suite.
 | `preferences.rs`, `editing.rs` | Client settings and metadata edits |
 | `live_tv.rs` | Guides, channel filters, recording identities |
 | `client_auth.rs` | Client-specific password and Quick Connect requests, saved-token access, and logout |
+| `sign_in.rs` | Password sign-ins while a mapped server is slow or failing |
 | `kodi.rs` | Kodi Quick Connect → sync → placeholder-device playback; token-owner isolation, expiry, and KodiSyncQueue IDs |
 | `access.rs` | Authorization, errors, identity variants |
 | `pipeline/` | Stateful playback, library, outage, and live-stream workflows |

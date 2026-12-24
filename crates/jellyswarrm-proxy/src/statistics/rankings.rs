@@ -90,6 +90,8 @@ pub(crate) struct RankedTitle {
     pub(crate) series: bool,
     /// Distinct hosts carrying the title.
     pub(crate) hosts: Vec<i64>,
+    /// Every copy as its host and the item ID there.
+    pub(crate) copies: Vec<(i64, String)>,
     /// Every lowercase name the hosts use, one per line, the displayed one first.
     pub(crate) search_names: String,
     pub(crate) name: String,
@@ -130,6 +132,7 @@ pub(super) fn rank(copies: Vec<HostedTitle>) -> Vec<RankedTitle> {
         let mut row = RankedTitle {
             series: title.series,
             hosts: Vec::new(),
+            copies: Vec::new(),
             search_names: title.name.to_lowercase(),
             name: title.name.clone(),
             year: title.year,
@@ -154,6 +157,8 @@ pub(super) fn rank(copies: Vec<HostedTitle>) -> Vec<RankedTitle> {
             row.uhd += usize::from(formats().any(|formats| formats.uhd));
             row.hdr += usize::from(formats().any(|formats| formats.hdr));
         }
+        let copies = group.members.into_iter();
+        row.copies = copies.map(|copy| (copy.host, copy.item_id)).collect();
         titles.push(row);
     }
     titles.sort_by(|a, b| {

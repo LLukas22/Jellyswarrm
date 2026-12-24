@@ -102,6 +102,21 @@ impl ApplicationError {
             _ => false,
         }
     }
+
+    /// Every source that was asked answered 401, also inside shared or partial results.
+    pub(crate) fn is_rejected_login(&self) -> bool {
+        match self {
+            Self::UpstreamStatus(status) => *status == StatusCode::UNAUTHORIZED,
+            Self::SourcesFailed(causes) => {
+                !causes.is_empty() && causes.iter().all(Self::is_rejected_login)
+            }
+            Self::Shared(cause) => cause.is_rejected_login(),
+            Self::IncompleteCatalog { cause, .. } => {
+                cause.as_deref().is_some_and(Self::is_rejected_login)
+            }
+            _ => false,
+        }
+    }
 }
 
 /// The cause chain for logs. `Display` hides causes because they may contain
@@ -394,6 +409,48 @@ mod tests {
         assert!(upstream.allows_detail_fallback());
         assert!(!local.allows_detail_fallback());
         assert!(ApplicationError::UpstreamStatus(StatusCode::UNAUTHORIZED).allows_detail_fallback());
+    }
+
+    #[test]
+    fn only_sources_that_all_answered_unauthorized_count_as_a_rejected_login() {
+        use crate::application::catalog::scan::PartialReason;
+        use ApplicationError::{IncompleteCatalog, Shared, SourcesFailed, UpstreamStatus};
+        let rejected = || UpstreamStatus(StatusCode::UNAUTHORIZED);
+        let partial = |cause: Option<ApplicationError>| IncompleteCatalog {
+            reason: PartialReason::Failed,
+            cause: cause.map(Box::new),
+        };
+        for (error, expected) in [
+            (SourcesFailed(vec![rejected()]), true),
+            (
+                SourcesFailed(vec![
+                    SourcesFailed(vec![rejected()]),
+                    Shared(rejected().into()),
+                    partial(Some(rejected())),
+                ]),
+                true,
+            ),
+            (partial(Some(SourcesFailed(vec![rejected()]))), true),
+            (SourcesFailed(vec![]), false),
+            (
+                SourcesFailed(vec![rejected(), SourcesFailed(vec![])]),
+                false,
+            ),
+            (SourcesFailed(vec![rejected(), partial(None)]), false),
+            (
+                SourcesFailed(vec![
+                    rejected(),
+                    UpstreamStatus(StatusCode::SERVICE_UNAVAILABLE),
+                ]),
+                false,
+            ),
+            (
+                SourcesFailed(vec![rejected(), ApplicationError::UnavailableOwner]),
+                false,
+            ),
+        ] {
+            assert_eq!(error.is_rejected_login(), expected);
+        }
     }
 
     #[test]

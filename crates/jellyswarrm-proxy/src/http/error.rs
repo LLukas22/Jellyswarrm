@@ -174,6 +174,13 @@ pub(crate) fn status(error: &ApplicationError) -> StatusCode {
         | ApplicationError::PlaybackResolution(_) => StatusCode::BAD_REQUEST,
         ApplicationError::AccessDenied => StatusCode::FORBIDDEN,
         ApplicationError::MissingIdentity(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        // Clients sign in again on 401 but keep retrying on 503.
+        error @ (ApplicationError::SourcesFailed(_)
+        | ApplicationError::IncompleteCatalog { .. })
+            if error.is_rejected_login() =>
+        {
+            StatusCode::UNAUTHORIZED
+        }
         ApplicationError::UnavailableOwner
         | ApplicationError::SourcesFailed(_)
         | ApplicationError::IncompleteCatalog { .. } => StatusCode::SERVICE_UNAVAILABLE,

@@ -247,6 +247,31 @@ impl UserAuthorizationService {
         Ok((token, first, login_id))
     }
 
+    /// Add a backend to a stored login and tell its clients. Returns whether it
+    /// was added: not if the login ended or already uses that mapping.
+    pub(crate) async fn attach_backend(
+        &self,
+        user: &LocalUser,
+        login_id: i64,
+        device_id: &str,
+        backend: &BackendLogin,
+    ) -> Result<bool, sqlx::Error> {
+        let changed = super::AuthChange;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if !self
+            .insert_backend(&mut tx, user, login_id, device_id, backend)
+            .await?
+        {
+            return Ok(false);
+        }
+        tx.commit().await?;
+        drop(changed);
+        let _ = self
+            .library_changes
+            .send((user.id.to_string(), Some(login_id)));
+        Ok(true)
+    }
+
     pub(crate) async fn insert_backend(
         &self,
         tx: &mut sqlx::SqliteConnection,
@@ -258,6 +283,19 @@ impl UserAuthorizationService {
         let Some(mapping_id) = self.validated_login_mapping(tx, user, backend).await? else {
             return Ok(false);
         };
+        let open: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM client_logins WHERE user_id=? AND id=?)
+             AND NOT EXISTS(SELECT 1 FROM login_sessions WHERE login_id=? AND mapping_id=?)",
+        )
+        .bind(&user.id)
+        .bind(login_id)
+        .bind(login_id)
+        .bind(mapping_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !open {
+            return Ok(false);
+        }
         if let Some(guard) = &backend.login.guard {
             let claimed =
                 sqlx::query("DELETE FROM pending_upstream_logouts WHERE id=? AND attempts=0")

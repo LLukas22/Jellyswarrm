@@ -1,8 +1,12 @@
 //! Show what every host holds, rank its titles and follow running scans.
 use crate::{
-    application::admin::statistics::progress::{HostProgress, HostStage},
+    application::admin::statistics::{
+        placement::{destinations, Moved},
+        progress::{HostProgress, HostStage},
+    },
     domain::ids::ServerId,
     http::state::ManagementState,
+    libraries::service::LibraryIndex,
     statistics::{rankings::RankedTitle, HostReport, Statistics, KINDS},
 };
 use askama::Template;
@@ -10,8 +14,12 @@ use axum::{
     extract::{Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
+    Form,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 #[derive(Template)]
 #[template(path = "admin/statistics.html")]
@@ -317,6 +325,11 @@ fn unavailable(error: &sqlx::Error) -> Response {
         .into_response()
 }
 
+fn host_names(statistics: &Statistics) -> HashMap<i64, &str> {
+    let hosts = statistics.hosts.iter();
+    hosts.map(|host| (host.id, host.name.as_str())).collect()
+}
+
 #[derive(Default, serde::Deserialize)]
 #[serde(default)]
 pub(crate) struct TitleQuery {
@@ -334,10 +347,15 @@ struct TitlesPage<'a> {
 }
 
 pub(crate) async fn titles(State(state): State<ManagementState>) -> Response {
-    match state.statistics.current().await {
-        Ok(statistics) => crate::ui::render(TitlesPage {
+    match titles_and_libraries(&state).await {
+        Ok((statistics, libraries)) => crate::ui::render(TitlesPage {
             ui_route: state.paths.ui_route(),
-            results: TitleResults::new(&statistics, &TitleQuery::default(), state.paths.ui_route()),
+            results: TitleResults::new(
+                &statistics,
+                &libraries,
+                &TitleQuery::default(),
+                state.paths.ui_route(),
+            ),
         }),
         Err(error) => unavailable(&error),
     }
@@ -347,7 +365,7 @@ pub(crate) async fn titles(State(state): State<ManagementState>) -> Response {
 #[template(path = "admin/statistics_results.html")]
 struct TitleResults<'a> {
     ui_route: String,
-    rows: Vec<(&'a RankedTitle, Vec<&'a str>)>,
+    rows: Vec<(&'a RankedTitle, Vec<&'a str>, PlacementView)>,
     total: String,
     /// Qualifies "hosts" when a video format decides the order.
     ranked_by: &'static str,
@@ -361,7 +379,12 @@ struct TitleResults<'a> {
 }
 
 impl<'a> TitleResults<'a> {
-    fn new(statistics: &'a Statistics, query: &TitleQuery, ui_route: String) -> Self {
+    fn new(
+        statistics: &'a Statistics,
+        libraries: &LibraryIndex,
+        query: &TitleQuery,
+        ui_route: String,
+    ) -> Self {
         const PAGE_SIZE: usize = 25;
         let needle = query.q.trim().to_lowercase();
         type Count = fn(&RankedTitle) -> usize;
@@ -386,11 +409,7 @@ impl<'a> TitleResults<'a> {
             // Stable, so ties keep the overall ranking.
             matches.sort_by_key(|title| std::cmp::Reverse(hosts(title)));
         }
-        let names: HashMap<_, _> = statistics
-            .hosts
-            .iter()
-            .map(|host| (host.id, host.name.as_str()))
-            .collect();
+        let names = host_names(statistics);
         let hosts = |wanted: fn(&HostReport) -> bool| {
             statistics.hosts.iter().filter(|host| wanted(host)).count()
         };
@@ -401,10 +420,10 @@ impl<'a> TitleResults<'a> {
             .skip((page - 1) * PAGE_SIZE)
             .take(PAGE_SIZE)
             .map(|title| {
-                let names = title.hosts.iter().filter_map(|id| names.get(id).copied());
-                let mut names: Vec<_> = names.collect();
-                names.sort_unstable();
-                (*title, names)
+                let hosts = title.hosts.iter().filter_map(|id| names.get(id).copied());
+                let mut hosts: Vec<_> = hosts.collect();
+                hosts.sort_unstable();
+                (*title, hosts, PlacementView::new(title, &names, libraries))
             })
             .collect();
         Self {
@@ -425,14 +444,161 @@ pub(crate) async fn results(
     State(state): State<ManagementState>,
     Query(query): Query<TitleQuery>,
 ) -> Response {
-    match state.statistics.current().await {
-        Ok(statistics) => crate::ui::render(TitleResults::new(
+    match titles_and_libraries(&state).await {
+        Ok((statistics, libraries)) => crate::ui::render(TitleResults::new(
             &statistics,
+            &libraries,
             &query,
             state.paths.ui_route(),
         )),
         Err(error) => unavailable(&error),
     }
+}
+
+async fn titles_and_libraries(
+    state: &ManagementState,
+) -> Result<(Arc<Statistics>, Arc<LibraryIndex>), sqlx::Error> {
+    let statistics = state.statistics.current().await?;
+    Ok((statistics, state.virtual_library_service.index().await?))
+}
+
+/// Which library a title is shown in, and where it can go.
+struct PlacementView {
+    /// Any copy identifies the title: rankings change as libraries do.
+    copy: (i64, String),
+    series: bool,
+    hosts: Vec<(i64, String)>,
+    /// ID, name and whether every copy is there.
+    libraries: Vec<(String, String, bool)>,
+    /// Hosts whose copy was moved, and the library showing it.
+    current: Vec<(String, String)>,
+    notices: Vec<String>,
+}
+
+impl PlacementView {
+    fn new(title: &RankedTitle, names: &HashMap<i64, &str>, index: &LibraryIndex) -> Self {
+        let name = |id: &i64| Some((*id, (*names.get(id)?).to_owned()));
+        let placed: Vec<_> = title
+            .copies
+            .iter()
+            .map(|(host, item)| (host, index.placement(ServerId::new(*host), item)))
+            .collect();
+        let mut current: Vec<_> = placed
+            .iter()
+            .filter_map(|(host, library)| Some((name(host)?.1, library.as_ref()?.name.clone())))
+            .collect();
+        current.sort_unstable();
+        current.dedup();
+        let libraries = destinations(index, title.series).map(|library| {
+            let all = placed
+                .iter()
+                .all(|(_, placed)| placed.is_some_and(|p| p.virtual_id == library.virtual_id));
+            (library.virtual_id.clone(), library.name.clone(), all)
+        });
+        Self {
+            copy: title.copies.first().cloned().unwrap_or_default(),
+            series: title.series,
+            hosts: title.hosts.iter().filter_map(name).collect(),
+            libraries: libraries.collect(),
+            current,
+            notices: Vec::new(),
+        }
+    }
+}
+
+#[derive(Template)]
+#[template(path = "admin/title_placement.html")]
+struct PlacementForm {
+    ui_route: String,
+    placement: PlacementView,
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct MoveTitle {
+    copy_host: i64,
+    copy_item: String,
+    /// Empty for the original library.
+    library: String,
+    /// Empty for every host.
+    #[serde(default)]
+    host: String,
+}
+
+pub(crate) async fn move_title(
+    State(state): State<ManagementState>,
+    Form(form): Form<MoveTitle>,
+) -> Response {
+    let Ok(host) = Some(form.host.trim())
+        .filter(|host| !host.is_empty())
+        .map(str::parse::<i64>)
+        .transpose()
+    else {
+        return (StatusCode::BAD_REQUEST, "Unknown host.").into_response();
+    };
+    let statistics = match state.statistics.current().await {
+        Ok(statistics) => statistics,
+        Err(error) => return unavailable(&error),
+    };
+    let copy = (form.copy_host, form.copy_item);
+    let Some(title) = statistics.titles.iter().find(|t| t.copies.contains(&copy)) else {
+        return (StatusCode::NOT_FOUND, "This title is no longer available.").into_response();
+    };
+    let libraries = &state.virtual_library_service;
+    let result = if form.library.is_empty() {
+        let copies: Vec<_> = title
+            .copies
+            .iter()
+            .filter(|(id, _)| host.is_none_or(|host| host == *id))
+            .map(|(id, item)| (ServerId::new(*id), item.clone()))
+            .collect();
+        let reset = libraries.reset_titles(&copies).await;
+        reset.map(|()| vec!["Shown in its original library.".to_owned()])
+    } else {
+        state
+            .statistics_administration
+            .move_title(libraries, title, host, &form.library)
+            .await
+            .map(|moved| match moved {
+                Some(moved) => notices(moved),
+                None => vec!["This library cannot show the title. Reload the page.".to_owned()],
+            })
+    };
+    let (notices, index) = match (result, libraries.index().await) {
+        (Ok(notices), Ok(index)) => (notices, index),
+        (Err(error), _) | (_, Err(error)) => {
+            tracing::error!(
+                error = &error as &dyn std::error::Error,
+                "Could not move a title to another library"
+            );
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not move the title.",
+            )
+                .into_response();
+        }
+    };
+    let names = host_names(&statistics);
+    let mut placement = PlacementView::new(title, &names, &index);
+    placement.notices = notices;
+    crate::ui::render(PlacementForm {
+        ui_route: state.paths.ui_route(),
+        placement,
+    })
+}
+
+fn notices(moved: Moved) -> Vec<String> {
+    let mut notices = Vec::new();
+    if moved.copies > 0 {
+        notices.push("Moved. Open apps show it after they reload the library.".to_owned());
+    }
+    if !moved.already_there.is_empty() {
+        let hosts = moved.already_there.join(", ");
+        notices.push(format!("Already in this library on {hosts}."));
+    }
+    for (host, reason) in moved.failed {
+        notices.push(format!("Not moved on {host}: {reason}."));
+    }
+    notices
 }
 
 #[cfg(test)]
@@ -442,6 +608,7 @@ mod tests {
     fn title(name: &str, series: bool, hosts: Vec<i64>, uhd: usize) -> RankedTitle {
         RankedTitle {
             series,
+            copies: hosts.iter().map(|host| (*host, name.into())).collect(),
             hosts,
             search_names: name.to_lowercase(),
             name: name.into(),
@@ -471,6 +638,7 @@ mod tests {
             titles,
             hosts: vec![host(1, "Beta"), host(2, "Alpha")],
         };
+        let index = LibraryIndex::default();
         let find = |q: &str, kind: &str, format: &str, page| {
             let (q, kind, format) = (q.into(), kind.into(), format.into());
             let query = TitleQuery {
@@ -479,8 +647,8 @@ mod tests {
                 format,
                 page,
             };
-            let found = TitleResults::new(&statistics, &query, "ui".into());
-            let names: Vec<_> = found.rows.iter().map(|(t, _)| t.name.clone()).collect();
+            let found = TitleResults::new(&statistics, &index, &query, "ui".into());
+            let names: Vec<_> = found.rows.iter().map(|(t, ..)| t.name.clone()).collect();
             (names, found.page, found.pages)
         };
         assert_eq!(find(" DUNE ", "", "", 0), (vec!["Dune".into()], 1, 1));
@@ -489,7 +657,7 @@ mod tests {
         let (rows, page, pages) = find("", "", "", 99);
         assert_eq!((rows.len(), page, pages), (8, 2, 2));
         assert!(find("nothing", "", "", 1).0.is_empty());
-        let all = TitleResults::new(&statistics, &TitleQuery::default(), "ui".into());
+        let all = TitleResults::new(&statistics, &index, &TitleQuery::default(), "ui".into());
         assert_eq!(all.rows[0].1, ["Alpha", "Beta"]);
         assert_eq!((all.missing, all.unscanned), (0, 2));
     }

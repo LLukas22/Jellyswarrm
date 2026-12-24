@@ -2,6 +2,7 @@
 use super::*;
 mod media_paths;
 mod regressions;
+mod title_placement;
 mod virtual_libraries;
 use crate::{
     media::identity::{MediaAlias, MediaObservation},
