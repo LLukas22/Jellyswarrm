@@ -14,7 +14,10 @@ use tracing::{error, info};
 use crate::{
     domain::ids::ServerId,
     http::state::ManagementState,
-    libraries::service::{collection_types_compatible, AssignLibraryError},
+    libraries::service::{
+        collection_types_compatible, normalize_library_id, AssignLibraryError,
+        LibraryTypeOverrideError,
+    },
     persistence::epochs::LIBRARIES,
 };
 
@@ -74,9 +77,15 @@ pub(crate) struct DiscoveredLibraryView {
     pub(crate) collection_type: String,
     pub(crate) assigned_group: Option<String>,
     pub(crate) assignable_groups: Vec<LibraryGroupOptionView>,
+    /// The administrator's chosen type, or empty for automatic detection.
+    pub(crate) type_override: String,
 }
 
 impl DiscoveredLibraryView {
+    pub(crate) fn type_options(&self) -> &'static [(&'static str, &'static str)] {
+        crate::libraries::service::LIBRARY_TYPE_OVERRIDES
+    }
+
     pub(crate) fn assignment_block_reason(&self) -> Option<&str> {
         if !self.assignable_groups.is_empty() {
             None
@@ -96,6 +105,14 @@ pub(crate) struct AssignLibraryForm {
     pub(crate) group_virtual_id: String,
     pub(crate) server_id: i64,
     pub(crate) library_id: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct LibraryTypeForm {
+    pub(crate) server_id: i64,
+    pub(crate) library_id: String,
+    #[serde(default)]
+    pub(crate) collection_type: String,
 }
 
 #[derive(Deserialize)]
@@ -243,6 +260,11 @@ async fn render_library_groups_list_with_errors(
         .list_discovered_libraries()
         .await
         .map_err(|error| format!("Failed to load discovered libraries: {error}"))?;
+    let type_overrides = state
+        .virtual_library_service
+        .all_library_type_overrides()
+        .await
+        .unwrap_or_default();
     let mut group_views = Vec::with_capacity(configured.groups.len());
     for (group, records) in &configured.groups {
         let members = records
@@ -284,6 +306,13 @@ async fn render_library_groups_list_with_errors(
                 })
                 .collect();
 
+            let type_override = type_overrides
+                .get(&(
+                    library.server_id,
+                    normalize_library_id(&library.original_library_id),
+                ))
+                .cloned()
+                .unwrap_or_default();
             Some(DiscoveredLibraryView {
                 server_id: library.server_id.as_i64(),
                 server_name,
@@ -292,6 +321,7 @@ async fn render_library_groups_list_with_errors(
                 collection_type,
                 assigned_group,
                 assignable_groups,
+                type_override,
             })
         })
         .collect::<Vec<_>>();
@@ -494,6 +524,52 @@ pub(crate) async fn rename_group(
     }
 }
 
+pub(crate) async fn set_library_type(
+    State(state): State<ManagementState>,
+    Form(form): Form<LibraryTypeForm>,
+) -> Response {
+    let collection_type = Some(form.collection_type.as_str()).filter(|kind| !kind.is_empty());
+    match state
+        .virtual_library_service
+        .set_library_type_override(
+            ServerId::new(form.server_id),
+            &form.library_id,
+            collection_type,
+        )
+        .await
+    {
+        Ok(()) => match render_library_groups_list(&state).await {
+            Ok(html) => Html(html).into_response(),
+            Err(message) => (StatusCode::INTERNAL_SERVER_ERROR, message).into_response(),
+        },
+        Err(LibraryTypeOverrideError::Assigned(group)) => (
+            StatusCode::CONFLICT,
+            Html(format!(
+                "<div class=\"alert alert-error\">Remove this library from {} before changing its type.</div>",
+                group
+                    .replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;")
+                    .replace('"', "&quot;")
+            )),
+        )
+            .into_response(),
+        Err(LibraryTypeOverrideError::UnsupportedType) => (
+            StatusCode::BAD_REQUEST,
+            Html("<div class=\"alert alert-error\">Unsupported library type.</div>"),
+        )
+            .into_response(),
+        Err(LibraryTypeOverrideError::Database(error)) => {
+            error!("Failed to change library type: {error}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Html("<div class=\"alert alert-error\">Failed to change library type.</div>"),
+            )
+                .into_response()
+        }
+    }
+}
+
 pub(crate) async fn remove_member(
     State(state): State<ManagementState>,
     Path(group_virtual_id): Path<String>,
@@ -562,6 +638,7 @@ mod tests {
                     virtual_id: "group-id".to_string(),
                     name: "Movies".to_string(),
                 }],
+                type_override: String::new(),
             }],
             ui_route: "admin".to_string(),
             discovery_errors: None,
@@ -668,6 +745,7 @@ mod tests {
             collection_type: collection_type.into(),
             assigned_group: None,
             assignable_groups: Vec::new(),
+            type_override: String::new(),
         };
         let html = LibraryGroupsListTemplate {
             groups: Vec::new(),
@@ -702,5 +780,39 @@ mod tests {
                 "{group:?} + {library:?}"
             );
         }
+    }
+
+    #[test]
+    fn library_cards_offer_a_type_override() {
+        let library = |id: &str, type_override: &str| DiscoveredLibraryView {
+            server_id: 3,
+            server_name: "Reddit Server".into(),
+            library_id: id.into(),
+            library_name: id.into(),
+            collection_type: type_override.into(),
+            assigned_group: None,
+            assignable_groups: Vec::new(),
+            type_override: type_override.into(),
+        };
+        let html = LibraryGroupsListTemplate {
+            groups: Vec::new(),
+            discovered_libraries: vec![library("AnimeHu", "tvshows"), library("Other", "")],
+            ui_route: "admin".into(),
+            discovery_errors: None,
+        }
+        .render()
+        .unwrap();
+        assert_eq!(html.matches("hx-post=\"/admin/libraries/type\"").count(), 2);
+        assert_eq!(
+            html.matches("<option value=\"tvshows\" selected>TV Shows</option>")
+                .count(),
+            1
+        );
+        assert_eq!(
+            html.matches("<option value=\"\" selected>Automatic detection</option>")
+                .count(),
+            1
+        );
+        assert!(html.contains("Mixed Content"));
     }
 }

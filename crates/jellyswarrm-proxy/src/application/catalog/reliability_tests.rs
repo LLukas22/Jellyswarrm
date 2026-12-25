@@ -749,6 +749,7 @@ async fn numbered_episode_versions_keep_ranges_distinct_and_route_same_server_co
             parent: Some(
                 crate::application::catalog::library_resolution::ResolvedCatalogParent {
                     backend: "series".into(),
+                    titles: None,
                     member: member_parent_ids[&server.id].clone().into(),
                     requested: aggregate.into(),
                 },
@@ -2733,6 +2734,7 @@ async fn merged_refresh_checks_backend_parents_and_counts_before_deduplication()
                     requested: "group".into(),
                     member: members[&server.id].as_str().into(),
                     backend: "backend-folder".into(),
+                    titles: None,
                 }),
             })
             .collect();

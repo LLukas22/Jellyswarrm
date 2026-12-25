@@ -897,7 +897,12 @@ impl MediaStorageService {
                 .map(|index| members[*index].server_id)
                 .collect::<HashSet<_>>()
                 .len();
-            let ambiguous = server_count != component.len() && !numbered_episode;
+            let ambiguous = (server_count != component.len() && !numbered_episode)
+                || crate::media::identity::title_year_conflict(
+                    component
+                        .iter()
+                        .flat_map(|index| members[*index].aliases.iter()),
+                );
             let publish = !ambiguous && component.len() > 1;
 
             // New groups have no redirects. Prepare their IDs now and batch

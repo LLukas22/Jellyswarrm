@@ -102,6 +102,9 @@ pub(crate) struct ResolvedVirtualLibrary {
     /// Accessible members report different types, so clients must not see one.
     pub(crate) mixed: bool,
     pub(crate) members: Vec<MappedMember>,
+    /// What listings read: the members, less titles shown elsewhere, and
+    /// other libraries for the titles placed here.
+    pub(crate) sources: Vec<crate::libraries::service::LibrarySource>,
     pub(crate) catalog_scope_key: String,
 }
 

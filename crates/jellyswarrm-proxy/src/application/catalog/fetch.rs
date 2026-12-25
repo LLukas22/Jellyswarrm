@@ -10,7 +10,7 @@ use crate::{
     application::request::response::response_json_to_payload,
     auth::service::AuthorizationSession,
     domain::ids::{ServerId, VirtualItemId},
-    libraries::service::DiscoveredLibrary,
+    libraries::service::{normalize_library_id, DiscoveredLibrary, TitleFilter},
     protocol::caller::JellyfinAuthorization,
     protocol::models::{ItemsResponseVariants, ItemsResponseWithCount},
     servers::storage::Server,
@@ -69,6 +69,54 @@ pub(crate) struct FetchedServerItems<T = ServerItems> {
     pub(crate) server_items: T,
     pub(crate) outcome: FetchOutcome,
     pub(crate) source_parent_id: Option<crate::domain::ids::BackendItemId>,
+}
+
+/// Applied after a source was kept for change checks: those compare it with
+/// what the backend lists.
+pub(super) trait TitleListing {
+    fn retain_titles(&mut self, titles: &TitleFilter) -> Result<(), ApplicationError>;
+}
+
+fn is_shown(titles: &TitleFilter, item: &crate::protocol::models::MediaItem) -> bool {
+    titles.shows(&item.id, super::media_reconciliation::series_parent(item))
+}
+
+impl TitleListing for ServerItems {
+    fn retain_titles(&mut self, titles: &TitleFilter) -> Result<(), ApplicationError> {
+        self.response
+            .items_mut()
+            .retain(|item| is_shown(titles, item));
+        Ok(())
+    }
+}
+
+/// Roots list folders, never titles.
+impl TitleListing for RawServerItems {
+    fn retain_titles(&mut self, _: &TitleFilter) -> Result<(), ApplicationError> {
+        Ok(())
+    }
+}
+
+impl TitleListing for CompactSource {
+    fn retain_titles(&mut self, titles: &TitleFilter) -> Result<(), ApplicationError> {
+        let mut kept = Vec::with_capacity(self.keys.len());
+        for position in 0..self.keys.len() {
+            if is_shown(titles, &self.listing.media_item(position)?) {
+                kept.push(position);
+            }
+        }
+        if kept.len() < self.keys.len() {
+            let mut shown = kept.iter().copied().peekable();
+            let mut position = 0..;
+            self.keys.retain(|_| {
+                position
+                    .next()
+                    .is_some_and(|at| shown.next_if_eq(&at).is_some())
+            });
+            self.listing.select(kept);
+        }
+        Ok(())
+    }
 }
 
 /// A missing SeasonId allows every show member. An unknown one matches none.
@@ -266,11 +314,13 @@ pub(super) async fn fetch_indexed(
                     ..
                 } = source;
                 let store = state.catalog_snapshots.item_store();
+                let title_year = state.merge_by_title_year_enabled().await;
                 let mut source =
                     super::streaming::Source::new(target.server, StoredListing::new(store.clone()));
                 let prepare = move |page: ItemsResponseVariants, _: Option<PageRecords>| {
                     let mut items = page.into_items();
-                    let metadata = super::streaming::Metadata::from_page(&mut items, &sort);
+                    let metadata =
+                        super::streaming::Metadata::from_page(&mut items, &sort, title_year);
                     let records = store.prepare(items, None, |_| Default::default())?;
                     Ok((metadata, records))
                 };
@@ -450,7 +500,7 @@ async fn fetch_catalog_operation<T, F, Fut>(
     fetch_source: F,
 ) -> Result<FetchedCatalog<T>, ApplicationError>
 where
-    T: Send + 'static,
+    T: TitleListing + Send + 'static,
     F: Fn(SourceRequest) -> Fut,
     Fut: Future<Output = Result<(FetchedServerItems<T>, ResponseShape), ApplicationError>>
         + Send
@@ -512,6 +562,10 @@ where
             );
         }
         let source_parent_id = target.parent.as_ref().map(|parent| parent.backend.clone());
+        let titles = target
+            .parent
+            .as_ref()
+            .and_then(|parent| parent.titles.clone());
         if let Some(parent) = target.parent.as_ref() {
             if show {
                 if let Some(url) = replace_path_id(request.url(), "Shows", parent.member.as_str()) {
@@ -540,11 +594,21 @@ where
                 .map(|feed| format!("{feed}|{index}")),
         });
         join_set.spawn(async move {
-            let result = fetch.await.map(|(mut fetched, shape)| {
+            let result = async {
+                let (mut fetched, shape) = fetch.await?;
                 fetched.source_parent_id = source_parent_id;
-                (fetched, shape)
-            });
-            (index, result)
+                if let Some(titles) = titles {
+                    // Checking a large library must not block request workers.
+                    fetched = tokio::task::spawn_blocking(move || {
+                        fetched.server_items.retain_titles(&titles)?;
+                        Ok::<_, ApplicationError>(fetched)
+                    })
+                    .await
+                    .map_err(|error| ApplicationError::Internal(error.into()))??;
+                }
+                Ok((fetched, shape))
+            };
+            (index, result.await)
         });
     }
 
@@ -1292,7 +1356,7 @@ async fn fetch_library_inventory(
     };
     let unfiltered = super::query::has_only_presentation_parameters(request.url());
     normalize_upstream_pagination(request.url_mut(), Pagination::unbounded());
-    let response = scan_items(
+    let mut response = scan_items(
         index,
         &state,
         request,
@@ -1301,6 +1365,7 @@ async fn fetch_library_inventory(
         ScanPolicy::LibraryInventory,
     )
     .await?;
+    apply_library_type_overrides(&state, server.id, page_items(&mut response)).await?;
     // Commit discoveries only after all pages succeeded. A failed continuation
     // must not make a partial inventory look authoritative.
     let libraries = discovered_libraries_from_response(server.id, &response);
@@ -1376,6 +1441,37 @@ async fn execute_raw_items_request(
     );
 
     Ok(items_response)
+}
+
+/// Give libraries the type an administrator chose for them. Everything after
+/// this point (virtual library membership, merging libraries by name, viewer
+/// access and what clients are shown) then sees the chosen type.
+async fn apply_library_type_overrides(
+    state: &MediaServices,
+    server_id: ServerId,
+    items: &mut [crate::protocol::models::MediaItem],
+) -> Result<(), ApplicationError> {
+    let overrides = state
+        .virtual_library_service
+        .library_type_overrides(server_id)
+        .await
+        .map_err(ApplicationError::Storage)?;
+    if overrides.is_empty() {
+        return Ok(());
+    }
+    for item in items.iter_mut().filter(|item| {
+        matches!(
+            item.item_type,
+            crate::protocol::models::enums::BaseItemKind::UserView
+                | crate::protocol::models::enums::BaseItemKind::CollectionFolder
+        )
+    }) {
+        if let Some(kind) = overrides.get(&normalize_library_id(&item.id)) {
+            item.collection_type =
+                serde_json::from_value(serde_json::Value::String(kind.clone())).ok();
+        }
+    }
+    Ok(())
 }
 
 async fn track_discovered_libraries(
@@ -1588,6 +1684,7 @@ mod tests {
                 server,
                 parent: Some(super::super::library_resolution::ResolvedCatalogParent {
                     backend: parent.original_media_id,
+                    titles: None,
                     member: parent.virtual_media_id,
                     requested: "aggregate".into(),
                 }),

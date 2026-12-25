@@ -1,7 +1,7 @@
 //! Indexed inventories keep page payloads in the item store. Group positions
 //! first, expanding only rows that need a different public representation.
 use super::{
-    fetch::{fetch_indexed, FetchedCatalog, FetchedServerItems},
+    fetch::{fetch_indexed, FetchedCatalog, FetchedServerItems, TitleListing},
     item_store::{PreparedItems, StoredListing},
     library_resolution::CatalogFetchTarget,
     media_reconciliation::{inventory_update, series_parent, show_catalog_aliases},
@@ -17,6 +17,7 @@ use crate::{
         request::input::OperationRequest,
     },
     domain::ids::VirtualItemId,
+    libraries::service::TitleFilter,
     media::{
         grouping::{duplicate_key, MediaDedupPlan, TaggedMediaItem},
         identity::{MediaAlias, MediaKind, MediaObservation},
@@ -46,7 +47,7 @@ pub(super) struct Metadata {
 }
 
 impl Metadata {
-    pub(super) fn from_page(items: &mut [MediaItem], sort: &SortPolicy) -> Self {
+    pub(super) fn from_page(items: &mut [MediaItem], sort: &SortPolicy, title_year: bool) -> Self {
         let mut page = Self::default();
         for (position, item) in items.iter_mut().enumerate() {
             let id = VirtualItemId::from(item.id.as_str());
@@ -57,7 +58,7 @@ impl Metadata {
             {
                 page.resumes.push((id.clone(), data.clone()));
             }
-            let aliases = MediaAlias::from_item(item);
+            let aliases = MediaAlias::from_item_with(item, title_year);
             let fallback = if aliases.is_empty() {
                 duplicate_key(item)
             } else {
@@ -112,6 +113,43 @@ impl Source {
                 .extend(positions.into_iter().map(|pos| start + pos));
         }
         self.meta.resumes.extend(page.resumes);
+    }
+}
+
+impl TitleListing for Source {
+    fn retain_titles(&mut self, titles: &TitleFilter) -> Result<(), ApplicationError> {
+        let shown = |row: &Row| {
+            let series = row.series.as_ref().map(VirtualItemId::as_str);
+            titles.shows(row.id.as_str(), series)
+        };
+        let kept = (0..self.meta.rows.len())
+            .filter(|position| shown(&self.meta.rows[*position]))
+            .collect::<Vec<_>>();
+        if kept.len() == self.meta.rows.len() {
+            return Ok(());
+        }
+        let moved: HashMap<_, _> = kept
+            .iter()
+            .enumerate()
+            .map(|(new, old)| (*old, new))
+            .collect();
+        let mut position = 0..;
+        self.meta
+            .rows
+            .retain(|_| position.next().is_some_and(|old| moved.contains_key(&old)));
+        let mut position = 0..;
+        self.meta
+            .keys
+            .retain(|_| position.next().is_some_and(|old| moved.contains_key(&old)));
+        self.meta.links.retain(|_, positions| {
+            *positions = positions
+                .iter()
+                .filter_map(|old| moved.get(old).copied())
+                .collect();
+            !positions.is_empty()
+        });
+        self.listing.select(kept);
+        Ok(())
     }
 }
 
@@ -188,6 +226,7 @@ pub(super) async fn build(
         }
     }
     let storage = &state.media_storage;
+    let title_year = state.merge_by_title_year_enabled().await;
     let series = server_items
         .iter()
         .flat_map(|f| &f.server_items.meta.rows)
@@ -222,6 +261,7 @@ pub(super) async fn build(
                                 &source.listing.media_item(i)?,
                                 None,
                                 &parents,
+                                title_year,
                             );
                         }
                     }

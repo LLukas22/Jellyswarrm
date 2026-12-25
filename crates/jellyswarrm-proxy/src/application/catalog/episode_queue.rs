@@ -23,6 +23,14 @@ use serde_json::Value;
 
 const QUEUE_LIMIT: usize = 100;
 
+/// Apps that play through the stock web client and send its exact queue
+/// request. The Android and desktop apps embed it under their own names.
+const WEB_PLAYERS: [&str; 3] = [
+    "Jellyfin Web",
+    "Jellyfin for Android",
+    "Jellyfin Media Player",
+];
+
 pub(super) struct WebEpisodeQueue {
     anchor: String,
     viewer: String,
@@ -31,12 +39,11 @@ pub(super) struct WebEpisodeQueue {
 
 impl WebEpisodeQueue {
     pub(super) fn from_request(input: &OperationRequest) -> Option<Self> {
+        let client = &input.context.device()?.client;
         if input.context.principal() != Principal::ProxyUser
-            || !input
-                .context
-                .device()?
-                .client
-                .eq_ignore_ascii_case("Jellyfin Web")
+            || !WEB_PLAYERS
+                .iter()
+                .any(|name| client.eq_ignore_ascii_case(name))
         {
             return None;
         }
@@ -144,6 +151,13 @@ impl WebEpisodeQueue {
                 members.push(owner.virtual_media_id);
             }
             for member in members {
+                // A show on one backend lists each copy under its own ID.
+                selected = items
+                    .iter()
+                    .position(|item| item["Id"].as_str() == Some(member.as_str()));
+                if selected.is_some() {
+                    break;
+                }
                 if let Some(group) = state
                     .media_storage
                     .get_media_parent_group_id_for_scope(&member, &self.viewer, Some(&self.scope))

@@ -93,6 +93,10 @@ pub(crate) struct RuntimeSettings {
     pub(crate) merge_libraries: bool,
     pub(crate) deduplicate_media: bool,
     pub(crate) prefer_best_version: bool,
+    pub(crate) sync_watch_state: bool,
+    pub(crate) watch_state_progress_sync_secs: u64,
+    pub(crate) merge_by_title_year: bool,
+    pub(crate) background_playback_reports: bool,
 }
 
 /// Read-only capability for request workflows. No administrator password,
@@ -173,6 +177,10 @@ impl AppConfig {
             merge_libraries: self.merge_libraries,
             deduplicate_media: self.deduplicate_media,
             prefer_best_version: self.prefer_best_version,
+            sync_watch_state: self.sync_watch_state,
+            watch_state_progress_sync_secs: self.watch_state_progress_sync_secs,
+            merge_by_title_year: self.merge_by_title_year,
+            background_playback_reports: self.background_playback_reports,
         }
     }
 
@@ -186,6 +194,10 @@ impl AppConfig {
         self.merge_libraries = settings.merge_libraries;
         self.deduplicate_media = settings.deduplicate_media;
         self.prefer_best_version = settings.prefer_best_version;
+        self.sync_watch_state = settings.sync_watch_state;
+        self.watch_state_progress_sync_secs = settings.watch_state_progress_sync_secs;
+        self.merge_by_title_year = settings.merge_by_title_year;
+        self.background_playback_reports = settings.background_playback_reports;
     }
 }
 

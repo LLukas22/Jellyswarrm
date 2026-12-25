@@ -982,6 +982,11 @@ impl StoredListing {
         self.referenced_bytes += source.referenced_bytes;
     }
 
+    /// Release every entry but those at `positions`.
+    pub(super) fn select(&mut self, positions: Vec<usize>) {
+        self.finish(positions, super::postprocessing::ResponseShape::Bare);
+    }
+
     /// Apply a permutation or subset of the source entries and transfer ownership
     /// of the selected records to the finished listing.
     pub(super) fn finish(

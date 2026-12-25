@@ -1,0 +1,15 @@
+<form class="title-placement" hx-post="/{{ ui_route }}/statistics/titles/library" hx-target="this" hx-swap="outerHTML" hx-disabled-elt="find button">
+    <input type="hidden" name="copy_host" value="{{ placement.copy.0 }}">
+    <input type="hidden" name="copy_item" value="{{ placement.copy.1 }}">
+    {% if !placement.current.is_empty() %}<p>{% for (host, library) in placement.current %}{% if !loop.first %}, {% endif %}{{ host }}: shown in <strong>{{ library }}</strong>{% endfor %}</p>{% endif %}
+    {% if placement.libraries.is_empty() && placement.current.is_empty() %}
+    <p>To move this title, first create a virtual library for {% if placement.series %}shows{% else %}movies{% endif %} on the Libraries page and assign a library to it.</p>
+    {% else %}
+    <div class="title-placement-controls">
+        <label>Show in<select name="library"><option value="">Original library</option>{% for (id, name, selected) in placement.libraries %}<option value="{{ id }}"{% if *selected %} selected{% endif %}>{{ name }}</option>{% endfor %}</select></label>
+        {% if placement.hosts.len() > 1 %}<label>On<select name="host"><option value="">All hosts</option>{% for (id, name) in placement.hosts %}<option value="{{ id }}">{{ name }}</option>{% endfor %}</select></label>{% endif %}
+        <button type="submit" class="outline">Save</button>
+    </div>
+    {% endif %}
+    <div role="status">{% for notice in placement.notices %}<p>{{ notice }}</p>{% endfor %}</div>
+</form>

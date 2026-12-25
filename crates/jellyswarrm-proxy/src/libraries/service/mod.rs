@@ -67,8 +67,13 @@ pub(crate) struct VirtualLibraryService {
 
 mod discovery;
 mod membership;
+mod overrides;
+mod placement;
 mod resolution;
+
 pub(crate) use membership::LibraryIndex;
+pub(crate) use overrides::{LibraryTypeOverrideError, LIBRARY_TYPE_OVERRIDES};
+pub(crate) use placement::{LibrarySource, TitleFilter, TitlePlacement};
 
 impl VirtualLibraryService {
     pub(crate) fn new(
@@ -131,24 +136,6 @@ async fn upsert_discovered_libraries(
         changed |= query.build().execute(&mut **tx).await?.rows_affected() > 0;
     }
     Ok(changed)
-}
-
-fn resolution(
-    name: String,
-    mixed: bool,
-    members: Vec<MappedMember>,
-    catalog_scope_key: String,
-) -> VirtualLibraryResolution {
-    if members.is_empty() {
-        VirtualLibraryResolution::Empty { name }
-    } else {
-        VirtualLibraryResolution::Resolved(ResolvedVirtualLibrary {
-            name,
-            mixed,
-            members,
-            catalog_scope_key,
-        })
-    }
 }
 
 #[cfg(test)]

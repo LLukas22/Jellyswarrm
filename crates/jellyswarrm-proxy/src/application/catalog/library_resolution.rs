@@ -15,7 +15,8 @@ use crate::{
     application::request::input::OperationRequest,
     auth::service::AuthorizationSession,
     libraries::service::{
-        normalize_library_id, VirtualLibraryAccessScope, VirtualLibraryResolution,
+        normalize_library_id, LibrarySource, TitleFilter, VirtualLibraryAccessScope,
+        VirtualLibraryResolution,
     },
     media::scope::{MediaCatalogScope, MediaScopeKind},
     media::storage::MappedMember,
@@ -46,19 +47,22 @@ pub(crate) struct ResolvedCatalogParent {
     pub(crate) requested: VirtualItemId,
     pub(crate) member: VirtualItemId,
     pub(crate) backend: BackendItemId,
+    /// Leaves out titles an administrator placed in another library.
+    pub(crate) titles: Option<TitleFilter>,
 }
 
 /// Exclude inaccessible members and count unavailable sessions as missing.
 fn request_targets(
     request: &OperationRequest,
     requested: &str,
-    members: Vec<MappedMember>,
+    sources: Vec<LibrarySource>,
 ) -> Result<(Vec<CatalogFetchTarget>, usize), ApplicationError> {
     let sessions = available_sessions(request)?;
     let scope = request.context.access_scope();
     let mut skipped = 0;
-    let mut targets = Vec::with_capacity(members.len());
-    for MappedMember { mapping, server } in members {
+    let mut targets = Vec::with_capacity(sources.len());
+    for LibrarySource { member, titles } in sources {
+        let MappedMember { mapping, server } = member;
         if !VirtualLibraryAccessScope::permits(server.id, scope, None) {
             continue;
         }
@@ -73,6 +77,7 @@ fn request_targets(
                 requested: requested.into(),
                 member: mapping.virtual_media_id,
                 backend: mapping.original_media_id,
+                titles,
             }),
         });
     }
@@ -117,9 +122,14 @@ pub(super) async fn resolve_plan(
             .map_err(ApplicationError::Storage)?;
 
         match resolution {
-            VirtualLibraryResolution::Resolved(resolved) => {
+            VirtualLibraryResolution::Resolved(mut resolved) => {
+                // A directory of genres or people cannot tell which titles
+                // it came from, so another library must not contribute to it.
+                if !query.endpoint().lists_titles() {
+                    resolved.sources.retain(|source| !source.borrowed());
+                }
                 let (targets, skipped_targets) =
-                    request_targets(preprocessed, parent_id, resolved.members)?;
+                    request_targets(preprocessed, parent_id, resolved.sources)?;
                 return Ok(CatalogPlan::Virtual {
                     catalog_scope_key: resolved.catalog_scope_key,
                     targets,
@@ -300,7 +310,11 @@ pub(super) async fn aggregate_targets(
     if members.is_empty() {
         return Ok(None);
     }
-    let (targets, skipped_targets) = request_targets(preprocessed, parent_id, members)?;
+    let members = members.into_iter().map(|member| LibrarySource {
+        member,
+        titles: None,
+    });
+    let (targets, skipped_targets) = request_targets(preprocessed, parent_id, members.collect())?;
     Ok((!targets.is_empty()).then(|| AggregateTargets {
         id: group.virtual_media_id.into_string(),
         targets,
@@ -355,9 +369,10 @@ async fn owner_plan(
     let Some(scope) = request.context.access_scope() else {
         return Ok(CatalogPlan::SingleServer);
     };
-    if !state.catalog_snapshots.caching_enabled()
+    let indexed = state.catalog_snapshots.caching_enabled()
+        && (query.endpoint() == CatalogEndpoint::Items || query.is_search_directory());
+    if !(indexed || query.endpoint().lists_titles())
         || !scope.allows(mapping.server_id)
-        || !(query.endpoint() == CatalogEndpoint::Items || query.is_search_directory())
         || !state
             .virtual_library_service
             .is_viewer_library(
@@ -376,6 +391,20 @@ async fn owner_plan(
     else {
         return Ok(CatalogPlan::SingleServer);
     };
+    let titles = state
+        .virtual_library_service
+        .placed_elsewhere(
+            server,
+            mapping.original_media_id.as_str(),
+            None,
+            Some(scope),
+        )
+        .await
+        .map_err(ApplicationError::Storage)?;
+    // The backend's own answer is right unless it lists a moved title.
+    if !indexed && titles.is_none() {
+        return Ok(CatalogPlan::SingleServer);
+    }
     Ok(CatalogPlan::Interleaved(vec![CatalogFetchTarget {
         server: server.clone(),
         session: session.clone(),
@@ -383,6 +412,7 @@ async fn owner_plan(
             requested: mapping.virtual_media_id.clone(),
             member: mapping.virtual_media_id,
             backend: mapping.original_media_id,
+            titles,
         }),
     }]))
 }

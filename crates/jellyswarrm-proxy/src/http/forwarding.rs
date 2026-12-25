@@ -57,6 +57,20 @@ pub(crate) async fn forward(
     if let Some(value) = application::catalog::derived::try_read(&state, &input).await? {
         return Ok(Json(value).into_response());
     }
+    if action.is_some() && state.config.read().await.background_playback_reports {
+        // Jellyfin answers playback reports with 204 and no body.
+        return Ok(application::forwarding::forward_report_in_background(
+            &state,
+            input,
+            action,
+            response_profile,
+        )
+        .await?
+        .map_or_else(
+            || StatusCode::NO_CONTENT.into_response(),
+            |response| response.map(Body::from).into_response(),
+        ));
+    }
     let response =
         application::forwarding::forward(&state, input, action, response_profile).await?;
     Ok(response.map(Body::from).into_response())

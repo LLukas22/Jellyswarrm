@@ -14,6 +14,7 @@ pub(crate) struct SettingsUpdate {
     pub(crate) auto_create_users_on_login: bool,
     pub(crate) deduplicate_media: bool,
     pub(crate) prefer_best_version: bool,
+    pub(crate) merge_by_title_year: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -82,6 +83,7 @@ impl ConfigurationService {
                 next.auto_create_users_on_login = update.auto_create_users_on_login;
                 next.deduplicate_media = update.deduplicate_media;
                 next.prefer_best_version = update.prefer_best_version;
+                next.merge_by_title_year = update.merge_by_title_year;
             },
             persist,
         )
@@ -154,6 +156,7 @@ mod tests {
             auto_create_users_on_login: false,
             deduplicate_media: true,
             prefer_best_version: true,
+            merge_by_title_year: true,
         }
     }
 

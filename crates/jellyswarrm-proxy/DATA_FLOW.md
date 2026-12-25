@@ -38,7 +38,10 @@ and can share a scan already in progress.
    Each backend account determines which folders and items that viewer can see.
 2. **Discover libraries.** The proxy reads the viewer's folders and resolves
    [library groups](src/application/catalog/library_root.rs). A compatible
-   manual assignment takes precedence over automatic grouping. A library
+   manual assignment takes precedence over automatic grouping. Single titles
+   can be [placed in another library](src/libraries/service/placement.rs):
+   listings leave them out of their own library's source and read them from
+   there for the other library. A library
    with one source keeps that owner.
 3. **Scan the contents.** The proxy pages through recursive item listings
    and separate directories for people, artists, album artists, genres,

@@ -132,6 +132,7 @@ pub(crate) fn ui_routes() -> axum::Router<AppState> {
             axum::routing::delete(admin::libraries::delete_group),
         )
         .route("/libraries/assign", post(admin::libraries::assign_library))
+        .route("/libraries/type", post(admin::libraries::set_library_type))
         .route(
             "/libraries/groups/{group_virtual_id}/remove",
             post(admin::libraries::remove_member),
@@ -149,6 +150,10 @@ pub(crate) fn ui_routes() -> axum::Router<AppState> {
         .route(
             "/statistics/titles/results",
             get(admin::statistics::results),
+        )
+        .route(
+            "/statistics/titles/library",
+            post(admin::statistics::move_title),
         )
         // Settings
         .route("/settings", get(admin::settings::settings_page))

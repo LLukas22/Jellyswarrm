@@ -7,6 +7,10 @@ use hyper::{
     Method, Response, StatusCode,
 };
 use serde_json::Value;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 use tracing::{debug, info, warn, Level};
 
 use crate::{
@@ -15,6 +19,7 @@ use crate::{
         media_services::MediaServices,
         playback::{
             continuity::EpisodeContinuity, lifecycle::PendingPlaybackSessionUpdate, reports,
+            watch_sync,
         },
         request::{
             context::AuthorizedTarget,
@@ -170,6 +175,131 @@ pub(crate) async fn forward(
     send(state, prepared, profile).await
 }
 
+/// Like [`forward`], but a playback report is answered once prepared (`None`)
+/// and sent to its backend in the background (`background_playback_reports`).
+/// Clients only need to know the report arrived, while some backends take
+/// longer than the API timeout to accept one (plugins hooked to playback
+/// events), which turned every report into a 502 for the client.
+///
+/// Reports from one viewer are sent one at a time, in arrival order, so a
+/// stop never overtakes its start. A progress report still waiting when a
+/// newer progress report arrives is dropped: the newer one carries a later
+/// position.
+pub(crate) async fn forward_report_in_background(
+    state: &MediaServices,
+    input: OperationRequest,
+    action: Option<PlaybackSessionAction>,
+    profile: ResponseProcessingProfile,
+) -> Result<Option<Response<Bytes>>, ApplicationError> {
+    let prepared = prepare(state, input, action).await?;
+    let Some(viewer) = prepared
+        .report
+        .as_ref()
+        .and(prepared.input.context.user())
+        .map(|user| user.id.as_str().to_owned())
+    else {
+        return send(state, prepared, profile).await.map(Some);
+    };
+    let progress = prepared
+        .report
+        .as_ref()
+        .is_some_and(|report| report.action == PlaybackSessionAction::Refresh);
+    let state = state.clone();
+    let job = ReportJob {
+        progress,
+        run: Box::pin(async move {
+            if let Err(error) = send(&state, prepared, profile).await {
+                warn!(
+                    "Playback report was not accepted: {}",
+                    crate::http::error::failure_summary(&error)
+                );
+            }
+        }),
+    };
+    let mut queues = report_queues().lock().expect("report queues poisoned");
+    let queue = queues.entry(viewer).or_insert_with(ReportQueue::start);
+    // A queue whose worker stopped (its runtime ended) cannot send anymore.
+    if queue.sender.is_closed() {
+        *queue = ReportQueue::start();
+    }
+    queue.pending.fetch_add(1, Ordering::SeqCst);
+    if progress {
+        queue.queued_progress.fetch_add(1, Ordering::SeqCst);
+    }
+    if let Err(tokio::sync::mpsc::error::SendError(job)) = queue.sender.send(job) {
+        let pending = queue.pending.clone();
+        drop(queues);
+        tokio::spawn(async move {
+            job.run.await;
+            pending.fetch_sub(1, Ordering::SeqCst);
+        });
+    }
+    Ok(None)
+}
+
+/// Wait until every queued playback report of `viewer` has been sent (tests).
+#[cfg(test)]
+pub(crate) async fn wait_for_playback_reports(viewer: &str) {
+    for _ in 0..3_000 {
+        let pending = report_queues()
+            .lock()
+            .expect("report queues poisoned")
+            .get(viewer)
+            .map_or(0, |queue| queue.pending.load(Ordering::SeqCst));
+        if pending == 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("playback reports still pending");
+}
+
+struct ReportJob {
+    progress: bool,
+    run: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+}
+
+struct ReportQueue {
+    sender: tokio::sync::mpsc::UnboundedSender<ReportJob>,
+    /// Progress reports queued but not yet taken by the worker.
+    queued_progress: Arc<AtomicUsize>,
+    /// Reports queued or being sent.
+    pending: Arc<AtomicUsize>,
+}
+
+impl ReportQueue {
+    fn start() -> Self {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<ReportJob>();
+        let queued_progress = Arc::new(AtomicUsize::new(0));
+        let progress = queued_progress.clone();
+        let pending = Arc::new(AtomicUsize::new(0));
+        let sent = pending.clone();
+        tokio::spawn(async move {
+            while let Some(job) = receiver.recv().await {
+                let superseded = job.progress && progress.fetch_sub(1, Ordering::SeqCst) > 1;
+                if superseded {
+                    debug!("Skipped a progress report superseded by a newer one");
+                } else {
+                    job.run.await;
+                }
+                sent.fetch_sub(1, Ordering::SeqCst);
+            }
+        });
+        Self {
+            sender,
+            queued_progress,
+            pending,
+        }
+    }
+}
+
+fn report_queues() -> &'static std::sync::Mutex<std::collections::HashMap<String, ReportQueue>> {
+    static QUEUES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, ReportQueue>>,
+    > = std::sync::OnceLock::new();
+    QUEUES.get_or_init(Default::default)
+}
+
 async fn send(
     state: &MediaServices,
     prepared: PreparedForward,
@@ -246,6 +376,9 @@ async fn send(
     *response.headers_mut() = headers;
 
     if status.is_success() {
+        if let Some(report) = prepared.report.as_ref() {
+            start_watch_sync(state, &prepared, report).await;
+        }
         if let Some(report) = prepared.report {
             if let (Some(session), Some(ticks)) = (prepared.target.session(), report.resume_ticks())
             {
@@ -264,6 +397,42 @@ async fn send(
         }
     }
     Ok(response)
+}
+
+/// Copy the accepted report's watch state to the item's other copies
+/// (`sync_watch_state`). Runs after the response, never delaying it.
+async fn start_watch_sync(
+    state: &MediaServices,
+    prepared: &PreparedForward,
+    report: &PlaybackReport,
+) {
+    let member = match state
+        .media_storage
+        .get_media_mapping_by_virtual(&report.member)
+        .await
+    {
+        Ok(Some(member)) => member,
+        Ok(None) => return,
+        Err(error) => {
+            warn!("Watch state sync could not load the played copy: {error}");
+            return;
+        }
+    };
+    if let Some(sync) = watch_sync::plan(
+        state,
+        &prepared.input,
+        &prepared.path,
+        report.action,
+        &member,
+        &prepared.target,
+    )
+    .await
+    {
+        tokio::spawn(sync.run(
+            state.reqwest_client.clone(),
+            state.catalog_snapshots.clone(),
+        ));
+    }
 }
 
 fn cacheable_page(path: &str) -> bool {

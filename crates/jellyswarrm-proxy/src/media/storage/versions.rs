@@ -348,6 +348,40 @@ impl MediaStorageService {
                   WHERE alias.scope_id = vm.scope_id
                     AND alias.media_mapping_id = vm.media_mapping_id
               )
+              -- A backend that recreates an item gives it a new ID. Scopes
+              -- filled only from bounded pages never prune the old copy, so
+              -- drop a copy when another copy on the same server exists and a
+              -- complete scan of that server, committed after the copy was
+              -- last seen anywhere, no longer contains it.
+              AND NOT (
+                  EXISTS (
+                      SELECT 1 FROM movie_version_members sibling
+                      JOIN media_mappings sibling_mapping
+                        ON sibling_mapping.id = sibling.media_mapping_id
+                      WHERE sibling.group_id = vm.group_id
+                        AND sibling.media_mapping_id <> vm.media_mapping_id
+                        AND sibling_mapping.server_id = m.server_id
+                  )
+                  AND EXISTS (
+                      SELECT 1 FROM movie_catalog_type_generations coverage
+                      JOIN movie_catalog_sources source ON source.id = coverage.source_id
+                      WHERE coverage.media_kind = vm.media_kind
+                        AND source.server_id = m.server_id
+                        AND coverage.committed_generation > (
+                            SELECT MAX(seen.generation)
+                            FROM movie_version_members copy
+                            JOIN movie_catalog_sightings seen
+                              ON seen.scope_id = copy.scope_id
+                             AND seen.media_mapping_id = copy.media_mapping_id
+                            WHERE copy.media_mapping_id = vm.media_mapping_id
+                        )
+                        AND NOT EXISTS (
+                            SELECT 1 FROM movie_catalog_sightings seen
+                            WHERE seen.source_id = source.id
+                              AND seen.media_mapping_id = vm.media_mapping_id
+                        )
+                  )
+              )
             "#,
         )
         .bind(group_id)
@@ -370,6 +404,43 @@ impl MediaStorageService {
                 })
             })
             .collect()
+    }
+
+    /// Every copy matched with `media_mapping_id` in one of `viewer`'s catalog
+    /// scopes, the copy itself included. Ambiguous groups match nothing.
+    pub(crate) async fn get_media_version_copies(
+        &self,
+        media_mapping_id: i64,
+        viewer: &str,
+    ) -> Result<Vec<MappedMember>, sqlx::Error> {
+        let rows = sqlx::query(
+            r#"
+            SELECT DISTINCT member.group_id, scope.scope_key
+            FROM movie_version_members member
+            JOIN movie_catalog_scopes scope ON scope.id = member.scope_id
+            JOIN movie_version_groups version_group ON version_group.id = member.group_id
+            WHERE member.media_mapping_id = ? AND version_group.ambiguous = 0
+            "#,
+        )
+        .bind(media_mapping_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut groups = BTreeSet::new();
+        for row in rows {
+            if MediaCatalogScope::belongs_to(&row.try_get::<String, _>("scope_key")?, viewer) {
+                groups.insert(row.try_get::<i64, _>("group_id")?);
+            }
+        }
+        let mut copies = Vec::new();
+        let mut seen = BTreeSet::new();
+        for group in groups {
+            for member in self.get_media_version_members(group).await? {
+                if seen.insert(member.mapping.id) {
+                    copies.push(member);
+                }
+            }
+        }
+        Ok(copies)
     }
 
     pub(crate) async fn get_media_version_members_by_virtual_id(

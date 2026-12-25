@@ -39,6 +39,7 @@ pub(super) fn show_catalog_aliases(
     item: &crate::protocol::models::MediaItem,
     series_group: Option<&str>,
     parents: &HashMap<VirtualItemId, VirtualItemId>,
+    title_year: bool,
 ) -> BTreeSet<MediaAlias> {
     if matches!(item.item_type, BaseItemKind::Season | BaseItemKind::Episode) {
         let group = series_group.or_else(|| {
@@ -53,7 +54,7 @@ pub(super) fn show_catalog_aliases(
             return BTreeSet::from([alias]);
         }
     }
-    MediaAlias::from_item(item)
+    MediaAlias::from_item_with(item, title_year)
 }
 
 pub(crate) async fn get_virtual_library_items(
@@ -431,6 +432,7 @@ async fn reconcile_fetched_catalog(
     report: &super::scan::CatalogReport,
 ) -> Result<FederatedItems, ApplicationError> {
     let deduplicate_media = generation.is_some();
+    let title_year = deduplicate_media && state.merge_by_title_year_enabled().await;
     let authoritative_inventory = series_group.is_none() && !policy.inventory_types.is_empty();
     let mut snapshots = Vec::new();
     let mut sources = Vec::new();
@@ -473,7 +475,7 @@ async fn reconcile_fetched_catalog(
                     .map(|item| MediaObservation {
                         virtual_media_id: item.id.as_str().into(),
                         kind: MediaKind::Series,
-                        aliases: MediaAlias::from_item(item),
+                        aliases: MediaAlias::from_item_with(item, title_year),
                     })
                     .collect(),
             })
@@ -518,7 +520,7 @@ async fn reconcile_fetched_catalog(
         if deduplicate_media {
             let aliases = items
                 .iter()
-                .map(|item| show_catalog_aliases(item, series_group, &parents))
+                .map(|item| show_catalog_aliases(item, series_group, &parents, title_year))
                 .collect::<Vec<_>>();
             // Only observations from this generation may change storage.
             // Reused items still participate in ordering and deduplication.

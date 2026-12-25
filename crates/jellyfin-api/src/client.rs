@@ -354,6 +354,16 @@ impl JellyfinClient {
         Ok(folders)
     }
 
+    /// The folders above an item, up to the library that holds it.
+    pub async fn get_ancestors(
+        &self,
+        user_id: &str,
+        item_id: &str,
+    ) -> Result<Vec<crate::models::BaseItem>, Error> {
+        let path = format!("Items/{item_id}/Ancestors?userId={user_id}");
+        self.request(reqwest::Method::GET, &path, None).await
+    }
+
     pub async fn get_public_system_info(&self) -> Result<crate::models::PublicSystemInfo, Error> {
         self.request(reqwest::Method::GET, "System/Info/Public", None)
             .await

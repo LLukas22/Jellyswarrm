@@ -18,9 +18,13 @@ use hyper::StatusCode;
 impl IntoResponse for ApplicationError {
     fn into_response(self) -> Response {
         let status = status(&self);
-        // A local failure: the client gets no details, so the log has to have them.
         if status == StatusCode::INTERNAL_SERVER_ERROR {
+            // A local failure: the client gets no details, so the log has to have them.
             tracing::error!(cause = %diagnostic(&self), "Request failed");
+        } else if status.is_server_error() {
+            // An upstream timeout, an offline owner or an unreachable backend:
+            // without this the access log shows only the status code.
+            tracing::warn!(%status, cause = %failure_summary(&self), "Request failed");
         }
         match client_message(&self) {
             Some(message) => (status, message).into_response(),
@@ -53,6 +57,37 @@ pub(crate) fn client_message(error: &ApplicationError) -> Option<&'static str> {
         matches!(found, UserIdError::MissingMapping)
     })
     .then_some(UserIdError::MISSING_MAPPING_MESSAGE)
+}
+
+/// A log-safe description of why a request failed: stage and cause names,
+/// status codes and transport kinds, never URLs, tokens or request data.
+pub(crate) fn failure_summary(error: &ApplicationError) -> String {
+    match error {
+        ApplicationError::At { stage, cause } => {
+            format!("{stage:?}: {}", failure_summary(cause))
+        }
+        ApplicationError::Shared(cause) => failure_summary(cause),
+        ApplicationError::UpstreamTransport(cause) if cause.is_timeout() => {
+            "upstream request timed out (see the `timeout` setting)".to_string()
+        }
+        ApplicationError::UpstreamTransport(cause) if cause.is_connect() => {
+            "could not connect to upstream server".to_string()
+        }
+        ApplicationError::PlaybackResolution(cause) => format!("{error}: {cause}"),
+        ApplicationError::TargetSelection(cause) => format!("{error}: {cause}"),
+        ApplicationError::SourcesFailed(causes) => format!(
+            "{error}: {}",
+            causes
+                .iter()
+                .map(failure_summary)
+                .collect::<Vec<_>>()
+                .join("; ")
+        ),
+        ApplicationError::IncompleteCatalog {
+            cause: Some(cause), ..
+        } => format!("{error}: {}", failure_summary(cause)),
+        _ => error.to_string(),
+    }
 }
 
 fn target_status(error: &TargetError) -> StatusCode {
@@ -164,6 +199,26 @@ pub(crate) fn status(error: &ApplicationError) -> StatusCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failure_summaries_name_the_stage_and_cause() {
+        let offline = ApplicationError::TargetSelection(TargetError::UnavailableOwner)
+            .at(FailureStage::PlaybackCommit);
+        assert_eq!(status(&offline), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            failure_summary(&offline),
+            "PlaybackCommit: target selection failed: selected backend is unavailable"
+        );
+        let failed = ApplicationError::SourcesFailed(vec![
+            ApplicationError::UpstreamStatus(StatusCode::UNAUTHORIZED),
+            ApplicationError::Shared(std::sync::Arc::new(ApplicationError::UnavailableOwner)),
+        ]);
+        assert_eq!(
+            failure_summary(&failed),
+            "catalog sources failed: upstream response failure: 401 Unauthorized; selected owner unavailable"
+        );
+    }
+
     use std::error::Error;
 
     #[test]

@@ -7,6 +7,7 @@ use hyper::StatusCode;
 use crate::upstream::{delivery::DeliveryError, hls::HlsError, json::JsonTransportError};
 
 /// Workflow context, not a response code. Endpoint adapters own its HTTP policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FailureStage {
     CallerAuthentication,
     CatalogEncoding,
@@ -235,6 +236,10 @@ impl fmt::Display for ApplicationError {
             Self::MissingIdentity(identity) => {
                 return write!(f, "missing operation identity: {identity}")
             }
+            // Status codes carry no request data and identify the upstream failure.
+            Self::UpstreamStatus(status) => {
+                return write!(f, "upstream response failure: {status}")
+            }
             // Field path and reason, without the payload's value.
             Self::InvalidProcessedJson(error) => {
                 return write!(f, "invalid processed JSON at {error}")
@@ -300,6 +305,19 @@ impl Error for ApplicationError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upstream_status_failures_report_the_status_code() {
+        let transport = JsonTransportError::Status(StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            format!("{transport:?}"),
+            "upstream response failure: 401 Unauthorized"
+        );
+        assert_eq!(
+            format!("{:?}", ApplicationError::from(transport)),
+            "upstream response failure: 401 Unauthorized"
+        );
+    }
 
     #[test]
     fn processor_conversion_classifies_body_failures_without_losing_storage_causes() {

@@ -55,10 +55,10 @@ async fn viewer_inventories_are_isolated_and_fence_delayed_refreshes() {
 #[tokio::test]
 async fn consistency_migration_repairs_empty_groups_and_preserves_populated_groups() {
     let f = Fixture::new(&[(1, 100)]).await;
-    MIGRATOR.undo(&f.pool, 20261011000000).await.unwrap();
     let populated = f.service.create_group("Movies").await.unwrap();
     f.assign(&populated, 1, "movies", "movies").await.unwrap();
     let empty = f.service.create_group("Old empty group").await.unwrap();
+    MIGRATOR.undo(&f.pool, 20261011000000).await.unwrap();
     sqlx::query("UPDATE library_groups SET collection_type = 'movies' WHERE virtual_id = ?")
         .bind(&empty.virtual_id)
         .execute(&f.pool)
