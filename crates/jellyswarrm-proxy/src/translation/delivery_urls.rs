@@ -68,8 +68,13 @@ impl DeliveryUrlTranslator {
         };
         let mut changed = false;
         let mut remapped_segments = Vec::new();
+        let mut inside_hls = false;
         for segment in segments {
-            if is_id_like(segment) {
+            if segment.eq_ignore_ascii_case("hls") {
+                inside_hls = true;
+            }
+
+            if !inside_hls && is_id_like(segment) {
                 remapped_segments.push(self.virtual_media_id(segment, server).await?);
                 changed = true;
             } else {
@@ -260,5 +265,57 @@ mod tests {
             let (url, style) = parse_delivery_url(value).unwrap();
             assert_eq!(format_delivery_url(url, style), value);
         }
+    }
+    #[tokio::test]
+    async fn hls_segment_translation_preserves_opaque_identifiers() {
+        use crate::{
+            config::MediaStreamingMode, persistence::MIGRATOR, servers::ServerStorageService,
+        };
+
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+
+        MIGRATOR.run(&pool).await.unwrap();
+
+        let registry = ServerStorageService::new(pool.clone());
+
+        let server_id = registry
+            .add_server(
+                "Backend",
+                "http://backend.example",
+                100,
+                MediaStreamingMode::Proxy,
+            )
+            .await
+            .unwrap();
+
+        let server = registry.get_server_by_id(server_id).await.unwrap().unwrap();
+
+        let media = Arc::new(MediaStorageService::new(pool));
+
+        let original_item = "11111111111111111111111111111111";
+        let hls_session = "22222222222222222222222222222222";
+        let segment = "33333333333333333333333333333333.ts";
+
+        let mapped_item = media
+            .get_or_create_media_mapping(&original_item.into(), &server)
+            .await
+            .unwrap()
+            .virtual_media_id
+            .into_string();
+
+        let translator = DeliveryUrlTranslator::new(media);
+
+        let source = format!("/Videos/{original_item}/hls/{hls_session}/{segment}");
+
+        let translated = translator
+            .translate(&source, &server, None)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            translated,
+            format!("/Videos/{mapped_item}/hls/{hls_session}/{segment}")
+        );
     }
 }
