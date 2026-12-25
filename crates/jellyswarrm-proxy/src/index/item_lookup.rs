@@ -118,7 +118,7 @@ impl RequestedItems {
         let inventory =
             CatalogQuery::new(query.path().to_owned(), parameters, Pagination::unbounded());
         let sources = Sources::all(&request, Combine::Interleave);
-        let index = Planner::new(state, &request, &sources)
+        let index = Planner::new(state, &request, &sources, &query)
             .await
             .index(inventory, LOOKUP);
         let ids = self
@@ -272,7 +272,7 @@ impl RequestedItems {
                         .await?;
                     }
                 }
-                items.push(merge_media_group(members, &entry.id).into());
+                items.push(merge_media_group(members, &entry.id).0.into());
             } else {
                 items.extend(members.into_iter().map(|member| member.item.into()));
             }

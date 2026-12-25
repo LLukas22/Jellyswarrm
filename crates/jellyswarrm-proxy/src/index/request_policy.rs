@@ -1,9 +1,7 @@
 //! Catalog policy, derived from the interpretation owned by [`CatalogQuery`].
 use std::collections::BTreeSet;
 
-use jellyswarrm_catalog::{
-    CatalogEndpoint, CatalogQuery, Pagination, SearchScope, SortPolicy, MAX_BOUNDED_ROW_LIMIT,
-};
+use jellyswarrm_catalog::{CatalogEndpoint, CatalogQuery, Pagination, SearchScope, SortPolicy};
 use jellyswarrm_media::MediaKind;
 
 use crate::protocol::url::{
@@ -64,20 +62,14 @@ impl CatalogRequestPolicy {
         if endpoint == CatalogEndpoint::Resume {
             playback_filters.push(PlaybackFilter::Resumable);
         }
-        // Playback predicates over merged copies need every copy, which the
-        // first items of each backend cannot provide.
-        let bounded_row = query.is_uncounted_item_listing()
-            && query.pagination.start_index == 0
-            && query
-                .pagination
-                .limit
-                .is_some_and(|limit| (1..=MAX_BOUNDED_ROW_LIMIT).contains(&limit))
-            && playback_filters.is_empty();
-        // Each backend ranks its own feed, so its first items are enough.
-        // Counted pages share one full scan instead.
+        let bounded_row = query.is_bounded_row();
+        // Keep a limited home feed on its native endpoint. Only an explicit
+        // count needs all matching rows to count merged titles exactly.
         let window = endpoint.is_upstream_limited()
             || bounded_row
-            || (endpoint.is_feed() && query.pagination.limit.is_some() && query.declines_count());
+            || (endpoint.is_feed()
+                && query.pagination.limit.is_some()
+                && (!query.has("EnableTotalRecordCount") || query.declines_count()));
         Self {
             search: None,
             only_indexed: false,
@@ -108,6 +100,13 @@ impl CatalogRequestPolicy {
         self.bounded_row
     }
 
+    pub(super) fn checks_playback_copies(&self) -> bool {
+        self.endpoint == CatalogEndpoint::Resume
+            || (self.window
+                && (self.endpoint == CatalogEndpoint::NextUp
+                    || (self.bounded_row && !self.playback_filters.is_empty())))
+    }
+
     pub(super) fn is_upstream_window(&self) -> bool {
         self.window
     }
@@ -122,16 +121,33 @@ impl CatalogRequestPolicy {
     }
 
     pub(crate) fn prepare_upstream(&self, url: &mut url::Url, include_identity: bool) {
+        // The proxy combines the returned windows. Counting the rest of each
+        // server's feed would do work that cannot affect that result.
+        if self.window
+            && !self.endpoint.is_upstream_limited()
+            && !has_query_key(url, &["EnableTotalRecordCount"])
+        {
+            url.query_pairs_mut()
+                .append_pair("EnableTotalRecordCount", "false");
+        }
         if self.episode_start_id.is_some() {
             // The anchor can live on only one member server. Fetch every
             // member's episodes and apply the inclusive window after merging.
             remove_query(url, &["StartItemId"]);
         }
         if self.reconcile_playback && !self.playback_filters.is_empty() {
-            // Fetch all copies before applying playback predicates. Otherwise a
-            // newer completion can be hidden by an older resumable copy.
+            // Keep a row filtered at the source. Only an inventory or a lookup
+            // of known sibling IDs needs to see both sides of the predicate.
+            let keep_filters = (self.window || self.endpoint == CatalogEndpoint::Resume)
+                && !has_query_key(url, &["Ids"]);
             rewrite_query(url, |key, value| {
-                if matches_case_insensitive(key, &["IsPlayed", "EnableUserData"]) {
+                if key.eq_ignore_ascii_case("EnableUserData") {
+                    return None;
+                }
+                if keep_filters {
+                    return Some(value);
+                }
+                if key.eq_ignore_ascii_case("IsPlayed") {
                     return None;
                 }
                 if !key.eq_ignore_ascii_case("Filters") {
@@ -144,18 +160,6 @@ impl CatalogRequestPolicy {
                 (!remaining.is_empty()).then(|| remaining.join(","))
             });
             url.query_pairs_mut().append_pair("EnableUserData", "true");
-            // A window asks each backend for its own resumable items. Only a
-            // full scan lists every copy.
-            if let Some(path) = self
-                .endpoint
-                .resume_listing_path(url.path())
-                .filter(|_| !self.window)
-            {
-                url.set_path(&path);
-                if !has_query_key(url, &["Recursive"]) {
-                    url.query_pairs_mut().append_pair("Recursive", "true");
-                }
-            }
         }
         // A bounded row is a single request, so each backend can return its
         // own random sample. Everything else may be scanned page by page.
@@ -381,26 +385,25 @@ mod tests {
     }
 
     #[test]
-    fn resume_policy_lists_every_copy_and_keeps_unknown_parameters() {
-        for (path, expected) in [
-            ("/Users/u/Items/Resume", "/Users/u/Items"),
-            ("/jellyfin/UserItems/Resume", "/jellyfin/Items"),
-        ] {
-            let mut url =
-                url::Url::parse(&format!("http://localhost{path}?X-Future=a&X-Future=b")).unwrap();
-            let mut policy = CatalogRequestPolicy::from_url(&url);
-            policy.reconcile_playback = true;
-            policy.prepare_upstream(&mut url, true);
-            assert_eq!(url.path(), expected);
-            assert!(has_query_key(&url, &["Recursive"]));
-            assert_eq!(
-                url.query_pairs()
-                    .filter(|(key, _)| key == "X-Future")
-                    .count(),
-                2
-            );
-            policy.prepare_upstream(&mut url, true);
-            assert_eq!(url.path(), expected);
+    fn resume_always_uses_the_native_feed() {
+        for path in ["/Users/u/Items/Resume", "/jellyfin/UserItems/Resume"] {
+            for options in ["", "&Limit=8", "&Limit=8&EnableTotalRecordCount=true"] {
+                let mut url = url::Url::parse(&format!(
+                    "http://localhost{path}?X-Future=a&X-Future=b{options}"
+                ))
+                .unwrap();
+                let mut policy = CatalogRequestPolicy::from_url(&url);
+                policy.reconcile_playback = true;
+                policy.prepare_upstream(&mut url, true);
+                assert_eq!(url.path(), path);
+                assert!(!has_query_key(&url, &["Recursive"]));
+                assert_eq!(
+                    url.query_pairs()
+                        .filter(|(key, _)| key == "X-Future")
+                        .count(),
+                    2
+                );
+            }
         }
     }
 
@@ -699,6 +702,8 @@ mod tests {
         };
         let row = "Recursive=true&ParentId=library&IncludeItemTypes=Movie";
         for bounded in [
+            format!("{row}&EnableTotalRecordCount=false&Limit=20&Filters=IsUnplayed"),
+            format!("{row}&EnableTotalRecordCount=false&Limit=20&IsPlayed=false"),
             format!("{row}&EnableTotalRecordCount=false&Limit=20"),
             format!("{row}&enableTotalRecordCount=False&limit=20&StartIndex=0"),
             "Filters=IsFavorite&Recursive=true&EnableTotalRecordCount=false&Limit=20".into(),
@@ -715,8 +720,6 @@ mod tests {
             format!("{row}&EnableTotalRecordCount=false&Limit=101"),
             format!("{row}&EnableTotalRecordCount=false&Limit=20&StartIndex=20"),
             format!("{row}&EnableTotalRecordCount=false&EnableTotalRecordCount=true&Limit=20"),
-            format!("{row}&EnableTotalRecordCount=false&Limit=20&Filters=IsUnplayed"),
-            format!("{row}&EnableTotalRecordCount=false&Limit=20&IsPlayed=false"),
             format!("{row}&EnableTotalRecordCount=false&Limit=20&Ids=a,b"),
         ] {
             assert!(!policy(&strict).is_bounded_row(), "{strict}");

@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use jellyswarrm_index::FIELDS;
 use jellyswarrm_media::ServerId;
 
 use crate::{
@@ -16,7 +17,7 @@ use crate::{
     domain::user_id::UserId,
     error::{diagnostic, ApplicationError},
     index::{get_catalog, read::get_listing, snapshots::SHARED_TOKEN, CatalogResponse},
-    indexer::{wait, Followed, Topic, FIELDS},
+    indexer::{wait, Followed, Topic},
     libraries::service::VirtualLibraryAccessScope,
     protocol::caller::JellyfinAuthorization,
     request::{caller::RequestContext, ClientRequest},
@@ -81,13 +82,13 @@ pub(crate) async fn run(state: Services) {
 /// changed, for as long as there is room. Who was here last comes first.
 async fn pass(state: &Services, prepared: &mut HashMap<UserId, Basis>) -> Result<(), sqlx::Error> {
     state.catalog_snapshots.purge_expired();
-    let users = state.user_authorization.list_users().await?;
-    prepared.retain(|id, _| users.iter().any(|user| user.id == *id));
+    let viewers = state.indexer.recent_viewers(READY_FOR);
+    prepared.retain(|id, _| viewers.contains_key(id));
     let mut around = Vec::new();
-    for user in users {
+    for (id, used) in viewers {
         let mut sessions = Vec::new();
         let mut accounts = Vec::new();
-        for (session, server) in state.user_authorization.sessions(&user.id, None).await? {
+        for (session, server) in state.user_authorization.sessions(&id, None).await? {
             if !state.server_storage.is_online(server.id).await {
                 continue;
             }
@@ -95,28 +96,29 @@ async fn pass(state: &Services, prepared: &mut HashMap<UserId, Basis>) -> Result
             accounts.extend(account.map(|account| (server.id, account)));
             sessions.push((session, server));
         }
-        let used = accounts
-            .iter()
-            .filter_map(|(_, account)| account.last_used());
-        let used = used.max().filter(|used| used.elapsed() < READY_FOR);
-        let ready = accounts.iter().all(|(_, account)| account.has_items());
-        if let Some(used) = used.filter(|_| ready && accounts.len() == sessions.len()) {
-            around.push((used, user, sessions, accounts));
+        if !accounts.is_empty()
+            && accounts.len() == sessions.len()
+            && accounts.iter().all(|(_, account)| account.has_items())
+        {
+            around.push((used, id, sessions, accounts));
         }
     }
     around.sort_unstable_by_key(|(used, ..)| Reverse(*used));
-    for (_, user, sessions, accounts) in around {
+    for (_, id, sessions, accounts) in around {
         let revisions = |(server, account): &(ServerId, Followed)| {
             (*server, SHAPING.map(|topic| account.revision(topic)))
         };
         let heard = accounts.iter().map(|(_, account)| account);
         let basis = Basis {
             accounts: accounts.iter().map(revisions).collect(),
-            inventory: state.catalog_snapshots.observe(&user.id, heard).inventory,
+            inventory: state.catalog_snapshots.observe(&id, heard).inventory,
         };
-        if prepared.get(&user.id) == Some(&basis) {
+        if prepared.get(&id) == Some(&basis) {
             continue;
         }
+        let Some(user) = state.user_authorization.get_user_by_id(&id).await? else {
+            continue;
+        };
         let servers = state.user_authorization.get_mapped_servers(&user.id);
         let servers = servers.await?.into_iter().map(|server| server.id);
         let viewer = Viewer {

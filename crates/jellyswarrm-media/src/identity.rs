@@ -141,11 +141,19 @@ impl MediaAlias {
         let Some(kind) = MediaKind::from_item_kind(&item.item_type) else {
             return BTreeSet::new();
         };
-        let range_suffix = if kind == MediaKind::Episode {
-            let Some(suffix) = Self::episode_range_suffix(item) else {
+        let range_suffix = if kind == MediaKind::Episode
+            && item
+                .extra
+                .get("IndexNumberEnd")
+                .is_some_and(|end| !end.is_null())
+        {
+            let Some(start) = item.number("IndexNumber").filter(|n| *n >= 0) else {
                 return BTreeSet::new();
             };
-            suffix
+            let Some(end) = episode_end(item, start) else {
+                return BTreeSet::new();
+            };
+            range_suffix(start, end)
         } else {
             String::new()
         };
@@ -221,58 +229,74 @@ impl MediaAlias {
     /// localized title or missing/inconsistent season-level provider metadata.
     /// Missing numbers must not be confused with season zero (specials).
     pub fn for_season(item: &MediaItem, series_group_id: &str) -> Option<Self> {
-        if item.item_type != BaseItemKind::Season {
-            return None;
-        }
-        let number = item.number("IndexNumber")?;
-        if number < 0 {
-            return None;
-        }
-        Some(Self {
-            provider: MediaProvider::SeriesGroup,
-            kind: MediaKind::Season,
-            provider_id: format!("{series_group_id}:season:{number}"),
-        })
+        (item.item_type == BaseItemKind::Season).then_some(())?;
+        Some(SeriesPosition::of(item)?.alias(series_group_id))
     }
 
-    /// Episode titles and episode-level provider metadata can differ between
-    /// localized copies. Use the matched series and explicit coordinates.
     pub fn for_episode(item: &MediaItem, series_group_id: &str) -> Option<Self> {
-        if item.item_type != BaseItemKind::Episode {
-            return None;
+        (item.item_type == BaseItemKind::Episode).then_some(())?;
+        Some(SeriesPosition::of(item)?.alias(series_group_id))
+    }
+}
+
+/// A child's coordinates can be read before its series has a merged ID.
+#[derive(Clone, Copy)]
+pub enum SeriesPosition {
+    Season(i64),
+    Episode { season: i64, start: i64, end: i64 },
+}
+
+impl SeriesPosition {
+    pub fn of(item: &MediaItem) -> Option<Self> {
+        let number = || item.number("IndexNumber").filter(|n| *n >= 0);
+        match item.item_type {
+            BaseItemKind::Season => Some(Self::Season(number()?)),
+            BaseItemKind::Episode => {
+                let season = item.number("ParentIndexNumber").filter(|n| *n >= 0)?;
+                let start = number()?;
+                Some(Self::Episode {
+                    season,
+                    start,
+                    end: episode_end(item, start)?,
+                })
+            }
+            _ => None,
         }
-        let season = item.number("ParentIndexNumber")?;
-        let episode = item.number("IndexNumber")?;
-        if season < 0 || episode < 0 {
-            return None;
-        }
-        let range_suffix = Self::episode_range_suffix(item)?;
-        Some(Self {
-            provider: MediaProvider::SeriesGroup,
-            kind: MediaKind::Episode,
-            provider_id: format!(
-                "{series_group_id}:season:{season}:episode:{episode}{range_suffix}"
-            ),
-        })
     }
 
-    /// A combined episode is not a playback substitute for its first episode.
-    /// Preserve legacy single-episode keys, but qualify ranges on every alias.
-    fn episode_range_suffix(item: &MediaItem) -> Option<String> {
-        let end = item.extra.get("IndexNumberEnd");
-        let Some(end) = end.filter(|value| !value.is_null()) else {
-            return Some(String::new());
+    pub fn alias(self, series: &str) -> MediaAlias {
+        let (kind, provider_id) = match self {
+            Self::Season(number) => (MediaKind::Season, format!("{series}:season:{number}")),
+            Self::Episode { season, start, end } => {
+                let range = range_suffix(start, end);
+                (
+                    MediaKind::Episode,
+                    format!("{series}:season:{season}:episode:{start}{range}"),
+                )
+            }
         };
-        let end = end.as_i64()?;
-        let start = item.number("IndexNumber")?;
-        if start < 0 || end < start {
-            return None;
+        MediaAlias {
+            provider: MediaProvider::SeriesGroup,
+            kind,
+            provider_id,
         }
-        Some(if end == start {
-            String::new()
-        } else {
-            format!(":range:{start}-{end}")
-        })
+    }
+}
+
+fn episode_end(item: &MediaItem, start: i64) -> Option<i64> {
+    match item.extra.get("IndexNumberEnd") {
+        Some(end) if !end.is_null() => end.as_i64().filter(|end| *end >= start),
+        _ => Some(start),
+    }
+}
+
+/// A combined episode is not a playback substitute for its first episode.
+/// Preserve legacy single-episode keys, but qualify ranges on every alias.
+fn range_suffix(start: i64, end: i64) -> String {
+    if end == start {
+        String::new()
+    } else {
+        format!(":range:{start}-{end}")
     }
 }
 

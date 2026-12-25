@@ -4,9 +4,9 @@
 //! one build between readers. Everybody with the same access uses the same
 //! listing, with their own watched state on top ([`shared`]).
 //!
-//! What a query means, how listings are stored and how the index answers from
-//! them is the `jellyswarrm-catalog` crate, which knows nothing of servers or
-//! requests. See `../../DATA_FLOW.md`.
+//! `jellyswarrm-index` selects rows from authorized library copies and maps
+//! viewer progress onto the merged rows. `jellyswarrm-catalog` stores listings
+//! and answers searches on them. See `../../DATA_FLOW.md`.
 mod build;
 mod episode_queue;
 mod fetch;

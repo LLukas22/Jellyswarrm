@@ -7,7 +7,9 @@ use crate::{
     servers::{compare_routes, Server},
 };
 use jellyswarrm_catalog::{CatalogItem, ItemPresentation};
-use jellyswarrm_media::{BaseItemKind, MediaAlias, MediaItem, MediaKind, VirtualItemId};
+use jellyswarrm_media::{
+    merge_playback_user_data, BaseItemKind, MediaAlias, MediaItem, MediaKind, VirtualItemId,
+};
 
 #[derive(Debug, Clone)]
 pub(crate) struct TaggedMediaItem {
@@ -63,21 +65,22 @@ impl MediaDedupPlan {
     fn collapse(self, merged_ids: &HashMap<VirtualItemId, VirtualItemId>) -> Vec<CatalogItem> {
         self.joined(merged_ids, |member| member.item.id.as_str().into())
             .into_iter()
-            .flat_map(|group| group.collapse(merged_ids, false))
+            .flat_map(|group| group.collapse(merged_ids, false).0)
             .collect()
     }
 }
 
 impl<T> MediaDedupPlan<T> {
-    pub(crate) fn group(
-        items: impl ExactSizeIterator<Item = (T, std::collections::BTreeSet<MediaAlias>, String)>,
+    pub(crate) fn group<A: IntoIterator<Item = MediaAlias>>(
+        items: impl ExactSizeIterator<Item = (T, A, String)>,
     ) -> Self {
         let mut sets = DisjointSets::new(items.len());
         let mut alias_owners = HashMap::new();
         let mut fallback_owners = HashMap::new();
         let mut members = Vec::with_capacity(items.len());
         for (index, (item, aliases, fallback)) in items.enumerate() {
-            let has_aliases = !aliases.is_empty();
+            let mut aliases = aliases.into_iter().peekable();
+            let has_aliases = aliases.peek().is_some();
             if has_aliases {
                 for alias in aliases {
                     if let Some(owner) = alias_owners.insert(alias, index) {
@@ -152,35 +155,35 @@ impl<T> CatalogGroup<T> {
     }
 
     pub(crate) fn try_load<E>(
-        self,
-        load: impl FnMut(T) -> Result<TaggedMediaItem, E>,
+        &self,
+        load: impl FnMut(&T) -> Result<TaggedMediaItem, E>,
     ) -> Result<CatalogGroup<TaggedMediaItem>, E> {
         Ok(CatalogGroup {
             has_media_aliases: self.has_media_aliases,
-            members: self
-                .members
-                .into_iter()
-                .map(load)
-                .collect::<Result<_, _>>()?,
+            members: self.members.iter().map(load).collect::<Result<_, _>>()?,
         })
     }
 }
 
 impl CatalogGroup<TaggedMediaItem> {
+    /// If collapsed, return the preferred copy so shared progress uses the same route.
     pub(crate) fn collapse(
         self,
         merged_ids: &HashMap<VirtualItemId, VirtualItemId>,
         retain_titles: bool,
-    ) -> Vec<CatalogItem> {
+    ) -> (Vec<CatalogItem>, Option<usize>) {
         let merged = self.stable(merged_ids, |member| member.item.id.as_str().into());
-        let servers: HashSet<_> = self.members.iter().map(|m| m.server.id).collect();
-        let is_unambiguous = servers.len() == self.members.len()
-            || self
-                .members
+        let Some(merged) = merged.filter(|_| {
+            let mut servers = HashSet::new();
+            self.members
                 .iter()
-                .all(|member| member.item.item_type == BaseItemKind::Episode);
-        let Some(merged) = merged.filter(|_| is_unambiguous) else {
-            return label_duplicate_group(self.members);
+                .all(|member| member.item.item_type == BaseItemKind::Episode)
+                || self
+                    .members
+                    .iter()
+                    .all(|member| servers.insert(member.server.id))
+        }) else {
+            return (label_duplicate_group(self.members), None);
         };
         let presentation = if retain_titles && self.members.len() > 1 {
             let titles = self
@@ -191,14 +194,15 @@ impl CatalogGroup<TaggedMediaItem> {
         } else {
             ItemPresentation::Original
         };
-        vec![CatalogItem {
-            item: merge_media_group(self.members, merged.as_str()),
-            presentation,
-        }]
+        let (item, best) = merge_media_group(self.members, merged.as_str());
+        (vec![CatalogItem { item, presentation }], Some(best))
     }
 }
 
-pub(crate) fn merge_media_group(mut members: Vec<TaggedMediaItem>, group_id: &str) -> MediaItem {
+pub(crate) fn merge_media_group(
+    mut members: Vec<TaggedMediaItem>,
+    group_id: &str,
+) -> (MediaItem, usize) {
     let advertises_versions = members.iter().any(|member| {
         MediaKind::from_item_kind(&member.item.item_type)
             .is_some_and(|kind| kind.has_media_sources())
@@ -227,48 +231,7 @@ pub(crate) fn merge_media_group(mut members: Vec<TaggedMediaItem>, group_id: &st
     if advertises_versions {
         best.item.media_source_count = Some(media_source_count);
     }
-    best.item
-}
-
-/// Preserve the preferred copy's non-playback preferences, but take playback
-/// fields together from the most recently played copy. In particular, a newer
-/// completion (zero position) must beat an older, partially watched version.
-/// Older servers can omit LastPlayedDate; only then use evidence of playback
-/// as a fallback, keeping the preferred copy on ties. The returned index
-/// identifies the winner when the preferred copy is candidate zero.
-pub(crate) fn merge_playback_user_data<'a>(
-    base: &mut Option<jellyswarrm_media::UserData>,
-    candidates: impl IntoIterator<Item = Option<&'a jellyswarrm_media::UserData>>,
-) -> usize {
-    let mut selected = 0;
-    fn rank(
-        data: &jellyswarrm_media::UserData,
-    ) -> (Option<chrono::DateTime<chrono::FixedOffset>>, bool) {
-        (
-            data.last_played_date
-                .as_deref()
-                .and_then(|date| chrono::DateTime::parse_from_rfc3339(date).ok()),
-            data.played || data.play_count > 0 || data.playback_position_ticks > 0,
-        )
-    }
-
-    for (index, candidate) in candidates.into_iter().enumerate() {
-        let Some(candidate) = candidate else { continue };
-        let Some(current) = base else {
-            selected = index;
-            *base = Some(candidate.clone());
-            continue;
-        };
-        if rank(candidate) > rank(current) {
-            selected = index;
-            current.playback_position_ticks = candidate.playback_position_ticks;
-            current.play_count = candidate.play_count;
-            current.played = candidate.played;
-            current.played_percentage = candidate.played_percentage;
-            current.last_played_date = candidate.last_played_date.clone();
-        }
-    }
-    selected
+    (best.item, best_index)
 }
 
 fn label_duplicate_group(group: Vec<TaggedMediaItem>) -> Vec<CatalogItem> {

@@ -23,7 +23,7 @@
 mod records;
 
 use crate::CatalogError;
-use jellyswarrm_media::{MediaItem, UserData};
+use jellyswarrm_media::{MediaItem, PersonalData};
 pub(crate) use records::{Handle, Records};
 use serde_json::{Map, Value};
 use std::{
@@ -64,7 +64,7 @@ pub(crate) struct PendingEntry {
     /// What this listing shows differently, as a JSON object.
     pub(crate) overlay: Option<(Encoded, u64)>,
     /// What the viewer did with it, if anything.
-    pub(crate) personal: Option<Arc<UserData>>,
+    pub(crate) personal: Option<Arc<PersonalData>>,
 }
 
 /// The store's compression dictionary, trained on the first items it saw.
@@ -228,7 +228,7 @@ impl ItemStore {
     /// presents differently, so that other listings still share the record.
     pub fn prepare(
         &self,
-        items: impl IntoIterator<Item = (MediaItem, Option<UserData>)>,
+        items: impl IntoIterator<Item = (MediaItem, Option<PersonalData>)>,
         renamed: impl Fn(&MediaItem) -> Map<String, Value>,
     ) -> Result<PreparedItems, CatalogError> {
         items

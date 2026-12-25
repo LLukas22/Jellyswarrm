@@ -184,7 +184,9 @@ async fn mount_user_data(f: &Fixture, data: [Value; 2]) {
             .mount(upstream)
             .await;
         Mock::given(method("GET"))
-            .and(path("/Items"))
+            .and(wiremock::matchers::path_regex(
+                "^/(Items|UserItems/Resume)$",
+            ))
             .respond_with(
                 ResponseTemplate::new(200)
                     .set_body_json(json!({"Items":[item],"TotalRecordCount":1,"StartIndex":0})),

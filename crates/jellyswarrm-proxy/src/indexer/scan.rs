@@ -6,6 +6,7 @@
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 use jellyswarrm_catalog::ResponseShape;
+use jellyswarrm_index::BackendIds;
 use jellyswarrm_media::{ItemsResponseVariants, MediaItem};
 use tokio::{sync::Semaphore, task::JoinHandle};
 use tracing::{debug, error};
@@ -52,27 +53,6 @@ pub(crate) struct Scan<'a> {
     /// The caller's token for translated delivery URLs.
     pub(crate) token: Option<String>,
     pub(crate) pages: Pages,
-}
-
-/// The backend's own IDs of an item and of what it belongs to. Translation
-/// replaces them.
-#[derive(Default)]
-pub(crate) struct BackendIds {
-    pub(crate) id: String,
-    pub(crate) series: Option<String>,
-    pub(crate) season: Option<String>,
-    pub(crate) parent: Option<String>,
-}
-
-impl BackendIds {
-    fn of(item: &MediaItem) -> Self {
-        Self {
-            id: item.id.clone(),
-            series: item.series_id.clone(),
-            season: item.season_id.clone(),
-            parent: item.parent_id.clone(),
-        }
-    }
 }
 
 impl Scan<'_> {

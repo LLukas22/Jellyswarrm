@@ -9,9 +9,10 @@
 //! [`super::read`] decides which listing a request needs and whether it is
 //! already cached; [`super::snapshots`] runs one build per listing and keeps
 //! the result.
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 use jellyswarrm_catalog::{ItemList, ItemNamePolicy, ResponseShape, SortKey, StoredListing};
+use jellyswarrm_index::RowMap;
 
 use crate::{
     error::ApplicationError,
@@ -70,6 +71,11 @@ pub(super) async fn listing(
     if let Some(shared) = shared::listing(state, &request, &requests, &reader, generation).await? {
         return Ok(shared);
     }
+    // A speculative build must not fall through to a personal read or an
+    // upstream scan if sharing failed (for example after an access change).
+    if reader.policy.only_indexed {
+        return Err(ApplicationError::NotIndexed);
+    }
     let fetched = fetch_rows(requests, &Arc::new(reader.clone())).await?;
     let built = build(state, &request, fetched, reader, generation).await?;
     Ok(SnapshotResponse {
@@ -83,10 +89,8 @@ pub(super) async fn listing(
 pub(super) struct Built {
     pub(super) listing: StoredListing,
     pub(super) report: CatalogReport,
-    /// By row.
-    pub(super) order: Vec<usize>,
-    /// The items that decide the watched state of a merged one, the best first.
-    pub(super) copies: HashMap<usize, Vec<usize>>,
+    /// Only shared listings need to map progress back to their inputs.
+    pub(super) rows: Option<RowMap>,
     /// Set if this is for everybody and copies were merged.
     pub(super) published: Option<Published>,
 }
@@ -120,12 +124,11 @@ pub(super) async fn build(
             .collect();
         let rows = interleave_sources(rows, |(_, key): &(_, SortKey)| key.is_live_tv_view());
         let start_id = reader.policy.episode_start_id.as_deref();
-        let (listing, order) = finish(items, rows, &reader.policy, start_id, shape);
+        let (listing, rows) = finish(items, rows, &reader, start_id, shape, Vec::new());
         Built {
             listing,
             report,
-            order,
-            copies: HashMap::new(),
+            rows,
             published: None,
         }
     })
@@ -141,17 +144,20 @@ pub(super) async fn name_policy(state: &Services) -> ItemNamePolicy {
 }
 
 /// Order the collected `rows`, apply the window the build itself is limited
-/// to and index them if the listing can answer other reads. Returns the item in
-/// each row, too.
+/// to and index them if the listing can answer other reads.
 pub(super) fn finish(
     items: ItemList,
     mut rows: Vec<(usize, SortKey)>,
-    policy: &CatalogRequestPolicy,
+    reader: &RowReader,
     start_id: Option<&str>,
     shape: ResponseShape,
-) -> (StoredListing, Vec<usize>) {
+    rewrites: Vec<Vec<usize>>,
+) -> (StoredListing, Option<RowMap>) {
+    let policy = &reader.policy;
     let total = policy.sort.arrange(&mut rows, start_id, policy.pagination);
-    let order = rows.iter().map(|(item, _)| *item).collect();
+    let origins = reader
+        .for_everybody
+        .then(|| RowMap::new(items.len(), rows.iter().map(|(item, _)| *item), rewrites));
     let listing = items.finish(rows, total, shape, policy.search.clone());
-    (listing, order)
+    (listing, origins)
 }

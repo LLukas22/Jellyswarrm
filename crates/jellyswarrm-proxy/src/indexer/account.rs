@@ -1,10 +1,11 @@
 //! One backend account: who uses it, what it may see and what it has watched.
 //!
 //! The watched state is the only part of a library that differs between
-//! accounts with the same access. It is loaded once somebody uses the account,
-//! and kept current by the changes its own connection announces.
+//! accounts with the same access. It is loaded on the first read that needs it,
+//! then kept current by the changes its own connection announces.
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    fmt::Write,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, PoisonError, RwLock,
@@ -13,18 +14,18 @@ use std::{
 };
 
 use http::StatusCode;
-use jellyswarrm_media::UserData;
+use jellyswarrm_index::{access::View, WatchedItems};
+use jellyswarrm_media::{PersonalData, UserData};
 use tokio::sync::watch;
 
 use super::{
     lock, next_revision,
-    plan::View,
     scan::{Pages, Scan},
     socket::Event,
     ItemId,
 };
 use crate::{
-    auth::service::AuthorizationSession, error::ApplicationError,
+    auth::service::AuthorizationSession, domain::user_id::UserId, error::ApplicationError,
     media::storage::ReconciliationGeneration, servers::Server, services::Services,
 };
 
@@ -33,6 +34,10 @@ use crate::{
 pub(super) const ACTIVE_FOR: Duration = Duration::from_secs(3600);
 /// How long after a failure to ask for the watched state again.
 const RETRY_AFTER: Duration = Duration::from_secs(10);
+/// Keep request URLs short. After a few distinct windows, use the same
+/// filtered history as a personal sort, bounding calls for deep scrolling.
+const IDS_PER_BATCH: usize = 100;
+const MAX_BATCHES: usize = 3;
 /// Jellyfin announces a change of the watched state within half a second.
 const ANNOUNCED_WITHIN: Duration = Duration::from_secs(3);
 
@@ -43,21 +48,62 @@ pub(crate) struct Watched {
     pub(crate) version: u64,
     /// Without `Key` and `ItemId`, which are the item's. Items that the account
     /// never touched are left out.
-    items: HashMap<ItemId, Arc<UserData>>,
+    pub(crate) items: WatchedItems,
+    /// Absent once a history query covers the whole account.
+    pages: Option<PagesRead>,
+}
+
+#[derive(Clone, Default)]
+struct PagesRead {
+    /// Includes items with no personal state, so overlaps are free.
+    known: HashSet<ItemId>,
+    batches: usize,
+}
+
+impl PagesRead {
+    /// None selects filtered history. An empty batch is a cache hit.
+    fn missing(pages: Option<&Self>, ids: &[ItemId]) -> Option<Vec<ItemId>> {
+        let remaining = MAX_BATCHES - pages.map_or(0, |p| p.batches);
+        let mut missing = Vec::new();
+        for &id in ids {
+            if pages.is_some_and(|p| p.known.contains(&id)) {
+                continue;
+            }
+            if missing.len() == remaining * IDS_PER_BATCH {
+                return None;
+            }
+            missing.push(id);
+        }
+        Some(missing)
+    }
 }
 
 impl Watched {
-    pub(super) fn iter(&self) -> impl Iterator<Item = (&ItemId, &Arc<UserData>)> {
+    pub(crate) fn complete(&self) -> bool {
+        self.pages.is_none()
+    }
+
+    /// The aggregate depends on both episode changes and library membership.
+    fn invalidate_counts(&mut self) {
+        if let Some(pages) = &mut self.pages {
+            self.items.retain(|id, data| {
+                if data.unplayed_item_count.is_none() {
+                    return true;
+                }
+                pages.known.remove(id);
+                false
+            });
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&ItemId, &Arc<PersonalData>)> {
         self.items.iter()
     }
 }
 
-fn state_only(state: UserData) -> Arc<UserData> {
-    Arc::new(UserData {
-        key: None,
-        item_id: None,
-        ..state
-    })
+fn state_only(state: UserData) -> Arc<PersonalData> {
+    Arc::new(state.into())
 }
 
 /// What of an account can change.
@@ -92,7 +138,10 @@ pub(super) struct Account {
     /// The backend's ID of the account.
     pub(super) id: String,
     session: RwLock<AuthorizationSession>,
-    used: Mutex<Option<Instant>>,
+    /// A stored login can supply the initial shared scan. It says nothing
+    /// about which local viewers have requested a catalog since startup.
+    pub(super) saved_use: Option<Instant>,
+    used: Mutex<HashMap<UserId, Instant>>,
     /// What it may see. `None` if that is not known.
     view: RwLock<Option<Arc<View>>>,
     /// The last view that was known.
@@ -150,24 +199,40 @@ struct Loaded {
 }
 
 impl Loaded {
+    fn fresh(&self, connected: bool, fresh_for: Duration) -> bool {
+        !self.stale && (connected || self.at.elapsed() < fresh_for)
+    }
+
     /// Returns whether favorites or ratings are among the changes.
     fn apply(&mut self, changes: &[UserData]) -> bool {
         let mut rated = false;
-        if !changes.is_empty() {
-            Arc::make_mut(&mut self.watched).version = next_revision();
+        if changes.is_empty() {
+            return self.stale;
         }
-        let items = &mut Arc::make_mut(&mut self.watched).items;
+        let watched = Arc::make_mut(&mut self.watched);
+        watched.version = next_revision();
+        watched.invalidate_counts();
+        let items = &mut watched.items;
         for change in changes {
             let Some(id) = change.item_id.as_deref().map(ItemId::new) else {
                 self.stale = true;
                 continue;
             };
+            if watched
+                .pages
+                .as_ref()
+                .is_some_and(|p| !p.known.contains(&id))
+            {
+                rated = true;
+                continue;
+            }
             let before = if is_blank(change) {
                 items.remove(&id)
             } else {
                 items.insert(id, state_only(change.clone()))
             };
-            rated |= ratings(before.as_deref()) != ratings(Some(change));
+            rated |=
+                ratings(before.as_deref()) != (change.is_favorite, change.likes, change.rating);
         }
         // There is no telling what else changed.
         rated || self.stale
@@ -175,11 +240,12 @@ impl Loaded {
 }
 
 impl Account {
-    pub(super) fn new(session: AuthorizationSession, used: Option<Instant>) -> Self {
+    pub(super) fn new(session: AuthorizationSession, saved_use: Option<Instant>) -> Self {
         Self {
             id: session.original_user_id.clone(),
             session: RwLock::new(session),
-            used: Mutex::new(used),
+            saved_use,
+            used: Mutex::default(),
             view: RwLock::default(),
             known_view: Mutex::default(),
             access_since: Mutex::default(),
@@ -221,15 +287,36 @@ impl Account {
     }
 
     /// Note a use by a client. Returns whether the account was idle.
-    pub(super) fn touch(&self) -> bool {
+    pub(super) fn touch(&self, viewer: &UserId) -> bool {
         let mut used = lock(&self.used);
-        let idle = used.is_none_or(|used| used.elapsed() >= ACTIVE_FOR);
-        *used = Some(Instant::now());
+        let idle = used.values().all(|at| at.elapsed() >= ACTIVE_FOR);
+        let now = Instant::now();
+        if let Some(at) = used.get_mut(viewer) {
+            *at = now;
+        } else {
+            used.insert(viewer.clone(), now);
+        }
         idle
     }
 
+    #[cfg(test)]
+    pub(super) fn go_idle(&self) {
+        for at in lock(&self.used).values_mut() {
+            *at -= ACTIVE_FOR;
+        }
+    }
+
     pub(super) fn last_used(&self) -> Option<Instant> {
-        *lock(&self.used)
+        lock(&self.used).values().copied().max()
+    }
+
+    pub(super) fn recent_viewers(&self, within: Duration, viewers: &mut HashMap<UserId, Instant>) {
+        let mut used = lock(&self.used);
+        used.retain(|_, at| at.elapsed() < ACTIVE_FOR);
+        for (viewer, &at) in used.iter().filter(|(_, at)| at.elapsed() < within) {
+            let last = viewers.entry(viewer.clone()).or_insert(at);
+            *last = (*last).max(at);
+        }
     }
 
     pub(super) fn is_active(&self) -> bool {
@@ -253,6 +340,7 @@ impl Account {
             let known = lock(&self.known_view).replace(Arc::clone(view));
             if known.is_some_and(|known| !known.has_same_access(view)) {
                 *lock(&self.access_since) = Some(as_of);
+                self.mark_stale();
                 self.changed(Topic::Access);
             }
         }
@@ -308,6 +396,15 @@ impl Account {
     }
 
     pub(super) fn changed(&self, topic: Topic) {
+        if topic == Topic::Items {
+            if let Some(loaded) = &mut lock(&self.watched).loaded {
+                if !loaded.watched.complete() {
+                    let watched = Arc::make_mut(&mut loaded.watched);
+                    watched.invalidate_counts();
+                    watched.version = next_revision();
+                }
+            }
+        }
         self.revisions[topic as usize].store(next_revision(), Ordering::Release);
     }
 
@@ -341,6 +438,7 @@ impl Account {
             // It may see less than before, also if nobody can tell for now.
             Event::Permissions => {
                 self.await_plan();
+                self.mark_stale();
                 self.changed(Topic::Access);
                 true
             }
@@ -437,59 +535,186 @@ impl Account {
         });
     }
 
+    pub(super) fn cached_watched(&self, fresh_for: Duration) -> Option<Arc<Watched>> {
+        if !self.expecting.borrow().changes.is_empty() {
+            return None;
+        }
+        let watched = lock(&self.watched);
+        let loaded = watched.loaded.as_ref()?;
+        (loaded.fresh(self.is_connected(), fresh_for) && loaded.watched.complete())
+            .then(|| Arc::clone(&loaded.watched))
+    }
+
     /// The account's current watched state, loaded if it is not known.
     /// Without a connection it is loaded again after `fresh_for`.
-    pub(super) async fn watched(
+    pub(super) async fn watched_for(
         &self,
         state: &Services,
         server: &Server,
         fresh_for: Duration,
+        ids: Option<&[ItemId]>,
     ) -> Result<Arc<Watched>, ApplicationError> {
         self.await_announcements().await;
         let _loading = self.loading.lock().await;
-        {
+        let missing = {
             let mut watched = lock(&self.watched);
-            if let Some(loaded) = &watched.loaded {
-                let current = self.is_connected() || loaded.at.elapsed() < fresh_for;
-                if current && !loaded.stale {
-                    return Ok(Arc::clone(&loaded.watched));
-                }
+            let current = watched
+                .loaded
+                .as_ref()
+                .filter(|l| l.fresh(self.is_connected(), fresh_for));
+            if let Some(loaded) = current.filter(|l| l.watched.complete()) {
+                return Ok(Arc::clone(&loaded.watched));
             }
-            // Many can be waiting for the load that failed.
-            let failed = watched.failed.take_if(|at| at.elapsed() >= RETRY_AFTER);
-            if failed.is_none() && watched.failed.is_some() {
+            let pages = current.and_then(|l| l.watched.pages.as_ref());
+            let missing = ids.and_then(|ids| PagesRead::missing(pages, ids));
+            if let (Some(loaded), Some([])) = (current, missing.as_deref()) {
+                return Ok(Arc::clone(&loaded.watched));
+            }
+            if watched.failed.is_some_and(|at| at.elapsed() < RETRY_AFTER) {
                 return Err(ApplicationError::NotIndexed);
             }
+            watched.failed = None;
             watched.news.clear();
             watched.missed = false;
-        }
+            missing
+        };
         let at = Instant::now();
-        let items = self.load(state, server).await.inspect_err(|error| {
+        let items = match &missing {
+            Some(ids) if ids.len() <= IDS_PER_BATCH => self.load_ids(state, server, ids).await,
+            Some(ids) => {
+                let batches = ids
+                    .chunks(IDS_PER_BATCH)
+                    .map(|ids| self.load_ids(state, server, ids));
+                futures_util::future::try_join_all(batches)
+                    .await
+                    .map(|batches| batches.into_iter().flatten().collect())
+            }
+            None => self.load(state, server).await,
+        }
+        .inspect_err(|error| {
             tracing::debug!(server = %server.name, "Could not load watched state: {error}");
             lock(&self.watched).failed = Some(Instant::now());
             self.note_failure(error);
         })?;
         let mut watched = lock(&self.watched);
-        // What is already known keeps its version.
-        let known = watched.loaded.as_ref().map(|loaded| &loaded.watched);
-        let known = known.filter(|known| known.items == items).cloned();
-        let mut loaded = Loaded {
-            watched: known.unwrap_or_else(|| {
-                let version = next_revision();
-                Arc::new(Watched { version, items })
-            }),
-            at,
-            stale: watched.missed,
+        let mut loaded = if let Some(ids) = missing {
+            let prior = watched
+                .loaded
+                .take()
+                .filter(|l| !l.watched.complete() && l.fresh(self.is_connected(), fresh_for));
+            let mut loaded = prior.unwrap_or_else(|| Loaded {
+                watched: Arc::new(Watched {
+                    version: 0,
+                    items: WatchedItems::new(),
+                    pages: Some(PagesRead::default()),
+                }),
+                at,
+                stale: false,
+            });
+            let data = Arc::make_mut(&mut loaded.watched);
+            let pages = data
+                .pages
+                .as_mut()
+                .expect("complete histories returned above");
+            pages.batches += ids.len().div_ceil(IDS_PER_BATCH);
+            pages.known.extend(ids);
+            data.items.extend(items);
+            data.version = next_revision();
+            loaded.stale = watched.missed;
+            loaded
+        } else {
+            // Reuse a complete version only when the full state is identical.
+            let known = watched.loaded.as_ref().map(|loaded| &loaded.watched);
+            let known = known
+                .filter(|known| known.complete() && known.items == items)
+                .cloned();
+            Loaded {
+                watched: known.unwrap_or_else(|| {
+                    Arc::new(Watched {
+                        version: next_revision(),
+                        items,
+                        pages: None,
+                    })
+                }),
+                at,
+                stale: watched.missed,
+            }
         };
         loaded.apply(&std::mem::take(&mut watched.news));
         let current = Arc::clone(&loaded.watched);
+        let incomplete = current.pages.as_ref().is_some_and(|pages| {
+            loaded.stale || ids.is_none_or(|ids| !ids.iter().all(|id| pages.known.contains(id)))
+        });
         let before = watched.loaded.replace(loaded);
         drop(watched);
         if before.is_some_and(|before| before.watched.version != current.version) {
             self.changed(Topic::UserData);
             self.changed(Topic::Ratings);
         }
+        if incomplete {
+            return Err(ApplicationError::NotIndexed);
+        }
         Ok(current)
+    }
+
+    /// Decode just the requested IDs and their personal fields.
+    async fn load_ids(
+        &self,
+        state: &Services,
+        server: &Server,
+        ids: &[ItemId],
+    ) -> Result<WatchedItems, ApplicationError> {
+        #[derive(serde::Deserialize)]
+        struct Page {
+            #[serde(rename = "Items", alias = "items")]
+            items: Vec<Item>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Item {
+            #[serde(rename = "Id", alias = "id")]
+            id: String,
+            #[serde(rename = "UserData", alias = "userData")]
+            data: Option<PersonalData>,
+        }
+        let mut pending: HashSet<_> = ids.iter().copied().collect();
+        let mut query = String::with_capacity(pending.len() * 33);
+        for id in &pending {
+            if !query.is_empty() {
+                query.push(',');
+            }
+            write!(query, "{id}").expect("writing to a string");
+        }
+        let request = super::get(
+            &self.session(),
+            server,
+            "Items",
+            &[
+                ("Ids", &query),
+                ("EnableUserData", "true"),
+                ("EnableImages", "false"),
+                ("EnableTotalRecordCount", "false"),
+                ("Limit", &pending.len().to_string()),
+            ],
+        );
+        let permits = state.indexer.scan_permits(server.id);
+        let _permit = permits.acquire().await;
+        let timeout = Duration::from_secs(state.config.read().await.timeout.clamp(1, 300));
+        let fetch = crate::upstream::execute_json_request(&state.reqwest_client, request);
+        let page: Page = tokio::time::timeout(timeout, fetch).await??;
+        let mut items = WatchedItems::new();
+        for item in page.items {
+            let id = ItemId::new(&item.id);
+            if !pending.remove(&id) {
+                return Err(ApplicationError::NotIndexed);
+            }
+            if let Some(data) = item.data.filter(|d| *d != PersonalData::default()) {
+                items.insert(id, Arc::new(data));
+            }
+        }
+        if !pending.is_empty() {
+            return Err(ApplicationError::NotIndexed);
+        }
+        Ok(items)
     }
 
     /// Ask only for items with a state. Few of a large library have one.
@@ -497,7 +722,7 @@ impl Account {
         &self,
         state: &Services,
         server: &Server,
-    ) -> Result<HashMap<ItemId, Arc<UserData>>, ApplicationError> {
+    ) -> Result<HashMap<ItemId, Arc<PersonalData>>, ApplicationError> {
         let session = &self.session();
         // Jellyfin only lists people when asked for them.
         let queries = [
@@ -551,7 +776,7 @@ impl Account {
     }
 }
 
-fn ratings(state: Option<&UserData>) -> (bool, Option<bool>, Option<f64>) {
+fn ratings(state: Option<&PersonalData>) -> (bool, Option<bool>, Option<f64>) {
     state.map_or((false, None, None), |state| {
         (state.is_favorite, state.likes, state.rating)
     })

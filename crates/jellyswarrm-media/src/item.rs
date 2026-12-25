@@ -396,44 +396,95 @@ pub struct ExternalUrl {
     pub url: Option<String>,
 }
 
-#[skip_serializing_none]
-#[multi_case_struct(pascal, camel)]
-#[derive(Debug, Default, Serialize, Deserialize, Clone, PartialEq)]
-pub struct UserData {
-    pub rating: Option<f64>,
-    pub likes: Option<bool>,
-    pub playback_position_ticks: i64,
-    pub play_count: i32,
-    pub is_favorite: bool,
-    pub played: bool,
-    pub key: Option<String>,
-    pub item_id: Option<String>,
-    pub played_percentage: Option<f64>,
-    pub last_played_date: Option<String>,
-    pub unplayed_item_count: Option<i32>,
+// Every wire field belongs to exactly one group. Only the latter two are
+// retained per viewer, and only playback moves between merged copies.
+macro_rules! user_data {
+    (shared { $($key:ident: $kt:ty,)* }
+     personal { $($own:ident: $ot:ty,)* }
+     playback { $($play:ident: $pt:ty,)* }) => {
+        #[skip_serializing_none]
+        #[multi_case_struct(pascal, camel)]
+        #[derive(Debug, Default, Serialize, Deserialize, Clone, PartialEq)]
+        pub struct UserData {
+            $(pub $key: $kt,)*
+            $(pub $own: $ot,)*
+            $(pub $play: $pt,)*
+        }
+
+        #[multi_case_struct(pascal, camel)]
+        #[derive(Debug, Default, Deserialize, Clone, PartialEq)]
+        pub struct PersonalData {
+            $(pub $own: $ot,)*
+            $(pub $play: $pt,)*
+        }
+
+        impl UserData {
+            pub fn take_personal(&mut self) -> Option<PersonalData> {
+                let data = PersonalData {
+                    $($own: std::mem::take(&mut self.$own),)*
+                    $($play: std::mem::take(&mut self.$play),)*
+                };
+                (data != PersonalData::default()).then_some(data)
+            }
+
+            pub fn put_personal(&mut self, data: &PersonalData) {
+                $(self.$own.clone_from(&data.$own);)*
+                $(self.$play.clone_from(&data.$play);)*
+            }
+        }
+
+        impl From<UserData> for PersonalData {
+            fn from(data: UserData) -> Self {
+                Self { $($own: data.$own,)* $($play: data.$play,)* }
+            }
+        }
+
+        playback!(UserData, $($play),*);
+        playback!(PersonalData, $($play),*);
+    };
 }
 
-impl UserData {
-    /// Leave this as it is for somebody who never touched the item, and return
-    /// what is different. `Key` and `ItemId` are the item's and stay.
-    pub fn take_personal(&mut self) -> Option<Self> {
-        let untouched = Self {
-            key: self.key.take(),
-            item_id: self.item_id.take(),
-            ..Self::default()
-        };
-        let personal = std::mem::replace(self, untouched);
-        (personal != Self::default()).then_some(personal)
-    }
+macro_rules! playback {
+    ($model:ty, $($field:ident),*) => {
+        impl Playback for $model {
+            fn copy_playback(&mut self, other: &Self) {
+                $(self.$field.clone_from(&other.$field);)*
+            }
 
-    /// Undo [`Self::take_personal`].
-    pub fn put_personal(&mut self, personal: &Self) {
-        *self = Self {
-            key: self.key.take(),
-            item_id: self.item_id.take(),
-            ..personal.clone()
-        };
+            fn rank(&self) -> PlaybackRank {
+                let date = self.last_played_date.as_deref()
+                    .and_then(|date| chrono::DateTime::parse_from_rfc3339(date).ok());
+                (date, self.played || self.play_count > 0 || self.playback_position_ticks > 0)
+            }
+        }
+    };
+}
+
+user_data! {
+    shared {
+        key: Option<String>,
+        item_id: Option<String>,
     }
+    personal {
+        rating: Option<f64>,
+        likes: Option<bool>,
+        is_favorite: bool,
+        unplayed_item_count: Option<i32>,
+    }
+    playback {
+        playback_position_ticks: i64,
+        play_count: i32,
+        played: bool,
+        played_percentage: Option<f64>,
+        last_played_date: Option<String>,
+    }
+}
+
+type PlaybackRank = (Option<chrono::DateTime<chrono::FixedOffset>>, bool);
+
+pub trait Playback {
+    fn rank(&self) -> PlaybackRank;
+    fn copy_playback(&mut self, other: &Self);
 }
 
 pub type ImageTags = std::collections::HashMap<String, String>;
@@ -465,4 +516,56 @@ fn without_nulls<T>(map: HashMap<String, Option<T>>) -> HashMap<String, T> {
     map.into_iter()
         .filter_map(|(key, value)| Some((key, value?)))
         .collect()
+}
+
+/// Preserve the preferred copy's non-playback preferences, but take playback
+/// fields together from the most recently played copy. In particular, a newer
+/// completion (zero position) must beat an older, partially watched version.
+/// Older servers can omit LastPlayedDate; only then use evidence of playback
+/// as a fallback, keeping the preferred copy on ties. The returned index
+/// identifies the winner when the preferred copy is candidate zero.
+pub fn merge_playback_user_data<'a, T: Playback + Clone + 'a>(
+    base: &mut Option<T>,
+    candidates: impl IntoIterator<Item = Option<&'a T>>,
+) -> usize {
+    let mut selected = 0;
+    for (index, candidate) in candidates.into_iter().enumerate() {
+        let Some(candidate) = candidate else { continue };
+        let Some(current) = base else {
+            selected = index;
+            *base = Some(candidate.clone());
+            continue;
+        };
+        if candidate.rank() > current.rank() {
+            selected = index;
+            current.copy_playback(candidate);
+        }
+    }
+    selected
+}
+
+#[cfg(test)]
+mod hydration_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn splitting_and_restoring_user_data_preserves_the_wire_shape() {
+        let mut wire = json!({"Key":"key","ItemId":"id","Played":false,"PlayCount":0,"PlaybackPositionTicks":0,"IsFavorite":false});
+        let mut data: UserData = serde_json::from_value(wire.clone()).unwrap();
+        assert!(data.take_personal().is_none());
+        assert_eq!(serde_json::to_value(&data).unwrap(), wire);
+        wire["Played"] = true.into();
+        wire["Likes"] = false.into();
+        wire["Rating"] = 4.5.into();
+        wire["PlayedPercentage"] = 100.0.into();
+        wire["LastPlayedDate"] = "2026-01-02T00:00:00Z".into();
+        wire["UnplayedItemCount"] = 0.into();
+        let mut personal: UserData = serde_json::from_value(wire.clone()).unwrap();
+        let overlay = personal.take_personal().unwrap();
+        assert_eq!(personal, data);
+        data.put_personal(&overlay);
+        assert_eq!(serde_json::to_value(data).unwrap(), wire);
+        assert!(size_of::<PersonalData>() < size_of::<UserData>());
+    }
 }

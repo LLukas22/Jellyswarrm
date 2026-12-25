@@ -6,6 +6,7 @@ use futures_util::StreamExt;
 use jellyswarrm_catalog::{
     CatalogEndpoint, ItemList, ItemStore, Pagination, ResponseShape, SortPolicy,
 };
+use jellyswarrm_index::Answer;
 use jellyswarrm_media::{ItemsResponseVariants, ServerId, VirtualItemId};
 use tokio::task::JoinSet;
 use tracing::{error, info, warn};
@@ -27,7 +28,7 @@ use crate::{
     indexer::{
         blocking,
         scan::{self, Pages, PartialReason, Scan},
-        Answer, Found,
+        Found,
     },
     libraries::service::DiscoveredLibrary,
     protocol::{
@@ -229,7 +230,7 @@ pub(super) async fn read_answer(
 ) -> Result<Rows, ApplicationError> {
     let reader = Arc::new(reader.clone());
     let mut rows = Rows::new(ItemList::new(Arc::clone(&store)));
-    let pages = futures_util::stream::iter(answer.pages()).map(|page| {
+    let pages = futures_util::stream::iter(answer.pages(scan::PAGE_SIZE)).map(|page| {
         let (answer, reader) = (Arc::clone(&answer), Arc::clone(&reader));
         let (store, server) = (Arc::clone(&store), server.to_owned());
         blocking(move || reader.read(&store, &server, answer.items(&page)?))
@@ -256,9 +257,6 @@ async fn fetch_source_rows(
         }
     }
     let mut rows = Rows::new(ItemList::new(Arc::clone(&store)));
-    if reader.policy.only_indexed {
-        return Err(ApplicationError::NotIndexed);
-    }
     if let Some(items) = source.window().await? {
         let shape = ResponseShape::of(&items);
         rows.extend(reader.read(&store, &server, items.into_items())?);

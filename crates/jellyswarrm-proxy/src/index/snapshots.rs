@@ -342,11 +342,20 @@ impl Snapshot {
         }
     }
 
-    /// The listing with everything that its viewer did until `revision`. If
-    /// that is not known `within` this time, it shows what is.
-    pub(super) async fn view(&self, state: &Services, revision: u64, within: Duration) -> View {
+    pub(super) fn is_shared(&self) -> bool {
+        self.viewed.is_some()
+    }
+
+    /// Without a wait budget, use only history already in memory.
+    pub(super) async fn view(
+        &self,
+        state: &Services,
+        revision: u64,
+        within: Option<Duration>,
+        positions: Option<&[usize]>,
+    ) -> View {
         let view = match &self.viewed {
-            Some(viewed) => viewed.view(state, revision, within).await,
+            Some(viewed) => viewed.view(state, revision, within, positions).await,
             None => None,
         };
         view.unwrap_or_else(|| self.built())

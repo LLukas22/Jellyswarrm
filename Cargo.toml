@@ -1,5 +1,11 @@
 [workspace]
-members = ["crates/jellyswarrm-proxy", "crates/jellyswarrm-macros", "crates/jellyfin-api", "crates/jellyswarrm-media", "crates/jellyswarrm-catalog",
+members = [
+    "crates/jellyfin-api",
+    "crates/jellyswarrm-catalog",
+    "crates/jellyswarrm-index",
+    "crates/jellyswarrm-macros",
+    "crates/jellyswarrm-media",
+    "crates/jellyswarrm-proxy",
 ]
 resolver = "2"
 
@@ -73,6 +79,7 @@ syn = { version = "2.0.111", features = ["full", "extra-traits"] }
 # Workspace crates
 jellyfin-api = { path = "crates/jellyfin-api" }
 jellyswarrm-catalog = { path = "crates/jellyswarrm-catalog" }
+jellyswarrm-index = { path = "crates/jellyswarrm-index" }
 jellyswarrm-macros = { path = "crates/jellyswarrm-macros" }
 jellyswarrm-media = { path = "crates/jellyswarrm-media" }
 

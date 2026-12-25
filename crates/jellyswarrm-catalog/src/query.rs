@@ -480,6 +480,16 @@ impl CatalogQuery {
         count_declined
     }
 
+    /// A short, uncounted first page, such as a favorites row on the home screen.
+    pub fn is_bounded_row(&self) -> bool {
+        self.is_uncounted_item_listing()
+            && self.pagination.start_index == 0
+            && self
+                .pagination
+                .limit
+                .is_some_and(|n| (1..=crate::MAX_BOUNDED_ROW_LIMIT).contains(&n))
+    }
+
     /// All pages of an uncounted item listing share a reconciliation scope.
     pub fn is_uncounted_item_listing(&self) -> bool {
         self.endpoint == CatalogEndpoint::Items && self.declines_count() && !self.is_batch_lookup()

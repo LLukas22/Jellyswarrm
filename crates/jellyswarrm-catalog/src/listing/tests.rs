@@ -68,10 +68,10 @@ fn raw_pages_are_the_serialized_pages_byte_for_byte() {
             "Zed": [2],
         }))
         .unwrap();
-    let watched = UserData {
+    let watched = PersonalData {
         played: true,
         play_count: 1,
-        ..UserData::default()
+        ..PersonalData::default()
     };
     let other_viewer = shared.for_viewer([(0, Arc::new(watched))]);
     for listing in [&shared, &other_viewer] {
@@ -365,12 +365,12 @@ fn viewer(library: &StoredListing, played: &[(&str, u8)], started: &[&str]) -> S
     let touched = played.chain(started_only.map(|id| (*id, None)));
     library.for_viewer(touched.map(|(id, day)| {
         let started = started.contains(&id);
-        let data = UserData {
+        let data = PersonalData {
             played: day.is_some() && !started,
             play_count: day.is_some().into(),
             playback_position_ticks: if started { 5 } else { 0 },
             last_played_date: day.map(|day| format!("2026-01-{day:02}T00:00:00Z")),
-            ..UserData::default()
+            ..PersonalData::default()
         };
         (index.position(id).unwrap(), Arc::new(data))
     }))

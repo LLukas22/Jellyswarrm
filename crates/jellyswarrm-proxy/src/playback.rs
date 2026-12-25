@@ -180,9 +180,9 @@ impl PlaybackRegistry {
         &self,
         session: &AuthorizationSession,
         member: &VirtualItemId,
-        data: &jellyswarrm_media::UserData,
+        ticks: i64,
+        last_played_date: Option<&str>,
     ) -> Option<ResumePoint> {
-        let ticks = data.playback_position_ticks;
         if ticks <= 0 {
             return None;
         }
@@ -193,10 +193,7 @@ impl PlaybackRegistry {
             .await
             .filter(|p| p.ticks == ticks)
             .and_then(|p| p.source);
-        let played_at = data
-            .last_played_date
-            .as_deref()
-            .and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok());
+        let played_at = last_played_date.and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok());
         let point = ResumePoint {
             ticks,
             source,

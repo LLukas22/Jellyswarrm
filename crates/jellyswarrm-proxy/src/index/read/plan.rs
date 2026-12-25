@@ -32,6 +32,14 @@ const MAX_REFRESHED_PAGE: usize = 300;
 /// The same limit for searches, which come with larger pages.
 const MAX_REFRESHED_SEARCH_PAGE: usize = 800;
 
+/// Only regular browsing starts library scans and loads personal history.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReadMode {
+    Prepare,
+    Home,
+    Browse,
+}
+
 /// What selects a page from listings that are already indexed.
 pub(in crate::index) struct IndexQuery {
     /// `None` if the index does not implement the query.
@@ -46,8 +54,7 @@ pub(in crate::index) struct IndexQuery {
     pub(super) refresh: bool,
     /// The client did not decline user data.
     pub(super) wants_user_data: bool,
-    /// A client asks, not [`crate::index::prepare`].
-    pub(super) in_use: bool,
+    pub(super) mode: ReadMode,
 }
 
 impl IndexQuery {
@@ -75,8 +82,7 @@ pub(in crate::index) struct ListingPlan {
     pub(super) snapshot: Option<Wanted>,
     /// A bounded row may use the inventory already built for later pages.
     pub(super) reuse: Option<Arc<Snapshot>>,
-    /// The page to cut from the snapshot. Unbounded if the build itself
-    /// applies the window.
+    /// The requested page. A windowed snapshot already contains just this page.
     pub(super) page: Pagination,
     pub(super) viewer: String,
     /// The servers the build reads.
@@ -93,7 +99,7 @@ impl ListingPlan {
     ) -> (Self, CatalogRequestPolicy) {
         // Derive fetch policy before viewer normalization changes the cache key.
         let mut policy = CatalogRequestPolicy::from_query(&query);
-        let plan = Planner::new(state, request, sources)
+        let plan = Planner::new(state, request, sources, &query)
             .await
             .listing(query, &policy);
         if let Some(wanted) = plan.snapshot.as_ref() {
@@ -107,8 +113,7 @@ impl ListingPlan {
                 policy.cold_feed = Some(wanted.build_key());
             }
         }
-        let prepares = plan.snapshot.as_ref().is_some_and(|wanted| wanted.prepares);
-        policy.only_indexed = prepares && plan.is_materialized();
+        policy.only_indexed = plan.index.mode == ReadMode::Prepare;
         if plan.is_materialized() {
             policy.search = plan
                 .index
@@ -147,8 +152,7 @@ pub(in crate::index) struct Planner<'a> {
     request: &'a ClientRequest,
     sources: &'a Sources,
     token: Option<String>,
-    /// A client asks, not [`crate::index::prepare`].
-    in_use: bool,
+    mode: ReadMode,
     viewer: String,
     /// The accounts of the sources, unless the indexer lacks one.
     accounts: Option<Arc<[Followed]>>,
@@ -167,6 +171,7 @@ impl<'a> Planner<'a> {
         state: &'a Services,
         request: &'a ClientRequest,
         sources: &'a Sources,
+        query: &CatalogQuery,
     ) -> Self {
         let targets = &sources.targets;
         let token = request
@@ -181,10 +186,16 @@ impl<'a> Planner<'a> {
             .unwrap_or("anonymous")
             .to_string();
         let snapshots = &state.catalog_snapshots;
-        let in_use = token.as_deref() != Some(SHARED_TOKEN);
+        let mode = if token.as_deref() == Some(SHARED_TOKEN) {
+            ReadMode::Prepare
+        } else if query.endpoint().is_feed() || query.is_bounded_row() {
+            ReadMode::Home
+        } else {
+            ReadMode::Browse
+        };
         let account = |target: &CatalogFetchTarget| {
             let indexer = &state.indexer;
-            indexer.account(&target.session, &target.server, in_use)
+            indexer.account(&target.session, &target.server, mode == ReadMode::Browse)
         };
         let accounts: Vec<_> = targets.iter().map(account).collect();
         let revisions = snapshots.observe(&viewer, accounts.iter().flatten());
@@ -237,7 +248,7 @@ impl<'a> Planner<'a> {
             request,
             sources,
             token,
-            in_use,
+            mode,
             viewer,
             accounts,
             revisions,
@@ -271,7 +282,7 @@ impl<'a> Planner<'a> {
             lookup: None,
             refresh: false,
             wants_user_data: !query.has_value("EnableUserData", "false"),
-            in_use: self.in_use,
+            mode: self.mode,
         }
     }
 
@@ -325,7 +336,7 @@ impl<'a> Planner<'a> {
         } else {
             MAX_REFRESHED_PAGE
         };
-        if patchable && self.in_use {
+        if patchable && self.mode == ReadMode::Browse {
             let request = self.request.http.try_clone();
             index.lookup =
                 request.map(|http| ClientRequest::new(http, self.request.context.clone()));
@@ -353,17 +364,16 @@ impl<'a> Planner<'a> {
                 snapshots.listing_freshness()
             },
             follows,
-            prepares: !self.in_use,
+            prepares: self.mode == ReadMode::Prepare,
         };
         if row {
-            let revision = if current_user_data {
-                self.revisions.user_data
-            } else {
-                0
-            };
             let reuse = snapshots
                 .cached(&wanted.key)
-                .filter(|snapshot| snapshot.is_current(revision));
+                // Shared listings go through the index, where a row only
+                // uses history already in memory.
+                .filter(|snapshot| {
+                    !snapshot.is_shared() && snapshot.is_current(user_data_revision)
+                });
             if reuse.is_some() {
                 return plan(index, Some(wanted), reuse, page);
             }
@@ -377,11 +387,6 @@ impl<'a> Planner<'a> {
             wanted.windowed = true;
             wanted.freshness = snapshots.feed_freshness();
         }
-        let page = if wanted.windowed {
-            Pagination::unbounded()
-        } else {
-            page
-        };
         plan(index, Some(wanted), None, page)
     }
 
@@ -490,7 +495,7 @@ impl<'a> Planner<'a> {
         {
             search.keys.ids = Some(self.item_ids_key(query));
         }
-        search.scope.library_feed = !self.in_use
+        search.scope.library_feed = self.mode == ReadMode::Prepare
             && self
                 .sources
                 .targets

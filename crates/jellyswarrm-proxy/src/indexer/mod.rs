@@ -7,6 +7,9 @@
 //!    └── Jellyfin's WebSockets ────────┘  what changed
 //! ```
 //!
+//! `jellyswarrm-index` owns the access rules, library data and query coverage.
+//! This module supplies live accounts and keeps the copies current.
+//!
 //! Each backend has two tasks:
 //! - [`follow`] knows the accounts and what each may see ([`plan`]). It picks
 //!   one account to read each library for everyone with the same access, and
@@ -33,7 +36,6 @@ mod tests;
 
 use std::{
     collections::HashMap,
-    hash::{DefaultHasher, Hash, Hasher},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -44,6 +46,7 @@ use std::{
 
 use http::header::{self, HeaderValue};
 use jellyswarrm_catalog::ItemStore;
+use jellyswarrm_index::{access::CopyKey, digest};
 use jellyswarrm_media::{ItemId, ServerId};
 use tokio::{
     sync::{watch, Notify, Semaphore},
@@ -51,17 +54,17 @@ use tokio::{
 };
 
 pub(crate) use account::{Topic, Watched};
-pub(crate) use copy::FIELDS;
-pub(crate) use read::{Answer, Found};
+pub(crate) use read::Found;
 
 use crate::{
-    auth::service::AuthorizationSession, config::CatalogCacheSettings, error::ApplicationError,
-    persistence::epochs, protocol::url::join_server_url, servers::Server, services::Services,
+    auth::service::AuthorizationSession, config::CatalogCacheSettings, domain::user_id::UserId,
+    error::ApplicationError, persistence::epochs, protocol::url::join_server_url, servers::Server,
+    services::Services,
 };
 use account::Account;
 use copy::SourceCopy;
 use disk::Disk;
-use plan::{CopyKey, Plan};
+use plan::Plan;
 use sync::Pending;
 
 /// How often to look for new servers, logins and accounts that went idle.
@@ -170,10 +173,6 @@ impl Followed {
             && (recently || connected())
     }
 
-    pub(crate) fn last_used(&self) -> Option<Instant> {
-        self.account.last_used()
-    }
-
     /// Whether this is no longer how the indexer knows the account, because the
     /// server was changed or everybody signed out. Then it never tells of a
     /// change again.
@@ -185,16 +184,32 @@ impl Followed {
             || known.is_none_or(|known| !Arc::ptr_eq(known, &self.account))
     }
 
+    pub(crate) fn cached_watched(&self) -> Option<Arc<Watched>> {
+        if self.is_gone() {
+            return None;
+        }
+        self.account.cached_watched(self.backend.fresh_for)
+    }
+
     /// What the account has watched. It is loaded when somebody asks, and then
     /// followed for as long as the account is in use.
     pub(crate) async fn watched(&self, state: &Services) -> Result<Arc<Watched>, ApplicationError> {
+        self.watched_for(state, None).await
+    }
+
+    pub(crate) async fn watched_for(
+        &self,
+        state: &Services,
+        ids: Option<Vec<ItemId>>,
+    ) -> Result<Arc<Watched>, ApplicationError> {
         if self.is_gone() {
             return Err(ApplicationError::NotIndexed);
         }
         let (Self { backend, account }, state) = (self.clone(), state.clone());
         // It is loaded to the end, whoever still waits for it.
         let watched = tokio::spawn(async move {
-            let watched = account.watched(&state, &backend.server, backend.fresh_for);
+            let watched =
+                account.watched_for(&state, &backend.server, backend.fresh_for, ids.as_deref());
             watched.await
         });
         watched
@@ -210,10 +225,11 @@ impl Followed {
     pub(crate) fn has_items(&self) -> bool {
         let view = self.account.view().filter(|_| self.account.is_planned());
         view.is_some_and(|view| {
-            let mut copies = view.libraries.iter().chain([&view.own]);
             let write = self.account.last_write();
             let holds = |copy: Arc<SourceCopy>| !copy.lacks(write);
-            view.complete && copies.all(|key| self.backend.copy(key).is_some_and(holds))
+            view.all().is_some_and(|mut copies| {
+                copies.all(|key| self.backend.copy(key).is_some_and(holds))
+            })
         })
     }
 }
@@ -260,6 +276,18 @@ impl Indexer {
         held
     }
 
+    /// Only actual catalog readers can trigger background preparation.
+    pub(crate) fn recent_viewers(&self, within: Duration) -> HashMap<UserId, Instant> {
+        let backends = self.backends.read().unwrap_or_else(PoisonError::into_inner);
+        let mut viewers = HashMap::new();
+        for backend in backends.values() {
+            for account in backend.accounts() {
+                account.recent_viewers(within, &mut viewers);
+            }
+        }
+        viewers
+    }
+
     /// The backend account behind `session`. `None` if the indexer does not
     /// follow `server`. `in_use` if a client sent the request.
     pub(crate) fn account(
@@ -270,7 +298,7 @@ impl Indexer {
     ) -> Option<Followed> {
         let backend = self.backend(server)?;
         let account = backend.account(session);
-        if in_use && account.touch() {
+        if in_use && account.touch(&session.user_id) {
             // Its access may have changed while nobody listened.
             account.await_plan();
             backend.replan.notify_one();
@@ -319,7 +347,7 @@ impl Indexer {
             let item = item.map(ItemId::new).filter(|item| {
                 let copies = backend.copies();
                 let mut copies = copies.values().filter_map(CopyState::ready);
-                copies.any(|copy| copy.is_watched_alone(*item))
+                copies.any(|copy| copy.data.is_watched_alone(*item))
             });
             backend.account(session).expect_change(item);
         }
@@ -549,12 +577,6 @@ fn authorization(session: &AuthorizationSession) -> Option<HeaderValue> {
 fn next_revision() -> u64 {
     static LAST: AtomicU64 = AtomicU64::new(0);
     LAST.fetch_add(1, Ordering::AcqRel) + 1
-}
-
-fn digest(value: impl Hash) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    value.hash(&mut hasher);
-    hasher.finish()
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

@@ -3,7 +3,7 @@
 //! stays here is only what ordering and merging need. Rows whose public form
 //! differs from the backend's are loaded again, rewritten and stored anew.
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     sync::Arc,
 };
 
@@ -11,8 +11,8 @@ use jellyswarrm_catalog::{
     CatalogEndpoint, CatalogItem, ItemList, ItemNamePolicy, ItemStore, PreparedItems, SortKey,
 };
 use jellyswarrm_media::{
-    BaseItemKind, ItemId, MediaAlias, MediaItem, MediaKind, MediaObservation, UserData,
-    VirtualItemId,
+    normalize_media_id, BaseItemKind, ItemId, MediaAlias, MediaItem, MediaKind, MediaObservation,
+    PersonalData, SeriesPosition, UserData, VirtualItemId,
 };
 
 use crate::{
@@ -23,7 +23,7 @@ use crate::{
         fetch::{Fetched, FetchedSource},
         media_reconciliation::{
             complete_playback_window, inventory_update, keep_furthest_episode_per_series,
-            series_parent, show_catalog_aliases, source_key,
+            series_parent, source_key,
         },
         postprocessing::interleave_sources,
         request_policy::CatalogRequestPolicy,
@@ -31,7 +31,7 @@ use crate::{
     },
     indexer::blocking,
     media::{
-        grouping::{best_route, duplicate_key, MediaDedupPlan, TaggedMediaItem},
+        grouping::{duplicate_key, MediaDedupPlan, TaggedMediaItem},
         storage::{InventoryUpdate, MediaCatalogSnapshot, ReconciliationGeneration},
     },
     request::ClientRequest,
@@ -100,7 +100,7 @@ impl RowReader {
     }
 
     /// Leave the item as everybody gets it.
-    fn take_watched(&self, item: &mut MediaItem) -> Option<UserData> {
+    fn take_watched(&self, item: &mut MediaItem) -> Option<PersonalData> {
         let data = item.user_data.as_mut().filter(|_| !self.for_everybody);
         data.and_then(UserData::take_personal)
     }
@@ -109,8 +109,7 @@ impl RowReader {
 struct Row {
     id: VirtualItemId,
     kind: Option<MediaKind>,
-    series: Option<VirtualItemId>,
-    aliases: BTreeSet<MediaAlias>,
+    aliases: Box<[MediaAlias]>,
     fallback: String,
     /// The public form differs from the stored one.
     rewrite: bool,
@@ -122,18 +121,44 @@ struct Row {
 #[derive(Default)]
 struct Facts {
     rows: Vec<Row>,
+    /// Numbered children waiting for their series to be matched. Next Up
+    /// also needs the series of episodes with missing numbers.
+    series: HashMap<VirtualItemId, Vec<(usize, SeriesPosition)>>,
     /// Rows by the parents they link to.
     links: HashMap<VirtualItemId, Vec<usize>>,
     resumes: Vec<(VirtualItemId, UserData)>,
 }
 
 impl Merging {
+    fn aliases(&self, facts: &mut Facts, position: usize, item: &MediaItem) -> Box<[MediaAlias]> {
+        if !self.deduplicate {
+            return Box::default();
+        }
+        if let Some(group) = &self.series_group {
+            if let Some(place) = SeriesPosition::of(item) {
+                return Box::new([place.alias(group)]);
+            }
+        } else if let Some(series) = series_parent(item) {
+            let children = facts
+                .series
+                .entry(normalize_media_id(series).into())
+                .or_default();
+            if let Some(place) = SeriesPosition::of(item) {
+                children.push((position, place));
+            }
+        }
+        MediaAlias::from_item(item).into_iter().collect()
+    }
+
     fn facts(&self, items: &mut [MediaItem], policy: &CatalogRequestPolicy) -> Facts {
         let group = self.series_group.as_deref();
         let resume = policy.endpoint() == CatalogEndpoint::Resume;
         let follows_playback =
             resume || (policy.endpoint() == CatalogEndpoint::Items && policy.search.is_some());
-        let mut facts = Facts::default();
+        let mut facts = Facts {
+            rows: Vec::with_capacity(items.len()),
+            ..Facts::default()
+        };
         for (position, item) in items.iter_mut().enumerate() {
             let id = VirtualItemId::from(item.id.as_str());
             if let Some(data) = item
@@ -143,17 +168,10 @@ impl Merging {
             {
                 facts.resumes.push((id.clone(), data.clone()));
             }
-            let aliases = if self.deduplicate {
-                show_catalog_aliases(item, group, &HashMap::new())
-            } else {
-                BTreeSet::new()
-            };
+            let aliases = self.aliases(&mut facts, position, item);
             facts.rows.push(Row {
                 id,
                 kind: MediaKind::from_item_kind(&item.item_type),
-                series: series_parent(item)
-                    .filter(|_| self.deduplicate && group.is_none())
-                    .map(|id| VirtualItemId::from(id).normalized()),
                 fallback: if aliases.is_empty() {
                     duplicate_key(item)
                 } else {
@@ -167,7 +185,7 @@ impl Merging {
                 for id in navigation_links([item]) {
                     facts
                         .links
-                        .entry(VirtualItemId::from(id.as_str()).normalized())
+                        .entry(normalize_media_id(id).into())
                         .or_default()
                         .push(position);
                 }
@@ -199,6 +217,13 @@ impl Rows {
         self.list.extend_prepared(page.items);
         self.facts.rows.extend(page.facts.rows);
         self.facts.resumes.extend(page.facts.resumes);
+        for (id, children) in page.facts.series {
+            self.facts.series.entry(id).or_default().extend(
+                children
+                    .into_iter()
+                    .map(|(position, place)| (start + position, place)),
+            );
+        }
         for (id, positions) in page.facts.links {
             self.facts
                 .links
@@ -209,14 +234,12 @@ impl Rows {
     }
 
     /// The media a playback feed lists: its items, or for Next Up their shows.
-    pub(super) fn listed(&self, shows: bool) -> impl Iterator<Item = VirtualItemId> + '_ {
-        self.facts.rows.iter().filter_map(move |row| {
-            if shows {
-                row.series.clone()
-            } else {
-                Some(row.id.normalized())
-            }
-        })
+    pub(super) fn listed(&self, shows: bool, listed: &mut HashSet<VirtualItemId>) {
+        if shows {
+            listed.extend(self.facts.series.keys().cloned());
+        } else {
+            listed.extend(self.facts.rows.iter().map(|row| row.id.normalized()));
+        }
     }
 }
 
@@ -238,7 +261,7 @@ impl FetchedSource<Rows> {
                     (!series_only || kind == MediaKind::Series).then(|| MediaObservation {
                         kind,
                         virtual_media_id: row.id.clone(),
-                        aliases: row.aliases.clone(),
+                        aliases: row.aliases.iter().cloned().collect(),
                     })
                 })
                 .collect(),
@@ -263,13 +286,12 @@ pub(super) async fn build(
     } = merging;
     let policy = Arc::clone(&reader.policy);
     let endpoint = policy.endpoint();
-    let feed = matches!(endpoint, CatalogEndpoint::Resume | CatalogEndpoint::NextUp);
     let Fetched {
         mut sources,
         shape,
         mut report,
     } = fetched;
-    if feed && deduplicate && policy.is_upstream_window() {
+    if deduplicate && policy.checks_playback_copies() {
         complete_playback_window(state, request, &reader, &mut sources, &mut report).await?;
     }
     observe_playback(state, request, endpoint, &mut sources).await;
@@ -335,14 +357,13 @@ pub(super) async fn build(
         let Merged {
             items,
             order,
-            copies,
+            rewrites,
         } = merged;
-        let (listing, order) = finish(items, order, &policy, start_id.as_deref(), shape);
+        let (listing, rows) = finish(items, order, &reader, start_id.as_deref(), shape, rewrites);
         Ok(Built {
             listing,
             report,
-            order,
-            copies,
+            rows,
             published,
         })
     })
@@ -373,7 +394,12 @@ async fn observe_playback(
         for (id, data) in resumes {
             state
                 .playback_registry
-                .observe_resume(session, &id, &data)
+                .observe_resume(
+                    session,
+                    &id,
+                    data.playback_position_ticks,
+                    data.last_played_date.as_deref(),
+                )
                 .await;
         }
     }
@@ -392,8 +418,7 @@ async fn match_shows(
 ) -> Result<Vec<FetchedSource<Rows>>, ApplicationError> {
     let series = sources
         .iter()
-        .flat_map(|source| &source.items.facts.rows)
-        .filter_map(|row| row.series.clone())
+        .flat_map(|source| source.items.facts.series.keys().cloned())
         .collect::<HashSet<_>>();
     if series.is_empty() {
         return Ok(sources);
@@ -419,33 +444,31 @@ async fn match_shows(
         .media_storage
         .media_parent_groups(series, None, Some(scope))
         .await?;
-    if parents.is_empty() {
-        return Ok(sources);
-    }
     blocking(move || {
         for source in &mut sources {
-            let source = &mut source.items;
-            for (position, row) in source.facts.rows.iter_mut().enumerate() {
-                if row
-                    .series
-                    .as_ref()
-                    .is_some_and(|id| parents.contains_key(id))
-                {
-                    let item = source.list.media_item(position)?;
-                    row.aliases = show_catalog_aliases(&item, None, &parents);
+            let facts = &mut source.items.facts;
+            for (id, children) in std::mem::take(&mut facts.series) {
+                let Some(group) = parents.get(&id) else {
+                    continue;
+                };
+                // Some servers reuse the show's provider IDs on its children.
+                for (position, place) in children {
+                    let row = &mut facts.rows[position];
+                    row.aliases = Box::new([place.alias(group.as_str())]);
+                    row.fallback = String::new();
                 }
             }
         }
-        Ok(sources)
+        sources
     })
-    .await?
+    .await
 }
 
 /// Rows that were collected so far.
 struct Merged {
     items: ItemList,
     order: Vec<(usize, SortKey)>,
-    copies: HashMap<usize, Vec<usize>>,
+    rewrites: Vec<Vec<usize>>,
 }
 
 impl Merged {
@@ -453,7 +476,7 @@ impl Merged {
         Self {
             items,
             order: Vec::new(),
-            copies: HashMap::new(),
+            rewrites: Vec::new(),
         }
     }
 }
@@ -467,6 +490,25 @@ struct Merge<'a> {
     series_group: Option<&'a str>,
     /// Rows are compared with each other after merging.
     whole_feed: bool,
+}
+
+/// Labelled duplicates keep their own progress. A merged container follows
+/// its preferred copy, while a playable title uses every copy, preferred first.
+fn playback_copies(
+    members: &[(usize, usize)],
+    best: Option<usize>,
+    index: usize,
+    item: &MediaItem,
+) -> Vec<usize> {
+    let Some(best) = best else {
+        return vec![members[index].0];
+    };
+    if !MediaKind::from_item_kind(&item.item_type).is_some_and(MediaKind::has_media_sources) {
+        return vec![members[best].0];
+    }
+    let mut copies: Vec<_> = members.iter().map(|(at, _)| *at).collect();
+    copies[..=best].rotate_right(1);
+    copies
 }
 
 impl Merge<'_> {
@@ -536,34 +578,25 @@ impl Merge<'_> {
                     continue;
                 }
             }
-            let mut copies: Vec<_> = group.members.iter().map(|(at, _)| *at).collect();
-            let group = group.try_load(|(position, server)| {
+            let loaded = group.try_load(|&(position, server)| {
                 Ok::<_, ApplicationError>(TaggedMediaItem {
                     item: merged.items.media_item(position)?,
                     server: servers[server].clone(),
                 })
             })?;
-            let best = best_route(&group.members, |_| true).expect("a group has members");
-            let shown = group.collapse(self.stable, self.policy.search.is_some());
-            // Either all copies are one item now, or each is still its own.
-            let copies = if let [item] = &shown[..] {
-                copies[..=best].rotate_right(1);
-                let kind = MediaKind::from_item_kind(&item.item_type);
-                if !kind.is_some_and(MediaKind::has_media_sources) {
-                    // Its watched state is that of the best copy alone.
-                    copies.truncate(1);
-                }
-                vec![copies]
-            } else {
-                copies.into_iter().map(|copy| vec![copy]).collect()
-            };
-            for (mut item, copies) in shown.into_iter().zip(copies) {
+            let (shown, best) = loaded.collapse(self.stable, self.policy.search.is_some());
+            for (index, mut item) in shown.into_iter().enumerate() {
                 self.relink(&mut item);
                 if self.whole_feed {
                     feed.push(item);
-                } else {
-                    self.append(item, copies, merged)?;
+                    continue;
                 }
+                let copies = if self.reader.for_everybody {
+                    playback_copies(&group.members, best, index, &item)
+                } else {
+                    Vec::new()
+                };
+                self.append(item, copies, merged)?;
             }
         }
         for item in keep_furthest_episode_per_series(feed) {
@@ -577,7 +610,7 @@ impl Merge<'_> {
         for id in navigation_links([&mut item.item]) {
             if let Some(parent) = self
                 .parents
-                .get(&VirtualItemId::from(id.as_str()).normalized())
+                .get(&VirtualItemId::from(normalize_media_id(id)))
             {
                 *id = parent.as_str().to_owned();
             }
@@ -609,7 +642,9 @@ impl Merge<'_> {
         };
         let position = merged.items.len();
         merged.order.push((position, key));
-        merged.copies.insert(position, copies);
+        if self.reader.for_everybody {
+            merged.rewrites.push(copies);
+        }
         let watched = self.reader.take_watched(&mut item);
         merged.items.push(item.present(), watched)?;
         Ok(())

@@ -11,11 +11,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+use jellyswarrm_index::access::{CopyKey, Source};
 use tokio::{sync::mpsc, task::AbortHandle};
 
 use super::{
     account::Account,
-    plan::{CopyKey, Plan, Rules, Source},
+    plan::{Plan, Rules},
     socket::{listen, Event},
     wait, Backend, CopyState, TICK,
 };
@@ -111,18 +112,45 @@ impl Drop for Connection {
 }
 
 impl Backend {
-    /// Those with a login the backend accepts. Whoever reads something already
-    /// comes first and goes on, then the most recently used.
-    pub(super) fn usable_accounts(&self) -> Vec<Arc<Account>> {
+    /// Keep one shared reader in place when viewers arrive. Switching readers
+    /// opens a new connection and makes the index recheck every library.
+    pub(super) fn participants(&self) -> Vec<Arc<Account>> {
         let plan = self.plan();
+        let readers = plan
+            .iter()
+            .filter(|p| p.key.source != Source::Own)
+            .map(|p| &p.reader.id);
+        let reader = readers.clone().next();
         let mut accounts = self.accounts();
         accounts.retain(|account| !account.is_rejected());
-        // Clients use the accounts meanwhile, so look at each only once.
-        accounts.sort_by_cached_key(|account| {
-            let reads = plan.iter().any(|planned| planned.reader.id == account.id);
-            (!reads, Reverse(account.last_used()), account.id.clone())
-        });
-        accounts
+        let mut selected: Vec<_> = accounts
+            .iter()
+            .filter(|account| account.is_active() || reader == Some(&account.id))
+            .cloned()
+            .collect();
+        if selected.is_empty() {
+            // A saved login can start the shared scan without activating a viewer.
+            let fallback = accounts.iter().min_by_key(|account| {
+                (
+                    Reverse(account.last_used()),
+                    Reverse(account.saved_use),
+                    &account.id,
+                )
+            });
+            selected.extend(fallback.cloned());
+        } else {
+            // Preserve the order of previous readers. Snapshot each timestamp
+            // once because clients can use an account during the sort.
+            selected.sort_by_cached_key(|account| {
+                let position = readers.clone().position(|id| id == &account.id);
+                (
+                    position.unwrap_or(usize::MAX),
+                    Reverse(account.last_used()),
+                    account.id.clone(),
+                )
+            });
+        }
+        selected
     }
 }
 
@@ -193,7 +221,7 @@ impl Follow {
         }
         if due {
             let what = self.reload.take();
-            let accounts = self.backend.usable_accounts();
+            let accounts = self.backend.participants();
             if accounts.is_empty() {
                 self.give_up();
                 return;
@@ -278,7 +306,8 @@ impl Follow {
                 None => {
                     let (session, used) = logins.swap_remove(0);
                     accounts.insert(id, Arc::new(Account::new(session, used)));
-                    changed = true;
+                    // An unused login does not change an existing plan.
+                    changed |= self.rules.is_none();
                 }
             }
         }
@@ -368,7 +397,7 @@ impl Follow {
         let Some(rules) = &self.rules else {
             return;
         };
-        let accounts = self.backend.usable_accounts();
+        let accounts = self.backend.participants();
         if accounts.is_empty() {
             // Keep the copies for the next login.
             self.connections.clear();

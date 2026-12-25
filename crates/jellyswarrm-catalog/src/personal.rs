@@ -4,13 +4,13 @@
 //! is the thin layer on top: the rows that are different for a viewer, and the
 //! few things that follow from them, worked out when somebody asks.
 use crate::{rows::Orders, search::NextEpisode};
-use jellyswarrm_media::UserData;
+use jellyswarrm_media::PersonalData;
 use std::sync::{Arc, OnceLock};
 
 #[derive(Default)]
 pub(crate) struct Personal {
     /// Sorted by row.
-    rows: Box<[(u32, Arc<UserData>)]>,
+    rows: Box<[(u32, Arc<PersonalData>)]>,
     /// Orders that depend on what the viewer played.
     pub(crate) orders: Orders,
     /// Rows in progress, the last played first. `None` inside if the listing
@@ -21,7 +21,7 @@ pub(crate) struct Personal {
 }
 
 impl Personal {
-    pub(crate) fn new(mut rows: Vec<(u32, Arc<UserData>)>) -> Self {
+    pub(crate) fn new(mut rows: Vec<(u32, Arc<PersonalData>)>) -> Self {
         rows.sort_unstable_by_key(|(row, _)| *row);
         Self {
             rows: rows.into(),
@@ -29,12 +29,12 @@ impl Personal {
         }
     }
 
-    pub(crate) fn rows(&self) -> &[(u32, Arc<UserData>)] {
+    pub(crate) fn rows(&self) -> &[(u32, Arc<PersonalData>)] {
         &self.rows
     }
 
     /// `None` if the row is as the listing has it.
-    pub(crate) fn get(&self, row: usize) -> Option<&UserData> {
+    pub(crate) fn get(&self, row: usize) -> Option<&PersonalData> {
         let found = self
             .rows
             .binary_search_by_key(&row, |(row, _)| *row as usize);
@@ -42,7 +42,7 @@ impl Personal {
     }
 
     pub(crate) fn bytes(&self) -> usize {
-        const ROW: usize = size_of::<(u32, Arc<UserData>)>() + size_of::<UserData>();
+        const ROW: usize = size_of::<(u32, Arc<PersonalData>)>() + size_of::<PersonalData>();
         size_of::<Self>() + self.rows.len() * ROW
     }
 }

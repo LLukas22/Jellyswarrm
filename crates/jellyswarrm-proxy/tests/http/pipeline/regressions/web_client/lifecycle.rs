@@ -252,7 +252,7 @@ async fn playback_filters_use_latest_state_before_pagination() {
             .unwrap();
     }
     for (index, upstream) in f.upstreams.iter().enumerate() {
-        Mock::given(method("GET")).and(wiremock::matchers::path_regex("^/(Items|Users/backend-user-[01]/Items)$"))
+        Mock::given(method("GET")).and(wiremock::matchers::path_regex("^/(Items|UserItems/Resume|Users/backend-user-[01]/Items(/Resume)?)$"))
             .respond_with(move |request: &wiremock::Request| {
                 let mut items = vec![json!({"Id":MOVIE,"Type":"Movie","Name":"Completed","ProviderIds":{"Tmdb":"42"},"UserData":if index==0 {playback_data(999000000,false,Some("2026-10-10T12:00:00Z"))} else {playback_data(0,true,Some("2026-10-11T12:00:00Z"))}}),
                     json!({"Id":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","Type":"Movie","Name":"Resumable","ProviderIds":{"Tmdb":"43"},"UserData":playback_data(123000000,false,Some("2026-10-11T11:00:00Z"))})];

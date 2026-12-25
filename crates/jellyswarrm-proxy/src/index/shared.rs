@@ -17,7 +17,8 @@ use std::{
 
 use futures_util::future::try_join_all;
 use jellyswarrm_catalog::{ResponseShape, StoredListing};
-use jellyswarrm_media::{ItemId, UserData, VirtualItemId};
+use jellyswarrm_index::{Answer, RowMap, Touched};
+use jellyswarrm_media::{ItemId, VirtualItemId};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -29,11 +30,8 @@ use crate::{
         report::{CatalogReport, FetchOutcome, SourceOutcome},
         snapshots::{next_id, InFlight, SnapshotBody, SnapshotResponse},
     },
-    indexer::{blocking, Answer, Followed, Watched},
-    media::{
-        grouping::merge_playback_user_data,
-        storage::{Indexed, PublishedInventory, ReconciliationGeneration},
-    },
+    indexer::{blocking, Followed},
+    media::storage::{Indexed, PublishedInventory, ReconciliationGeneration},
     request::ClientRequest,
     services::Services,
 };
@@ -44,11 +42,7 @@ pub(super) struct SharedListing {
     built: Instant,
     pub(super) listing: StoredListing,
     sources: Vec<Source>,
-    /// The row that shows an item, by the item's number across all sources.
-    rows: Box<[u32]>,
-    /// For rows with several copies: those that decide the watched state, the
-    /// best one first.
-    copies: HashMap<u32, Vec<usize>>,
+    rows: RowMap,
     published: Option<Published>,
 }
 
@@ -76,9 +70,6 @@ pub(super) struct Published {
 
 /// Wait this long for what a viewer did before showing what is known of it.
 pub(super) const WATCHED_WITHIN: Duration = Duration::from_secs(2);
-/// An item that no row shows.
-const NOT_SHOWN: u32 = u32::MAX;
-
 type SharedBuild = Result<Arc<SharedListing>, Arc<ApplicationError>>;
 
 /// The shared listings in use.
@@ -266,30 +257,17 @@ impl SharedListing {
         let built = build::build(state, request, fetched, reader, generation);
         let Built {
             listing,
-            order,
-            copies: mut merged,
+            rows,
             published,
             ..
         } = built.await?;
-        let items: usize = sources.iter().map(|source| source.items.len()).sum();
-        let mut rows = vec![NOT_SHOWN; items].into_boxed_slice();
-        let mut copies = HashMap::new();
-        for (row, item) in (0..).zip(order) {
-            let shown = merged.remove(&item).unwrap_or_else(|| vec![item]);
-            for item in &shown {
-                rows[*item] = row;
-            }
-            if shown.len() > 1 {
-                copies.insert(row, shown);
-            }
-        }
+        let rows = rows.expect("shared build tracks the source of each row");
         Ok(Self {
             version,
             built: Instant::now(),
             listing,
             sources,
             rows,
-            copies,
             published,
         })
     }
@@ -331,49 +309,6 @@ impl SharedListing {
         }
         same == own.len()
     }
-
-    /// Add what the accounts with this watched state did with the items.
-    fn with_watched(&self, watched: &[Arc<Watched>]) -> Result<Touched, ApplicationError> {
-        let mut touched = HashMap::<u32, HashMap<usize, Arc<UserData>>>::new();
-        let mut started = Vec::new();
-        let mut first = 0;
-        for (account, (source, watched)) in self.sources.iter().zip(watched).enumerate() {
-            for (number, data) in source.items.touched(watched) {
-                if data.playback_position_ticks > 0 {
-                    let id = source.items.public_id(number)?;
-                    started.push((account, id.into(), Arc::clone(&data)));
-                }
-                let number = first + number;
-                let row = self.rows[number];
-                if row != NOT_SHOWN {
-                    touched.entry(row).or_default().insert(number, data);
-                }
-            }
-            first += source.items.len();
-        }
-        let rows = touched.into_iter().filter_map(|(row, touched)| {
-            let data = match self.copies.get(&row) {
-                Some(copies) => merge(copies, &touched)?,
-                None => touched.into_values().next()?,
-            };
-            Some((row as usize, data))
-        });
-        Ok(Touched {
-            listing: self.listing.for_viewer(rows),
-            started,
-        })
-    }
-}
-
-/// What a viewer did with a merged item who `touched` some of its copies.
-fn merge(copies: &[usize], touched: &HashMap<usize, Arc<UserData>>) -> Option<Arc<UserData>> {
-    let mut states = copies.iter().map(|copy| touched.get(copy).map(Arc::as_ref));
-    let mut data = Some(states.next()?.cloned().unwrap_or_default());
-    merge_playback_user_data(&mut data, states);
-    let data = data?;
-    // Usually it is what they did with a single copy.
-    let known = touched.values().find(|known| ***known == data);
-    Some(known.cloned().unwrap_or_else(|| Arc::new(data)))
 }
 
 /// The items of one source as nobody touched them.
@@ -401,12 +336,6 @@ async fn read(
     Ok((Source { items, as_of }, fetched))
 }
 
-struct Touched {
-    listing: StoredListing,
-    /// Items in progress, with the account that plays them.
-    started: Vec<(usize, VirtualItemId, Arc<UserData>)>,
-}
-
 /// A shared listing for one viewer.
 pub(crate) struct Viewed {
     pub(super) shared: Arc<SharedListing>,
@@ -428,9 +357,10 @@ pub(super) struct View {
 }
 
 struct Seen {
+    complete: bool,
     view: View,
     /// Of the watched state on each account.
-    versions: Vec<u64>,
+    versions: Vec<Option<u64>>,
 }
 
 impl Viewed {
@@ -454,21 +384,77 @@ impl Viewed {
         &self,
         state: &Services,
         revision: u64,
-        within: Duration,
+        within: Option<Duration>,
+        positions: Option<&[usize]>,
     ) -> Option<View> {
-        let watched = self.accounts.iter().map(|account| account.watched(state));
-        let watched = tokio::time::timeout(within, try_join_all(watched)).await;
+        let sources = self
+            .shared
+            .sources
+            .iter()
+            .map(|source| source.items.as_ref());
+        let mut ids = positions
+            .and_then(|rows| self.shared.rows.page_ids(rows, sources))
+            .map(Vec::into_iter);
+        let watched = self
+            .accounts
+            .iter()
+            .zip(&self.shared.sources)
+            .map(|(account, source)| {
+                let ids = ids.as_mut().and_then(Iterator::next);
+                async move {
+                    if !source.items.needs_user_data() || ids.as_ref().is_some_and(Vec::is_empty) {
+                        return Ok(None);
+                    }
+                    if within.is_none() {
+                        return account
+                            .cached_watched()
+                            .map(Some)
+                            .ok_or(ApplicationError::NotIndexed);
+                    }
+                    account.watched_for(state, ids).await.map(Some)
+                }
+            });
+        let watched =
+            tokio::time::timeout(within.unwrap_or(Duration::MAX), try_join_all(watched)).await;
         let mut seen = self.seen.lock().await;
         let Ok(Ok(watched)) = watched else {
-            return seen.as_ref().map(|seen| seen.view.clone());
+            within?;
+            return seen
+                .as_ref()
+                .filter(|seen| seen.complete)
+                .map(|seen| seen.view.clone());
         };
-        let versions: Vec<_> = watched.iter().map(|watched| watched.version).collect();
+        let complete = watched
+            .iter()
+            .zip(&self.shared.sources)
+            .all(|(watched, source)| {
+                !source.items.needs_user_data() || watched.as_ref().is_some_and(|w| w.complete())
+            });
+        let versions: Vec<_> = watched
+            .iter()
+            .map(|watched| watched.as_ref().map(|w| w.version))
+            .collect();
         if let Some(seen) = seen.as_mut().filter(|seen| seen.versions == versions) {
             seen.view.reflects = seen.view.reflects.max(Some(revision));
             return Some(seen.view.clone());
         }
         let shared = Arc::clone(&self.shared);
-        let touched = blocking(move || shared.with_watched(&watched)).await;
+        let touched = blocking(move || {
+            let empty = Default::default();
+            let sources = shared
+                .sources
+                .iter()
+                .zip(&watched)
+                .map(|(source, watched)| {
+                    (
+                        source.items.as_ref(),
+                        watched.as_ref().map_or(&empty, |w| &w.items),
+                        watched.as_ref().is_none_or(|w| w.complete()),
+                    )
+                });
+            shared.rows.for_viewer(&shared.listing, sources)
+        })
+        .await;
         let Ok(Ok(Touched { listing, started })) = touched else {
             return None;
         };
@@ -477,7 +463,14 @@ impl Viewed {
             // playback outside this proxy.
             let session = self.accounts[account].session();
             let registry = &state.playback_registry;
-            registry.observe_resume(&session, &id, &data).await;
+            registry
+                .observe_resume(
+                    &session,
+                    &id,
+                    data.playback_position_ticks,
+                    data.last_played_date.as_deref(),
+                )
+                .await;
         }
         let view = View {
             id: next_id(),
@@ -485,6 +478,7 @@ impl Viewed {
             reflects: Some(revision),
         };
         *seen = Some(Seen {
+            complete,
             view: view.clone(),
             versions,
         });
@@ -496,35 +490,5 @@ impl Viewed {
         if let Ok(mut seen) = self.seen.try_lock() {
             *seen = None;
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_merged_item_shows_the_latest_playback_of_its_copies() {
-        let state = |date: &str, favorite| {
-            Arc::new(UserData {
-                played: true,
-                is_favorite: favorite,
-                last_played_date: Some(format!("2026-12-{date}T00:00:00Z")),
-                ..UserData::default()
-            })
-        };
-        let (old, new) = (state("01", true), state("02", false));
-        // The best copy comes first, whatever its number.
-        let merged = |touched: &[(usize, &Arc<UserData>)]| {
-            let touched = touched.iter().map(|(copy, data)| (*copy, Arc::clone(data)));
-            merge(&[5, 2], &touched.collect()).unwrap()
-        };
-        assert!(Arc::ptr_eq(&merged(&[(5, &old)]), &old));
-        assert!(Arc::ptr_eq(&merged(&[(2, &new)]), &new));
-        assert!(Arc::ptr_eq(&merged(&[(5, &new), (2, &old)]), &new));
-        // Favorites are those of the best copy.
-        let both = merged(&[(5, &old), (2, &new)]);
-        assert_eq!(both.last_played_date, new.last_played_date);
-        assert!(both.is_favorite);
     }
 }

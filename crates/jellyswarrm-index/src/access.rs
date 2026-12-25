@@ -1,0 +1,321 @@
+//! Which copies an account can use, based on its Jellyfin settings and folders.
+use jellyswarrm_media::{
+    normalize_media_id, BaseItemKind, CollectionType, ItemId, ItemsResponseVariants,
+};
+use serde_json::{Map, Value};
+use std::sync::Arc;
+
+use crate::digest;
+
+/// A query whose complete answer the indexer keeps.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Source {
+    /// Everything in one library, named by the backend's ID.
+    Library(String),
+    /// Everybody or everything the libraries mention: `Persons`, `Genres`, …
+    Directory(&'static str),
+    /// What only one account sees: its playlists, and the TV channels, which
+    /// belong to no library.
+    Own,
+}
+
+/// Names a copy: what it holds, and for whom.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CopyKey {
+    pub source: Source,
+    /// Digest of the settings that shape the answer. Accounts with the same
+    /// audience get the same one.
+    pub audience: u64,
+}
+
+/// The library keys and display names for one set of permissions.
+#[derive(Debug, PartialEq)]
+pub struct Libraries {
+    entries: Vec<(CopyKey, String)>,
+    access: u64,
+    /// Grouped folders can hide a library from the list.
+    complete: bool,
+    looks: u64,
+}
+
+impl Libraries {
+    /// Each shared copy to scan, with its display name.
+    pub fn shared(&self) -> impl Iterator<Item = (CopyKey, &str)> {
+        let libraries = self
+            .entries
+            .iter()
+            .map(|(key, name)| (key.clone(), name.as_str()));
+        libraries.chain(
+            DIRECTORIES
+                .into_iter()
+                .map(|(name, _)| (self.directory(name), name)),
+        )
+    }
+
+    fn directory(&self, name: &'static str) -> CopyKey {
+        CopyKey {
+            source: Source::Directory(name),
+            audience: self.access,
+        }
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &CopyKey> {
+        self.entries.iter().map(|(key, _)| key)
+    }
+
+    /// Bind private items and home screen settings to a member of this group.
+    pub fn for_account(self: &Arc<Self>, id: &str, settings: Settings) -> Option<View> {
+        (self.access == digest(settings.access)).then(|| View {
+            libraries: Arc::clone(self),
+            own: CopyKey {
+                source: Source::Own,
+                audience: digest(id),
+            },
+            home: settings.home,
+        })
+    }
+}
+
+/// The copies available to one account.
+#[derive(Debug, PartialEq)]
+pub struct View {
+    libraries: Arc<Libraries>,
+    own: CopyKey,
+    home: u64,
+}
+
+impl View {
+    pub fn own(&self) -> &CopyKey {
+        &self.own
+    }
+
+    /// A complete inventory requires both the libraries and private items.
+    pub fn all(&self) -> Option<impl Iterator<Item = &CopyKey>> {
+        self.libraries
+            .complete
+            .then(|| self.libraries.keys().chain([&self.own]))
+    }
+
+    pub(super) fn access(&self) -> u64 {
+        self.libraries.access
+    }
+
+    pub(super) fn library(&self, id: &str) -> Option<&CopyKey> {
+        let source = Source::Library(normalize_media_id(id));
+        self.libraries.keys().find(|key| key.source == source)
+    }
+
+    pub(super) fn directory(&self, name: &'static str) -> CopyKey {
+        self.libraries.directory(name)
+    }
+
+    pub fn is_library(&self, id: ItemId) -> bool {
+        self.libraries.keys().any(
+            |key| matches!(&key.source, Source::Library(library) if ItemId::new(library) == id),
+        )
+    }
+
+    /// Home screen changes alone do not revoke access.
+    pub fn has_same_access(&self, other: &Self) -> bool {
+        self.access() == other.access() && self.libraries.keys().eq(other.libraries.keys())
+    }
+
+    pub fn uses(&self, key: &CopyKey) -> bool {
+        match key.source {
+            Source::Library(_) => self.libraries.keys().any(|library| library == key),
+            Source::Directory(_) => key.audience == self.access(),
+            Source::Own => *key == self.own,
+        }
+    }
+
+    /// Confirm the reader still has the permissions used to plan this copy.
+    pub fn may_read(&self, settings: Settings, key: &CopyKey) -> bool {
+        self.access() == digest(settings.access) && self.uses(key)
+    }
+}
+
+/// The directories a global search reads, by path, with the parameter Jellyfin
+/// Web adds. Their entries cannot be inferred from the items: they have IDs and
+/// visibility rules of their own.
+pub const DIRECTORIES: [(&str, Option<(&str, &str)>); 6] = [
+    (
+        "Persons",
+        Some(("ExcludePersonTypes", "Artist,AlbumArtist")),
+    ),
+    ("Artists", None),
+    ("Artists/AlbumArtists", None),
+    ("Genres", None),
+    ("Years", None),
+    ("Studios", None),
+];
+
+/// Settings that choose libraries. The rest of the relevant ones hide single
+/// items, whatever library they are in.
+const FOLDER_SETTINGS: &[&str] = &[
+    "BlockedChannels",
+    "BlockedMediaFolders",
+    "EnableAllChannels",
+    "EnableAllFolders",
+    "EnableLiveTvAccess",
+    "EnabledChannels",
+    "EnabledFolders",
+    "GroupedFolders",
+];
+/// Settings that only arrange the libraries on the home screen.
+const HOME_SETTINGS: &[&str] = &["DisplayCollectionsView", "MyMediaExcludes", "OrderedViews"];
+/// Settings that change nothing about the items an account gets. Any other
+/// setting, also one of a future Jellyfin, separates accounts.
+const IRRELEVANT_SETTINGS: &[&str] = &[
+    // Policy
+    "AccessSchedules",
+    "AuthenticationProviderId",
+    "EnableAllDevices",
+    "EnableAudioPlaybackTranscoding",
+    "EnableCollectionManagement",
+    "EnableContentDeletion",
+    "EnableContentDeletionFromFolders",
+    "EnableContentDownloading",
+    "EnableLiveTvManagement",
+    "EnableLyricManagement",
+    "EnableMediaConversion",
+    "EnableMediaPlayback",
+    "EnablePlaybackRemuxing",
+    "EnablePublicSharing",
+    "EnableRemoteAccess",
+    "EnableRemoteControlOfOtherUsers",
+    "EnableSharedDeviceControl",
+    "EnableSubtitleManagement",
+    "EnableSyncTranscoding",
+    "EnableUserPreferenceAccess",
+    "EnableVideoPlaybackTranscoding",
+    "EnabledDevices",
+    "ForceRemoteSourceTranscoding",
+    "InvalidLoginAttemptCount",
+    "IsAdministrator",
+    "IsDisabled",
+    "IsHidden",
+    "LoginAttemptsBeforeLockout",
+    "MaxActiveSessions",
+    "PasswordResetProviderId",
+    "RemoteClientBitrateLimit",
+    "SyncPlayAccess",
+    // Configuration
+    "AudioLanguagePreference",
+    "CastReceiverId",
+    "EnableLocalPassword",
+    "EnableNextEpisodeAutoPlay",
+    "HidePlayedInLatest",
+    "LatestItemsExcludes",
+    "PlayDefaultAudioTrack",
+    "RememberAudioSelections",
+    "RememberSubtitleSelections",
+    "SubtitleLanguagePreference",
+    "SubtitleMode",
+];
+
+/// What matters of an account's settings.
+#[derive(Clone, Copy)]
+pub struct Settings {
+    pub access: Access,
+    /// Digest of [`HOME_SETTINGS`].
+    home: u64,
+}
+
+/// Digests of an account's settings. Accounts with equal ones see the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Access {
+    /// What hides single items.
+    restrictions: u64,
+    /// Which libraries there are.
+    folders: u64,
+}
+
+impl Access {
+    fn of(settings: [&Map<String, Value>; 2]) -> Self {
+        let select = |folders: bool| {
+            let settings = settings.into_iter().flatten();
+            settings
+                .filter(|(key, _)| !IRRELEVANT_SETTINGS.contains(&key.as_str()))
+                .filter(|(key, _)| !HOME_SETTINGS.contains(&key.as_str()))
+                .filter(|(key, _)| FOLDER_SETTINGS.contains(&key.as_str()) == folders)
+                .map(|(key, value)| format!("{key}={value}"))
+                .collect::<Vec<_>>()
+        };
+        Self {
+            restrictions: digest(select(false)),
+            folders: digest(select(true)),
+        }
+    }
+
+    /// Keep only the keys and names needed to plan reads of these folders.
+    pub fn libraries(self, libraries: ItemsResponseVariants) -> Arc<Libraries> {
+        let access = digest(self);
+        let mut entries = Vec::new();
+        let mut complete = true;
+        let looks = digest(
+            libraries
+                .items()
+                .iter()
+                .map(|library| {
+                    (
+                        &library.id,
+                        &library.name,
+                        format!("{:?}", library.image_tags),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+        for library in libraries.into_items() {
+            let kind = library.collection_type.as_ref();
+            if library.item_type != BaseItemKind::CollectionFolder {
+                let own = matches!(
+                    kind,
+                    Some(CollectionType::Playlists | CollectionType::LiveTv)
+                );
+                complete &= own;
+                continue;
+            }
+            // Whether a collection is visible depends on what it contains.
+            let collections = kind == Some(&CollectionType::BoxSets);
+            let key = CopyKey {
+                source: Source::Library(normalize_media_id(&library.id)),
+                audience: if collections {
+                    access
+                } else {
+                    self.restrictions
+                },
+            };
+            entries.push((key, library.name.unwrap_or_else(|| "?".into())));
+        }
+        Arc::new(Libraries {
+            entries,
+            access,
+            complete,
+            looks,
+        })
+    }
+}
+
+/// An account with its settings.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct User {
+    id: String,
+    policy: Option<Map<String, Value>>,
+    configuration: Option<Map<String, Value>>,
+}
+
+impl User {
+    /// `None` if the backend does not tell what the account may see.
+    pub fn settings(self) -> Option<(String, Settings)> {
+        let policy = self.policy?;
+        let configuration = self.configuration.unwrap_or_default();
+        let home = HOME_SETTINGS.iter().map(|key| configuration.get(*key));
+        let home = home.map(|value| value.map(Value::to_string));
+        let settings = Settings {
+            access: Access::of([&policy, &configuration]),
+            home: digest(home.collect::<Vec<_>>()),
+        };
+        Some((normalize_media_id(&self.id), settings))
+    }
+}

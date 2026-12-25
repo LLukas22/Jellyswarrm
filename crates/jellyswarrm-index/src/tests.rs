@@ -1,0 +1,311 @@
+use std::sync::Arc;
+
+use jellyswarrm_catalog::{ItemStore, Pagination};
+use jellyswarrm_media::{ItemId, MediaItem, PersonalData, UserData};
+use serde_json::{json, Value};
+
+use crate::{
+    access::{Settings, User, View},
+    BackendIds, Batch, LibraryCopy, Missing, PreparedPage, Question, RowMap, WatchedItems,
+};
+
+fn settings(policy: Value) -> Settings {
+    let user: User = serde_json::from_value(json!({"Id": "user", "Policy": policy})).unwrap();
+    user.settings().unwrap().1
+}
+
+fn view() -> View {
+    let settings = settings(json!({}));
+    let folders = json!([{"Id": "films", "Type": "CollectionFolder"}]);
+    let libraries = settings
+        .access
+        .libraries(serde_json::from_value(folders).unwrap());
+    libraries.for_account("viewer", settings).unwrap()
+}
+
+fn question(parent: Option<&str>) -> Arc<Question> {
+    let url = "https://server/Items?Recursive=true".parse().unwrap();
+    Arc::new(Question::parse(&url, parent).unwrap())
+}
+
+#[test]
+fn shared_access_keeps_private_sources_separate_and_rejects_unknown_permissions() {
+    let allowed = settings(json!({}));
+    let restricted = settings(json!({"FutureRestriction": true}));
+    let folders = json!([{"Id": "films", "Type": "CollectionFolder"}]);
+    let libraries = allowed
+        .access
+        .libraries(serde_json::from_value(folders).unwrap());
+    let first = libraries.for_account("first", allowed).unwrap();
+    let second = libraries.for_account("second", allowed).unwrap();
+    assert!(first.has_same_access(&second));
+    assert!(!first.uses(second.own()));
+    assert!(libraries.for_account("third", restricted).is_none());
+    let (films, _) = libraries.shared().next().unwrap();
+    assert!(first.may_read(allowed, &films));
+    assert!(!first.may_read(restricted, &films));
+}
+
+#[test]
+fn resolution_requires_every_authorized_copy() {
+    let view = view();
+    let denied = question(Some("hidden")).resolve(&view, |_| panic!("unauthorized lookup"));
+    assert!(matches!(denied, Err(Missing::Unavailable)));
+    let library = Arc::new(LibraryCopy::new(Batch::new(Arc::default()), None));
+    let pending = question(None).resolve(&view, |key| {
+        if key == view.own() {
+            Err(Missing::Reading)
+        } else {
+            Ok(Arc::clone(&library))
+        }
+    });
+    assert!(matches!(pending, Err(Missing::Reading)));
+}
+
+#[test]
+fn progress_uses_backend_ids_and_resumes_on_the_translated_copy_only_for_its_viewer() {
+    let store = Arc::<ItemStore>::default();
+    let mut movie: MediaItem =
+        serde_json::from_value(json!({"Id": "original", "Type": "Movie"})).unwrap();
+    let ids = BackendIds::of(&movie);
+    movie.id = "translated".into();
+    movie.user_data = Some(UserData {
+        played: true,
+        is_favorite: true,
+        ..UserData::default()
+    });
+    let mut batch = Batch::new(Arc::clone(&store));
+    batch.append(vec![ids], PreparedPage::new(&store, vec![movie]).unwrap());
+    let library = Arc::new(LibraryCopy::new(batch, None));
+    let resolved = question(Some("films"))
+        .resolve(&view(), |_| Ok(Arc::clone(&library)))
+        .unwrap();
+    let answer = resolved.select();
+    let page = answer.items(&answer.pages(1)[0]).unwrap();
+    assert_eq!(page[0].user_data, Some(UserData::default()));
+
+    let listing = store.store_json(json!(page)).unwrap();
+    let rows = RowMap::new(1, vec![0], Default::default());
+    let progress = Arc::new(PersonalData {
+        playback_position_ticks: 123,
+        ..PersonalData::default()
+    });
+    let watched = WatchedItems::from([(ItemId::new("original"), progress)]);
+    let personal = rows
+        .for_viewer(&listing, [(&answer, &watched, true)].into_iter())
+        .unwrap();
+    assert_eq!(personal.started[0].1.as_str(), "translated");
+    let ticks = |listing: &jellyswarrm_catalog::StoredListing| {
+        listing.page(Pagination::unbounded())[0]["UserData"]["PlaybackPositionTicks"].clone()
+    };
+    assert_eq!(ticks(&personal.listing), 123);
+    assert_eq!(ticks(&listing), 0);
+}
+
+#[test]
+fn private_items_make_a_copy_unsafe_to_share_even_after_restart() {
+    let store = Arc::<ItemStore>::default();
+    for kind in ["Playlist", "TvChannel"] {
+        let item = serde_json::from_value(json!({"Id": "private", "Type": kind})).unwrap();
+        let mut batch = Batch::new(Arc::clone(&store));
+        let ids = BackendIds::of(&item);
+        batch.append(vec![ids], PreparedPage::new(&store, vec![item]).unwrap());
+        let copy = LibraryCopy::new(batch, None);
+        assert!(!copy.is_shareable());
+
+        // Simulate a copy written by a version that included private items.
+        let now = chrono::Utc::now();
+        let reach = crate::Reach {
+            read: now,
+            until: now,
+        };
+        let bytes = copy.save(reach, Vec::new()).unwrap();
+        let (_, restored) = LibraryCopy::load(bytes.as_slice(), &store).unwrap();
+        assert!(!restored.is_shareable());
+    }
+}
+
+fn append(batch: &mut Batch, store: &ItemStore, page: Value) {
+    let items: Vec<MediaItem> = serde_json::from_value(page).unwrap();
+    let ids = items.iter().map(BackendIds::of).collect();
+    batch.append(ids, PreparedPage::new(store, items).unwrap());
+}
+
+#[test]
+fn progress_counts_playable_episodes_across_pages_and_after_changes() {
+    let store = Arc::<ItemStore>::default();
+    let mut batch = Batch::new(Arc::clone(&store));
+    let state = |count| UserData {
+        unplayed_item_count: Some(count),
+        ..UserData::default()
+    };
+    let shows = json!([
+        {"Id":"show","Type":"Series","UserData":state(1)},
+        {"Id":"season","Type":"Season","SeriesId":"show","UserData":state(1)},
+        {"Id":"other","Type":"Series","UserData":state(7)},
+        {"Id":"empty","Type":"Season","SeriesId":"show","UserData":state(0)}
+    ]);
+    append(&mut batch, &store, shows.clone());
+    append(
+        &mut batch,
+        &store,
+        json!([
+            {"Id":"one","Type":"Episode","SeriesId":"show","SeasonId":"season","UserData":(UserData { played:true, ..UserData::default() })},
+            {"Id":"two","Type":"Episode","SeriesId":"show","SeasonId":"season","UserData":UserData::default()},
+            {"Id":"missing","Type":"Episode","SeriesId":"show","SeasonId":"season","LocationType":"Virtual"}
+        ]),
+    );
+    let copy = LibraryCopy::new(batch, None);
+    let initial = copy.read(&[0, 1, 2, 3]).unwrap();
+    for item in &initial[..2] {
+        assert_eq!(
+            item.user_data.as_ref().unwrap().unplayed_item_count,
+            Some(2)
+        );
+    }
+    assert!(initial[2].user_data.is_none());
+    assert!(!initial[3].user_data.as_ref().unwrap().played);
+
+    let played = Arc::new(PersonalData {
+        played: true,
+        ..PersonalData::default()
+    });
+    let watched = ["one", "missing"]
+        .map(|id| (ItemId::new(id), Arc::clone(&played)))
+        .into();
+    let touched = copy.touched(&watched, true);
+    for row in [0, 1] {
+        assert_eq!(touched[&row].played_percentage, Some(50.0));
+        assert_eq!(touched[&row].unplayed_item_count, Some(1));
+    }
+
+    // The delta has no episodes and a different order of item kinds.
+    let mut change = Batch::new(Arc::clone(&store));
+    append(&mut change, &store, json!([shows[1], shows[0]]));
+    assert!(copy.updated(&Default::default(), change).is_none());
+    let remaining = copy
+        .updated(&[ItemId::new("two")].into(), Batch::new(Arc::clone(&store)))
+        .unwrap();
+    let touched = remaining.touched(&watched, true);
+    assert!(touched[&0].played && touched[&1].played);
+    assert_eq!(touched[&0].unplayed_item_count, Some(0));
+    let remaining = remaining
+        .updated(&[ItemId::new("show")].into(), Batch::new(store))
+        .unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining.id(0), ItemId::new("other"));
+}
+
+#[test]
+fn a_changed_backend_parent_matters_even_if_the_public_link_is_unchanged() {
+    let store = Arc::<ItemStore>::default();
+    let batch = |series| {
+        let mut batch = Batch::new(Arc::clone(&store));
+        let mut episode: MediaItem = serde_json::from_value(json!({
+            "Id":"episode","Type":"Episode","SeriesId":series
+        }))
+        .unwrap();
+        let ids = BackendIds::of(&episode);
+        episode.series_id = Some("public".into());
+        batch.append(vec![ids], PreparedPage::new(&store, vec![episode]).unwrap());
+        batch
+    };
+    let before = LibraryCopy::new(batch("old"), None);
+    let after = before.updated(&Default::default(), batch("new")).unwrap();
+    assert!(!after.knows(ItemId::new("old")));
+    assert!(after.knows(ItemId::new("new")));
+    assert!(before.knows(ItemId::new("old")));
+}
+
+#[test]
+fn invalid_saved_kind_is_rejected_before_selecting_rows() {
+    let store = Arc::<ItemStore>::default();
+    let now = chrono::Utc::now();
+    let reach = crate::Reach {
+        read: now,
+        until: now,
+    };
+    let mut batch = Batch::new(Arc::clone(&store));
+    append(&mut batch, &store, json!([{"Id":"a","Type":"Movie"}]));
+    let copy = LibraryCopy::new(batch, None);
+    let rows = json!([{"id":1,"series":0,"season":0,"parent":0,"kind":0,"playable_episode":false,"state":"Item"}]);
+    let bytes = copy
+        .items()
+        .save(&(reach, false, Vec::<String>::new(), rows), Vec::new())
+        .unwrap();
+    let error = LibraryCopy::load(bytes.as_slice(), &store).err().unwrap();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn reordered_rows_use_only_the_progress_of_their_contributing_copies() {
+    let store = Arc::<ItemStore>::default();
+    let movie = |id: &str| json!({"Id":id, "Type":"Movie", "UserData":UserData::default()});
+    let source = |ids: &[&str]| {
+        let mut batch = Batch::new(Arc::clone(&store));
+        append(
+            &mut batch,
+            &store,
+            Value::Array(ids.iter().map(|id| movie(id)).collect()),
+        );
+        let library = Arc::new(LibraryCopy::new(batch, None));
+        question(Some("films"))
+            .resolve(&view(), |_| Ok(Arc::clone(&library)))
+            .unwrap()
+            .select()
+    };
+    let a = source(&["left", "hidden", "original"]);
+    let b = source(&["right", "renamed"]);
+    let listing = store
+        .store_json(json!([
+            movie("renamed"),
+            movie("original"),
+            movie("merged")
+        ]))
+        .unwrap();
+    // Five source positions, followed by two rewrites. The second server is preferred.
+    let rows = RowMap::new(7, [6, 2, 5], vec![vec![3, 0], vec![4]]);
+    assert!(rows.page_ids(&[2], [&a, &b].into_iter()).is_none());
+    let ids: Vec<_> = (1..=5).map(|id| format!("{id:032x}")).collect();
+    let left = source(&[&ids[0], &ids[1], &ids[2]]);
+    let right = source(&[&ids[3], &ids[4]]);
+    let selected = rows.page_ids(&[2, 0], [&left, &right].into_iter()).unwrap();
+    assert_eq!(
+        selected,
+        [
+            vec![ItemId::from(1)],
+            vec![ItemId::from(4), ItemId::from(5)]
+        ]
+    );
+    let state = |id: &str, ticks, favorite| {
+        (
+            ItemId::new(id),
+            Arc::new(PersonalData {
+                playback_position_ticks: ticks,
+                is_favorite: favorite,
+                ..PersonalData::default()
+            }),
+        )
+    };
+    let first = WatchedItems::from([
+        state("left", 91, false),
+        state("hidden", 0, true),
+        state("original", 12, false),
+    ]);
+    let second = WatchedItems::from([state("right", 0, true), state("renamed", 30, false)]);
+    let personal = rows
+        .for_viewer(
+            &listing,
+            [(&a, &first, true), (&b, &second, true)].into_iter(),
+        )
+        .unwrap();
+    let page = personal.listing.page(Pagination::unbounded());
+    for (row, ticks) in [30, 12, 91].into_iter().enumerate() {
+        assert_eq!(page[row]["UserData"]["PlaybackPositionTicks"], ticks);
+        assert_eq!(page[row]["UserData"]["IsFavorite"], row == 2);
+    }
+    assert!(personal
+        .started
+        .iter()
+        .any(|(account, id, _)| *account == 1 && id.as_str() == "renamed"));
+}

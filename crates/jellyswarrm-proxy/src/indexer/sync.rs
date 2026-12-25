@@ -19,14 +19,18 @@ use std::{
 
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use futures_util::StreamExt;
+use jellyswarrm_index::{
+    access::{CopyKey, Source, View, DIRECTORIES},
+    LibraryCopy, Reach, FIELDS, PRIVATE_TYPES,
+};
 
 use super::{
     account::{Account, Topic},
     blocking,
-    copy::{Batch, SourceCopy, FIELDS},
-    disk::{Disk, Reach},
+    copy::{ScanBatch, SourceCopy},
+    disk::Disk,
     get, lock,
-    plan::{self, CopyKey, Planned, Source, View, DIRECTORIES},
+    plan::{self, Planned},
     socket::LibraryChange,
     wait, Backend, CopyState, ItemId, TICK,
 };
@@ -120,8 +124,8 @@ impl Backend {
                 touched.push(key);
                 continue;
             };
-            unknown.retain(|id| !copy.knows(*id));
-            if named.iter().any(|id| copy.knows(*id)) {
+            unknown.retain(|id| !copy.data.knows(*id));
+            if named.iter().any(|id| copy.data.knows(*id)) {
                 touched.push(key);
             } else {
                 rest.push(key);
@@ -184,7 +188,7 @@ impl Backend {
         // What is deleted is gone for everyone, whatever they may see.
         let holds_removed = |key: &CopyKey| {
             let copy = self.copy(key);
-            copy.is_some_and(|copy| removed.iter().any(|id| copy.knows(*id)))
+            copy.is_some_and(|copy| removed.iter().any(|id| copy.data.knows(*id)))
         };
         let plan = self.plan();
         let keys = plan.iter().map(|planned| &planned.key);
@@ -213,7 +217,7 @@ impl Backend {
     fn copies_know(&self, id: ItemId) -> bool {
         let copies = self.copies();
         let mut copies = copies.values().filter_map(CopyState::ready);
-        copies.any(|copy| copy.knows(id))
+        copies.any(|copy| copy.data.knows(id))
     }
 
     /// Replace a copy, and tell everyone who uses it.
@@ -403,9 +407,9 @@ impl Sync {
                         requests += look.requests;
                         if let Some(copy) = look.copy {
                             if look.restored {
-                                restored.push(format!("{} ({})", planned.name, copy.len()));
+                                restored.push(format!("{} ({})", planned.name, copy.data.len()));
                             } else {
-                                changed.push((planned.clone(), copy.len()));
+                                changed.push((planned.clone(), copy.data.len()));
                                 // An account's own items are read again when
                                 // it comes back.
                                 if this.disk.is_some() && planned.key.source != Source::Own {
@@ -547,7 +551,7 @@ impl Sync {
                     get(&reader.session(), &self.backend.server, path, &query)
                 };
                 match copy {
-                    Some(copy) if self.count(request("")).await? == copy.len() => Look {
+                    Some(copy) if self.count(request("")).await? == copy.data.len() => Look {
                         copy: None,
                         restored: false,
                         current: None,
@@ -560,7 +564,7 @@ impl Sync {
             (Source::Own, _) => {
                 let query = [
                     ("Recursive", "true"),
-                    ("IncludeItemTypes", "Playlist,TvChannel"),
+                    ("IncludeItemTypes", PRIVATE_TYPES),
                     ("Fields", FIELDS),
                     ("SortBy", "SortName"),
                 ];
@@ -595,6 +599,15 @@ impl Sync {
         if !differs || key.source == Source::Own {
             return Ok(look);
         }
+        if look
+            .copy
+            .as_ref()
+            .is_some_and(|copy| !copy.data.is_shareable())
+        {
+            return Err(ApplicationError::InvalidUpstreamPayload(
+                "a shared library contains account-specific items",
+            ));
+        }
         let server = &self.backend.server;
         if !plan::may_read(&self.state, server, reader, key).await? {
             self.backend.replan.notify_one();
@@ -609,11 +622,10 @@ impl Sync {
         request: reqwest::Request,
         track: Track,
     ) -> Result<Look, ApplicationError> {
-        let store = &self.state.indexer.store;
-        let batch = Batch::read(&self.state, &self.backend.server, store, request).await?;
+        let batch = ScanBatch::read(&self.state, &self.backend.server, request).await?;
         let requests = batch.requests;
         Ok(Look {
-            copy: Some(blocking(move || Arc::new(SourceCopy::new(batch))).await?),
+            copy: Some(blocking(move || batch.finish(None)).await?),
             restored: false,
             current: None,
             track: Track {
@@ -627,6 +639,7 @@ impl Sync {
     fn library(&self, reader: &Account, id: &str) -> reqwest::Request {
         let query = [
             ("ParentId", id),
+            ("ExcludeItemTypes", PRIVATE_TYPES),
             ("Recursive", "true"),
             ("CollapseBoxSetItems", "false"),
             ("Fields", FIELDS),
@@ -642,18 +655,13 @@ impl Sync {
         track: Track,
     ) -> Result<Look, ApplicationError> {
         let until = self.now();
-        let store = &self.state.indexer.store;
         let request = self.library(reader, id);
-        let batch = Batch::read(&self.state, &self.backend.server, store, request).await?;
+        let batch = ScanBatch::read(&self.state, &self.backend.server, request).await?;
         let mut grouped = self.library(reader, id);
         remove_query(grouped.url_mut(), &["CollapseBoxSetItems"]);
         let grouped = self.count(grouped).await?;
         let requests = batch.requests + 1;
-        let copy = blocking(move || {
-            let mut copy = SourceCopy::new(batch);
-            copy.groups_collections = copy.len() != grouped;
-            Arc::new(copy)
-        });
+        let copy = blocking(move || batch.finish(Some(grouped)));
         Ok(Look {
             copy: Some(copy.await?),
             restored: false,
@@ -684,14 +692,13 @@ impl Sync {
             .url_mut()
             .query_pairs_mut()
             .append_pair("MinDateLastSaved", &since);
-        let store = &self.state.indexer.store;
-        let batch = Batch::read(&self.state, &self.backend.server, store, changed).await?;
+        let batch = ScanBatch::read(&self.state, &self.backend.server, changed).await?;
         let count = self.count(self.library(reader, id)).await?;
         let requests = batch.requests + 1;
         let as_of = batch.as_of;
         let (old, removed) = (Arc::clone(copy), removed.clone());
-        let next = blocking(move || old.updated(&removed, batch)).await?;
-        let items = next.as_ref().map_or(copy.len(), SourceCopy::len);
+        let next = blocking(move || old.data.updated(&removed, batch.data)).await?;
+        let items = next.as_ref().map_or(copy.data.len(), LibraryCopy::len);
         let missing = count as i64 - items as i64;
         if missing != 0 && missing == track.missing {
             tracing::info!(
@@ -705,7 +712,7 @@ impl Sync {
             return Ok(look);
         }
         Ok(Look {
-            copy: next.map(Arc::new),
+            copy: next.map(|data| Arc::new(SourceCopy::new(data, as_of))),
             restored: false,
             current: (missing == 0).then_some(as_of),
             track: Track {
@@ -802,26 +809,29 @@ impl Sync {
         let mut copies = indexer.copies();
         copies.retain(|other| !previous.as_ref().is_some_and(|p| Arc::ptr_eq(p, other)));
         copies.push(Arc::clone(&copy));
-        let bytes = blocking(move || SourceCopy::joint_bytes(&copies)).await;
+        let bytes = blocking(move || {
+            LibraryCopy::joint_bytes(copies.iter().map(|copy| copy.data.as_ref()))
+        })
+        .await;
         let bytes = bytes.unwrap_or(usize::MAX);
         let budget = usize::try_from(indexer.settings.max_bytes).unwrap_or(usize::MAX);
         let state = if bytes > budget / BUDGET_SHARE {
             tracing::warn!(
                 server = %self.backend.server.name,
                 copy = planned.name,
-                items = copy.len(),
+                items = copy.data.len(),
                 bytes,
                 budget = budget / BUDGET_SHARE,
                 "The catalog cache is too small for this library. Its listings are read from the backend"
             );
             CopyState::TooLarge
         } else {
-            copy.items().mark_cached();
+            copy.data.items().mark_cached();
             CopyState::Ready(copy)
         };
         self.backend.publish(&planned.key, state);
         if let Some(previous) = previous {
-            previous.items().unmark_cached();
+            previous.data.items().unmark_cached();
         }
     }
 
@@ -871,7 +881,7 @@ impl Sync {
         let saved = blocking(move || {
             for (key, copy, reach) in copies {
                 if let Err(error) = disk.save(&backend, &key, &copy, reach, newest) {
-                    let (server, items) = (&backend.server.name, copy.len());
+                    let (server, items) = (&backend.server.name, copy.data.len());
                     tracing::warn!(%server, items, "Could not save a library to disk: {error}");
                 }
             }

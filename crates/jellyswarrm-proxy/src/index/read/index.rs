@@ -11,7 +11,7 @@ use crate::{
     index::{
         read::{
             page::{refresh_user_data, restore_token_text},
-            plan::{IndexQuery, Planner},
+            plan::{IndexQuery, Planner, ReadMode},
         },
         shared::{View, WATCHED_WITHIN},
         snapshots::{next_id, ServedPage, Snapshot},
@@ -79,7 +79,7 @@ pub(in crate::index) async fn read_projection(
         criteria.page,
     );
     let sources = complete_sources(state, request, &listing).await?;
-    let mut index = Planner::new(state, request, &sources)
+    let mut index = Planner::new(state, request, &sources, query)
         .await
         .index(listing, sources.scope());
     if matches!(projection, Latest | Resume | NextUp) {
@@ -121,7 +121,7 @@ async fn search_hints(
     // A global search reads every directory from the same servers.
     let query = directory_query(state, first, parameters, page);
     let sources = complete_sources(state, request, &query).await?;
-    let planner = Planner::new(state, request, &sources).await;
+    let planner = Planner::new(state, request, &sources, &query).await;
     let mut start = page.start_index;
     let mut remaining = page.limit.unwrap_or(usize::MAX);
     let mut total = 0usize;
@@ -198,7 +198,7 @@ pub(super) async fn named_entry(
     };
     let listing = directory_query(state, directory, &parameters, page);
     let sources = complete_sources(state, request, &listing).await?;
-    Planner::new(state, request, &sources)
+    Planner::new(state, request, &sources, query)
         .await
         .index(listing, LOOKUP)
         .named_item(state)
@@ -219,7 +219,7 @@ pub(super) async fn user_data(
     let listing = directory_query(state, "Items", &[], Pagination::unbounded());
     let sources = complete_sources(state, request, &listing).await?;
     let id = normalize_media_id(item);
-    let mut item = Planner::new(state, request, &sources)
+    let mut item = Planner::new(state, request, &sources, query)
         .await
         .index(listing, LOOKUP)
         .items(state, std::slice::from_ref(&id))
@@ -304,6 +304,9 @@ impl IndexQuery {
             projection,
             Projection::Counts | Projection::Filters | Projection::Filters2
         ) {
+            // Summaries return no personal fields. A filter such as
+            // IsFavorite can still need progress to decide what to count.
+            self.wants_user_data = false;
             let snapshot = self.candidates(state, false).into_iter().next()?;
             let View { listing, .. } = self.view(state, &snapshot, true).await?;
             let search = self.search.take()?;
@@ -342,14 +345,24 @@ impl IndexQuery {
             if missing.is_empty() {
                 break;
             }
-            if !snapshot
-                .listing
-                .index()
-                .is_some_and(|index| missing.iter().any(|id| index.position(id).is_some()))
-            {
+            let Some(index) = snapshot.listing.index() else {
+                continue;
+            };
+            let positions: Vec<_> = missing.iter().filter_map(|id| index.position(id)).collect();
+            if positions.is_empty() {
                 continue;
             }
-            let Some(View { listing, .. }) = self.view(state, &snapshot, true).await else {
+            let view =
+                if self.mode == ReadMode::Browse && self.wants_user_data && snapshot.is_shared() {
+                    let revision = self.user_data_revision;
+                    let view = snapshot
+                        .view(state, revision, Some(WATCHED_WITHIN), Some(&positions))
+                        .await;
+                    (view.reflects >= Some(revision)).then_some(view)
+                } else {
+                    self.view(state, &snapshot, true).await
+                };
+            let Some(View { listing, .. }) = view else {
                 continue;
             };
             let Ok(Some(raw)) = tokio::task::spawn_blocking(move || listing.by_ids(&missing)).await
@@ -409,19 +422,49 @@ impl IndexQuery {
         let snapshot = self.candidates(state, false).into_iter().next()?;
         // A new order can require decoding a large library. Keep it off
         // the HTTP worker and never hold the listing cache lock while sorting.
-        let search = self.search.take()?;
-        let page = search.page;
+        let hydrate = self.refresh
+            && self.wants_user_data
+            && snapshot.is_shared()
+            && !self.search.as_ref()?.uses_user_data();
+        let (view, search, selected) = if hydrate {
+            // Membership and order are independent of playback. Select once,
+            // including for random sorts, then ask only for the visible copies.
+            let search = self.search.take()?;
+            let listing = snapshot.listing.clone();
+            let (search, selected) = tokio::task::spawn_blocking(move || {
+                let selected = listing.search_positions(&search)?;
+                Some((search, selected))
+            })
+            .await
+            .ok()??;
+            let view = snapshot
+                .view(
+                    state,
+                    self.user_data_revision,
+                    Some(WATCHED_WITHIN),
+                    Some(&selected.0),
+                )
+                .await;
+            (view, search, Some(selected))
+        } else {
+            (
+                self.view(state, &snapshot, !self.refresh).await?,
+                self.search.take()?,
+                None,
+            )
+        };
         let View {
             id,
             listing,
             reflects,
-        } = self.view(state, &snapshot, !self.refresh).await?;
+        } = view;
+        let page = search.page;
         // Candidate selection above checks viewer, sources, playback and
         // freshness on every hit. Another view gets a new ID. Coalesce
         // simultaneous loads, including known coverage misses, per window.
         let rows = snapshots.home_rows.clone();
         let mut raw = tokio::task::spawn_blocking(move || {
-            let select = || listing.search_positions(&search);
+            let select = || selected.or_else(|| listing.search_positions(&search));
             let (positions, total) = match search.home_key {
                 Some(key) => rows.get_with((id, key), select),
                 None => select(),
@@ -455,11 +498,14 @@ impl IndexQuery {
     /// The listing of `snapshot` with what the viewer did. `None` if it has to
     /// be `current` and is not. Then the backend can still tell.
     async fn view(&self, state: &Services, snapshot: &Snapshot, current: bool) -> Option<View> {
-        if !self.in_use {
+        if self.mode == ReadMode::Prepare
+            || (!self.wants_user_data && !self.search.as_ref()?.uses_user_data())
+        {
             return Some(snapshot.built());
         }
         let revision = self.user_data_revision;
-        let view = snapshot.view(state, revision, WATCHED_WITHIN).await;
+        let wait = (self.mode == ReadMode::Browse).then_some(WATCHED_WITHIN);
+        let view = snapshot.view(state, revision, wait, None).await;
         (!current || view.reflects >= Some(revision)).then_some(view)
     }
 

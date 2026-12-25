@@ -8,7 +8,7 @@ use crate::{
     search::{Index, Inventory, Title},
     CatalogError, ItemStore, Pagination, RawPage, SearchRequest, SearchScope, SortPolicy,
 };
-use jellyswarrm_media::UserData;
+use jellyswarrm_media::{PersonalData, UserData};
 use serde_json::{Map, Value};
 use std::sync::Arc;
 
@@ -50,7 +50,7 @@ impl StoredListing {
         }
     }
 
-    pub(crate) fn with_personal(self, rows: Vec<(u32, Arc<UserData>)>) -> Self {
+    pub(crate) fn with_personal(self, rows: Vec<(u32, Arc<PersonalData>)>) -> Self {
         Self {
             personal: Arc::new(Personal::new(rows)),
             ..self
@@ -59,7 +59,7 @@ impl StoredListing {
 
     /// The same listing for a viewer who did this with the items at these rows,
     /// and nothing with the others.
-    pub fn for_viewer(&self, rows: impl IntoIterator<Item = (usize, Arc<UserData>)>) -> Self {
+    pub fn for_viewer(&self, rows: impl IntoIterator<Item = (usize, Arc<PersonalData>)>) -> Self {
         let rows = rows
             .into_iter()
             .map(|(row, data)| (crate::rows::row_number(row), data));
@@ -110,6 +110,12 @@ impl StoredListing {
             start.saturating_add(limit).min(self.len())
         });
         self.render(start..end, pagination)
+    }
+
+    /// The build already applied this window. Report its original offset
+    /// without skipping the first rows a second time.
+    pub fn raw_window(&self, pagination: Pagination) -> RawPage {
+        self.render(0..self.len(), pagination)
     }
 
     pub fn by_ids(&self, ids: &[String]) -> Option<RawPage> {
@@ -207,7 +213,7 @@ impl StoredListing {
     }
 }
 
-fn with_personal(item: Vec<u8>, personal: &UserData) -> Vec<u8> {
+fn with_personal(item: Vec<u8>, personal: &PersonalData) -> Vec<u8> {
     /// The part of the item's `UserData` that is the same for everybody.
     #[derive(Default, serde::Deserialize)]
     #[serde(default, rename_all = "PascalCase")]

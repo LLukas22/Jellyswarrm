@@ -1,10 +1,10 @@
 //! The rules that identify copies of a title: by its own IDs, by its show and by
 //! what each server's playback feed leaves out.
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use futures_util::StreamExt;
-use jellyswarrm_catalog::{CatalogItem, Pagination};
-use jellyswarrm_media::{BaseItemKind, MediaAlias, ServerId, VirtualItemId};
+use jellyswarrm_catalog::{CatalogEndpoint, CatalogItem, Pagination};
+use jellyswarrm_media::{BaseItemKind, ServerId};
 
 use crate::{
     domain::ids::BackendItemId,
@@ -32,27 +32,6 @@ pub(super) fn series_parent(item: &jellyswarrm_media::MediaItem) -> Option<&str>
     }
 }
 
-pub(super) fn show_catalog_aliases(
-    item: &jellyswarrm_media::MediaItem,
-    series_group: Option<&str>,
-    parents: &HashMap<VirtualItemId, VirtualItemId>,
-) -> BTreeSet<MediaAlias> {
-    if matches!(item.item_type, BaseItemKind::Season | BaseItemKind::Episode) {
-        let group = series_group.or_else(|| {
-            let id = VirtualItemId::from(series_parent(item)?).normalized();
-            parents.get(&id).map(VirtualItemId::as_str)
-        });
-        if let Some(alias) = group.and_then(|group| {
-            MediaAlias::for_season(item, group).or_else(|| MediaAlias::for_episode(item, group))
-        }) {
-            // Some backends reuse the show's IDs on its children. Prefer
-            // the matched series and coordinates over those unreliable IDs.
-            return BTreeSet::from([alias]);
-        }
-    }
-    MediaAlias::from_item(item)
-}
-
 /// Lookups of copies that are in flight at the same time.
 const CONCURRENT_LOOKUPS: usize = 4;
 
@@ -78,11 +57,12 @@ pub(super) async fn complete_playback_window(
     let Some(scope) = context.access_scope().filter(|_| !narrowed) else {
         return Ok(());
     };
+    let shows = policy.endpoint() == CatalogEndpoint::NextUp;
     let resume_path = policy.endpoint().resume_listing_path(url.path());
-    let listed = sources
-        .iter()
-        .flat_map(|source| source.items.listed(resume_path.is_none()))
-        .collect::<HashSet<_>>();
+    let mut listed = HashSet::new();
+    for source in sources.iter() {
+        source.items.listed(shows, &mut listed);
+    }
     let storage = &state.media_storage;
     let viewer = Some(scope.user_id());
     let groups = storage
@@ -109,10 +89,7 @@ pub(super) async fn complete_playback_window(
             .session_on(server.id)
             .ok_or(ApplicationError::Unavailable)?;
         // Jellyfin accepts several item IDs, but only one SeriesId for Next Up.
-        let (key, size) = match resume_path {
-            Some(_) => ("Ids", 100),
-            None => ("SeriesId", 1),
-        };
+        let (key, size) = if shows { ("SeriesId", 1) } else { ("Ids", 100) };
         for ids in ids.chunks(size) {
             let mut lookup = request
                 .try_clone()
@@ -241,7 +218,7 @@ pub(super) fn keep_furthest_episode_per_series(items: Vec<CatalogItem>) -> Vec<C
 
 #[cfg(test)]
 mod tests {
-    use jellyswarrm_media::{MediaKind, MediaObservation};
+    use jellyswarrm_media::{MediaAlias, MediaKind, MediaObservation};
 
     use crate::{
         index::request_policy::is_authoritative_media_inventory_request,

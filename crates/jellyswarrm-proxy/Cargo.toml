@@ -34,6 +34,7 @@ http-body-util = { workspace = true }
 hyper = { workspace = true }
 jellyfin-api = { workspace = true }
 jellyswarrm-catalog = { workspace = true }
+jellyswarrm-index = { workspace = true }
 jellyswarrm-macros = { workspace = true }
 jellyswarrm-media = { workspace = true }
 mime_guess = { workspace = true }

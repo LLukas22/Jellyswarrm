@@ -4,8 +4,8 @@ use std::collections::HashSet;
 
 use futures_util::future::join_all;
 use jellyswarrm_media::{
-    normalize_media_id, BaseItemKind, MediaItem, MediaKind, MediaSource, ServerId, UserData,
-    VirtualItemId,
+    merge_playback_user_data, normalize_media_id, BaseItemKind, MediaItem, MediaKind, MediaSource,
+    ServerId, UserData, VirtualItemId,
 };
 use serde_json::Value;
 use tracing::warn;
@@ -15,7 +15,6 @@ use crate::{
     domain::ids::BackendItemId,
     error::ApplicationError,
     media::{
-        grouping::merge_playback_user_data,
         storage::{
             MappedMember, MediaMapping, MediaVersionGroup, MediaVersionSourceObservation,
             ReconciliationGeneration, VersionCoverage,
@@ -229,7 +228,14 @@ async fn resume_source<'a>(
     let (session, _) = sessions.find(|(_, server)| server.id == copy.member.server.id)?;
     let item = &copy.member.mapping.virtual_media_id;
     let registry = &state.playback_registry;
-    let point = registry.observe_resume(session, item, data).await?;
+    let point = registry
+        .observe_resume(
+            session,
+            item,
+            data.playback_position_ticks,
+            data.last_played_date.as_deref(),
+        )
+        .await?;
     let id = point.source.as_ref().map(VirtualItemId::as_str);
     let played = copy
         .sources

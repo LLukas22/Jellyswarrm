@@ -7,7 +7,7 @@ use crate::{
     search::State,
     CatalogError, ResponseShape, SearchScope, SortKey, StoredListing,
 };
-use jellyswarrm_media::{MediaItem, UserData};
+use jellyswarrm_media::{MediaItem, PersonalData};
 use serde_json::{Map, Value};
 use std::{
     collections::HashMap,
@@ -41,7 +41,7 @@ pub struct ItemList {
     store: Arc<ItemStore>,
     entries: Vec<Entry>,
     /// What the viewer did with some of the items, in their order.
-    personal: Vec<(u32, Arc<UserData>)>,
+    personal: Vec<(u32, Arc<PersonalData>)>,
     /// Whether the cache currently charges these records.
     cached: AtomicBool,
 }
@@ -102,7 +102,7 @@ impl ItemList {
     pub fn push(
         &mut self,
         item: MediaItem,
-        personal: Option<UserData>,
+        personal: Option<PersonalData>,
     ) -> Result<(), CatalogError> {
         let store = Arc::clone(&self.store);
         let item = store.prepare([(item, personal)], |_| Map::new())?;
@@ -157,6 +157,11 @@ impl ItemList {
 
     /// Add items prepared by [`ItemStore::prepare`] on the same store.
     pub fn extend_prepared(&mut self, items: PreparedItems) {
+        // A normal scan page fits in a single lock acquisition.
+        if items.0.len() <= CHUNK {
+            self.intern_batch(items.0);
+            return;
+        }
         let mut items = items.0.into_iter();
         loop {
             let batch = items.by_ref().take(CHUNK).collect::<Vec<_>>();
@@ -225,7 +230,12 @@ impl ItemList {
         shape: ResponseShape,
         scope: Option<SearchScope>,
     ) -> StoredListing {
-        let personal = self.select(rows.iter().map(|(position, _)| *position));
+        let order = rows.iter().map(|(position, _)| *position);
+        let personal = if order.len() == self.len() && order.clone().eq(0..self.len()) {
+            std::mem::take(&mut self.personal)
+        } else {
+            self.select(order)
+        };
         let total = Value::from(total.min(i32::MAX as usize));
         let envelope = (shape == ResponseShape::Counted).then(|| {
             let start = ("StartIndex".to_owned(), Value::from(0));
@@ -251,7 +261,7 @@ impl ItemList {
 
     /// Apply a permutation or subset of the entries and release the others.
     /// Returns what the viewer did with those that are left.
-    fn select(&mut self, order: impl Iterator<Item = usize>) -> Vec<(u32, Arc<UserData>)> {
+    fn select(&mut self, order: impl Iterator<Item = usize>) -> Vec<(u32, Arc<PersonalData>)> {
         let mut source = self.entries.iter().copied().map(Some).collect::<Vec<_>>();
         let personal = std::mem::take(&mut self.personal);
         let mut personal: HashMap<_, _> = personal.into_iter().collect();

@@ -16,17 +16,11 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use chrono::{DateTime, Utc};
 use jellyswarrm_catalog::ItemStore;
+use jellyswarrm_index::{access::CopyKey, LibraryCopy, Reach, FIELDS};
 use jellyswarrm_media::ServerId;
-use serde::{Deserialize, Serialize};
 
-use super::{
-    copy::{SourceCopy, FIELDS},
-    digest, lock,
-    plan::CopyKey,
-    Backend, CopyState,
-};
+use super::{copy::SourceCopy, digest, lock, Backend, CopyState};
 use crate::media::storage::ReconciliationGeneration;
 
 /// Raise this when a copy keeps something else of an item. Files of another
@@ -39,15 +33,6 @@ pub(super) struct Disk {
     budget: u64,
     /// Held while a file is weighed against the others and takes its place.
     admission: Mutex<()>,
-}
-
-/// How far a saved copy goes, by the backend's clock.
-#[derive(Clone, Copy, Serialize, Deserialize)]
-pub(super) struct Reach {
-    /// When it was read from start to end.
-    pub(super) read: DateTime<Utc>,
-    /// Everything the backend saved until then is in.
-    pub(super) until: DateTime<Utc>,
 }
 
 /// What the file names of a copy begin with.
@@ -91,9 +76,12 @@ impl Disk {
         let prefix = prefix(backend, key);
         let path = self.copies(|name| name.starts_with(&prefix)).next()?;
         fs::File::open(&path)
-            .and_then(|file| SourceCopy::load(BufReader::new(file), store, as_of))
+            .and_then(|file| LibraryCopy::load(BufReader::new(file), store))
             .inspect_err(|error| tracing::warn!(?path, "Could not read a saved library: {error}"))
             .ok()
+            // Older scans could include the reader's playlists.
+            .filter(|(_, data)| data.is_shareable())
+            .map(|(reach, data)| (reach, SourceCopy::new(data, as_of)))
     }
 
     /// Replace the file of a copy, read when the newest item in the database
@@ -110,7 +98,7 @@ impl Disk {
         let path = self.dir.join(format!("{prefix}{newest}.{EXTENSION}"));
         let unfinished = path.with_extension(format!("{:016x}", rand::random::<u64>()));
         let saved = fs::File::create(&unfinished)
-            .and_then(|file| copy.save(reach, BufWriter::new(file)))
+            .and_then(|file| copy.data.save(reach, BufWriter::new(file)))
             .and_then(|file| file.into_inner().map_err(io::IntoInnerError::into_error))
             .and_then(|file| Ok(file.metadata()?.len()))
             .and_then(|size| {

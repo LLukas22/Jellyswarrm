@@ -12,6 +12,9 @@
 //! (22,000 by default). Set `SCALE_SINGLE_SCAN=1` to measure a cold scan
 //! without retaining mock response bodies or priming the mapping caches.
 //!
+//! Run `scale_shared_copy` alone to measure one shared scan in 500-item pages
+//! without HTTP or ID translation. It uses the same item count setting.
+//!
 //! For 64 HTTP servers, run `cargo test -p jellyswarrm-proxy --lib scale_home_rows -- --ignored --nocapture`.
 //! `SCALE_SHOWS_PER_SERVER` defaults to 320 groups of 100 items per server.
 //! Set `SCALE_DEDUPLICATE=1` to reconcile the inventory. Add `SCALE_PAIRED=1`
@@ -619,4 +622,36 @@ async fn scale_home_rows() {
     tokio::task::spawn_blocking(move || drop(servers))
         .await
         .unwrap();
+}
+
+/// Measure the shared copy separately from HTTP, ID translation and fixture creation.
+#[test]
+#[ignore = "process-wide heap measurement, run alone"]
+fn scale_shared_copy() {
+    use jellyswarrm_index::{BackendIds, Batch, LibraryCopy, PreparedPage};
+    let count = episodes_per_server();
+    let before = alloc::live_bytes();
+    let store = std::sync::Arc::<jellyswarrm_catalog::ItemStore>::default();
+    let mut batch = Batch::new(store.clone());
+    let mut elapsed = std::time::Duration::ZERO;
+    for start in (0..count).step_by(500) {
+        let items: Vec<_> = (start..count.min(start + 500))
+            .map(|i| serde_json::from_value(home_item(1, i, false)).unwrap())
+            .collect();
+        let now = Instant::now();
+        let ids = items.iter().map(BackendIds::of).collect();
+        batch.append(ids, PreparedPage::new(&store, items).unwrap());
+        elapsed += now.elapsed();
+    }
+    let pending = alloc::live_bytes() - before;
+    let now = Instant::now();
+    let copy = LibraryCopy::new(batch, None);
+    elapsed += now.elapsed();
+    assert_eq!(copy.len(), count);
+    eprintln!(
+        "{count} items in {elapsed:?}, pending {}, retained {}, peak {}",
+        mib(pending),
+        mib(alloc::live_bytes() - before),
+        mib(alloc::peak_bytes() - before)
+    );
 }

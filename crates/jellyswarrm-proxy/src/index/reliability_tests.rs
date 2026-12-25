@@ -1840,7 +1840,7 @@ async fn simultaneous_home_rows_share_work_and_writes_invalidate_the_window() {
 }
 
 #[tokio::test]
-async fn next_up_and_resume_page_the_same_scan_across_window_sizes() {
+async fn explicitly_counted_feeds_share_the_native_listing_across_window_sizes() {
     for endpoint in ["/Shows/NextUp", "/UserItems/Resume"] {
         let (state, _, sessions, upstreams) = setup().await;
         state.config.write().await.deduplicate_media = false;
@@ -1852,7 +1852,10 @@ async fn next_up_and_resume_page_the_same_scan_across_window_sizes() {
         }
         let first = get_catalog(
             &state.services,
-            request(&format!("{endpoint}?Limit=1"), &sessions),
+            request(
+                &format!("{endpoint}?EnableTotalRecordCount=true&Limit=1"),
+                &sessions,
+            ),
         )
         .await
         .unwrap();
@@ -1861,7 +1864,10 @@ async fn next_up_and_resume_page_the_same_scan_across_window_sizes() {
         // Only a cached page can succeed. Both backends now return 404.
         let second = get_catalog(
             &state.services,
-            request(&format!("{endpoint}?StartIndex=2&Limit=3"), &sessions),
+            request(
+                &format!("{endpoint}?EnableTotalRecordCount=true&StartIndex=2&Limit=3"),
+                &sessions,
+            ),
         )
         .await
         .unwrap();
@@ -1931,29 +1937,33 @@ async fn home_feeds_ask_each_backend_for_its_first_page_only() {
                     .mount(upstream)
                     .await;
             }
-            let page = get_catalog(
-                &state.services,
-                request(
-                    &format!("{endpoint}?Limit=2&EnableTotalRecordCount=false"),
-                    &sessions,
-                ),
-            )
-            .await
-            .unwrap();
-            assert_eq!(names(&page), expected, "{endpoint}");
-            for upstream in &upstreams {
-                let requests = upstream.received_requests().await.unwrap();
-                assert_eq!(requests.len(), 1, "{endpoint}");
-                assert_eq!(requests[0].url.path(), endpoint);
-                let query = |name: &str| {
-                    requests[0]
-                        .url
-                        .query_pairs()
-                        .find(|(key, _)| key.eq_ignore_ascii_case(name))
-                        .map(|(_, value)| value.into_owned())
-                };
-                assert_eq!(query("Limit").as_deref(), Some("2"), "{endpoint}");
-                assert_eq!(query("StartIndex").as_deref().unwrap_or("0"), "0");
+            for (range, start) in [
+                ("Limit=2", 0),
+                ("StartIndex=1&Limit=1&EnableTotalRecordCount=false", 1),
+            ] {
+                let page = get_catalog(
+                    &state.services,
+                    request(&format!("{endpoint}?{range}"), &sessions),
+                )
+                .await
+                .unwrap();
+                assert_eq!(names(&page), expected[start..], "{endpoint}");
+                assert_eq!(page["StartIndex"], start);
+                for upstream in &upstreams {
+                    let requests = upstream.received_requests().await.unwrap();
+                    assert_eq!(requests.len(), start + 1, "{endpoint}");
+                    assert_eq!(requests[start].url.path(), endpoint);
+                    let query = |name: &str| {
+                        requests[start]
+                            .url
+                            .query_pairs()
+                            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                            .map(|(_, value)| value.into_owned())
+                    };
+                    assert_eq!(query("Limit").as_deref(), Some("2"), "{endpoint}");
+                    assert_eq!(query("EnableTotalRecordCount").as_deref(), Some("false"));
+                    assert_eq!(query("StartIndex").as_deref().unwrap_or("0"), "0");
+                }
             }
         }
     }

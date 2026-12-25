@@ -12,7 +12,7 @@ use crate::{
     error::ApplicationError,
     index::{
         item_lookup,
-        read::plan::ListingPlan,
+        read::plan::{ListingPlan, ReadMode},
         shared::WATCHED_WITHIN,
         snapshots::{ServedPage, Snapshot, SnapshotResponse, FEED_WAIT, SHARED_TOKEN},
         CatalogResponse,
@@ -57,7 +57,8 @@ impl ListingPlan {
         }
         let token = index.token.as_deref();
         let (lookup, refresh_page) = (index.lookup, index.refresh);
-        let in_use = index.in_use;
+        let mode = index.mode;
+        let wants_user_data = index.wants_user_data;
         // The build can contain an entire discovery and merge workflow.
         // Keep it off the stack as it moves through refresh scheduling.
         let build = {
@@ -85,9 +86,25 @@ impl ListingPlan {
             } else {
                 Duration::MAX
             };
-            let view = match in_use {
-                true => snapshot.view(state, current, within).await,
-                false => snapshot.built(),
+            let view = match mode {
+                ReadMode::Browse if !wants_user_data && refresh_page => snapshot.built(),
+                ReadMode::Browse => {
+                    let positions = (refresh_page && snapshot.is_shared()).then(|| {
+                        let start = if wanted.windowed {
+                            0
+                        } else {
+                            pagination.start_index
+                        };
+                        let end = start
+                            .saturating_add(pagination.limit.unwrap_or_default())
+                            .min(snapshot.listing.len());
+                        (start..end).collect::<Vec<_>>()
+                    });
+                    snapshot
+                        .view(state, current, Some(within), positions.as_deref())
+                        .await
+                }
+                ReadMode::Home | ReadMode::Prepare => snapshot.built(),
             };
             let id = PageId {
                 snapshot: view.id,
@@ -98,7 +115,11 @@ impl ListingPlan {
             if let Some(page) = snapshots.rendered_page(key, id, refreshed_at) {
                 return page;
             }
-            let mut raw = view.listing.raw_page(pagination);
+            let mut raw = if wanted.windowed {
+                view.listing.raw_window(pagination)
+            } else {
+                view.listing.raw_page(pagination)
+            };
             let complete = match lookup {
                 Some(lookup) => {
                     let outdated = refresh_page && view.reflects < Some(current);
@@ -241,12 +262,20 @@ pub(super) async fn refresh_user_data(
     if query_values(url, "EnableUserData").any(|value| value.eq_ignore_ascii_case("false")) {
         return true;
     }
-    let mut page_ids = page.item_ids();
-    if !outdated {
+    let missing = if outdated {
+        None
+    } else {
         if !snapshot.may_lack_user_data() {
             return true;
         }
         let missing = page.missing_user_data();
+        if missing.is_empty() {
+            return true;
+        }
+        Some(missing)
+    };
+    let mut page_ids = page.item_ids();
+    if let Some(missing) = missing {
         for (index, id) in page_ids.iter_mut().enumerate() {
             if missing.binary_search(&index).is_err() {
                 *id = None;

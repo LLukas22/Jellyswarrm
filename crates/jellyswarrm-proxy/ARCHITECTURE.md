@@ -47,6 +47,11 @@ To follow one request, find its line in `router.rs` and open the handler it name
 
 ## Browsing
 
+The proxy coordinates the two workflows below. Both use
+[`jellyswarrm-index`](../jellyswarrm-index/src/lib.rs) for the shared library
+data. The crate depends on `jellyswarrm-catalog` and `jellyswarrm-media`. It can
+answer questions about copies without a running proxy or a database.
+
 | Module | Purpose |
 |---|---|
 | `indexer/` | Reads the backends' libraries in the background and keeps one copy of each. See [below](#reading-the-backends-libraries). |
@@ -55,13 +60,13 @@ To follow one request, find its line in `router.rs` and open the handler it name
 
 | In `index/` | Purpose |
 |---|---|
-| `read.rs`, `read/` | One entry point per operation. `plan` names the listing a request needs, `index` answers from indexed listings and `page` serves the result. |
+| `read.rs`, `read/` | One entry point per operation. `plan` distinguishes browsing, background preparation and home rows. `index` answers from indexed listings and `page` serves the result. Home rows use cached progress or the backend’s native feed. |
 | `sources.rs` | Which backends a listing reads, the library or show it reads on each, and how their rows become one listing. |
 | `build.rs`, `fetch.rs` | Build a missing listing. `fetch` takes the items from the indexer's copies, or from the backend if they do not hold what the request asks for. |
 | `merge.rs` | Merges the sources of every listing, bounded or complete, into one order and groups their copies. |
-| `shared.rs` | One listing for everybody with the same access, and the thin layer that each viewer adds: what they watched. |
+| `shared.rs` | Builds and reuses a listing for viewers with the same access and merged IDs. Caches each viewer’s progress and records where to resume playback. |
 | `snapshots.rs` | Keeps finished listings: admission, eviction, revisions, freshness and one shared build per listing. |
-| `prepare.rs` | Builds the listings of everyone who is around before they ask, from the copies alone. |
+| `prepare.rs` | Prepares common listings from shared copies for local viewers who used the catalog in the last ten minutes. |
 
 ## Reading the backends' libraries
 
@@ -77,20 +82,20 @@ flowchart LR
     Copy --> Read["read.rs<br/>find a listing in the copies"]
     Read --> Index["index/"]
     Follow --> Account["account.rs<br/>what each user watched"]
-    Account -->|when they visit| Index
+    Account -->|when needed| Index
 ```
 
 | In `indexer/` | Question it answers |
 |---|---|
 | `mod.rs` | What does the rest of the proxy call, and which tasks run? There are two per backend, `follow` and `sync`. |
-| `plan.rs` | Who reads what? One request lists all accounts with their permissions. Accounts under the same restrictions form a group, and one account of the group reads each library for all of it. |
-| `follow.rs`, `socket.rs` | Who uses the backend, and what does it announce? One WebSocket per account that reads or is in use. |
+| `plan.rs` | Who reads what? Fetches permissions and folders, then picks one reader per copy using the index crate’s access rules. |
+| `follow.rs`, `socket.rs` | Who uses the backend, and what does it announce? Keeps one shared reader per backend and a WebSocket for each participating account. Saved logins alone do not activate viewers. |
 | `sync.rs` | What has to be asked now? The first read of a library, then only items saved since the last look, plus a total that shows whether anything is missing. |
 | `scan.rs` | How is one long listing read page by page? Client requests that reach a backend use it, too. |
-| `copy.rs` | What is kept of a library? Everything that is the same for all of its users. |
+| `copy.rs` | Which changes does a copy reflect? Passes translated pages to the index crate and tracks reconciliation generations and missing writes. |
 | `disk.rs` | What survives a restart? One file per copy, for everybody who reads it. Nothing is saved per user. |
-| `account.rs` | What has a user watched? Loaded when they open something, then updated from what the backend announces, and freed an hour after they left. |
-| `read.rs` | Can the copies answer this request? If not, `index/` asks the backend itself. |
+| `account.rs` | Owns one sparse overlay per backend account. Fills visible IDs on demand, expanding to filtered history for personal selection or deep browsing. Announcements update it. An hour of inactivity releases it. |
+| `read.rs` | Are the copies ready? Resolves an account’s query against current copies, waits for pending changes and lets `index/` fall back to Jellyfin when needed. |
 
 To see what it does, look for these messages in the log:
 
@@ -103,7 +108,7 @@ To see what it does, look for these messages in the log:
 | `The library index broke down. Starting it again soon` | error | A bug ended one of the two tasks of a backend. Its panic message is above. Clients read from the backend until the index starts over a minute later. |
 | `Read a listing from the backend that the library index does not hold` | info | A client asked for something the copies cannot answer. |
 | `The library index is up to date` | debug | The backend was asked and nothing had changed. |
-| `Loaded an account's watched state` | debug | Somebody opened something for the first time in a while. |
+| `Loaded an account's watched state` | debug | A read needed personal data that was missing or stale. |
 | `Prepared a viewer's catalog` | debug | `index/prepare.rs` built somebody's listings, or took those of others with the same access. This asks no backend for items. |
 | `A viewer needs a listing of their own` | debug | For this viewer, other copies are the same title than for the others with the same access. |
 
@@ -177,10 +182,21 @@ layered inside the router that `router.rs` mounts. Handlers return `UiResult`;
 
 ## Separate crates
 
+| In [`jellyswarrm-index`](../jellyswarrm-index/src/lib.rs) | Purpose |
+|---|---|
+| [`access.rs`](../jellyswarrm-index/src/access.rs) | Derives library and directory keys from Jellyfin permissions and folders. Accounts share the keys for their group and have a separate key for private items. |
+| [`copy.rs`](../jellyswarrm-index/src/copy.rs) | Strips personal state, builds and updates immutable library copies, and encodes or decodes them using catalog storage. |
+| [`query.rs`](../jellyswarrm-index/src/query.rs) | Determines which copies a request needs, checks coverage and selects rows and fields for paging. |
+| [`viewer.rs`](../jellyswarrm-index/src/viewer.rs) | Maps displayed rows to backend IDs for batched reads and maps progress back to the merged rows. |
+
+The proxy supplies the authenticated account, checks freshness, and owns all
+network, filesystem and database operations. The two libraries beneath the
+index are also used directly by the proxy.
+
 | Crate | Purpose |
 |---|---|
-| [`jellyswarrm-media`](../jellyswarrm-media/src/lib.rs) | Media items, listing envelopes and their enums, server and virtual item IDs, ID normalization and media identity rules. It has no HTTP, SQL or credential dependencies, so `media/storage/` converts virtual IDs to and from text. |
-| [`jellyswarrm-catalog`](../jellyswarrm-catalog/src/lib.rs) | In-memory item listings, the index that answers other reads from them, and what a client's catalog query means. It does no I/O and knows no servers, requests or credentials: `indexer/` and `index/` fetch and translate items, `index/` decides who may read a listing and how long it is valid, and `indexer/` keeps its copies on disk in the format of this crate. |
+| [`jellyswarrm-media`](../jellyswarrm-media/src/lib.rs) | Media items, listing envelopes and their enums, server and virtual item IDs, ID normalization, media identity rules and playback progress merging. It has no HTTP, SQL or credential dependencies, so `media/storage/` converts virtual IDs to and from text. |
+| [`jellyswarrm-catalog`](../jellyswarrm-catalog/src/lib.rs) | In-memory item listings, the index that answers other reads from them, and what a client's catalog query means. Provides the item store and saved item format used by library copies and the listing and search operations used by the proxy. |
 
 ## Tests
 

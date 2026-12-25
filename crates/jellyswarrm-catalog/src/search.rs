@@ -9,7 +9,7 @@ use crate::{
     SortPolicy,
 };
 pub use home::MAX_BOUNDED_ROW_LIMIT;
-use jellyswarrm_media::{BaseItemKind, ItemId, MediaItem, UserData};
+use jellyswarrm_media::{BaseItemKind, ItemId, MediaItem, PersonalData, UserData};
 pub(crate) use relations::NextEpisode;
 pub use relations::Selection;
 
@@ -150,6 +150,14 @@ pub struct SearchRequest {
 }
 
 impl SearchRequest {
+    /// Whether choosing or ordering rows requires the viewer's history,
+    /// even if the response omits UserData.
+    pub fn uses_user_data(&self) -> bool {
+        self.filters.user_state()
+            || self.scope.sort.is_personal()
+            || matches!(self.selection, Some(Selection::NextUp { .. }))
+    }
+
     /// `None` when the query uses an endpoint, option or order that the index
     /// does not implement. `fingerprint` turns the parameters that select
     /// items into [`ScopeKeys::items`]. It has to add the viewer and sources.
@@ -514,6 +522,16 @@ pub(crate) struct State {
 
 impl From<&UserData> for State {
     fn from(data: &UserData) -> Self {
+        Self {
+            favorite: data.is_favorite,
+            played: data.played,
+            resumable: data.playback_position_ticks > 0,
+        }
+    }
+}
+
+impl From<&PersonalData> for State {
+    fn from(data: &PersonalData) -> Self {
         Self {
             favorite: data.is_favorite,
             played: data.played,

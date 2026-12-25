@@ -84,12 +84,13 @@ impl ItemId {
     pub const NONE: Self = Self(0);
 
     pub fn new(id: &str) -> Self {
-        let id = normalize_media_id(id);
-        let parsed = u128::from_str_radix(&id, 16).ok();
-        Self(parsed.filter(|_| id.len() == 32).unwrap_or_else(|| {
-            let hash = Sha256::digest(id.as_bytes());
-            u128::from_be_bytes(hash[..16].try_into().expect("the slice has 16 bytes"))
-        }))
+        if let Ok(uuid) = uuid::Uuid::parse_str(id) {
+            return Self(uuid.as_u128());
+        }
+        let hash = Sha256::digest(id.as_bytes());
+        Self(u128::from_be_bytes(
+            hash[..16].try_into().expect("the slice has 16 bytes"),
+        ))
     }
 
     pub fn of(id: Option<&str>) -> Self {
@@ -120,6 +121,15 @@ mod tests {
             dashed.normalized().as_str(),
             "550e8400e29b41d4a716446655440000"
         );
+        assert_eq!(
+            ItemId::new(dashed.as_str()).to_string(),
+            dashed.normalized().as_str()
+        );
+        assert_eq!(
+            ItemId::new(dashed.as_str()),
+            ItemId::new(dashed.normalized().as_str())
+        );
+        assert_ne!(ItemId::new("Opaque"), ItemId::new("opaque"));
         // Normalization is explicit: construction keeps the wire form verbatim.
         assert_eq!(dashed.as_str(), "550E8400-E29B-41D4-A716-446655440000");
         for opaque in ["", "Opaque-Item", "not-a-valid-uuid"] {

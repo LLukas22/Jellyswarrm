@@ -1861,6 +1861,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "jellyswarrm-index"
+version = "1.1.0"
+dependencies = [
+ "chrono",
+ "jellyswarrm-catalog",
+ "jellyswarrm-media",
+ "serde",
+ "serde_json",
+ "url",
+]
+
+[[package]]
 name = "jellyswarrm-macros"
 version = "1.1.0"
 dependencies = [
@@ -1913,6 +1925,7 @@ dependencies = [
  "hyper",
  "jellyfin-api",
  "jellyswarrm-catalog",
+ "jellyswarrm-index",
  "jellyswarrm-macros",
  "jellyswarrm-media",
  "mimalloc",
