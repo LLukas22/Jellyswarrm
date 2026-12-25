@@ -151,6 +151,13 @@ impl WebEpisodeQueue {
                 members.push(owner.virtual_media_id);
             }
             for member in members {
+                // A show on one backend lists each copy under its own ID.
+                selected = items
+                    .iter()
+                    .position(|item| item["Id"].as_str() == Some(member.as_str()));
+                if selected.is_some() {
+                    break;
+                }
                 if let Some(group) = state
                     .media_storage
                     .get_media_parent_group_id_for_scope(&member, &self.viewer, Some(&self.scope))

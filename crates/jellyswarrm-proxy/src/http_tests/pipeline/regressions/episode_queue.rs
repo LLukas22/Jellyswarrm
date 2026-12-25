@@ -434,3 +434,109 @@ async fn embedded_web_players_start_continue_watching_episodes() {
         assert_eq!(queue["Items"][0]["Name"], "Episode 2", "{client}: {queue}");
     }
 }
+
+/// The web player opens the episode's details before building the queue and
+/// asks for the episodes of the show ID found there. That listing can name each
+/// copy by its own ID, so the Continue Watching episode must still be found.
+#[tokio::test]
+async fn continue_watching_queue_follows_the_detail_show_id() {
+    let f = Fixture::new().await;
+    healthy(&f).await;
+    f.state.config.write().await.deduplicate_media = true;
+    for (i, server) in f.upstreams.iter().enumerate() {
+        let series = format!("show-{i}");
+        let season = format!("season-{i}");
+        let mut items = vec![
+            json!({"Id":series,"Type":"Series","Name":"Show","ProviderIds":{"Tmdb":"123"}}),
+            json!({"Id":season,"Type":"Season","SeriesId":series,"IndexNumber":1,"Name":"Season 1"}),
+        ];
+        for n in 1..=3 {
+            items.push(json!({"Id":format!("ep-{i}-{n}"),"Type":"Episode","Name":format!("Episode {n}"),
+                "IndexNumber":n,"ParentIndexNumber":1,"SeriesId":series,"SeasonId":season,"MediaType":"Video",
+                "MediaSources":[{"Id":format!("ep-{i}-{n}"),"Type":"Default"}],
+                "UserData":{"PlaybackPositionTicks":if n == 2 { 50 } else { 0 },"PlayCount":0,
+                    "Played":false,"IsFavorite":false,"Key":"key","ItemId":format!("ep-{i}-{n}"),
+                    "LastPlayedDate":"2026-01-05T00:00:00Z"}}));
+        }
+        let list = |items: Vec<Value>| {
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"TotalRecordCount":items.len(),"StartIndex":0,"Items":items}))
+        };
+        for item in &items {
+            let id = item["Id"].as_str().unwrap().to_string();
+            Mock::given(wiremock::matchers::path_regex(format!(
+                "^(/Users/[^/]+)?/Items/{id}$"
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_json(item.clone()))
+            .mount(server)
+            .await;
+        }
+        let episodes = items[2..].to_vec();
+        let resume = vec![items[3].clone()];
+        Mock::given(path("/Items"))
+            .respond_with(list(items))
+            .mount(server)
+            .await;
+        Mock::given(path("/UserItems/Resume"))
+            .respond_with(list(resume))
+            .mount(server)
+            .await;
+        Mock::given(path(format!("/Shows/{series}/Episodes")))
+            .respond_with(list(episodes))
+            .mount(server)
+            .await;
+    }
+    catalog(&f, "/Items?Recursive=true").await;
+    let resume = catalog(&f, "/UserItems/Resume?Limit=12&MediaTypes=Video").await;
+    let id = resume["Items"][0]["Id"].as_str().unwrap().to_string();
+    // The detail route names one backend's own series, as Jellyfin's copy did.
+    let server = f
+        .state
+        .server_storage
+        .list_servers()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|server| server.url.as_str().trim_end_matches('/') == f.upstreams[0].uri())
+        .unwrap();
+    let series = f
+        .state
+        .media_storage
+        .get_or_create_media_mapping(&"show-0".into(), &server)
+        .await
+        .unwrap()
+        .virtual_media_id;
+    let series = series.as_str();
+
+    let mut authorization = Authorization::parse(&auth(&f.user, "tv")).unwrap();
+    authorization.client = "Jellyfin Web".into();
+    for (session, server) in f
+        .state
+        .user_authorization
+        .get_user_sessions(&f.user.id)
+        .await
+        .unwrap()
+    {
+        f.state
+            .user_authorization
+            .bind_fixture_login(
+                &f.user.id,
+                &server,
+                &authorization,
+                session.jellyfin_token,
+                session.original_user_id,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let response = reqwest::Client::new()
+        .get(format!("{}{}", f.url, queue_url(series, &id)))
+        .header("Authorization", authorization.to_header_value())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let queue: Value = response.json().await.unwrap();
+    assert_eq!(queue["Items"][0]["Name"], "Episode 2", "{queue}");
+}
