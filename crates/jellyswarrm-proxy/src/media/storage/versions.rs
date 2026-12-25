@@ -348,6 +348,40 @@ impl MediaStorageService {
                   WHERE alias.scope_id = vm.scope_id
                     AND alias.media_mapping_id = vm.media_mapping_id
               )
+              -- A backend that recreates an item gives it a new ID. Scopes
+              -- filled only from bounded pages never prune the old copy, so
+              -- drop a copy when another copy on the same server exists and a
+              -- complete scan of that server, committed after the copy was
+              -- last seen anywhere, no longer contains it.
+              AND NOT (
+                  EXISTS (
+                      SELECT 1 FROM movie_version_members sibling
+                      JOIN media_mappings sibling_mapping
+                        ON sibling_mapping.id = sibling.media_mapping_id
+                      WHERE sibling.group_id = vm.group_id
+                        AND sibling.media_mapping_id <> vm.media_mapping_id
+                        AND sibling_mapping.server_id = m.server_id
+                  )
+                  AND EXISTS (
+                      SELECT 1 FROM movie_catalog_type_generations coverage
+                      JOIN movie_catalog_sources source ON source.id = coverage.source_id
+                      WHERE coverage.media_kind = vm.media_kind
+                        AND source.server_id = m.server_id
+                        AND coverage.committed_generation > (
+                            SELECT MAX(seen.generation)
+                            FROM movie_version_members copy
+                            JOIN movie_catalog_sightings seen
+                              ON seen.scope_id = copy.scope_id
+                             AND seen.media_mapping_id = copy.media_mapping_id
+                            WHERE copy.media_mapping_id = vm.media_mapping_id
+                        )
+                        AND NOT EXISTS (
+                            SELECT 1 FROM movie_catalog_sightings seen
+                            WHERE seen.source_id = source.id
+                              AND seen.media_mapping_id = vm.media_mapping_id
+                        )
+                  )
+              )
             "#,
         )
         .bind(group_id)

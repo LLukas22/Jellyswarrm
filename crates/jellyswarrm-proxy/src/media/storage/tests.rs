@@ -2087,3 +2087,91 @@ async fn returning_backend_joins_existing_groups_across_batches() {
     assert_eq!(counts, (1002, 501));
     assert_no_foreign_key_violations(&peer).await;
 }
+
+/// A backend that recreates an item gives it a new ID. A scope filled only from
+/// bounded pages never prunes the old copy, so it must yield to the new copy
+/// once a later complete scan of the server no longer contains it.
+#[tokio::test]
+async fn complete_scans_retire_replaced_copies_in_partial_scopes() {
+    let (pool, service) = migrated_service().await;
+    let server = create_test_server(&pool).await;
+    let old = service
+        .get_or_create_media_mapping(&"old-copy".into(), &server)
+        .await
+        .unwrap();
+    let new = service
+        .get_or_create_media_mapping(&"new-copy".into(), &server)
+        .await
+        .unwrap();
+    let observe = |mapping: &MediaMapping| MediaObservation {
+        virtual_media_id: mapping.virtual_media_id.as_str().into(),
+        kind: MediaKind::Episode,
+        aliases: BTreeSet::from([MediaAlias {
+            provider: crate::media::identity::MediaProvider::SeriesGroup,
+            kind: crate::media::identity::MediaKind::Episode,
+            provider_id: "series:season:1:episode:2".to_string(),
+        }]),
+    };
+    let snapshot = |observations, complete| MediaCatalogSnapshot {
+        source_key: "source".to_string(),
+        server_id: server.id,
+        complete,
+        observations,
+    };
+    let members = |group: VirtualItemId| {
+        let service = &service;
+        async move {
+            let group = service
+                .get_media_version_group(&group)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut ids = service
+                .get_media_version_members(group.id)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|member| member.mapping.original_media_id.as_str().to_owned())
+                .collect::<Vec<_>>();
+            ids.sort();
+            ids
+        }
+    };
+
+    // A bounded page saw the old copy, and later the new one.
+    let first = service.begin_media_reconciliation().await.unwrap();
+    service
+        .reconcile_media_catalog(
+            "partial",
+            first,
+            &[snapshot(vec![observe(&old)], false)],
+            false,
+        )
+        .await
+        .unwrap();
+    let second = service.begin_media_reconciliation().await.unwrap();
+    let groups = service
+        .reconcile_media_catalog(
+            "partial",
+            second,
+            &[snapshot(vec![observe(&new)], false)],
+            false,
+        )
+        .await
+        .unwrap();
+    let group = groups
+        .get(&new.virtual_media_id)
+        .unwrap()
+        .virtual_media_id
+        .clone();
+    // Without a complete scan both copies stay playable.
+    assert_eq!(members(group.clone()).await, ["new-copy", "old-copy"]);
+
+    // A complete scan of the server no longer contains the old copy.
+    let full = service.begin_media_reconciliation().await.unwrap();
+    service
+        .reconcile_media_catalog("full", full, &[snapshot(vec![observe(&new)], true)], true)
+        .await
+        .unwrap();
+    assert_eq!(members(group).await, ["new-copy"]);
+}
