@@ -140,6 +140,8 @@ struct GroupPlan {
     aliases: Vec<(i64, MediaAlias)>,
     /// By their members.
     new_groups: Vec<Vec<i64>>,
+    /// Items that were stored apart are one now.
+    joins: bool,
 }
 
 /// The generation of seasons and episodes in rows such as Latest. These may not
@@ -404,6 +406,13 @@ impl MediaStorageService {
             if changed {
                 Self::versions_changed();
             }
+            if plan
+                .changes
+                .as_ref()
+                .is_some_and(|changes| changes.groups.joins)
+            {
+                crate::persistence::epochs::MATCHES.bump();
+            }
             debug!(
                 scope_id,
                 generation,
@@ -515,7 +524,7 @@ impl MediaStorageService {
             let trusted = is_published && !snapshot.complete;
             let mut current = source.id != 0 && (trusted || source.covers(&kinds, seen_at));
             if current && !is_published {
-                current = !Self::matches_later(&mut reader, scope_id, snapshot).await?;
+                current = !Self::matches_later(&mut reader, scope_id, snapshot, seen_at).await?;
             }
             sources.push(SourceWrites {
                 snapshot,
@@ -559,11 +568,12 @@ impl MediaStorageService {
     }
 
     /// Whether `snapshot` identifies a season or episode by a show that was not
-    /// matched yet when the same item was stored.
+    /// matched yet when it was stored at `seen_at`.
     async fn matches_later(
         reader: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         scope_id: Option<i64>,
         snapshot: &MediaCatalogSnapshot,
+        seen_at: i64,
     ) -> Result<bool, sqlx::Error> {
         let places = snapshot.observations.iter().filter_map(|item| {
             let place = series_place(&item.aliases)?;
@@ -580,13 +590,14 @@ impl MediaStorageService {
                 JOIN media_mappings mapping ON mapping.virtual_media_id = item.key
                 JOIN movie_version_members member
                     ON member.scope_id = ?1 AND member.media_mapping_id = mapping.id
-                WHERE NOT EXISTS (
+                WHERE member.aliases_generation = ?3 AND NOT EXISTS (
                     SELECT 1 FROM movie_version_aliases alias
                     WHERE alias.scope_id = ?1 AND alias.media_mapping_id = mapping.id
                       AND alias.provider_id = item.value))",
         )
         .bind(scope_id)
         .bind(serde_json::Value::Object(places).to_string())
+        .bind(seen_at)
         .fetch_one(&mut **reader)
         .await
     }
@@ -652,8 +663,9 @@ impl MediaStorageService {
             let observations = writes.snapshot.observations.iter();
             let news = observations
                 .filter(|item| {
-                    writes.source.covered(item.kind.as_str()) < seen_at
-                        || series_place(&item.aliases).is_some()
+                    let covered = writes.source.covered(item.kind.as_str());
+                    covered < seen_at
+                        || (covered == seen_at && series_place(&item.aliases).is_some())
                 })
                 .collect::<Vec<_>>();
             let mapping_ids = Self::mapping_ids_on_server(
@@ -1302,6 +1314,8 @@ impl MediaStorageService {
                 plan.clear.extend(attached.map(|(id, _)| *id));
                 // A title with a single copy keeps the ID of that.
                 if component.len() > 1 {
+                    let known = component.iter().filter(|(_, m)| m.generation.is_some());
+                    plan.joins |= known.count() > 1;
                     let ids = component.iter().map(|(id, _)| *id);
                     plan.new_groups.push(ids.collect());
                 }
@@ -1328,10 +1342,12 @@ impl MediaStorageService {
                     if member.group_id.is_some() {
                         plan.clear.push(*id);
                     }
+                    plan.joins |= member.generation.is_some();
                     plan.attach.push((*id, group_id));
                 }
             }
             if !merged.is_empty() {
+                plan.joins = true;
                 plan.merges.push((group_id, merged));
             }
         }
@@ -1451,3 +1467,40 @@ const ATTACH_MEMBERS: &str =
     "INSERT INTO movie_version_members (scope_id, media_mapping_id, group_id)
      SELECT ?1, value->>0, value->>1 FROM json_each(?2) WHERE true
      ON CONFLICT (scope_id, media_mapping_id) DO UPDATE SET group_id = excluded.group_id";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_stored_items_that_become_one_are_joined() {
+        let member = |group_id, generation| Member {
+            group_id,
+            generation,
+            active: true,
+            aliases: [MediaAlias {
+                provider: jellyswarrm_media::MediaProvider::Tmdb,
+                kind: MediaKind::Movie,
+                provider_id: "42".into(),
+            }]
+            .into(),
+            ..Member::default()
+        };
+        let stored = |group| member(group, Some(1));
+        let new = || member(None, None);
+        for (members, joins) in [
+            // First listed together, or a copy of something that is listed.
+            (vec![new(), new()], false),
+            (vec![stored(None), new()], false),
+            (vec![stored(Some(1)), stored(Some(1)), new()], false),
+            // Listed apart before.
+            (vec![stored(None), stored(None)], true),
+            (vec![stored(Some(1)), stored(None)], true),
+            (vec![stored(Some(1)), stored(Some(2))], true),
+        ] {
+            let members = (0..).zip(members).collect();
+            let plan = MediaStorageService::plan_groups(HashMap::new(), members);
+            assert_eq!(plan.joins, joins);
+        }
+    }
+}

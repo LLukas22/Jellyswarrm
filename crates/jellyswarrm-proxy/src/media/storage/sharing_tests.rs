@@ -490,6 +490,31 @@ async fn a_row_from_before_a_show_was_matched_does_not_keep_its_seasons_apart() 
 }
 
 #[tokio::test]
+async fn an_upgrade_lets_later_rows_replace_what_only_rows_listed() {
+    let shelf = Shelf::new().await;
+    let mut seasons = shelf.copies[..1].to_vec();
+    seasons[0].observations[0].kind = MediaKind::Season;
+    for complete in [true, false] {
+        seasons[0].complete = complete;
+        let generation = shelf.service.begin_media_reconciliation().await.unwrap();
+        let scope = if complete { SCOPE } else { "row" };
+        shelf
+            .service
+            .reconcile_media_catalog(scope, "viewer", generation, &seasons, false)
+            .await
+            .unwrap();
+    }
+    MIGRATOR.undo(&shelf.pool, 20261225000000).await.unwrap();
+    let earlier = "UPDATE movie_version_members SET aliases_generation = 9";
+    sqlx::query(earlier).execute(&shelf.pool).await.unwrap();
+    MIGRATOR.run(&shelf.pool).await.unwrap();
+    let stored = "SELECT scope_key, aliases_generation FROM movie_version_members
+        JOIN movie_catalog_scopes scope ON scope.id = scope_id ORDER BY scope_key";
+    let stored: Vec<(String, i64)> = sqlx::query_as(stored).fetch_all(&shelf.pool).await.unwrap();
+    assert_eq!(stored, [(SCOPE.into(), 9), ("row".into(), 0)]);
+}
+
+#[tokio::test]
 async fn ids_from_when_every_user_had_their_own_still_work() {
     let (pool, service) = migrated_service().await;
     let mut episodes = Vec::new();

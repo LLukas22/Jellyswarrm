@@ -556,7 +556,7 @@ fn clean_name(name: &str) -> String {
 }
 
 /// The fields of `/Items/Counts` besides `ItemCount`, which counts everything.
-pub const ITEM_COUNTS: [(&str, BaseItemKind); 11] = [
+const ITEM_COUNTS: [(&str, BaseItemKind); 11] = [
     ("MovieCount", BaseItemKind::Movie),
     ("SeriesCount", BaseItemKind::Series),
     ("EpisodeCount", BaseItemKind::Episode),

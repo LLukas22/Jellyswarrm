@@ -32,7 +32,8 @@ const MAX_REFRESHED_PAGE: usize = 300;
 /// The same limit for searches, which come with larger pages.
 const MAX_REFRESHED_SEARCH_PAGE: usize = 800;
 
-/// Only regular browsing starts library scans and loads personal history.
+/// Only regular browsing starts library scans. It also loads personal history, as
+/// does Next Up of several servers.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ReadMode {
     Prepare,

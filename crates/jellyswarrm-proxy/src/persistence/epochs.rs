@@ -38,6 +38,8 @@ pub(crate) static SERVERS: Epoch = Epoch::new();
 pub(crate) static STATISTICS: Epoch = Epoch::new();
 /// Movie-version groups, members, aliases, sightings and source routes.
 pub(crate) static MEDIA_VERSIONS: Epoch = Epoch::new();
+/// Items that were stored apart turned out to be copies of one title.
+pub(crate) static MATCHES: Epoch = Epoch::new();
 /// Links between backend items and the named entries they are.
 pub(crate) static NAMED_ENTRIES: Epoch = Epoch::new();
 /// Configured assignments and automatic definitions, independent of viewer inventories.

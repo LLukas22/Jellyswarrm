@@ -52,10 +52,12 @@ users who browsed in the last ten minutes are rebuilt in the background after a 
 that depend on it, such as "unplayed", load the full history first, because a part of
 it could give wrong results. Latest does too for users who hide what they have played,
 which is Jellyfin's default. Next Up of several servers does as well: each only
-knows what is next among the episodes it has. If a client wants fields that the copies lack, they still decide
-which episodes are next, and the servers are asked for these.
+knows what is next among the episodes it has. If a client wants fields that the
+copies lack, they still decide which episodes are next, and the servers are only
+asked for these.
 
-A listing from before its titles were matched is built again as soon as they are.
+If copies that were listed apart turn out to be one title, listings from before
+are built again.
 
 ## 3. Answering a read
 
@@ -70,7 +72,7 @@ also answers its seasons, episodes, search, filters, counts, Latest and Next Up.
 | A field or option the listings lack | Ask the servers and merge the results |
 | Item details | Always ask the owner, because Jellyfin returns more than a listing has |
 | Continue Watching or Next Up without current progress | Ask for the servers' own lists, only as much as needed. For Next Up, only shows that were started. |
-| Item counts with the cache turned off | Take the total of a listing of each kind, so copies still count once |
+| Item counts before the copies are read, or with the cache turned off | Ask one server for its own, instead of reading every library |
 | Recommendations, playlist order, collections | Ask Jellyfin, which decides these |
 | Everything else | Pass it to the one server it belongs to |
 

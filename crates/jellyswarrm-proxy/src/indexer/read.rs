@@ -131,7 +131,11 @@ impl Followed {
         state: &Services,
         shows: Vec<(ItemId, usize)>,
     ) -> Option<HashMap<usize, Contents>> {
-        let copies = self.copies()?;
+        let mut copies = self.copies()?;
+        copies.retain(|copy| shows.iter().any(|(show, _)| copy.data.lists(*show)));
+        if copies.is_empty() {
+            return None;
+        }
         let watched = self.watched(state).await.ok()?;
         let contents = blocking(move || {
             let state = |_, id| watched.items.get(&id).cloned();

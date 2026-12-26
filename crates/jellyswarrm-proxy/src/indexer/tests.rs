@@ -981,6 +981,14 @@ async fn a_merged_show_and_its_seasons_count_the_episodes_of_all_servers() {
     world.jellyfin().watched.extend([favorite]);
     both_indexed(&world).await;
 
+    let library = world.request("alice", "Items/Counts");
+    let library = index::get_item_counts(&world.state, library).await.unwrap();
+    let kinds = ["SeriesCount", "EpisodeCount", "ItemCount"];
+    assert_eq!(
+        kinds.map(|kind| library[kind].as_i64()),
+        [1, 4, 6].map(Some)
+    );
+
     let counts = |page: &Value| {
         let items = page["Items"].as_array().unwrap();
         assert_eq!(items.len(), 1, "{page:#}");

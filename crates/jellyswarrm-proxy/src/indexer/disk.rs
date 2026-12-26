@@ -25,7 +25,7 @@ use crate::media::storage::ReconciliationGeneration;
 
 /// Raise this when a copy keeps something else of an item. Files of another
 /// release are not used either.
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 const EXTENSION: &str = "copy";
 
 pub(super) struct Disk {

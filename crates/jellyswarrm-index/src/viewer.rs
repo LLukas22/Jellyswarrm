@@ -24,8 +24,8 @@ pub struct Copies {
     /// Those that decide its watched state, the best one first.
     pub items: Vec<usize>,
     /// For a show or season: what they have together. Its state is that of its
-    /// episodes.
-    pub counts: Option<Counts>,
+    /// episodes. Few rows have it.
+    pub counts: Option<Box<Counts>>,
 }
 
 /// Where items from each source ended up after sorting and merging.
@@ -171,7 +171,7 @@ impl RowMap {
             let Some(mut data) = merge(&copies.items, &touched) else {
                 continue;
             };
-            if let Some(Counts { episodes: all, .. }) = copies.counts {
+            if let Some(all) = copies.counts.as_ref().map(|counts| counts.episodes) {
                 let played = shows.get(&row).map_or(0, Show::played);
                 show_progress(Arc::make_mut(&mut data), played.min(all), all);
             }

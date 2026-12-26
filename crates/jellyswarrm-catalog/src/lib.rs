@@ -69,7 +69,5 @@ pub use query::{
     asks_only_for_lists, has_only_presentation_parameters, CatalogEndpoint, CatalogQuery,
 };
 pub use saved::SavedItems;
-pub use search::{
-    Index, ScopeKeys, SearchRequest, SearchScope, Selection, ITEM_COUNTS, MAX_BOUNDED_ROW_LIMIT,
-};
+pub use search::{Index, ScopeKeys, SearchRequest, SearchScope, Selection, MAX_BOUNDED_ROW_LIMIT};
 pub use sort::{SortKey, SortPolicy};

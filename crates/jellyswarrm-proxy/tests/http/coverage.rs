@@ -21,11 +21,6 @@ fn route_pattern(route: &str) -> regex::Regex {
 // mock of the same behavior. References are checked against the test source.
 const WORKFLOWS: &[(&str, &str, &str)] = &[
     (
-        "GET",
-        "/Items/Counts",
-        "counts_agree_with_the_listings_while_a_server_is_unavailable",
-    ),
-    (
         "POST",
         "/QuickConnect/Initiate",
         "kodi_quick_connect_synced_item_plays_in_redirect_mode",

@@ -662,6 +662,7 @@ fn playback_copies(
     }
     let mut items: Vec<_> = members.iter().map(|(at, _)| *at).collect();
     items[..=best].rotate_right(1);
+    let counts = counts.map(Box::new);
     Copies { items, counts }
 }
 

@@ -13,11 +13,9 @@ mod plan;
 #[cfg(test)]
 mod tests;
 use jellyswarrm_catalog::{
-    CatalogEndpoint, CatalogQuery, Projection, ResponseShape, ITEM_COUNTS, MAX_BOUNDED_ROW_LIMIT,
+    CatalogEndpoint, CatalogQuery, Projection, ResponseShape, MAX_BOUNDED_ROW_LIMIT,
 };
 use jellyswarrm_index::FIELDS;
-use jellyswarrm_media::normalize_media_id;
-use reqwest::Method;
 use serde_json::Value;
 
 use crate::{
@@ -26,6 +24,7 @@ use crate::{
     index::{
         build, episode_queue, filters, item_lookup,
         postprocessing::FederatedItems,
+        prepare,
         request_policy::CatalogRequestPolicy,
         snapshots::FEED_WAIT,
         sources::{merged_item, resolve_plan, CatalogPlan, Sources},
@@ -82,70 +81,13 @@ pub(crate) async fn get_item_counts(
     if let Some(counts) = try_index(state, &request, &counts).await? {
         return Ok(counts);
     }
-    if let Some(counts) = count_items(state, &request).await? {
-        return Ok(counts);
+    // One server can tell its own counts. Never read whole libraries for this.
+    if prepare::everything(state, &request).await {
+        if let Some(counts) = try_index(state, &request, &counts).await? {
+            return Ok(counts);
+        }
     }
     get_item_detail(state, request, false).await
-}
-
-/// Count what the listings show. `None` if the request has to reach a backend
-/// as it is.
-async fn count_items(
-    state: &Services,
-    request: &ClientRequest,
-) -> Result<Option<Value>, ApplicationError> {
-    let Some(viewer) = request.context.access_scope().map(|scope| scope.user_id()) else {
-        return Ok(None);
-    };
-    let query = request.catalog_query();
-    let criteria = Projection::Counts.criteria(&query, None);
-    let Some(criteria) = criteria.filter(|_| request.can_reuse_read()) else {
-        return Ok(None);
-    };
-    let (users, filters): (Vec<_>, Vec<_>) = criteria
-        .parameters
-        .into_iter()
-        .partition(|(key, _)| key.eq_ignore_ascii_case("UserId"));
-    let viewer = normalize_media_id(viewer);
-    if users
-        .iter()
-        .any(|(_, user)| normalize_media_id(user) != viewer)
-    {
-        return Ok(None);
-    }
-    let total = async |parameters: &[(&str, &str)]| {
-        let mut url = request.http.url().clone();
-        if let Ok(mut path) = url.path_segments_mut() {
-            path.pop_if_empty().pop();
-        }
-        url.query_pairs_mut().clear().extend_pairs(parameters);
-        let mut http = reqwest::Request::new(Method::GET, url);
-        *http.headers_mut() = request.http.headers().clone();
-        let request = ClientRequest::new(http, request.context.clone());
-        let query = request.catalog_query();
-        let listing = get_listing(state, request, query, true).await?;
-        listing.into_json()?["TotalRecordCount"]
-            .as_u64()
-            .ok_or(ApplicationError::InvalidUpstreamPayload("no total"))
-    };
-
-    if state.catalog_snapshots.caching_enabled() {
-        // This listing of everything can count them all.
-        total(&[("Recursive", "true"), ("Fields", FIELDS), ("Limit", "1")]).await?;
-        if let Some(counts) = read_projection(state, request, &query, Projection::Counts).await {
-            return Ok(Some(counts));
-        }
-    }
-    let filters = filters.iter().map(|(key, value)| (&**key, &**value));
-    let mut parameters: Vec<_> = filters.chain([("Limit", "0")]).collect();
-    let mut counts = serde_json::Map::new();
-    counts.insert("ItemCount".into(), total(&parameters).await?.into());
-    for (field, kind) in &ITEM_COUNTS {
-        parameters.push(("IncludeItemTypes", kind.as_str()));
-        counts.insert((*field).into(), total(&parameters).await?.into());
-        parameters.pop();
-    }
-    Ok(Some(counts.into()))
 }
 
 /// `/Items/Filters` and `/Items/Filters2`: the options of the covered
@@ -201,9 +143,19 @@ async fn next_up_details(
     request: &ClientRequest,
     query: &CatalogQuery,
 ) -> Option<Value> {
+    // A single server knows itself what is next.
+    if request.context.sessions().len() < 2 {
+        return None;
+    }
     let is_fields = |(key, _): &&(String, String)| key.eq_ignore_ascii_case("Fields");
     let (fields, others): (Vec<_>, Vec<_>) = query.parameters().iter().partition(is_fields);
-    if fields.is_empty() {
+    let mut fields = fields.iter().flat_map(|(_, fields)| fields.split(','));
+    let is_held = |field: &str| {
+        FIELDS
+            .split(',')
+            .any(|held| held.eq_ignore_ascii_case(field))
+    };
+    if fields.all(|field| is_held(field.trim())) {
         return None;
     }
     let others = others.into_iter().cloned().collect();

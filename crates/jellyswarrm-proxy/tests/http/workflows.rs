@@ -105,20 +105,26 @@ async fn mount(f: &Fixture, server: usize, route: &str, response: ResponseTempla
         .await;
 }
 
-/// Jellyfin's `/Items`: a full listing, or the requested `Ids` or kinds.
+/// Jellyfin's `/Items`: a full listing, or the requested `Ids`.
 async fn mount_items(f: &Fixture, server: usize, items: Vec<Value>) {
     Mock::given(method("GET"))
         .and(path("/Items"))
         .respond_with(move |request: &wiremock::Request| {
-            let wanted = |name: &str, value: &Value| {
-                let mut query = request.url.query_pairs();
-                let list = query.find(|(key, _)| key.eq_ignore_ascii_case(name));
-                list.is_none_or(|(_, list)| list.split(',').any(|wanted| value == wanted))
-            };
-            let items = items.iter().filter(|item| {
-                wanted("Ids", &item["Id"]) && wanted("IncludeItemTypes", &item["Type"])
-            });
-            list(items.cloned().collect())
+            let ids = request
+                .url
+                .query_pairs()
+                .find(|(key, _)| key.eq_ignore_ascii_case("Ids"))
+                .map(|(_, value)| value.into_owned());
+            list(
+                items
+                    .iter()
+                    .filter(|item| {
+                        ids.as_deref()
+                            .is_none_or(|ids| ids.split(',').any(|id| item["Id"] == id))
+                    })
+                    .cloned()
+                    .collect(),
+            )
         })
         .mount(&f.upstreams[server])
         .await;
@@ -203,12 +209,15 @@ async fn map_other(f: &Fixture, server: usize) {
 // --- Index hit versus miss --------------------------------------------------
 
 #[tokio::test]
-async fn counts_come_from_the_inventory_unless_the_index_lacks_an_option() {
+async fn counts_use_covered_inventory_and_otherwise_ask_one_backend_once() {
     let f = movies().await;
     mount(&f, 0, "/Items/Counts", document(json!({"MovieCount": 7}))).await;
     let ask = ["0 GET /Items/Counts"];
-    let scan = ["0 GET /Items", "1 GET /Items"];
-    assert_eq!(miss(&f, "/Items/Counts", &scan).await["MovieCount"], 2);
+    // No inventory yet. The fallback does not build one.
+    for _ in 0..2 {
+        assert_eq!(miss(&f, "/Items/Counts", &ask).await["MovieCount"], 7);
+    }
+    index(&f, INVENTORY).await;
     for route in ["/Items/Counts", "/Items/Counts?IsFavorite=true"] {
         assert_eq!(hit(&f, route).await["MovieCount"], 2, "{route}");
     }
@@ -222,49 +231,7 @@ async fn counts_come_from_the_inventory_unless_the_index_lacks_an_option() {
         7
     );
     f.state.catalog_snapshots.invalidate_viewer(&f.user.id);
-    assert_eq!(miss(&f, "/Items/Counts", &scan).await["MovieCount"], 2);
-}
-
-#[tokio::test]
-async fn counts_have_each_title_once_and_leave_out_offline_servers() {
-    let f = Fixture::with_config(AppConfig {
-        deduplicate_media: true,
-        ..config()
-    })
-    .await;
-    f.healthy().await;
-    let title = |id: &str, kind: &str, tmdb: &str| {
-        let mut item = movie(id, id);
-        item["Type"] = kind.into();
-        item["ProviderIds"] = json!({ "Tmdb": tmdb });
-        item
-    };
-    let libraries = [
-        vec![title("a", "Movie", "1"), title("b", "Movie", "2")],
-        vec![title("c", "Movie", "1"), title("d", "Series", "1")],
-    ];
-    for offline in [&[][..], &[1]] {
-        if !offline.is_empty() {
-            super::access::take_offline(&f, offline).await;
-        }
-        for (server, items) in libraries.iter().enumerate() {
-            mount_items(&f, server, items.clone()).await;
-        }
-        let shows = usize::from(offline.is_empty());
-        for (route, movies, shows) in [
-            ("/Items/Counts", 2, shows),
-            ("/Items/Counts?IsFavorite=true", 2, shows),
-            ("/Items/Counts?IsFavorite=false", 0, 0),
-        ] {
-            let (reply, _) = send(&f, get(&f, route)).await;
-            let counts = reply.json();
-            let found = ["MovieCount", "SeriesCount", "BookCount", "ItemCount"];
-            let found = found.map(|field| counts[field].as_u64().unwrap() as usize);
-            let expected = [movies, shows, 0, movies + shows];
-            assert_eq!(found, expected, "{route} without {offline:?}");
-            assert_eq!(counts.as_object().unwrap().len(), 12, "{route}");
-        }
-    }
+    assert_eq!(miss(&f, "/Items/Counts", &ask).await["MovieCount"], 7);
 }
 
 /// The item route receives spellings that the route table does not list. Its
@@ -754,15 +721,14 @@ async fn alias_contract(prefix: Option<&str>) {
     assert_eq!(hit(&f, &groups[3][0]).await["ItemId"], *id);
     assert_eq!(hit(&f, &groups[5][0]).await["Items"][0]["Id"], *id);
 
-    // The same spellings also miss alike: one request to one backend. Counts
-    // build the inventory instead.
+    // The same spellings also miss alike: one request to one backend.
     Mock::given(wiremock::matchers::any())
         .respond_with(document(json!({"MovieCount": 7})))
         .with_priority(9)
         .mount(&f.upstreams[0])
         .await;
     f.state.catalog_snapshots.invalidate_viewer(&f.user.id);
-    for alias in groups[1..5].iter().flatten() {
+    for alias in groups[..5].iter().flatten() {
         let (reply, requests) = send(&f, get(&f, alias)).await;
         assert_eq!(reply.json()["MovieCount"], 7, "{alias}");
         assert_eq!(requests.len(), 1, "{alias}: {requests:?}");
@@ -949,7 +915,8 @@ async fn other_methods_on_locally_readable_paths_reach_the_backend_unchanged() {
     send(&f, f.request(Method::HEAD, "/Trailers", &f.user, "tv")).await;
     hit(&f, "/Items/Counts").await;
     send(&f, f.request(Method::POST, "/Items/Counts", &f.user, "tv")).await;
-    miss(&f, "/Items/Counts", &["0 GET /Items", "1 GET /Items"]).await;
+    mount(&f, 0, "/Items/Counts", document(json!({"MovieCount": 7}))).await;
+    miss(&f, "/Items/Counts", &["0 GET /Items/Counts"]).await;
 }
 
 #[tokio::test]

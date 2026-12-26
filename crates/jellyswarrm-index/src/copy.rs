@@ -391,11 +391,12 @@ impl LibraryCopy {
         items.append(changes);
         let mut rows = Vec::with_capacity(items.len());
         rows.extend(self.rows.iter().filter(|row| keep(row)).copied());
-        rows.extend(added);
-        // Those that no row has any more do no harm.
-        for (place, others) in &self.aliases {
-            aliases.entry(*place).or_default().extend(others);
+        for row in &rows {
+            if let Some(others) = self.aliases.get(&row.place) {
+                aliases.entry(row.place).or_default().extend(others);
+            }
         }
+        rows.extend(added);
         let mut next = Self::from_rows(items, rows, kinds, aliases);
         next.groups_collections = self.groups_collections;
         Some(next)

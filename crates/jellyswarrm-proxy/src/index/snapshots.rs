@@ -1109,7 +1109,7 @@ impl CatalogSnapshots {
         });
     }
 
-    /// Copies were matched that listings from before can show side by side.
+    /// Listings from before can show copies of one title side by side.
     pub(super) fn rematched(&self, viewer: &str) {
         self.viewer(viewer, |revisions| revisions.matched += 1);
     }

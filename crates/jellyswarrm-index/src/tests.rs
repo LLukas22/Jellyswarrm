@@ -258,7 +258,7 @@ fn a_merged_show_counts_each_episode_once_whichever_server_it_was_watched_on() {
     let listing = store.store_json(json!([show])).unwrap();
     let copies = Copies {
         items: vec![0, 1],
-        counts: Some(counts),
+        counts: Some(Box::new(counts)),
     };
     let rows = RowMap::new(3, [2], vec![copies]);
     let unplayed = |on_a: &WatchedItems, on_b: &WatchedItems, complete| {
@@ -336,6 +336,35 @@ fn an_episode_without_a_number_counts_once_if_any_provider_id_is_shared() {
     });
     let counts = Counts::of(&contents.each_ref().map(|contents| &contents[&0]));
     assert_eq!((counts.episodes, counts.played), (4, 1));
+}
+
+#[test]
+fn a_corrected_provider_id_no_longer_joins_an_episode_without_a_number() {
+    let store = Arc::<ItemStore>::default();
+    let batch = |ids: &Value| {
+        let mut batch = Batch::new(Arc::clone(&store));
+        let show = json!({"Id": "show", "Type": "Series",
+            "UserData": UserData {unplayed_item_count: Some(1), ..UserData::default()}});
+        let episode = json!({"Id": "0", "Type": "Episode", "SeriesId": "show",
+            "ProviderIds": ids, "UserData": UserData::default()});
+        append(&mut batch, &store, json!([show, episode]));
+        batch
+    };
+    let old = json!({"Imdb": "tt1", "Tvdb": "1"});
+    for (wrong, corrected) in [
+        (json!({"Tvdb": "1"}), json!({"Imdb": "tt1", "Tvdb": "2"})),
+        (json!({"Imdb": "tt1"}), json!({"Imdb": "tt2", "Tvdb": "1"})),
+    ] {
+        let before = LibraryCopy::new(batch(&old), None);
+        let after = before.updated(&Default::default(), batch(&corrected));
+        let other = LibraryCopy::new(batch(&wrong), None);
+        let episodes = |copy: &LibraryCopy| {
+            let contents =
+                [copy, &other].map(|copy| copy.contents([(ItemId::new("show"), 0)], |_, _| None));
+            Counts::of(&contents.each_ref().map(|contents| &contents[&0])).episodes
+        };
+        assert_eq!((episodes(&before), episodes(&after.unwrap())), (1, 2));
+    }
 }
 
 #[test]

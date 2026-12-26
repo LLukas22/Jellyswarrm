@@ -78,7 +78,11 @@ pub(in crate::index) async fn read_projection(
         criteria.parameters,
         criteria.page,
     );
-    let sources = complete_sources(state, request, &listing).await?;
+    let sources = match resolve_plan(state, request, &listing, true).await.ok()? {
+        // Counts are those of the listings, which leave out offline servers.
+        CatalogPlan::Listing(sources) if sources.skipped == 0 || projection == Counts => sources,
+        _ => return None,
+    };
     let planner = Planner::new(state, request, &sources, query).await;
     let mut index = planner.index(listing, sources.scope());
     if projection == Latest {

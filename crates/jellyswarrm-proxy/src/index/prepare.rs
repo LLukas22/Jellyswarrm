@@ -19,7 +19,7 @@ use crate::{
     index::{get_catalog, read::get_listing, snapshots::SHARED_TOKEN, CatalogResponse},
     indexer::{wait, Followed, Topic},
     libraries::service::VirtualLibraryAccessScope,
-    persistence::epochs::MEDIA_VERSIONS,
+    persistence::epochs::MATCHES,
     protocol::caller::JellyfinAuthorization,
     request::{caller::RequestContext, ClientRequest},
     servers::Server,
@@ -58,8 +58,11 @@ const SHAPING: [Topic; 4] = [
 
 #[derive(PartialEq)]
 struct Basis {
+    /// Empty if they were not all built, or could have been dropped since.
     accounts: Vec<(ServerId, [u64; SHAPING.len()])>,
     inventory: u64,
+    /// The state of [`MATCHES`] that they show.
+    matches: u64,
 }
 
 pub(crate) async fn run(state: Services) {
@@ -86,7 +89,9 @@ pub(crate) async fn run(state: Services) {
 async fn pass(state: &Services, prepared: &mut HashMap<UserId, Basis>) -> Result<(), sqlx::Error> {
     state.catalog_snapshots.purge_expired();
     let viewers = state.indexer.recent_viewers(READY_FOR);
-    prepared.retain(|id, _| viewers.contains_key(id));
+    let left = prepared.iter_mut();
+    let left = left.filter(|(id, _)| !viewers.contains_key(id));
+    left.for_each(|(_, basis)| basis.accounts.clear());
     let mut around = Vec::new();
     for (id, used) in viewers {
         let mut sessions = Vec::new();
@@ -112,13 +117,16 @@ async fn pass(state: &Services, prepared: &mut HashMap<UserId, Basis>) -> Result
             (*server, SHAPING.map(|topic| account.revision(topic)))
         };
         let heard = accounts.iter().map(|(_, account)| account);
-        let basis = Basis {
+        let mut basis = Basis {
             accounts: accounts.iter().map(revisions).collect(),
             inventory: state.catalog_snapshots.observe(&id, heard).inventory,
+            matches: MATCHES.current(),
         };
-        if prepared.get(&id) == Some(&basis) {
+        let before = prepared.get(&id);
+        if before == Some(&basis) {
             continue;
         }
+        let shown = before.map(|before| before.matches);
         let Some(user) = state.user_authorization.get_user_by_id(&id).await? else {
             continue;
         };
@@ -131,19 +139,49 @@ async fn pass(state: &Services, prepared: &mut HashMap<UserId, Basis>) -> Result
             sessions,
         };
         let began = Instant::now();
-        viewer.prepare().await;
+        basis.matches = viewer.prepare(shown).await;
         tracing::debug!(
             user = %user.id,
             elapsed_ms = began.elapsed().as_millis(),
             "Prepared a viewer's catalog"
         );
-        if state.catalog_snapshots.was_crowded() {
+        let crowded = state.catalog_snapshots.was_crowded();
+        if crowded {
+            basis.accounts.clear();
+        }
+        prepared.insert(user.id, basis);
+        if crowded {
             tracing::debug!("The catalog cache is full. Other listings are built when asked for");
             break;
         }
-        prepared.insert(user.id, basis);
     }
     Ok(())
+}
+
+/// Build the listing of everything that the caller can see, unless a server
+/// would have to be asked for it.
+pub(super) async fn everything(state: &Services, request: &ClientRequest) -> bool {
+    let context = &request.context;
+    let (Some(user), Some(scope)) = (context.user(), context.access_scope()) else {
+        return false;
+    };
+    let sessions = context.sessions();
+    let mut accounts = sessions
+        .iter()
+        .map(|(session, server)| state.indexer.account(session, server, false));
+    if !state.catalog_snapshots.caching_enabled()
+        || sessions.is_empty()
+        || !accounts.all(|account| account.is_some_and(|account| account.has_items()))
+    {
+        return false;
+    }
+    let viewer = Viewer {
+        state,
+        user,
+        scope: scope.clone(),
+        sessions: sessions.to_vec(),
+    };
+    viewer.prepare_global(EVERYTHING).await
 }
 
 struct Viewer<'a> {
@@ -154,22 +192,22 @@ struct Viewer<'a> {
 }
 
 impl Viewer<'_> {
-    async fn prepare(&self) {
-        // One result is enough: a counted query indexes all of them.
-        let options = format!("userId={}&Fields={FIELDS}&Limit=1", self.user.id);
-        let matched = MEDIA_VERSIONS.current();
-        self.prepare_global(EVERYTHING, &options).await;
-        if MEDIA_VERSIONS.current() != matched {
+    /// Build all listings. The present ones show the matches `shown`, if any.
+    /// Returns those that they show now.
+    async fn prepare(&self, shown: Option<u64>) -> u64 {
+        self.prepare_global(EVERYTHING).await;
+        let matches = MATCHES.current();
+        if shown != Some(matches) {
             self.state.catalog_snapshots.rematched(&self.user.id);
         }
         for path in GLOBAL {
-            self.prepare_global(path, &options).await;
+            self.prepare_global(path).await;
         }
         let views = self.request(&format!("UserViews?userId={}", self.user.id));
         let views = get_catalog(self.state, views).await;
         let views = views.and_then(CatalogResponse::into_json);
         let Some(views) = self.log("UserViews", views) else {
-            return;
+            return matches;
         };
         for library in views["Items"].as_array().into_iter().flatten() {
             // Others, such as Live TV, are not libraries.
@@ -177,18 +215,24 @@ impl Viewer<'_> {
             let Some(id) = library["Id"].as_str().filter(|_| folder) else {
                 continue;
             };
-            let path = format!("Items?ParentId={id}&Recursive=true&{options}");
+            let path = format!("Items?ParentId={id}&Recursive=true&{}", self.options());
             let listing = get_catalog(self.state, self.request(&path)).await;
             self.log("Items?ParentId", listing);
         }
+        matches
     }
 
-    async fn prepare_global(&self, path: &str, options: &str) {
-        let request = self.request(&format!("{path}&{options}"));
+    /// One result is enough: a counted query indexes all of them.
+    fn options(&self) -> String {
+        format!("userId={}&Fields={FIELDS}&Limit=1", self.user.id)
+    }
+
+    async fn prepare_global(&self, path: &str) -> bool {
+        let request = self.request(&format!("{path}&{}", self.options()));
         let query = request.catalog_query();
         let media = path.starts_with("Items?");
         let listing = get_listing(self.state, request, query, media).await;
-        self.log(path, listing);
+        self.log(path, listing).is_some()
     }
 
     /// Like one of the viewer's clients would send it. Its listings are the
