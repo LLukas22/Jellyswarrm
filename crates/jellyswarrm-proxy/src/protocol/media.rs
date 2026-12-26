@@ -1,6 +1,7 @@
 //! Jellyfin playback endpoints, relative to the configured backend base URL.
-use super::routes::{matches_case_insensitive, API_KEY_QUERY_TAGS};
 use url::Url;
+
+use crate::protocol::url::{matches_case_insensitive, API_KEY_QUERY_TAGS};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum MediaResource {

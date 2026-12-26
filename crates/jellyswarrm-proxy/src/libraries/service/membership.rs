@@ -1,4 +1,6 @@
 //! Index virtual library definitions and manage configured assignments.
+use sqlx::{query::Query, sqlite::SqliteArguments};
+
 use super::*;
 
 /// One immutable local view for the admin board and every viewer's root.
@@ -106,6 +108,13 @@ impl VirtualLibraryService {
         Ok(Arc::new(index))
     }
 
+    /// Change the configured groups. `false` if nothing matched.
+    async fn assign(&self, query: Query<'_, Sqlite, SqliteArguments>) -> Result<bool, sqlx::Error> {
+        let result = query.execute(&self.pool).await?;
+        self.assignments_changed();
+        Ok(result.rows_affected() > 0)
+    }
+
     pub(crate) async fn create_group(&self, name: &str) -> Result<LibraryGroup, sqlx::Error> {
         let virtual_id = Uuid::new_v4().simple().to_string();
         let group = sqlx::query_as(
@@ -126,23 +135,14 @@ impl VirtualLibraryService {
         name: &str,
     ) -> Result<bool, sqlx::Error> {
         let virtual_id = normalize_library_id(virtual_id);
-        let result = sqlx::query("UPDATE library_groups SET name = ? WHERE virtual_id = ?")
-            .bind(name.trim())
-            .bind(virtual_id)
-            .execute(&self.pool)
-            .await?;
-        self.assignments_changed();
-        Ok(result.rows_affected() > 0)
+        let query = sqlx::query("UPDATE library_groups SET name = ? WHERE virtual_id = ?");
+        self.assign(query.bind(name.trim()).bind(virtual_id)).await
     }
 
     pub(crate) async fn delete_group(&self, virtual_id: &str) -> Result<bool, sqlx::Error> {
         let virtual_id = normalize_library_id(virtual_id);
-        let result = sqlx::query("DELETE FROM library_groups WHERE virtual_id = ?")
-            .bind(virtual_id)
-            .execute(&self.pool)
-            .await?;
-        self.assignments_changed();
-        Ok(result.rows_affected() > 0)
+        let query = sqlx::query("DELETE FROM library_groups WHERE virtual_id = ?");
+        self.assign(query.bind(virtual_id)).await
     }
 
     pub(crate) async fn add_member(
@@ -167,22 +167,22 @@ impl VirtualLibraryService {
             });
         }
 
-        sqlx::query(
+        let query = sqlx::query(
             "INSERT INTO library_group_members \
               (group_virtual_id, server_id, original_library_id, library_name) \
               VALUES (?, ?, ?, ?) \
               ON CONFLICT(server_id, original_library_id) DO UPDATE SET \
                   group_virtual_id = excluded.group_virtual_id, \
                   library_name = excluded.library_name",
+        );
+        self.assign(
+            query
+                .bind(&group_virtual_id)
+                .bind(server_id.as_i64())
+                .bind(&original_library_id)
+                .bind(library_name.trim()),
         )
-        .bind(&group_virtual_id)
-        .bind(server_id.as_i64())
-        .bind(&original_library_id)
-        .bind(library_name.trim())
-        .execute(&self.pool)
         .await?;
-        self.assignments_changed();
-
         debug!(
             "Assigned library {} on server {} to group {}",
             original_library_id, server_id, group_virtual_id
@@ -198,28 +198,16 @@ impl VirtualLibraryService {
     ) -> Result<bool, sqlx::Error> {
         let group_virtual_id = normalize_library_id(group_virtual_id);
         let original_library_id = normalize_library_id(original_library_id);
-        let result = sqlx::query(
+        let query = sqlx::query(
             "DELETE FROM library_group_members \
              WHERE group_virtual_id = ? AND server_id = ? AND original_library_id = ?",
+        );
+        self.assign(
+            query
+                .bind(group_virtual_id)
+                .bind(server_id.as_i64())
+                .bind(original_library_id),
         )
-        .bind(&group_virtual_id)
-        .bind(server_id.as_i64())
-        .bind(&original_library_id)
-        .execute(&self.pool)
-        .await?;
-        self.assignments_changed();
-        Ok(result.rows_affected() > 0)
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn get_group(
-        &self,
-        virtual_id: &str,
-    ) -> Result<Option<LibraryGroup>, sqlx::Error> {
-        Ok(self
-            .index()
-            .await?
-            .group(&normalize_library_id(virtual_id))
-            .cloned())
+        .await
     }
 }

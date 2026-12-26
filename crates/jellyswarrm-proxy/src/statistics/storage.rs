@@ -1,18 +1,15 @@
-//! Persist what linked accounts and scans found on each host.
+//! Persist what the library index and scans found on each host.
 use super::{
     inventory::{combine, pack, unpack, Index, IndexedItem, LibrarySize, Scan, ScannedItem},
     rankings::rank,
     HostReport, Statistics, Totals,
 };
-use crate::{
-    domain::ids::ServerId,
-    persistence::epochs::{self, EpochCache},
-};
+use crate::persistence::epochs::{self, EpochCache};
+use jellyswarrm_media::ServerId;
 use sqlx::{types::Json, SqlitePool};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
-/// Removing a mapping removes its index.
-const DOMAINS: &[&epochs::Epoch] = &[&epochs::SERVERS, &epochs::STATISTICS, &epochs::AUTH];
+const DOMAINS: &[&epochs::Epoch] = &[&epochs::SERVERS, &epochs::STATISTICS];
 
 #[derive(Debug)]
 pub(crate) struct StatisticsService {
@@ -35,6 +32,7 @@ struct HostRow {
     report: Option<Json<Report>>,
     previous_totals: Option<Json<Totals>>,
     files: Option<Vec<u8>>,
+    items: Option<Vec<u8>>,
 }
 
 impl StatisticsService {
@@ -52,29 +50,20 @@ impl StatisticsService {
 
     async fn load(&self) -> Result<Arc<Statistics>, sqlx::Error> {
         let rows: Vec<HostRow> = sqlx::query_as(
-            "SELECT s.id, s.name, i.scanned_at, i.issue, i.report, i.previous_totals, i.files
-             FROM servers s LEFT JOIN statistics_scans i ON i.server_id = s.id
+            "SELECT s.id, s.name, scan.scanned_at, scan.issue, scan.report, scan.previous_totals,
+                    scan.files, i.items
+             FROM servers s
+             LEFT JOIN statistics_scans scan ON scan.server_id = s.id
+             LEFT JOIN statistics_index i ON i.server_id = s.id
              ORDER BY s.name COLLATE NOCASE, s.id",
         )
         .fetch_all(&self.pool)
         .await?;
-        let mut indexes: HashMap<i64, Vec<Vec<u8>>> = HashMap::new();
-        let packed: Vec<(i64, Vec<u8>)> = sqlx::query_as(
-            "SELECT m.server_id, i.items
-             FROM statistics_index i JOIN server_mappings m ON m.id = i.mapping_id
-             ORDER BY i.mapping_id",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        for (server, items) in packed {
-            indexes.entry(server).or_default().push(items);
-        }
         blocking(move || {
             let mut statistics = Statistics::default();
             let mut copies = Vec::new();
             for row in rows {
-                let index = indexes.remove(&row.id).map(|packed| merge(&packed));
-                let index = index.transpose()?;
+                let index = row.items.as_deref().map(unpack_index).transpose()?;
                 let scan = row.files.as_deref().map(unpack::<ScannedItem>);
                 let indexed = index.is_some();
                 let (mut totals, titles) = combine(row.id, index, scan.transpose()?);
@@ -98,27 +87,24 @@ impl StatisticsService {
         .await
     }
 
-    /// Everything the host's linked accounts see, or `None` before any of
-    /// them was indexed.
+    /// Everything in the host's libraries, or `None` before they were indexed.
     pub(crate) async fn index(&self, server: ServerId) -> Result<Option<Index>, sqlx::Error> {
-        let packed: Vec<Vec<u8>> = sqlx::query_scalar(
-            "SELECT i.items FROM statistics_index i JOIN server_mappings m ON m.id = i.mapping_id
-             WHERE m.server_id = ? ORDER BY i.mapping_id",
+        let packed = sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT items FROM statistics_index WHERE server_id = ?",
         )
         .bind(server.as_i64())
-        .fetch_all(&self.pool)
+        .fetch_optional(&self.pool)
         .await?;
-        if packed.is_empty() {
-            return Ok(None);
+        match packed {
+            Some(packed) => blocking(move || unpack_index(&packed)).await.map(Some),
+            None => Ok(None),
         }
-        blocking(move || merge(&packed)).await.map(Some)
     }
 
-    /// Replaces what one linked account sees, after its library was read completely.
+    /// Replaces what the host's libraries hold.
     pub(crate) async fn save_index(
         &self,
         server: ServerId,
-        user_id: &str,
         mut items: Vec<IndexedItem>,
     ) -> Result<(), sqlx::Error> {
         let packed = blocking(move || {
@@ -128,14 +114,13 @@ impl StatisticsService {
         })
         .await?;
         let saved = sqlx::query(
-            "INSERT INTO statistics_index(mapping_id, items)
-             SELECT id, ?1 FROM server_mappings WHERE server_id = ?2 AND user_id = ?3
-             ON CONFLICT(mapping_id) DO UPDATE SET items = excluded.items
+            "INSERT INTO statistics_index(server_id, items)
+             SELECT id, ?1 FROM servers WHERE id = ?2
+             ON CONFLICT(server_id) DO UPDATE SET items = excluded.items
              WHERE statistics_index.items IS NOT excluded.items",
         )
         .bind(packed)
         .bind(server.as_i64())
-        .bind(user_id)
         .execute(&self.pool)
         .await?;
         if saved.rows_affected() > 0 {
@@ -189,15 +174,9 @@ impl StatisticsService {
     }
 }
 
-/// One entry per item, however many accounts see it.
-fn merge(packed: &[Vec<u8>]) -> std::io::Result<Index> {
-    let mut index = Index::new();
-    for items in packed {
-        for item in unpack::<IndexedItem>(items)? {
-            index.entry(item.id().to_owned()).or_insert(item);
-        }
-    }
-    Ok(index)
+fn unpack_index(packed: &[u8]) -> std::io::Result<Index> {
+    let items = unpack::<IndexedItem>(packed)?.into_iter();
+    Ok(items.map(|item| (item.id().to_owned(), item)).collect())
 }
 
 /// Large libraries take a while to pack and join.
@@ -213,12 +192,12 @@ async fn blocking<T: Send + 'static>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::{
-        config::MediaStreamingMode, persistence::MIGRATOR, protocol::models::MediaItem,
-        servers::ServerStorageService,
-    };
+    use jellyswarrm_media::MediaItem;
     use serde_json::json;
+
+    use crate::{config::MediaStreamingMode, persistence::MIGRATOR, servers::ServerStorageService};
+
+    use super::*;
 
     async fn service(names: &[&str]) -> (StatisticsService, Vec<ServerId>) {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
@@ -235,19 +214,6 @@ mod tests {
             ids.push(registry.add_server(name, &url, 1, mode).await.unwrap());
         }
         (StatisticsService::new(pool), ids)
-    }
-
-    async fn link(service: &StatisticsService, server: ServerId, user: &str) {
-        sqlx::query(
-            "INSERT INTO users(id, virtual_key, original_username, original_password_hash)
-             SELECT ?1, ?1, ?1, '' WHERE NOT EXISTS (SELECT 1 FROM users WHERE id = ?1)",
-        )
-        .bind(user)
-        .execute(&service.pool)
-        .await
-        .unwrap();
-        sqlx::query("INSERT INTO server_mappings(user_id, server_url, server_id, mapped_username, mapped_password) SELECT ?1, url, id, '', '' FROM servers WHERE id = ?2")
-            .bind(user).bind(server.as_i64()).execute(&service.pool).await.unwrap();
     }
 
     fn movies(ids: &[&str]) -> Vec<IndexedItem> {
@@ -298,19 +264,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn titles_and_counts_need_no_scan_and_follow_every_linked_account() {
+    async fn titles_and_counts_need_no_scan() {
         let (service, ids) = service(&["First", "Second"]).await;
-        for (server, user) in [(0, "ann"), (0, "ben"), (1, "ann")] {
-            link(&service, ids[server], user).await;
-        }
-        let save = |server: usize, user, items: &[&str]| {
-            service.save_index(ids[server], user, movies(items))
-        };
-        save(0, "ann", &["dune", "heat"]).await.unwrap();
-        save(0, "ben", &["alien", "dune"]).await.unwrap();
-        save(1, "ann", &["dune"]).await.unwrap();
-        // An account without a mapping has nothing to save.
-        save(1, "ben", &["ghost"]).await.unwrap();
+        let save = |server, items: &[&str]| service.save_index(server, movies(items));
+        save(ids[0], &["dune", "heat", "alien"]).await.unwrap();
+        save(ids[1], &["dune"]).await.unwrap();
+        // A server that was removed meanwhile has nothing to save.
+        save(ServerId::new(99), &["ghost"]).await.unwrap();
 
         let statistics = service.current().await.unwrap();
         assert_eq!(statistics.hosts[0].totals.counts["Movie"], 3);
@@ -327,26 +287,17 @@ mod tests {
         let top = &statistics.titles[0];
         assert_eq!((top.scanned, top.uhd), (1, 1));
 
-        // Removed from the host, then an account is unlinked.
-        save(0, "ann", &["heat"]).await.unwrap();
-        save(0, "ben", &["alien"]).await.unwrap();
+        // Removed from the host.
+        save(ids[0], &["heat", "alien"]).await.unwrap();
         let statistics = service.current().await.unwrap();
         assert_eq!(statistics.hosts[0].totals.counts["Movie"], 2);
         assert_eq!(statistics.hosts[0].totals.bytes, 0);
-        sqlx::query("DELETE FROM server_mappings WHERE user_id = 'ben'")
-            .execute(&service.pool)
-            .await
-            .unwrap();
-        epochs::AUTH.bump();
-        let statistics = service.current().await.unwrap();
-        assert_eq!(statistics.hosts[0].totals.counts["Movie"], 1);
     }
 
     #[tokio::test]
     async fn saving_an_unchanged_index_keeps_the_cached_statistics() {
         let (service, ids) = service(&["Host"]).await;
-        link(&service, ids[0], "ann").await;
-        let save = |items: &[&str]| service.save_index(ids[0], "ann", movies(items));
+        let save = |items: &[&str]| service.save_index(ids[0], movies(items));
         save(&["dune", "heat"]).await.unwrap();
         let packed = || async {
             sqlx::query_scalar::<_, Vec<u8>>("SELECT items FROM statistics_index")

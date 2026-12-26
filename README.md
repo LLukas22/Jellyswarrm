@@ -7,57 +7,66 @@
 <br/>
 <br/>
 <a href="https://www.gnu.org/licenses/old-licenses/gpl-2.0.html">
-<img alt="MIT License" src="https://img.shields.io/badge/License-GPL_v2-blue.svg"/>
+<img alt="GPL v2 License" src="https://img.shields.io/badge/License-GPL_v2-blue.svg"/>
 </a>
 <a href="https://github.com/LLukas22/Jellyswarrm/releases">
 <img alt="Current Release" src="https://img.shields.io/github/release/LLukas22/Jellyswarrm.svg"/>
 </a>
 </p>
 
-Jellyswarrm is a reverse proxy that lets you combine multiple Jellyfin servers into one place. If you’ve got libraries spread across different locations or just want everything together, Jellyswarrm makes it easy to access all your media from a single interface.
-
----
+Jellyswarrm is a reverse proxy that lets you combine multiple Jellyfin servers into one place. If you've got libraries spread across different locations, or want to share with friends, you can access all of it from a single interface with one login.
 
 <p align="center">
-  <!-- Full-width library view -->
-  <img src="./media/library.png" alt="Library" width="90%">
+  <img src="./media/home.webp" alt="Jellyfin home screen with the libraries of three servers" width="90%">
 </p>
 
 <p align="center">
-  <!-- Side-by-side smaller views, same height -->
-  <img src="./media/servers.png" alt="Server Selection" height="250px" style="margin-right:10px;">
-  <img src="./media/users.png" alt="User Mappings" height="250px" style="margin-right:10px;">
-  <img src="./media/user_page.png" alt="Settings" height="250px">
+  <img src="./media/movies.webp" alt="Merged movie library with a badge on titles that several servers have" width="45%">
+  <img src="./media/movie.webp" alt="Choosing the server and quality in the version selector" width="45%">
 </p>
+
+<p align="center">
+  <img src="./media/servers.png" alt="Managing the connected Jellyfin servers" width="45%">
+  <img src="./media/titles.png" alt="Titles ranked by how many servers have them" width="45%">
+</p>
+
+<p align="center"><sub>Three demo servers with sample files. Posters and artwork from <a href="https://www.themoviedb.org/">TMDB</a>.</sub></p>
 
 ## Features
 
-> [!WARNING]
-> Jellyswarrm is still in **development**. If you run into issues, please report them on the [GitHub Issues page](https://github.com/LLukas22/Jellyswarrm/issues).
+* **Unified library access** – Browse and search the media of all your servers in one place, including *Continue Watching*, *Next Up* and *Recently Added*.
+* **Merged duplicates** – Movies, shows and music that several servers have are listed once. Pick the server and quality with Jellyfin's version selector.
+* **Virtual libraries** – Libraries with the same name and type are combined automatically, or you can group them yourself.
+* **Direct playback** – Play straight from the original server, or through Jellyswarrm if your device can't reach it.
+* **API compatibility** – Appears as a normal Jellyfin server, so existing apps still work. The Jellyfin web client is included.
+* **User mapping and federation** – Link existing accounts, or create a user on all connected servers at once.
+* **Quick Connect, SyncPlay and remote control** – Work across all connected servers.
+* **Statistics** – See what each server holds and how fast the connections are.
 
-### ✅ Working
+Not supported yet:
 
-* **Unified Library Access** – Browse media from multiple Jellyfin servers in one place.
-* **Direct Playback** – Play content straight from the original server without extra overhead.
-* **User Mapping** – Link accounts across servers for a consistent user experience.
-* **API Compatibility** – Appears as a normal Jellyfin server, so existing apps and tools still work.
-* **Server Federation** – Automatically sync users across connected servers.
-* **User Page** – Personal dashboard for managing credentials and libraries. 
-* **[Bandwidth diagnostics](docs/ui.md#connection-speeds)** – See estimated transfer rates between devices, Jellyswarrm and backend servers on the admin Servers page.
-* **QuickConnect** – Sign in on one device by approving the code from another authenticated device.
-* **Websocket Support** – Needed for real-time features like SyncPlay 
+* **Automatic bitrate adjustment** – Quality does not adapt to your connection.
+* **Media management** – You can't add or delete libraries or media through Jellyswarrm.
 
+If you run into issues, please report them on the [issues page](https://github.com/LLukas22/Jellyswarrm/issues).
 
-### ⚠️ In Progress
-* **Automatic Bitrate Adjustment** – Stream quality based on network conditions isn’t supported yet.
-* **Media Management** – Features like adding or deleting media libraries through Jellyswarrm are not implemented yet.
+## How it works
 
----
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./media/how-it-works-dark.svg">
+    <img src="./media/how-it-works-light.svg" alt="Your apps browse Jellyswarrm's local index, which the indexer keeps current. Streams come directly from the Jellyfin server (Redirect) or through Jellyswarrm (Proxy)." width="720">
+  </picture>
+</p>
+
+Jellyswarrm indexes your libraries in the background and answers most browsing from that index. For playback you choose a mode per server:
+
+* **Redirect** sends the player straight to the Jellyfin server. Your devices must be able to reach it.
+* **Proxy** passes the stream through Jellyswarrm. Use it if your devices can't reach the server or shouldn't get its access token.
 
 ## Deployment
 
-The easiest way to run Jellyswarrm is with the prebuilt [Docker images](https://github.com/LLukas22?tab=packages&repo_name=Jellyswarrm).
-Here’s a minimal `docker-compose.yml` example to get started:
+Save this as `docker-compose.yml` and change the password:
 
 ```yaml
 services:
@@ -71,123 +80,67 @@ services:
       - ./data:/app/data
     environment:
       - JELLYSWARRM_USERNAME=admin
-      - JELLYSWARRM_PASSWORD=jellyswarrm # ⚠️ Change this in production!
+      - JELLYSWARRM_PASSWORD=change-me
 ```
 
-Once the container is running, open:
+Start it with `docker compose up -d`, then:
 
-* **Web UI (setup & management):** `http://[JELLYSWARRM_HOST]:[JELLYSWARRM_PORT]/ui`
-  – Log in with the username and password you set in the environment variables.
-  – From here, you can add your Jellyfin servers and configure user mappings.
+1. Open `http://localhost:3000/ui` and sign in with the username and password from above.
+2. [Add your Jellyfin servers](docs/ui.md#adding-servers) and [set up your users](docs/ui.md#user-management--federation).
+3. Open `http://localhost:3000` in the browser, or enter the address in your Jellyfin app.
 
-* **Bundled Jellyfin Web Client:** `http://[JELLYSWARRM_HOST]:[JELLYSWARRM_PORT]`
+From another device, use the name or IP address of the machine running Jellyswarrm instead of `localhost`.
 
-For advanced configuration options, check out the [ui](./docs/ui.md) and [configuration](./docs/config.md) documentation.
-
-For `/health`, `/ready`, and Docker health check details, see the [health monitoring documentation](./docs/health-monitoring.md).
-
----
-
+More documentation: [admin interface](docs/ui.md), [configuration](docs/config.md), [health checks](docs/health-monitoring.md).
 
 ## Local Development
-### Getting Started
-To get started with development, you'll need to clone the repository along with its submodules. This ensures you have all the necessary components for a complete build:
+
+The [development guide](dev/README.md) covers the build in detail, the local test servers and the tests.
+
+<details>
+<summary><strong>Docker</strong></summary>
 
 ```bash
 git clone --recurse-submodules https://github.com/LLukas22/Jellyswarrm.git
-```
-
-If you've already cloned the repository, you can initialize the submodules separately:
-
-```bash
-git submodule init
-git submodule update
-```
-
-
-<details open>
-<summary><strong>Docker</strong></summary>
-
-The quickest way to get Jellyswarrm up and running is with Docker. Simply use the provided [docker-compose](./docker-compose.yml) configuration:
-
-```bash
+cd Jellyswarrm
 docker compose up -d
 ```
 
-This will build and start the application with all necessary dependencies, perfect for both development and production deployments.
+This builds the image from your checkout and starts it.
 
 </details>
 
 <details>
-<summary><strong>Native Build</strong></summary>
+<summary><strong>Native build</strong></summary>
 
-For a native build with the embedded web client, install Rust (the version in
-`rust-toolchain.toml`), Node.js 24, and [just](https://just.systems/). Initialize
-the UI submodule as shown above, then run:
+Clone the repository as above and install Rust (the version in `rust-toolchain.toml`), Node.js 24 and [just](https://just.systems/). Then run:
 
 ```bash
 just ui
 cargo build --locked --release
 ```
 
-`just ui` runs `npm ci`, builds the production web client, and replaces the
-embedded assets in `crates/jellyswarrm-proxy/static/`, including UI version and
-commit metadata. Run it again after updating the UI submodule or editing the UI.
-Cargo only builds Rust; it never invokes npm or git.
+</details>
 
-The management UI shows the short commit hash of the build below the version. It
-is read from the `.git` directory; when building without one, set
-`JELLYSWARRM_BUILD_COMMIT` to the commit hash, or the line is left out.
+## FAQ
 
-For Rust-only development, `cargo check`, `cargo clippy`, and `cargo test` work
-without Node.js or a UI build. A missing UI gets a development placeholder.
-Release builds reject this placeholder: build the real UI with `just ui` first.
-For deliberately UI-less release checks only, set
-`JELLYSWARRM_ALLOW_PLACEHOLDER_UI=1` (not for deployment).
+<details>
+<summary><strong>Why not just add multiple servers directly in the Jellyfin app?</strong></summary>
 
-To run the dependency policy locally, install `cargo-deny` and run `just audit`.
-Security advisories and unapproved licenses fail the check. Duplicate versions
-and unmaintained transitive dependencies are reported as warnings.
-
-### Local Test Servers
-
-To test Jellyswarrm against six preconfigured Jellyfin instances (two each for
-Movies, TV Shows, and Music) and Seerr, run:
-
-```bash
-just setup
-```
-
-See the [development environment guide](dev/README.md) for URLs, credentials,
-commands, Seerr compatibility status, and media licenses. Debug builds
-automatically register all six local servers from `data/jellyswarrm.dev.toml`.
-
-### HTTP Contract Tests
-
-Run the web-client API contracts without Docker, a browser, or a UI build:
-
-```bash
-just http-test          # Both scenarios, focused regressions and route inventory checks
-just http-test-normal   # Separate libraries on connected servers
-just http-test-merged   # Merged libraries with deduplicated media
-```
-
-The suite follows movies, episodes and audio from library discovery through
-media details, playback negotiation, and direct/HLS delivery in proxy and
-redirect modes. See the [HTTP test guide](crates/jellyswarrm-proxy/src/http_tests/README.md)
-for coverage and fixture details. These mock-backed tests are separate from
-`just integration-test` and the browser integration commands, which use real
-Jellyfin servers and media.
+Some Jellyfin apps support multiple servers, but you have to switch between them. Jellyswarrm shows everything in one place and merges rows like *Next Up* and *Recently Added*, so you also see what your friends have added.
 
 </details>
 
-## FAQ  
+<details>
+<summary><strong>Will Jellyswarrm work with my existing Jellyfin apps?</strong></summary>
 
-1. **Why not just add multiple servers directly in the Jellyfin app?**  
-   Some Jellyfin apps do support multiple servers, but switching between them can be inconvenient. Jellyswarrm brings everything together in one place and also merges features like *Next Up* and *Recently Added* across all servers. This way, you can easily see what’s new in your own libraries or what your friends have added.  
+Most likely. Jellyswarrm presents itself as a standard Jellyfin server, so most clients should work. Not every client has been tested, so a few may have issues.
 
-2. **Will Jellyswarrm work with my existing Jellyfin apps?**  
-   Most likely! Jellyswarrm presents itself as a standard Jellyfin server, so most clients should work out of the box. That said, not every Jellyfin client has been tested, so a few may have issues.  
+</details>
 
-3. **Why use Jellyswarrm instead of mounting a remote library via e.g. SMB?**  
-   Jellyswarrm is built to **connect your servers with your friends’ servers** across different networks. Setting up SMB in these cases can be complicated, and performance is often worse. With Jellyswarrm, content is streamed directly from the original server, so all the heavy lifting (like transcoding) happens where the media actually lives.
+<details>
+<summary><strong>Why use Jellyswarrm instead of mounting a remote library via e.g. SMB?</strong></summary>
+
+Jellyswarrm is built to connect your servers with your friends' servers across different networks, where SMB can be complicated to set up. The media stays on the original server, which also does the transcoding.
+
+</details>

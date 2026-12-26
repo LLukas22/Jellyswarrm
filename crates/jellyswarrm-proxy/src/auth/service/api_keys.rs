@@ -49,23 +49,6 @@ impl UserAuthorizationService {
         .await
     }
 
-    pub(crate) async fn is_read_only_api_key(&self, token: &str) -> Result<bool, sqlx::Error> {
-        use sha2::{Digest, Sha256};
-        let hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-        self.caches
-            .read_only_keys
-            .get_or_load(
-                hash,
-                sqlx::query_scalar(
-                    "SELECT EXISTS(SELECT 1 FROM virtual_user_api_keys \
-                     WHERE access_token = ?)",
-                )
-                .bind(token)
-                .fetch_one(&self.pool),
-            )
-            .await
-    }
-
     pub(crate) async fn delete_api_key(
         &self,
         user_id: &str,

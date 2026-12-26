@@ -1,10 +1,12 @@
-//! Represent access-scoped catalog identity and normalize media scope keys.
-use std::fmt;
+//! Name the library views in which copies of the same media share an identity.
 
+/// A view of the catalog. Copies are matched within one: two libraries of one
+/// server, such as films in two resolutions, are not each other's duplicates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MediaScopeKind {
     Configured,
     Automatic,
+    /// The contents of a merged show, season, artist or album.
     Aggregate,
     Catalog,
     Latest,
@@ -15,121 +17,34 @@ pub(crate) enum MediaScopeKind {
     Row,
 }
 
+/// The [`MediaScopeKind::Catalog`] of everything on all servers.
+pub(crate) const WHOLE_CATALOG: &str = "all";
+
 impl MediaScopeKind {
-    /// Additive, viewer-first scopes whose library is optional.
-    fn is_viewer_feed(self) -> bool {
-        matches!(
-            self,
-            Self::Latest | Self::Search | Self::Resume | Self::Row | Self::NextUp
-        )
-    }
-}
-
-/// Shared codec for persisted catalog keys and viewer-scoped reverse lookups.
-/// Keep the existing key layouts so published aggregate IDs remain usable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct MediaCatalogScope<'a> {
-    pub(crate) kind: MediaScopeKind,
-    pub(crate) viewer: &'a str,
-    pub(crate) resource_id: &'a str,
-}
-
-impl<'a> MediaCatalogScope<'a> {
-    pub(crate) fn parse(key: &'a str) -> Option<Self> {
-        let mut parts = key.split(':');
-        let kind = match parts.next()? {
-            "configured" => MediaScopeKind::Configured,
-            "automatic" => MediaScopeKind::Automatic,
-            "catalog" => MediaScopeKind::Catalog,
-            "aggregate" => MediaScopeKind::Aggregate,
-            "latest" => MediaScopeKind::Latest,
-            "search" => MediaScopeKind::Search,
-            "resume" => MediaScopeKind::Resume,
-            "row" => MediaScopeKind::Row,
-            "nextup" => MediaScopeKind::NextUp,
-            _ => return None,
+    /// The persisted name of this view of `resource`, a library or merged item.
+    /// It names no viewer, so everybody gets the same IDs.
+    pub(crate) fn key(self, resource: &str) -> String {
+        let kind = match self {
+            Self::Configured => "configured",
+            Self::Automatic => "automatic",
+            Self::Aggregate => "aggregate",
+            Self::Catalog => "catalog",
+            Self::Latest => "latest",
+            Self::Search => "search",
+            Self::Resume => "resume",
+            Self::NextUp => "nextup",
+            Self::Row => "row",
         };
-        let middle = parts.next()?;
-        let last = parts.next()?;
-        if parts.next().is_some() {
-            return None;
-        }
-        let (viewer, resource_id) = if kind.is_viewer_feed() {
-            (middle, last)
-        } else {
-            (last, middle)
-        };
-        if viewer.is_empty() || (resource_id.is_empty() && !kind.is_viewer_feed()) {
-            return None;
-        }
-        Some(Self {
-            kind,
-            viewer,
-            resource_id,
-        })
+        format!("{kind}:{resource}")
     }
 
-    pub(crate) fn belongs_to(key: &str, viewer: &str) -> bool {
-        MediaCatalogScope::parse(key).is_some_and(|scope| scope.viewer == viewer)
-    }
-}
-
-impl fmt::Display for MediaCatalogScope<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let kind = match self.kind {
-            MediaScopeKind::Configured => "configured",
-            MediaScopeKind::Automatic => "automatic",
-            MediaScopeKind::Catalog => "catalog",
-            MediaScopeKind::Aggregate => "aggregate",
-            MediaScopeKind::Latest => "latest",
-            MediaScopeKind::Search => "search",
-            MediaScopeKind::Resume => "resume",
-            MediaScopeKind::NextUp => "nextup",
-            MediaScopeKind::Row => "row",
-        };
-        if self.kind.is_viewer_feed() {
-            write!(f, "{kind}:{}:{}", self.viewer, self.resource_id)
-        } else {
-            write!(f, "{kind}:{}:{}", self.resource_id, self.viewer)
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn persisted_scopes_round_trip_and_match_only_their_viewer() {
-        for key in [
-            "configured:library:viewer",
-            "automatic:library:viewer",
-            "aggregate:show:viewer",
-            "catalog:all:viewer",
-            "latest:viewer:",
-            "latest:viewer:library",
-            "search:viewer:",
-            "search:viewer:library",
-            "resume:viewer:",
-            "resume:viewer:library",
-            "row:viewer:",
-            "nextup:viewer:",
-            "nextup:viewer:library",
-        ] {
-            let scope = MediaCatalogScope::parse(key).unwrap();
-            assert_eq!(scope.to_string(), key);
-            assert!(MediaCatalogScope::belongs_to(key, "viewer"));
-            assert!(!MediaCatalogScope::belongs_to(key, "other"));
-        }
-        for key in [
-            "unknown:viewer:",
-            "search:viewer",
-            "search::",
-            "search:viewer:library:extra",
-            "configured::viewer",
-            "automatic:library:",
-        ] {
-            assert!(MediaCatalogScope::parse(key).is_none(), "{key}");
+    /// Orders the persisted names by how well an item's ID from there names it
+    /// anywhere else: first that of its library, which clients browse.
+    pub(crate) fn standing(key: &str) -> u8 {
+        match key.split(':').next() {
+            Some("configured" | "automatic") => 0,
+            Some("catalog") => 1,
+            _ => 2,
         }
     }
 }

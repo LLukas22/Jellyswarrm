@@ -1,13 +1,13 @@
 //! Local users, API keys, backend mappings, authorization sessions, and normalized device records.
+use jellyswarrm_media::ServerId;
 use sqlx::{sqlite::SqliteRow, FromRow, Row};
 
-use crate::domain::ids::ServerId;
-use crate::domain::security::EncryptedPassword;
-use crate::domain::user_id::UserId;
-use crate::protocol::authorization::Authorization;
+use crate::{
+    auth::credentials::LocalCredential,
+    domain::{security::EncryptedPassword, user_id::UserId},
+    protocol::{authorization::Authorization, caller::Device},
+};
 
-use super::credentials::LocalCredential;
-use crate::protocol::device::Device;
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
 pub(crate) struct LocalUser {
     pub(crate) id: UserId,
@@ -16,8 +16,6 @@ pub(crate) struct LocalUser {
     pub(crate) fixture_token: String,
     pub(crate) original_username: String,
     pub(crate) local_credential: LocalCredential,
-    pub(crate) created_at: chrono::DateTime<chrono::Utc>,
-    pub(crate) updated_at: chrono::DateTime<chrono::Utc>,
 }
 
 impl LocalUser {
@@ -41,8 +39,6 @@ impl<'r> FromRow<'r, SqliteRow> for LocalUser {
             fixture_token: format!("fixture-login-{}", row.try_get::<String, _>("id")?),
             original_username: row.try_get("original_username")?,
             local_credential: LocalCredential::from_storage(&credential_kind, password_hash)?,
-            created_at: row.try_get("created_at")?,
-            updated_at: row.try_get("updated_at")?,
         })
     }
 }
@@ -50,15 +46,8 @@ impl<'r> FromRow<'r, SqliteRow> for LocalUser {
 #[derive(Clone, FromRow)]
 pub(crate) struct VirtualUserApiKey {
     pub(crate) id: i64,
-    #[expect(dead_code, reason = "Retain the decoded API-key owner")]
-    pub(crate) user_id: UserId,
     pub(crate) app_name: String,
     pub(crate) access_token: String,
-    #[expect(
-        dead_code,
-        reason = "Retain timestamp decoding for the stored API-key row"
-    )]
-    pub(crate) created_at: chrono::DateTime<chrono::Utc>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +76,14 @@ impl MappingAuth {
             Self::Password { username, .. } | Self::QuickConnect { username, .. } => username,
         }
     }
+
+    /// The encrypted password or token.
+    pub(super) fn secret(&self) -> &EncryptedPassword {
+        match self {
+            Self::Password { password, .. } => password,
+            Self::QuickConnect { token, .. } => token,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -94,34 +91,18 @@ pub(crate) struct ServerMapping {
     pub(crate) id: i64,
     pub(crate) user_id: UserId,
     pub(crate) server_id: ServerId,
-    #[expect(
-        dead_code,
-        reason = "Retain the decoded canonical URL in mapping diagnostics"
-    )]
-    pub(crate) server_url: String,
     pub(crate) auth: MappingAuth,
     pub(crate) credential_format: CredentialFormat,
-    #[expect(
-        dead_code,
-        reason = "Retain timestamp decoding and mapping diagnostics"
-    )]
-    pub(crate) created_at: chrono::DateTime<chrono::Utc>,
     pub(crate) updated_at: chrono::DateTime<chrono::Utc>,
 }
 
+/// How a mapping's credential is stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CredentialFormat {
+    /// By an old installation: unencrypted, or keyed by a password.
     Legacy,
+    /// Encrypted with the configured secret, like everything written today.
     SessionV1,
-}
-
-impl CredentialFormat {
-    pub(super) fn as_str(self) -> &'static str {
-        match self {
-            Self::Legacy => "legacy",
-            Self::SessionV1 => "session_v1",
-        }
-    }
 }
 
 impl<'r> sqlx::FromRow<'r, SqliteRow> for ServerMapping {
@@ -161,10 +142,8 @@ impl<'r> sqlx::FromRow<'r, SqliteRow> for ServerMapping {
             id: row.try_get("id")?,
             user_id: row.try_get("user_id")?,
             server_id: ServerId::new(row.try_get("server_id")?),
-            server_url: row.try_get("server_url")?,
             auth,
             credential_format,
-            created_at: row.try_get("created_at")?,
             updated_at: row.try_get("updated_at")?,
         })
     }

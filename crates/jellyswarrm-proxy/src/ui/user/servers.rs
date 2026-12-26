@@ -1,23 +1,23 @@
 //! Manage the current user’s backend server mappings and authentication methods.
-use crate::auth::quick_connect::pending::PendingConnect;
 use askama::Template;
 use axum::{
     extract::{Path, State},
-    response::{Html, IntoResponse},
     Form, Json,
 };
-use hyper::{header::HeaderValue, StatusCode};
-use jellyfin_api::JellyfinClient;
+use hyper::StatusCode;
+use jellyfin_api::error::Error as BackendError;
+use jellyswarrm_media::ServerId;
 use serde::{Deserialize, Serialize};
 use tracing::{error, info};
-use uuid::Uuid;
 
 use crate::{
-    domain::ids::ServerId,
+    auth::mapping_authentication::MappingAuthenticationError,
     domain::security::Password,
-    http::state::ManagementState,
     servers::storage::Server,
-    ui::{auth::AuthenticatedUser, user::authenticate_user_on_server},
+    ui::{
+        auth::AuthenticatedUser, redirect_home, render, server_mappings::ServerMappingError,
+        state::ManagementState, user::require_server, UiError, UiResult,
+    },
 };
 
 #[derive(Template)]
@@ -47,58 +47,15 @@ pub(crate) async fn initiate_quick_connect(
     AuthenticatedUser(user): AuthenticatedUser,
     Path(server_id): Path<ServerId>,
 ) -> Result<Json<QuickConnectProgress>, StatusCode> {
-    // Admins do not have a row in the local user table and cannot own mappings.
-    if state
-        .user_authorization
-        .get_user_by_id(&user.id)
+    let request = state
+        .server_mappings
+        .initiate(user.id, server_id)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .is_none()
-    {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    let server = state
-        .server_storage
-        .get_server_by_id(server_id)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .ok_or(StatusCode::NOT_FOUND)?;
-    let client = JellyfinClient::new(
-        server.url.as_str(),
-        jellyfin_api::ClientInfo {
-            device_id: crate::auth::mapping_authentication::mapping_device_id(&server, &user.id),
-            ..crate::config::CLIENT_INFO.clone()
-        },
-    )
-    .map_err(|_| StatusCode::BAD_GATEWAY)?;
-    if !client
-        .quick_connect_enabled()
-        .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?
-    {
-        return Err(StatusCode::CONFLICT);
-    }
-    let result = client
-        .initiate_quick_connect()
-        .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
-    let request_id = Uuid::new_v4().to_string();
-    state
-        .quick_connect
-        .pending
-        .insert(
-            request_id.clone(),
-            PendingConnect {
-                user_id: user.id,
-                server_id,
-                secret: result.secret,
-            },
-        )
-        .await;
+        .map_err(quick_connect_error)?;
     Ok(Json(QuickConnectProgress {
         status: "pending",
-        code: Some(result.code),
-        request_id: Some(request_id),
+        code: Some(request.code),
+        request_id: Some(request.id),
     }))
 }
 
@@ -107,114 +64,55 @@ pub(crate) async fn finish_quick_connect(
     AuthenticatedUser(user): AuthenticatedUser,
     Path((server_id, request_id)): Path<(ServerId, String)>,
 ) -> Result<Json<QuickConnectProgress>, StatusCode> {
-    let secret = state
-        .quick_connect
-        .pending
-        .get(&request_id, &user.id, server_id)
+    let connected = state
+        .server_mappings
+        .finish(&user.id, server_id, &request_id)
         .await
-        .ok_or(StatusCode::NOT_FOUND)?;
-    let server = state
-        .server_storage
-        .get_server_by_id(server_id)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .ok_or(StatusCode::NOT_FOUND)?;
-    let client = JellyfinClient::new(
-        server.url.as_str(),
-        jellyfin_api::ClientInfo {
-            device_id: crate::auth::mapping_authentication::mapping_device_id(&server, &user.id),
-            ..crate::config::CLIENT_INFO.clone()
-        },
-    )
-    .map_err(|_| StatusCode::BAD_GATEWAY)?;
-    let progress = client
-        .quick_connect_state(&secret)
-        .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
-    if !progress.authenticated {
-        return Ok(Json(QuickConnectProgress {
-            status: "pending",
-            code: None,
-            request_id: None,
-        }));
-    }
-    // The request ID is one-use, including when redemption fails. Retrying requires
-    // a new approval rather than racing two token writes for the same mapping.
-    if !state.quick_connect.pending.claim(&request_id).await {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    let auth: jellyfin_api::models::AuthResponse = client
-        .authenticate_with_quick_connect(&secret)
-        .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
-    if auth.access_token.is_empty() || auth.user.id.is_empty() {
-        return Err(StatusCode::BAD_GATEWAY);
-    }
-    let encryption_key: crate::domain::security::HashedPassword =
-        (&state.credentials.password()).into();
-    state
-        .user_authorization
-        .add_quick_connect_mapping(
-            &user.id,
-            &server,
-            &auth.user.name,
-            &auth.user.id,
-            &auth.access_token,
-            &encryption_key,
-        )
-        .await
-        .map_err(|e| {
-            error!("Failed to save Quick Connect mapping: {}", e);
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
+        .map_err(quick_connect_error)?;
     Ok(Json(QuickConnectProgress {
-        status: "connected",
+        status: if connected { "connected" } else { "pending" },
         code: None,
         request_id: None,
     }))
 }
 
+fn quick_connect_error(error: ServerMappingError) -> StatusCode {
+    use ServerMappingError::*;
+    match error {
+        NotLocalUser => StatusCode::FORBIDDEN,
+        MissingServer | MissingRequest => StatusCode::NOT_FOUND,
+        Disabled => StatusCode::CONFLICT,
+        Backend(_) | IncompleteLogin => StatusCode::BAD_GATEWAY,
+        Storage(error) => {
+            error!("Quick Connect mapping storage failed: {}", error);
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    }
+}
+
 #[derive(Template)]
 #[template(path = "user/user_server_status.html")]
-pub(crate) struct UserServerStatusTemplate {
-    pub(crate) username: Option<String>,
-    pub(crate) error_message: Option<String>,
-    pub(crate) server_version: String,
+struct UserServerStatusTemplate {
+    /// Who is signed in and the server's version, or why that failed.
+    status: Result<String, String>,
 }
 
 pub(crate) async fn get_user_servers(
     State(state): State<ManagementState>,
     AuthenticatedUser(user): AuthenticatedUser,
-) -> impl IntoResponse {
-    let mapped_servers = match state.user_authorization.get_mapped_servers(&user.id).await {
-        Ok(s) => s,
-        Err(e) => {
-            error!("Failed to list mapped servers: {}", e);
-            return (StatusCode::INTERNAL_SERVER_ERROR, "Database error").into_response();
-        }
-    };
-
-    let all_servers = match state.server_storage.list_servers().await {
-        Ok(s) => s,
-        Err(e) => {
-            error!("Failed to list all servers: {}", e);
-            return (StatusCode::INTERNAL_SERVER_ERROR, "Database error").into_response();
-        }
-    };
-
-    let unmapped_servers: Vec<Server> = all_servers
-        .into_iter()
-        .filter(|s| !mapped_servers.iter().any(|ms| ms.id == s.id))
-        .collect();
-
-    let template = UserServerListTemplate {
+) -> UiResult {
+    let servers = state
+        .user_authorization
+        .get_mapped_servers(&user.id)
+        .await?;
+    let mut unmapped_servers = state.server_storage.list_servers().await?;
+    unmapped_servers.retain(|server| !servers.iter().any(|mapped| mapped.id == server.id));
+    Ok(render(UserServerListTemplate {
         username: user.username,
-        servers: mapped_servers,
+        servers,
         unmapped_servers,
         ui_route: state.paths.ui_route(),
-    };
-
-    crate::ui::render(template)
+    }))
 }
 
 pub(crate) async fn connect_server(
@@ -222,212 +120,66 @@ pub(crate) async fn connect_server(
     AuthenticatedUser(user): AuthenticatedUser,
     Path(server_id): Path<ServerId>,
     Form(form): Form<ConnectServerForm>,
-) -> impl IntoResponse {
-    // Get server details
-    let server = match state.server_storage.get_server_by_id(server_id).await {
-        Ok(Some(s)) => s,
-        Ok(None) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Html("<span style=\"color: #dc3545;\">Server not found</span>"),
-            )
-                .into_response()
-        }
-        Err(e) => {
-            error!("Failed to get server: {}", e);
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Html("<span style=\"color: #dc3545;\">Database error</span>"),
-            )
-                .into_response();
-        }
-    };
-
-    // Verify credentials with upstream Jellyfin
-    let server_url = server.url.clone();
-
-    let client_info = crate::config::CLIENT_INFO.clone();
-
-    let client = match JellyfinClient::new(server_url.as_str(), client_info) {
-        Ok(c) => c,
-        Err(e) => {
-            error!("Failed to create jellyfin client: {}", e);
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Html("<span style=\"color: #dc3545;\">Client error</span>"),
-            )
-                .into_response();
-        }
-    };
-
-    match client.authenticate_by_name(&form.username, form.password.as_str()).await {
-        Ok(_) => {
-            // Credentials valid, create mapping
-            let mapping_key = user.local_credential.mapping_key();
-            match state
-                .user_authorization
-                .add_server_mapping(
-                    &user.id,
-                    &server,
-                    &form.username,
-                    &form.password,
-                    Some(&mapping_key),
-                )
-                .await
-            {
-                Ok(_) => {
-                    info!(
-                        "Created mapping for user {} to server {}",
-                        user.username, server.name
-                    );
-
-                    // Return HX-Redirect header for HTMX
-                    let mut response = StatusCode::OK.into_response();
-                    response.headers_mut().insert(
-                        "HX-Redirect",
-                        HeaderValue::from_str(&format!("/{}", state.paths.ui_route())).unwrap(),
-                    );
-                    response
-                }
-                Err(e) => {
-                    error!("Failed to create mapping: {}", e);
-                    (
-                        StatusCode::OK,
-                        Html("<div style=\"background-color: #e74c3c; color: white; padding: 0.75rem; border-radius: 0.25rem; margin-bottom: 1rem;\">Database error</div>"),
-                    )
-                        .into_response()
-                }
+) -> UiResult {
+    let server = state
+        .server_mappings
+        .connect(&user.id, server_id, &form.username, &form.password)
+        .await
+        .map_err(|error| match error {
+            ServerMappingError::MissingServer => UiError::not_found("Server not found"),
+            ServerMappingError::Backend(BackendError::AuthenticationFailed(_)) => {
+                UiError::banner("Invalid credentials")
             }
-        }
-        Err(jellyfin_api::error::Error::AuthenticationFailed(_)) => {
-            (
-                StatusCode::OK,
-                Html("<div style=\"background-color: #e74c3c; color: white; padding: 0.75rem; border-radius: 0.25rem; margin-bottom: 1rem;\">Invalid credentials</div>"),
-            )
-                .into_response()
-        }
-        Err(e) => {
-            error!("Failed to authenticate with upstream: {}", e);
-            (
-                StatusCode::OK,
-                Html(format!("<div style=\"background-color: #e74c3c; color: white; padding: 0.75rem; border-radius: 0.25rem; margin-bottom: 1rem;\">Connection error: {}</div>", e)),
-            )
-                .into_response()
-        }
-    }
+            ServerMappingError::Backend(error) => {
+                error!("Failed to authenticate with upstream: {error}");
+                UiError::banner(format!("Connection error: {error}"))
+            }
+            error => {
+                error!("Failed to create mapping: {error:?}");
+                UiError::banner("Database error")
+            }
+        })?;
+    info!(
+        "Created mapping for user {} to server {}",
+        user.username, server.name
+    );
+    Ok(redirect_home(&state))
 }
 
 pub(crate) async fn delete_server_mapping(
     State(state): State<ManagementState>,
     AuthenticatedUser(user): AuthenticatedUser,
     Path(server_id): Path<ServerId>,
-) -> impl IntoResponse {
-    // Get server details to find the URL
-    let server = match state.server_storage.get_server_by_id(server_id).await {
-        Ok(Some(s)) => s,
-        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
-        Err(e) => {
-            error!("Failed to get server: {}", e);
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
-    };
-
-    // Find the mapping
-    let mappings = match state
-        .user_authorization
-        .list_server_mappings(&user.id)
-        .await
-    {
-        Ok(m) => m,
-        Err(e) => {
-            error!("Failed to list mappings: {}", e);
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
-    };
-
-    // Normalize URLs for comparison (remove trailing slashes)
-    if let Some(mapping) = mappings.iter().find(|m| m.server_id == server.id) {
-        match state
-            .user_authorization
-            .delete_server_mapping(mapping.id)
-            .await
-        {
-            Ok(_) => {
-                info!(
-                    "Deleted mapping for user {} to server {}",
-                    user.username, server.name
-                );
-                // Return HX-Redirect header for HTMX
-                let mut response = StatusCode::OK.into_response();
-                response.headers_mut().insert(
-                    "HX-Redirect",
-                    HeaderValue::from_str(&format!("/{}", state.paths.ui_route())).unwrap(),
-                );
-                return response;
-            }
-            Err(e) => {
-                error!("Failed to delete mapping: {}", e);
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-            }
-        }
-    }
-
-    StatusCode::NOT_FOUND.into_response()
+) -> UiResult {
+    let users = &state.user_authorization;
+    let mapping = users.get_server_mapping(&user.id, server_id).await?;
+    let mapping = mapping.ok_or(UiError::not_found("Mapping not found"))?;
+    users.delete_server_mapping(mapping.id).await?;
+    info!(
+        "Deleted mapping for user {} to server {server_id}",
+        user.username
+    );
+    Ok(redirect_home(&state))
 }
 
 pub(crate) async fn check_user_server_status(
     State(state): State<ManagementState>,
     AuthenticatedUser(user): AuthenticatedUser,
     Path(server_id): Path<ServerId>,
-) -> impl IntoResponse {
-    // Get server details
-    let server = match state.server_storage.get_server_by_id(server_id).await {
-        Ok(Some(s)) => s,
-        Ok(None) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Html("<span style=\"color: #dc3545;\">Server not found</span>"),
-            )
-                .into_response()
-        }
-        Err(e) => {
-            error!("Failed to get server: {}", e);
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Html("<span style=\"color: #dc3545;\">Database error</span>"),
-            )
-                .into_response();
-        }
+) -> UiResult {
+    let server = require_server(&state, server_id).await?;
+    let status = async {
+        let login = state.mapping_authenticator.sign_in(&user.id, &server);
+        let login = login.await?;
+        let info = login.client.get_public_system_info().await;
+        let name = login.user.name.clone();
+        login.close().await;
+        let version = info?.version;
+        let version = version.as_deref().unwrap_or("unknown");
+        Ok(format!("{name} - ({version})"))
     };
-
-    match authenticate_user_on_server(&state, &user, &server).await {
-        Ok(authenticated) => {
-            let template = UserServerStatusTemplate {
-                username: Some(authenticated.user.name.clone()),
-                error_message: None,
-                server_version: authenticated
-                    .system_info
-                    .version
-                    .clone()
-                    .unwrap_or("unknown".to_string()),
-            };
-            authenticated.close().await;
-            match template.render() {
-                Ok(html) => Html(html).into_response(),
-                Err(e) => {
-                    error!("Failed to render user server status template: {}", e);
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Html("<span style=\"color: #dc3545;\">Template error</span>"),
-                    )
-                        .into_response()
-                }
-            }
-        }
-        Err(e) => (
-            StatusCode::OK,
-            Html(format!("<span style=\"color: #dc3545;\">{}</span>", e)),
-        )
-            .into_response(),
-    }
+    let status = status
+        .await
+        .map_err(|error: MappingAuthenticationError| error.to_string());
+    Ok(render(UserServerStatusTemplate { status }))
 }

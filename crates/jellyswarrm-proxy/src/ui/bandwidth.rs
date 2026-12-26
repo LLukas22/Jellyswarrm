@@ -1,20 +1,28 @@
 //! Server-rendered network diagram. Keep the two proxy legs independent.
-use crate::{
-    application::bandwidth::{BackendSpeed, BackendTest, ConnectionReport},
-    bandwidth::{DeviceSpeeds, Estimate, Signal},
-    config::MediaStreamingMode,
-    domain::user_id::UserId,
-    http::state::ManagementState,
-    servers::Server,
-    ui::auth::AuthenticatedUser,
+use std::{
+    collections::{BTreeMap, HashMap},
+    time::{Duration, Instant},
 };
+
 use askama::Template;
 use axum::{
     extract::{Query, State},
     response::{Html, IntoResponse, Response},
 };
+use jellyswarrm_media::ServerId;
+use moka::sync::Cache;
+use reqwest::header::AUTHORIZATION;
 use serde::Deserialize;
-use std::collections::HashMap;
+
+use crate::{
+    bandwidth::{DeviceSpeeds, Estimate, Signal},
+    config::MediaStreamingMode,
+    domain::user_id::UserId,
+    protocol::url::join_server_url,
+    servers::Server,
+    services::Services,
+    ui::{auth::AuthenticatedUser, state::ManagementState},
+};
 
 #[derive(Deserialize)]
 pub(crate) struct Filter {
@@ -246,5 +254,158 @@ async fn graph(
             );
             Html("<small>Connection speeds are temporarily unavailable.</small>").into_response()
         }
+    }
+}
+
+/// Reuse any estimate younger than this.
+const FRESH: i64 = 15 * 60;
+/// The small download settles slow links. Only fast ones need the larger.
+const SIZES: [u64; 2] = [500_000, 4_000_000];
+const LONG_ENOUGH: Duration = Duration::from_millis(250);
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BackendTest {
+    Running,
+    NoSession,
+    Failed,
+    Complete,
+}
+
+pub(crate) struct BackendSpeed {
+    pub(crate) server: Server,
+    pub(crate) speed: Option<Estimate>,
+    pub(crate) test: BackendTest,
+}
+
+pub(crate) struct ConnectionReport {
+    /// By client device ID.
+    pub(crate) devices: BTreeMap<String, DeviceSpeeds>,
+    pub(crate) backends: Vec<BackendSpeed>,
+}
+
+/// The measured speeds. Proxied streams are timed as they pass. Backends nobody
+/// streams from through the proxy get a speed test, but only while someone looks
+/// at the report.
+#[derive(Clone)]
+pub(crate) struct ConnectionSpeeds {
+    services: Services,
+    /// Backends tested recently, successfully or not.
+    tests: Cache<ServerId, BackendTest>,
+}
+
+impl ConnectionSpeeds {
+    pub(crate) fn new(services: Services) -> Self {
+        Self {
+            services,
+            tests: Cache::builder()
+                .max_capacity(1024)
+                .time_to_live(Duration::from_secs(300))
+                .build(),
+        }
+    }
+
+    /// The devices of one user and Jellyswarrm's connections to `servers`.
+    ///
+    /// Speeds that are missing or old are tested in the background. Reports
+    /// show the test as running until a later one picks up the result.
+    pub(crate) async fn report(
+        &self,
+        user: &UserId,
+        servers: Vec<Server>,
+    ) -> Result<ConnectionReport, sqlx::Error> {
+        let devices = self.services.bandwidth.devices(user).await?;
+        let speeds = self.services.bandwidth.backends().await?;
+        let mut due = Vec::new();
+        let backends = servers
+            .into_iter()
+            .map(|server| {
+                let speed = speeds.get(&server.id).copied();
+                let test = if speed.is_some_and(|speed| speed.age < FRESH) {
+                    BackendTest::Complete
+                } else {
+                    let claim = self.tests.entry(server.id).or_insert(BackendTest::Running);
+                    if claim.is_fresh() {
+                        due.push(server.id);
+                    }
+                    claim.into_value()
+                };
+                BackendSpeed {
+                    server,
+                    speed,
+                    test,
+                }
+            })
+            .collect();
+        if !due.is_empty() {
+            let speeds = self.clone();
+            tokio::spawn(async move {
+                // Avoid competing for Jellyswarrm's own connection.
+                for id in due {
+                    let result = speeds.test(id).await.unwrap_or_else(|error| {
+                        tracing::debug!(server_id = %id, error = AsRef::<dyn std::error::Error>::as_ref(&error), "Backend speed test failed");
+                        BackendTest::Failed
+                    });
+                    speeds.tests.insert(id, result);
+                }
+            });
+        }
+        Ok(ConnectionReport { devices, backends })
+    }
+
+    async fn test(&self, id: ServerId) -> anyhow::Result<BackendTest> {
+        // Jellyfin requires a login here. Borrow the most recent one for the server.
+        let Some((session, server)) = self.services.user_authorization.latest_session(id).await?
+        else {
+            return Ok(BackendTest::NoSession);
+        };
+        let auth = session.to_authorization().to_header_value();
+        let mut result = self.download(&server, &auth, SIZES[0]).await?;
+        if result.1 < LONG_ENOUGH {
+            let larger = self.download(&server, &auth, SIZES[1]).await;
+            result = larger.unwrap_or(result);
+        }
+        let _ = self.services.bandwidth.record_backend(id, result.0).await;
+        Ok(BackendTest::Complete)
+    }
+
+    async fn download(
+        &self,
+        server: &Server,
+        auth: &str,
+        size: u64,
+    ) -> anyhow::Result<(i64, Duration)> {
+        let mut url = join_server_url(&server.url, "/Playback/BitrateTest");
+        url.set_query(Some(&format!("Size={size}")));
+        // This client does not negotiate compression, so bytes match the wire.
+        let mut response = self
+            .services
+            .streaming_reqwest_client
+            .get(url)
+            .header(AUTHORIZATION, auth)
+            .timeout(TIMEOUT)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(reqwest::Error::without_url)?;
+        let start = Instant::now();
+        let mut bytes = 0;
+        // Jellyfin can round up to a full buffer. Stop at the first chunk
+        // crossing the target and time the bytes actually delivered.
+        let enough = |bytes| bytes >= size || (bytes >= 128_000 && start.elapsed() >= LONG_ENOUGH);
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(reqwest::Error::without_url)?
+        {
+            bytes += chunk.len() as u64;
+            if enough(bytes) {
+                break;
+            }
+        }
+        anyhow::ensure!(enough(bytes), "expected {size} bytes, received {bytes}");
+        let elapsed = start.elapsed();
+        let seconds = elapsed.as_secs_f64().max(0.001);
+        Ok(((bytes as f64 * 8.0 / seconds) as i64, elapsed))
     }
 }

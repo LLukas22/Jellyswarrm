@@ -3,19 +3,19 @@
 //! Transfers and playback reports leave passive, best-effort observations.
 //! [`BandwidthService`] keeps the latest one per connection and source, and
 //! answers with the one that describes each connection best.
+use std::collections::{BTreeMap, HashMap};
+
+use jellyswarrm_media::ServerId;
+use sqlx::{query::Query, sqlite::SqliteArguments, FromRow, Sqlite, SqlitePool};
+use tokio::task::JoinHandle;
+
+use crate::{
+    auth::service::AuthorizationSession, domain::user_id::UserId, protocol::caller::Device,
+    servers::Server,
+};
 
 mod meter;
 mod redirect;
-
-use crate::{
-    auth::service::AuthorizationSession,
-    domain::{ids::ServerId, user_id::UserId},
-    protocol::device::Device,
-    servers::Server,
-};
-use sqlx::{query::Query, sqlite::SqliteArguments, FromRow, Sqlite, SqlitePool};
-use std::collections::{BTreeMap, HashMap};
-use tokio::task::JoinHandle;
 
 /// Where an estimate comes from, and so how far it can be trusted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]

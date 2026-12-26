@@ -1,0 +1,21 @@
+[package]
+name = "jellyswarrm-index"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+authors.workspace = true
+license = "MIT OR Apache-2.0"
+repository.workspace = true
+description = "Shared Jellyfin library copies, access rules and viewer progress"
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono = { workspace = true }
+jellyswarrm-catalog = { workspace = true }
+jellyswarrm-media = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+url = { workspace = true }

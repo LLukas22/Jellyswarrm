@@ -6,22 +6,23 @@
 //! original file still fills, or runs dry. Otherwise it is a lower bound.
 //! Transcodes only ever give a lower bound, because the backend's encoder may
 //! be what limits them.
-use super::{BandwidthService, Signal};
-use crate::{
-    auth::service::AuthorizationSession,
-    config::MediaStreamingMode,
-    domain::{
-        ids::{normalize_media_id, PlaybackSessionId, ServerId},
-        user_id::UserId,
-    },
-    protocol::{models::MediaSource, routes::PlaybackSessionAction},
-    servers::Server,
-};
-use moka::sync::Cache;
-use serde_json::Value;
 use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
+};
+
+use jellyswarrm_media::{normalize_media_id, MediaSource, ServerId};
+use moka::sync::Cache;
+use serde_json::Value;
+
+use crate::{
+    auth::service::AuthorizationSession,
+    bandwidth::{BandwidthService, Signal},
+    config::MediaStreamingMode,
+    domain::{ids::PlaybackSessionId, user_id::UserId},
+    playback::PlaybackSessionAction,
+    protocol::body::fields,
+    servers::Server,
 };
 
 const MIN_INTERVAL: f64 = 5.0;
@@ -141,11 +142,8 @@ fn play_key(
     (session.user_id.clone(), device, server.id, id)
 }
 
-fn field<'a>(body: &'a Value, name: &str) -> Option<&'a Value> {
-    body.as_object()?
-        .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case(name))
-        .map(|(_, value)| value)
+fn field<'a>(body: &'a Value, name: &'a str) -> Option<&'a Value> {
+    fields(body, name).next()
 }
 
 /// Ticks to seconds. Jellyfin Web sends fractional ticks for buffer ranges.
@@ -320,8 +318,9 @@ impl Window {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use serde_json::json;
+
+    use super::*;
 
     /// 8 Mbps media, one (wall, position, buffered_to) entry per report.
     fn run(transcoded: bool, reports: &[(u64, f64, Option<f64>)]) -> Vec<Option<Reading>> {

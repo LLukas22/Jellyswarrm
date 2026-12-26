@@ -1,10 +1,12 @@
 //! Own permanent background tasks. Dropping the runtime aborts them on
 //! startup/serve errors.
+use std::path::PathBuf;
+
 use tokio::task::JoinSet;
 use tower_sessions::ExpiredDeletion;
 use tower_sessions_sqlx_store::SqliteStore;
 
-use crate::{auth::quick_connect::QuickConnectStorage, servers::ServerStorageService};
+use crate::{config::StartupConfig, handlers::sessions, services::Services};
 
 pub(super) struct ApplicationRuntime {
     tasks: JoinSet<()>,
@@ -12,27 +14,29 @@ pub(super) struct ApplicationRuntime {
 
 impl ApplicationRuntime {
     pub(super) fn start(
-        servers: ServerStorageService,
-        quick_connect: QuickConnectStorage,
+        services: Services,
         store: SqliteStore,
-        health_interval: u64,
-        sessions: crate::application::client_sessions::SessionOperations,
-        expiry_days: u32,
-        media: crate::application::media_services::MediaServices,
+        startup: &StartupConfig,
+        index_dir: PathBuf,
     ) -> Self {
+        let health_interval = startup.server_background_check_interval_secs;
+        let login_expiry_days = startup.login_idle_expiry_days;
         let mut tasks = JoinSet::new();
+        let state = services.clone();
         tasks.spawn(async move {
-            sessions.maintenance_loop(expiry_days).await;
+            sessions::operations::maintenance_loop(&state, login_expiry_days).await;
         });
+        let state = services.clone();
         tasks.spawn(async move {
-            servers.check_servers_health().await;
+            state.server_storage.check_servers_health().await;
             tokio::join!(
-                servers.health_check_loop(health_interval),
-                crate::application::catalog::preload::run(media),
+                state.server_storage.health_check_loop(health_interval),
+                crate::indexer::run(state.clone(), index_dir),
+                crate::index::prepare::run(state.clone()),
             );
         });
         tasks.spawn(async move {
-            quick_connect.cleanup_loop().await;
+            services.quick_connect.cleanup_loop().await;
         });
         tasks.spawn(async move {
             if let Err(error) = store
@@ -55,11 +59,12 @@ impl ApplicationRuntime {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     };
+
+    use super::*;
 
     struct OnDrop(Arc<AtomicBool>);
     impl Drop for OnDrop {

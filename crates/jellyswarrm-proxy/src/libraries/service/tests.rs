@@ -1,6 +1,8 @@
 //! Virtual library discovery, grouping, assignment, access-scope, and refresh-generation regressions.
 use super::*;
-use crate::{persistence::MIGRATOR, servers::storage::ServerStorageService};
+use crate::{
+    media::storage::MediaMapping, persistence::MIGRATOR, servers::storage::ServerStorageService,
+};
 
 #[tokio::test]
 async fn viewer_inventories_are_isolated_and_fence_delayed_refreshes() {
@@ -65,24 +67,8 @@ async fn consistency_migration_repairs_empty_groups_and_preserves_populated_grou
         .await
         .unwrap();
     MIGRATOR.run(&f.pool).await.unwrap();
-    assert!(f
-        .service
-        .get_group(&empty.virtual_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .collection_type
-        .is_none());
-    assert_eq!(
-        f.service
-            .get_group(&populated.virtual_id)
-            .await
-            .unwrap()
-            .unwrap()
-            .collection_type
-            .as_deref(),
-        Some("movies")
-    );
+    assert_eq!(f.group_type(&empty).await, None);
+    assert_eq!(f.group_type(&populated).await.as_deref(), Some("movies"));
     assert_eq!(
         f.service
             .index()
@@ -185,21 +171,20 @@ impl Fixture {
     }
 
     async fn group_type(&self, group: &LibraryGroup) -> Option<String> {
-        let group = self.service.get_group(&group.virtual_id).await.unwrap();
-        group.unwrap().collection_type
+        let index = self.service.index().await.unwrap();
+        let group = index.group(&group.virtual_id).unwrap();
+        group.collection_type.clone()
     }
 
-    async fn route(
+    async fn copy_on(
         &self,
+        server: i64,
         virtual_id: &str,
         scope: &VirtualLibraryAccessScope,
-        required_server: Option<ServerId>,
-    ) -> MappedMember {
-        self.service
-            .routing_target(virtual_id, Some(scope), required_server)
-            .await
-            .unwrap()
-            .unwrap()
+    ) -> Option<MediaMapping> {
+        let (server, id) = (ServerId::new(server), virtual_id.into());
+        let copy = self.service.copy_on(server, &id, Some(scope)).await;
+        copy.unwrap()
     }
 
     async fn publish(&self, user: &str, library: &AutomaticVirtualLibrary) {
@@ -250,7 +235,7 @@ async fn assert_members(
 ) {
     let resolution = service.resolve(id, Some(viewer)).await.unwrap();
     if expected.is_empty() {
-        assert!(matches!(resolution, VirtualLibraryResolution::Empty { .. }));
+        assert!(matches!(resolution, VirtualLibraryResolution::Empty));
         return;
     }
     let VirtualLibraryResolution::Resolved(resolved) = resolution else {
@@ -349,15 +334,9 @@ async fn first_and_last_assignment_set_and_clear_group_type() {
         .remove_member(&group.virtual_id, ServerId::new(1), id)
         .await
         .unwrap();
-    let empty = f
-        .service
-        .get_group(&group.virtual_id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(empty.collection_type, None);
+    assert_eq!(f.group_type(&group).await, None);
     let resolution = f.service.resolve(&group.virtual_id, None).await.unwrap();
-    assert!(matches!(resolution, VirtualLibraryResolution::Empty { name } if name == "Anime"));
+    assert!(matches!(resolution, VirtualLibraryResolution::Empty));
 }
 
 #[tokio::test]
@@ -441,13 +420,7 @@ async fn reassigning_last_member_moves_assignment_and_clears_previous_type() {
         .await
         .unwrap();
     assert_eq!(f.assigned_group_id(1, "library").await, second.virtual_id);
-    let previous = f
-        .service
-        .get_group(&first.virtual_id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(previous.collection_type, None);
+    assert_eq!(f.group_type(&first).await, None);
 }
 
 #[tokio::test]
@@ -497,17 +470,20 @@ async fn automatic_virtual_library_keeps_id_and_refreshes_name() {
 }
 
 #[tokio::test]
-async fn configured_routing_prefers_highest_authorized_priority() {
+async fn configured_libraries_only_have_copies_on_authorized_servers() {
     let f = Fixture::new(&[(1, 100), (2, 200)]).await;
     let group = f
         .configured_group(&[(1, "library-a"), (2, "library-b")])
         .await;
-    for (allowed, server, original) in [(&[1, 2][..], 2, "library-b"), (&[1][..], 1, "library-a")] {
-        let target = f
-            .route(&group.virtual_id, &scope("user", allowed), None)
-            .await;
-        assert_eq!(target.server.id, ServerId::new(server));
-        assert_eq!(target.mapping.original_media_id.as_str(), original);
+    let id = &group.virtual_id;
+    for (allowed, second) in [(&[1, 2][..], Some("library-b")), (&[1][..], None)] {
+        let scope = scope("user", allowed);
+        let original = async |server| {
+            let copy = f.copy_on(server, id, &scope).await;
+            copy.map(|copy| copy.original_media_id.into_string())
+        };
+        assert_eq!(original(1).await.as_deref(), Some("library-a"));
+        assert_eq!(original(2).await.as_deref(), second);
     }
 }
 
@@ -549,7 +525,7 @@ async fn manual_assignment_temporarily_excludes_only_its_automatic_member() {
 }
 
 #[tokio::test]
-async fn automatic_routes_honor_required_server_and_preserve_mapped_ids() {
+async fn automatic_libraries_keep_the_mapped_id_of_each_server() {
     let f = Fixture::new(&[(1, 100), (2, 200)]).await;
     let library = f.automatic_library().await;
     let viewer = scope("user", &[1, 2]);
@@ -568,10 +544,9 @@ async fn automatic_routes_honor_required_server_and_preserve_mapped_ids() {
         panic!("expected automatic library")
     };
     assert_eq!(resolved.name, library.name);
-    for (required, expected) in [(None, &second), (Some(first.0), &first)] {
-        let route = f.route(&library.virtual_id, &viewer, required).await;
-        assert_eq!(route.server.id, expected.0);
-        assert_eq!(route.mapping.virtual_media_id.as_str(), expected.1);
+    for (server, expected) in [first, second] {
+        let copy = f.copy_on(server.as_i64(), &library.virtual_id, &viewer);
+        assert_eq!(copy.await.unwrap().virtual_media_id.as_str(), expected);
     }
 }
 
@@ -681,8 +656,8 @@ fn assert_virtual_ids(resolution: VirtualLibraryResolution, expected: &[&str]) {
     };
     let mut actual = resolved
         .members
-        .into_iter()
-        .map(|member| member.mapping.virtual_media_id.into_string())
+        .iter()
+        .map(|member| member.mapping.virtual_media_id.as_str().to_owned())
         .collect::<Vec<_>>();
     let mut expected = expected.iter().map(|id| id.to_string()).collect::<Vec<_>>();
     actual.sort_unstable();

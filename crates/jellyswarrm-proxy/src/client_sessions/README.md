@@ -21,6 +21,6 @@ SyncPlay owns group state; remote control targets individual sessions. Remote
 playback changes are rejected while a target is in a SyncPlay group.
 Media streaming and playback reports still follow the existing upstream pipeline.
 
-Rust tests in [`http_tests/sessions.rs`](../http_tests/sessions.rs) check routing
+Rust tests in [`tests/http/sessions.rs`](../../tests/http/sessions.rs) check routing
 and isolation. The [browser test](../../tests/browser/README.md) checks real
 two-client playback.

@@ -19,11 +19,7 @@ pub(crate) enum SendError {
     Backpressure,
 }
 
-impl std::fmt::Debug for SendError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(self, f)
-    }
-}
+crate::domain::debug_as_display!(SendError);
 
 #[derive(Clone, Default)]
 pub(crate) struct ConnectionHub(Arc<Mutex<HashMap<String, Connection>>>);
@@ -133,8 +129,9 @@ impl ConnectionHub {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use serde_json::json;
+
+    use super::*;
 
     #[test]
     fn encoding_failure_retains_its_cause_without_rendering_private_data() {

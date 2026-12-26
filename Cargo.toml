@@ -1,5 +1,11 @@
 [workspace]
-members = ["crates/jellyswarrm-proxy", "crates/jellyswarrm-macros", "crates/jellyfin-api",
+members = [
+    "crates/jellyfin-api",
+    "crates/jellyswarrm-catalog",
+    "crates/jellyswarrm-index",
+    "crates/jellyswarrm-macros",
+    "crates/jellyswarrm-media",
+    "crates/jellyswarrm-proxy",
 ]
 resolver = "2"
 
@@ -14,7 +20,6 @@ version = "1.1.0"
 
 # Runtime and utilities
 anyhow = "1.0.104"
-async-trait = "0.1.92"
 chrono = { version = "0.4.42", features = ["serde"] }
 config = "0.15.19"
 futures-util = "0.3.31"
@@ -27,6 +32,7 @@ rust-embed = "8.9.0"
 thiserror = "2.0.17"
 time = "0.3.55"
 tokio = { version = "1.54.1" }
+unicode-normalization = "0.1.24"
 url = { version = "2.5.7", features = ["serde"] }
 uuid = { version = "1.19.0", features = ["v4", "serde"] }
 
@@ -51,6 +57,7 @@ serde_plain = "1.0.2"
 serde_with = "3.16.1"
 sqlx = { version = "0.9.1", features = ["runtime-tokio", "sqlite", "chrono"] }
 toml = "0.9.8"
+zstd = "0.13"
 
 # Cryptography
 aes-gcm = "0.10.3"
@@ -71,7 +78,10 @@ syn = { version = "2.0.111", features = ["full", "extra-traits"] }
 
 # Workspace crates
 jellyfin-api = { path = "crates/jellyfin-api" }
+jellyswarrm-catalog = { path = "crates/jellyswarrm-catalog" }
+jellyswarrm-index = { path = "crates/jellyswarrm-index" }
 jellyswarrm-macros = { path = "crates/jellyswarrm-macros" }
+jellyswarrm-media = { path = "crates/jellyswarrm-media" }
 
 # Development and tests
 tempfile = "3.23.0"

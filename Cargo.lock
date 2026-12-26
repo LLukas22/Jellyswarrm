@@ -1846,6 +1846,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "jellyswarrm-catalog"
+version = "1.1.0"
+dependencies = [
+ "chrono",
+ "jellyswarrm-media",
+ "rand 0.9.5",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tracing",
+ "unicode-normalization",
+ "url",
+ "zstd",
+]
+
+[[package]]
+name = "jellyswarrm-index"
+version = "1.1.0"
+dependencies = [
+ "chrono",
+ "jellyswarrm-catalog",
+ "jellyswarrm-media",
+ "serde",
+ "serde_json",
+ "url",
+]
+
+[[package]]
 name = "jellyswarrm-macros"
 version = "1.1.0"
 dependencies = [
@@ -1858,7 +1886,19 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
- "tracing-subscriber",
+]
+
+[[package]]
+name = "jellyswarrm-media"
+version = "1.1.0"
+dependencies = [
+ "chrono",
+ "jellyswarrm-macros",
+ "serde",
+ "serde_json",
+ "serde_with",
+ "sha2 0.10.9",
+ "uuid",
 ]
 
 [[package]]
@@ -1869,7 +1909,6 @@ dependencies = [
  "anyhow",
  "argon2",
  "askama",
- "async-trait",
  "axum",
  "axum-login",
  "base64 0.22.1",
@@ -1884,7 +1923,10 @@ dependencies = [
  "http-body-util",
  "hyper",
  "jellyfin-api",
+ "jellyswarrm-catalog",
+ "jellyswarrm-index",
  "jellyswarrm-macros",
+ "jellyswarrm-media",
  "mimalloc",
  "mime_guess",
  "moka",

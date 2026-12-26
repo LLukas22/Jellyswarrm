@@ -16,14 +16,14 @@ async fn upgrade_retires_only_password_sessions_and_preserves_named_keys() {
             ..sqlx::migrate::Migrator::DEFAULT
         };
         previous.run(&pool).await.unwrap();
-        let mut service = UserAuthorizationService::new(pool.clone());
+        let service = UserAuthorizationService::new(pool.clone());
         let user = service
             .create_user("owner", &"secret".into())
             .await
             .unwrap();
         sqlx::query("INSERT INTO virtual_user_api_keys(user_id,app_name,access_token) VALUES(?,'Seerr','existing-key')").bind(&user.id).execute(&pool).await.unwrap();
         let encrypted = service
-            .encrypt_session_token("encrypted-password-session".into())
+            .encrypt_session_token("encrypted-password-session")
             .unwrap();
 
         for (i, kind, format, token) in [
@@ -57,22 +57,22 @@ async fn upgrade_retires_only_password_sessions_and_preserves_named_keys() {
 
         MIGRATOR.run(&pool).await.unwrap();
         for _ in 0..2 {
-            service.enable_session_encryption(&[7; 64]).await.unwrap();
+            service.retire_plaintext_sessions().await.unwrap();
         }
-        let retired: Vec<String> = sqlx::query_scalar(
+        let retired: Vec<EncryptedPassword> = sqlx::query_scalar(
             "SELECT encrypted_token FROM pending_upstream_logouts ORDER BY server_url",
         )
         .fetch_all(&pool)
         .await
         .unwrap();
         assert_eq!(retired.len(), 2);
-        assert_ne!(retired[0], "plaintext-password-session");
+        assert_ne!(retired[0].as_str(), "plaintext-password-session");
         assert_eq!(
-            service.decrypt_session_token(retired[0].clone()).unwrap(),
+            service.decrypt_session_token(&retired[0]).unwrap(),
             "plaintext-password-session"
         );
         assert_eq!(
-            service.decrypt_session_token(retired[1].clone()).unwrap(),
+            service.decrypt_session_token(&retired[1]).unwrap(),
             "encrypted-password-session"
         );
         let shared: String = sqlx::query_scalar("SELECT virtual_key FROM users WHERE id=?")
@@ -90,7 +90,7 @@ async fn upgrade_retires_only_password_sessions_and_preserves_named_keys() {
             panic!("missing key login")
         };
         assert!(service
-            .sessions_for_credential(&user.id, CallerCredential::ApplicationKey(login))
+            .sessions(&user.id, Some(login))
             .await
             .unwrap()
             .is_empty());
@@ -146,17 +146,17 @@ async fn every_cascade_retires_each_owned_token_once() {
                 .bind(i).bind(&user.id).bind(i).bind(&url).execute(&pool).await.unwrap();
             sqlx::query("INSERT INTO login_sessions(user_id,login_id,mapping_id,server_url,upstream_device_id,jellyfin_token,owned,original_user_id)
                 VALUES(?,?,?,?,'device',?,?,'remote')")
-                .bind(&user.id).bind(id).bind(i).bind(&url).bind(service.encrypt_session_token(format!("token{i}")).unwrap()).bind(owned).execute(&pool).await.unwrap();
+                .bind(&user.id).bind(id).bind(i).bind(&url).bind(service.encrypt_session_token(&format!("token{i}")).unwrap()).bind(owned).execute(&pool).await.unwrap();
         }
         sqlx::query(delete).execute(&pool).await.unwrap();
-        let retired: Vec<String> =
+        let retired: Vec<EncryptedPassword> =
             sqlx::query_scalar("SELECT encrypted_token FROM pending_upstream_logouts")
                 .fetch_all(&pool)
                 .await
                 .unwrap();
         assert_eq!(retired.len(), 1, "{delete}");
         assert_eq!(
-            service.decrypt_session_token(retired[0].clone()).unwrap(),
+            service.decrypt_session_token(&retired[0]).unwrap(),
             "token1"
         );
     }

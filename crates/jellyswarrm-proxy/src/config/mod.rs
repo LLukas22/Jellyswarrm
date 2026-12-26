@@ -1,54 +1,46 @@
 //! Load and validate process configuration and persisted secrets at explicit paths.
 mod paths;
 pub(crate) mod service;
-pub(crate) use paths::Paths;
 mod snapshots;
-use serde::{Deserialize, Serialize};
-pub(crate) use snapshots::AdminCredentials;
-pub(crate) use snapshots::CatalogCacheSettings;
-pub(crate) use snapshots::SettingsView;
-pub(crate) use snapshots::StartupConfig;
+use std::{fmt, fs, io::Write, ops::Deref, path::Path, str::FromStr, sync::LazyLock};
 
-use std::fmt;
-use std::fs;
-use std::io::Write;
-use std::ops::Deref;
-
-use std::sync::LazyLock;
+use base64::prelude::*;
+use jellyfin_api::ClientInfo;
+use serde::{de::Error as _, Deserialize, Deserializer, Serialize, Serializer};
 use tower_sessions::cookie::Key;
 use tracing::info;
 use uuid::Uuid;
 
-use jellyfin_api::ClientInfo;
-
-use base64::prelude::*;
+pub(crate) use paths::Paths;
+pub(crate) use snapshots::{AdminCredentials, CatalogCacheSettings, SettingsView, StartupConfig};
 
 use crate::domain::security::Password;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) enum MediaStreamingMode {
     Redirect,
+    #[default]
     Proxy,
 }
 
-impl std::str::FromStr for MediaStreamingMode {
+impl FromStr for MediaStreamingMode {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_lowercase().as_str() {
             "redirect" => Ok(MediaStreamingMode::Redirect),
             "proxy" => Ok(MediaStreamingMode::Proxy),
-            _ => Err(format!("Invalid media streaming mode: {}", s)),
+            _ => Err(format!("Invalid media streaming mode: {s}")),
         }
     }
 }
 
 impl fmt::Display for MediaStreamingMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            MediaStreamingMode::Redirect => write!(f, "Redirect"),
-            MediaStreamingMode::Proxy => write!(f, "Proxy"),
-        }
+        f.write_str(match self {
+            MediaStreamingMode::Redirect => "Redirect",
+            MediaStreamingMode::Proxy => "Proxy",
+        })
     }
 }
 
@@ -59,225 +51,92 @@ pub(crate) static CLIENT_INFO: LazyLock<ClientInfo> = LazyLock::new(|| ClientInf
     version: env!("CARGO_PKG_VERSION").to_string(),
 });
 
-fn default_server_id() -> String {
-    Uuid::new_v4().simple().to_string()
-}
+/// Signs management sessions and protects stored credentials. Kept as base64.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct SessionKey(Vec<u8>);
 
-fn default_public_address() -> String {
-    "localhost:3000".to_string()
-}
-
-fn default_server_name() -> String {
-    "Jellyswarrm Proxy".to_string()
-}
-
-fn default_host() -> String {
-    "0.0.0.0".to_string()
-}
-
-fn default_port() -> u16 {
-    3000
-}
-
-fn default_include_server_name_in_media() -> bool {
-    true
-}
-
-fn default_username() -> String {
-    "admin".to_string()
-}
-
-fn default_password() -> Password {
-    "jellyswarrm".to_string().into()
-}
-
-fn default_session_key() -> Vec<u8> {
-    Key::generate().master().to_vec()
-}
-
-fn default_timeout() -> u64 {
-    20
-}
-
-fn default_ui_route() -> UrlSegment {
-    UrlSegment("ui".to_string())
-}
-
-fn default_media_streaming_mode() -> MediaStreamingMode {
-    MediaStreamingMode::Proxy
-}
-
-fn default_server_background_check_interval_secs() -> u64 {
-    30
-}
-
-fn default_auto_create_users_on_login() -> bool {
-    true
-}
-
-fn default_merge_libraries() -> bool {
-    true
-}
-
-fn default_deduplicate_media() -> bool {
-    true
-}
-
-/// About the real memory the former 64 MiB JSON budget allowed: a parsed
-/// JSON listing used roughly four times its serialized size.
-fn default_catalog_cache_size_mb() -> u64 {
-    256
-}
-
-fn default_catalog_cache_fresh_secs() -> u64 {
-    5 * 60
-}
-
-/// A listing older than its freshness period is still served once while it
-/// is rebuilt, so a long maximum age keeps libraries instant, including after
-/// a restart, without serving outdated listings more than once.
-fn default_catalog_cache_max_age_secs() -> u64 {
-    7 * 24 * 60 * 60
-}
-
-fn default_catalog_cache_disk_mb() -> u64 {
-    1024
-}
-
-fn default_prefer_best_version() -> bool {
-    false
-}
-
-mod base64_serde {
-    use super::*;
-    use serde::de::Error as DeError;
-    use serde::{Deserializer, Serializer};
-
-    pub(crate) fn serialize<S>(bytes: &Vec<u8>, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let s = BASE64_STANDARD.encode(bytes);
-        serializer.serialize_str(&s)
-    }
-
-    pub(crate) fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        BASE64_STANDARD.decode(&s).map_err(D::Error::custom)
+impl Deref for SessionKey {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
     }
 }
 
-macro_rules! define_fallback_deserializer {
-    ($name:ident, $type:ty, $fallback_fn:path) => {
-        fn $name<'de, D>(deserializer: D) -> Result<$type, D::Error>
-        where
-            D: serde::Deserializer<'de>,
-        {
-            use serde::Deserialize;
-            let v: Result<serde_json::Value, _> = Deserialize::deserialize(deserializer);
-            match v {
-                Ok(val) => {
-                    // First try direct deserialization (handles numbers, booleans, etc.)
-                    if let Ok(t) = serde_json::from_value::<$type>(val.clone()) {
-                        return Ok(t);
-                    }
+impl fmt::Debug for SessionKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<{} bytes>", self.0.len())
+    }
+}
 
-                    // If that fails, try parsing from string if it is a string
-                    if let serde_json::Value::String(s) = &val {
-                        match s.parse::<$type>() {
-                            Ok(parsed) => return Ok(parsed),
-                            Err(_) => tracing::info!(
-                                "Ignoring invalid value for {}: '{}', falling back to default",
-                                stringify!($name),
-                                s
-                            ),
-                        }
-                    } else {
-                        tracing::info!(
-                            "Ignoring invalid value for {}, falling back to default",
-                            stringify!($name)
-                        );
-                    }
+impl Serialize for SessionKey {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&BASE64_STANDARD.encode(&self.0))
+    }
+}
 
-                    Ok($fallback_fn())
-                }
-                Err(_) => {
-                    tracing::info!(
-                        "Ignoring invalid configuration structure for {}, falling back to default",
-                        stringify!($name)
-                    );
-                    Ok($fallback_fn())
-                }
-            }
+impl<'de> Deserialize<'de> for SessionKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let key = BASE64_STANDARD.decode(String::deserialize(deserializer)?);
+        key.map(Self).map_err(D::Error::custom)
+    }
+}
+
+/// Settings for which an invalid value is ignored in favor of the default.
+macro_rules! lenient {
+    ($($setting:ident: $type:ty,)*) => {
+        mod lenient {
+            use super::*;
+            $(pub(super) fn $setting<'de, D: Deserializer<'de>>(
+                deserializer: D,
+            ) -> Result<$type, D::Error> {
+                let value = parse_setting(deserializer, stringify!($setting));
+                Ok(value.unwrap_or_else(|| AppConfig::default().$setting))
+            })*
         }
     };
 }
 
-define_fallback_deserializer!(deserialize_port, u16, default_port);
-define_fallback_deserializer!(deserialize_host, String, default_host);
-define_fallback_deserializer!(
-    deserialize_include_server_name_in_media,
-    bool,
-    default_include_server_name_in_media
-);
-define_fallback_deserializer!(deserialize_timeout, u64, default_timeout);
-define_fallback_deserializer!(deserialize_ui_route, UrlSegment, default_ui_route);
-define_fallback_deserializer!(
-    deserialize_media_streaming_mode,
-    MediaStreamingMode,
-    default_media_streaming_mode
-);
-define_fallback_deserializer!(
-    deserialize_server_background_check_interval_secs,
-    u64,
-    default_server_background_check_interval_secs
-);
-define_fallback_deserializer!(
-    deserialize_auto_create_users_on_login,
-    bool,
-    default_auto_create_users_on_login
-);
-define_fallback_deserializer!(deserialize_merge_libraries, bool, default_merge_libraries);
-define_fallback_deserializer!(
-    deserialize_deduplicate_media,
-    bool,
-    default_deduplicate_media
-);
-define_fallback_deserializer!(
-    deserialize_catalog_cache_size_mb,
-    u64,
-    default_catalog_cache_size_mb
-);
-define_fallback_deserializer!(
-    deserialize_catalog_cache_fresh_secs,
-    u64,
-    default_catalog_cache_fresh_secs
-);
-define_fallback_deserializer!(
-    deserialize_catalog_cache_max_age_secs,
-    u64,
-    default_catalog_cache_max_age_secs
-);
-define_fallback_deserializer!(
-    deserialize_catalog_cache_disk_mb,
-    u64,
-    default_catalog_cache_disk_mb
-);
-define_fallback_deserializer!(
-    deserialize_prefer_best_version,
-    bool,
-    default_prefer_best_version
-);
+lenient! {
+    host: String,
+    port: u16,
+    include_server_name_in_media: bool,
+    timeout: u64,
+    ui_route: UrlSegment,
+    server_background_check_interval_secs: u64,
+    auto_create_users_on_login: bool,
+    merge_libraries: bool,
+    deduplicate_media: bool,
+    catalog_cache_size_mb: u64,
+    catalog_cache_fresh_secs: u64,
+    catalog_cache_max_age_secs: u64,
+    catalog_cache_disk_mb: u64,
+    prefer_best_version: bool,
+}
+
+fn parse_setting<'de, D, T>(deserializer: D, name: &str) -> Option<T>
+where
+    D: Deserializer<'de>,
+    T: serde::de::DeserializeOwned + FromStr,
+{
+    let value = serde_json::Value::deserialize(deserializer).ok();
+    let parsed = value.as_ref().and_then(|value| {
+        // Environment variables arrive as text.
+        T::deserialize(value)
+            .ok()
+            .or_else(|| value.as_str()?.parse().ok())
+    });
+    if parsed.is_none() {
+        info!("Ignoring invalid value for {name}, falling back to default");
+    }
+    parsed
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) struct PreconfiguredServer {
     pub(crate) url: String,
     pub(crate) name: String,
     pub(crate) priority: i32,
-    #[serde(default = "default_media_streaming_mode")]
+    #[serde(default)]
     pub(crate) media_streaming_mode: MediaStreamingMode,
 }
 
@@ -287,78 +146,48 @@ pub(crate) struct DebugUser {
     pub(crate) password: Password,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
 pub(crate) struct AppConfig {
-    #[serde(default = "default_server_id")]
     pub(crate) server_id: String,
-    #[serde(default = "default_public_address")]
     pub(crate) public_address: String,
-    #[serde(default = "default_server_name")]
     pub(crate) server_name: String,
-    #[serde(default = "default_host", deserialize_with = "deserialize_host")]
+    #[serde(deserialize_with = "lenient::host")]
     pub(crate) host: String,
-    #[serde(default = "default_port", deserialize_with = "deserialize_port")]
+    #[serde(deserialize_with = "lenient::port")]
     pub(crate) port: u16,
-    #[serde(
-        default = "default_include_server_name_in_media",
-        deserialize_with = "deserialize_include_server_name_in_media"
-    )]
+    #[serde(deserialize_with = "lenient::include_server_name_in_media")]
     pub(crate) include_server_name_in_media: bool,
 
-    #[serde(default = "default_username")]
     pub(crate) username: String,
-    #[serde(default = "default_password")]
     pub(crate) password: Password,
 
-    #[serde(default)]
     pub(crate) preconfigured_servers: Vec<PreconfiguredServer>,
 
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) debug_user: Option<DebugUser>,
 
-    #[serde(default = "default_session_key", with = "base64_serde")]
-    pub(crate) session_key: Vec<u8>,
+    pub(crate) session_key: SessionKey,
 
-    #[serde(default = "default_timeout", deserialize_with = "deserialize_timeout")]
+    #[serde(deserialize_with = "lenient::timeout")]
     pub(crate) timeout: u64, // in seconds
 
-    #[serde(
-        default = "default_ui_route",
-        deserialize_with = "deserialize_ui_route"
-    )]
+    #[serde(deserialize_with = "lenient::ui_route")]
     pub(crate) ui_route: UrlSegment,
 
-    #[serde(default)]
     pub(crate) url_prefix: Option<UrlSegment>,
 
-    #[serde(
-        default = "default_media_streaming_mode",
-        deserialize_with = "deserialize_media_streaming_mode"
-    )]
-    pub(crate) media_streaming_mode: MediaStreamingMode,
-
-    #[serde(
-        default = "default_server_background_check_interval_secs",
-        deserialize_with = "deserialize_server_background_check_interval_secs"
-    )]
+    #[serde(deserialize_with = "lenient::server_background_check_interval_secs")]
     pub(crate) server_background_check_interval_secs: u64,
 
-    #[serde(
-        default = "default_auto_create_users_on_login",
-        deserialize_with = "deserialize_auto_create_users_on_login"
-    )]
+    #[serde(deserialize_with = "lenient::auto_create_users_on_login")]
     pub(crate) auto_create_users_on_login: bool,
 
-    #[serde(default)]
     pub(crate) login_idle_expiry_days: u32,
 
-    #[serde(default)]
     pub(crate) preserve_upstream_device_ids: bool,
 
-    #[serde(
-        default = "default_merge_libraries",
-        deserialize_with = "deserialize_merge_libraries"
-    )]
+    #[serde(deserialize_with = "lenient::merge_libraries")]
     pub(crate) merge_libraries: bool,
 
     /// Collapse duplicate movies and shows across backend servers into a
@@ -366,126 +195,75 @@ pub(crate) struct AppConfig {
     /// Covers movies as well as series/seasons/episodes (Jellyfin v12 adds
     /// multi-versions for episodes).
     #[serde(
-        default = "default_deduplicate_media",
-        deserialize_with = "deserialize_deduplicate_media",
+        deserialize_with = "lenient::deduplicate_media",
         alias = "deduplicate_movies"
     )]
     pub(crate) deduplicate_media: bool,
 
     /// Memory budget for cached catalog listings, in MiB of estimated retained
     /// memory. Items shared between listings count once. 0 disables the cache.
-    #[serde(
-        default = "default_catalog_cache_size_mb",
-        deserialize_with = "deserialize_catalog_cache_size_mb"
-    )]
+    #[serde(deserialize_with = "lenient::catalog_cache_size_mb")]
     pub(crate) catalog_cache_size_mb: u64,
 
     /// How long a cached listing is served without being rebuilt.
-    #[serde(
-        default = "default_catalog_cache_fresh_secs",
-        deserialize_with = "deserialize_catalog_cache_fresh_secs"
-    )]
+    #[serde(deserialize_with = "lenient::catalog_cache_fresh_secs")]
     pub(crate) catalog_cache_fresh_secs: u64,
 
     /// How long an outdated listing may still be served while it is rebuilt
     /// in the background.
-    #[serde(
-        default = "default_catalog_cache_max_age_secs",
-        deserialize_with = "deserialize_catalog_cache_max_age_secs"
-    )]
+    #[serde(deserialize_with = "lenient::catalog_cache_max_age_secs")]
     pub(crate) catalog_cache_max_age_secs: u64,
 
-    /// Disk budget, in MiB, for catalog listings kept across restarts. 0
-    /// keeps listings in memory only.
-    #[serde(
-        default = "default_catalog_cache_disk_mb",
-        deserialize_with = "deserialize_catalog_cache_disk_mb"
-    )]
+    /// Disk budget, in MiB, for the copies of the libraries kept across
+    /// restarts. 0 keeps them in memory only.
+    #[serde(deserialize_with = "lenient::catalog_cache_disk_mb")]
     pub(crate) catalog_cache_disk_mb: u64,
 
     /// Order the versions of a merged item by quality (resolution, then HDR
     /// format, then bitrate) for the initial version selector, and start that
     /// version when a client names none, unless the viewer chose another.
-    #[serde(
-        default = "default_prefer_best_version",
-        deserialize_with = "deserialize_prefer_best_version"
-    )]
+    #[serde(deserialize_with = "lenient::prefer_best_version")]
     pub(crate) prefer_best_version: bool,
 }
+
+const CATALOG_CACHE_FRESH_SECS: u64 = 5 * 60;
+
+/// A listing older than its freshness period is still served once while it
+/// is rebuilt, so a long maximum age keeps libraries instant, including after
+/// a restart, without serving outdated listings more than once.
+const CATALOG_CACHE_MAX_AGE_SECS: u64 = 7 * 24 * 60 * 60;
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            server_id: default_server_id(),
-            public_address: default_public_address(),
-            server_name: default_server_name(),
-            host: default_host(),
-            port: default_port(),
-            include_server_name_in_media: default_include_server_name_in_media(),
-            username: default_username(),
-            password: default_password(),
+            server_id: Uuid::new_v4().simple().to_string(),
+            public_address: "localhost:3000".into(),
+            server_name: "Jellyswarrm Proxy".into(),
+            host: "0.0.0.0".into(),
+            port: 3000,
+            include_server_name_in_media: true,
+            username: "admin".into(),
+            password: "jellyswarrm".into(),
             preconfigured_servers: Vec::new(),
             debug_user: None,
-            session_key: default_session_key(),
-            timeout: default_timeout(),
-            ui_route: default_ui_route(),
+            session_key: SessionKey(Key::generate().master().to_vec()),
+            timeout: 20,
+            ui_route: "ui".into(),
             url_prefix: None,
-            media_streaming_mode: default_media_streaming_mode(),
-            server_background_check_interval_secs: default_server_background_check_interval_secs(),
-            auto_create_users_on_login: default_auto_create_users_on_login(),
+            server_background_check_interval_secs: 30,
+            auto_create_users_on_login: true,
             login_idle_expiry_days: 0,
             preserve_upstream_device_ids: false,
-            merge_libraries: default_merge_libraries(),
-            deduplicate_media: default_deduplicate_media(),
-            catalog_cache_size_mb: default_catalog_cache_size_mb(),
-            catalog_cache_fresh_secs: default_catalog_cache_fresh_secs(),
-            catalog_cache_max_age_secs: default_catalog_cache_max_age_secs(),
-            catalog_cache_disk_mb: default_catalog_cache_disk_mb(),
-            prefer_best_version: default_prefer_best_version(),
+            merge_libraries: true,
+            deduplicate_media: true,
+            // About the real memory the former 64 MiB JSON budget allowed: a
+            // parsed JSON listing used roughly four times its serialized size.
+            catalog_cache_size_mb: 256,
+            catalog_cache_fresh_secs: CATALOG_CACHE_FRESH_SECS,
+            catalog_cache_max_age_secs: CATALOG_CACHE_MAX_AGE_SECS,
+            catalog_cache_disk_mb: 1024,
+            prefer_best_version: false,
         }
-    }
-}
-
-impl fmt::Debug for AppConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let session_key = format!("<{} bytes>", self.session_key.len());
-        f.debug_struct("AppConfig")
-            .field("server_id", &self.server_id)
-            .field("public_address", &self.public_address)
-            .field("server_name", &self.server_name)
-            .field("host", &self.host)
-            .field("port", &self.port)
-            .field(
-                "include_server_name_in_media",
-                &self.include_server_name_in_media,
-            )
-            .field("username", &self.username)
-            .field("password", &self.password)
-            .field("preconfigured_servers", &self.preconfigured_servers)
-            .field("debug_user", &self.debug_user)
-            .field("session_key", &session_key)
-            .field("timeout", &self.timeout)
-            .field("ui_route", &self.ui_route)
-            .field("url_prefix", &self.url_prefix)
-            .field("media_streaming_mode", &self.media_streaming_mode)
-            .field(
-                "server_background_check_interval_secs",
-                &self.server_background_check_interval_secs,
-            )
-            .field(
-                "auto_create_users_on_login",
-                &self.auto_create_users_on_login,
-            )
-            .field("deduplicate_media", &self.deduplicate_media)
-            .field("catalog_cache_size_mb", &self.catalog_cache_size_mb)
-            .field("catalog_cache_fresh_secs", &self.catalog_cache_fresh_secs)
-            .field(
-                "catalog_cache_max_age_secs",
-                &self.catalog_cache_max_age_secs,
-            )
-            .field("catalog_cache_disk_mb", &self.catalog_cache_disk_mb)
-            .field("prefer_best_version", &self.prefer_best_version)
-            .finish()
     }
 }
 
@@ -498,8 +276,6 @@ fn environment() -> config::Environment {
         .separator("__")
 }
 
-pub(crate) const DEFAULT_CONFIG_FILENAME: &str = "jellyswarrm.toml";
-
 /// Load configuration from known files and environment. Falls back to defaults.
 pub(crate) fn load_config(paths: &Paths) -> anyhow::Result<AppConfig> {
     load_config_with_session_key(paths, None)
@@ -509,44 +285,28 @@ pub(crate) fn load_config(paths: &Paths) -> anyhow::Result<AppConfig> {
 /// an old config omitted it. Do not persist a different key and orphan data.
 pub(crate) fn load_config_with_session_key(
     paths: &Paths,
-    existing_key: Option<&[u8]>,
+    existing_key: Option<&SessionKey>,
 ) -> anyhow::Result<AppConfig> {
     let path = &paths.config;
-    let builder = if cfg!(debug_assertions) {
+    let file = |path: &Path| config::File::with_name(&path.to_string_lossy()).required(false);
+    let mut builder = config::Config::builder().add_source(file(path));
+    if cfg!(debug_assertions) {
         // In debug mode, also load a dev-specific config file if it exists.
-        info!(
-            "Loading config from {path:?} and dev config from {dev_config_path:?}",
-            dev_config_path = paths.dev_config
-        );
-        config::Config::builder()
-            .add_source(config::File::with_name(path.to_string_lossy().as_ref()).required(false))
-            .add_source(
-                config::File::with_name(paths.dev_config.to_string_lossy().as_ref())
-                    .required(false),
-            )
-            .add_source(environment())
-    } else {
-        config::Config::builder()
-            .add_source(config::File::with_name(path.to_string_lossy().as_ref()).required(false))
-            .add_source(environment())
-    };
-
-    let source = builder
-        .set_override_option(
-            "preserve_upstream_device_ids",
-            std::env::var("JELLYSWARRM_PRESERVE_UPSTREAM_DEVICE_IDS").ok(),
-        )?
-        .build()?;
+        let dev_config_path = &paths.dev_config;
+        info!("Loading config from {path:?} and dev config from {dev_config_path:?}");
+        builder = builder.add_source(file(dev_config_path));
+    }
+    let source = builder.add_source(environment()).build()?;
     let had_session_key = source.get_string("session_key").is_ok();
     let mut config: AppConfig = source.try_deserialize()?;
     if let Some(existing_key) = existing_key {
         if had_session_key {
             anyhow::ensure!(
-                config.session_key == existing_key,
+                config.session_key == *existing_key,
                 "session_key cannot be changed while running"
             );
         } else {
-            config.session_key = existing_key.to_vec();
+            config.session_key = existing_key.clone();
         }
     }
     anyhow::ensure!(
@@ -594,22 +354,32 @@ pub(crate) fn save_config(paths: &Paths, cfg: &AppConfig) -> std::io::Result<()>
     Ok(())
 }
 
-// A normalized URL path segment (no leading/trailing slashes, non-empty).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// A normalized URL path segment (no leading/trailing slashes, non-empty).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub(crate) struct UrlSegment(String);
 
-impl UrlSegment {
-    pub(crate) fn new<S: Into<String>>(s: S) -> Result<Self, &'static str> {
-        let t = s
-            .into()
-            .trim_start_matches('/')
-            .trim_end_matches('/')
-            .to_string();
-        if t.is_empty() {
-            Err("empty UrlSegment")
-        } else {
-            Ok(UrlSegment(t))
+impl FromStr for UrlSegment {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim_matches('/') {
+            "" => Err("url segment must not be empty"),
+            segment => Ok(UrlSegment(segment.to_owned())),
         }
+    }
+}
+
+impl<'de> Deserialize<'de> for UrlSegment {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<UrlSegment, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        text.parse().map_err(D::Error::custom)
+    }
+}
+
+/// For defaults and tests: does not check that the segment is not empty.
+impl From<&str> for UrlSegment {
+    fn from(s: &str) -> Self {
+        UrlSegment(s.trim_matches('/').to_owned())
     }
 }
 
@@ -620,60 +390,9 @@ impl Deref for UrlSegment {
     }
 }
 
-impl AsRef<str> for UrlSegment {
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
-}
-
 impl fmt::Display for UrlSegment {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
-    }
-}
-
-impl From<String> for UrlSegment {
-    fn from(s: String) -> Self {
-        // best-effort: create without returning error (used for programmatic conversions)
-        UrlSegment(s.trim_start_matches('/').trim_end_matches('/').to_string())
-    }
-}
-
-impl From<&str> for UrlSegment {
-    fn from(s: &str) -> Self {
-        UrlSegment::from(s.to_string())
-    }
-}
-
-impl std::str::FromStr for UrlSegment {
-    type Err = &'static str;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        UrlSegment::new(s)
-    }
-}
-
-impl serde::Serialize for UrlSegment {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(&self.0)
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for UrlSegment {
-    fn deserialize<D>(deserializer: D) -> Result<UrlSegment, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        let t = s.trim_start_matches('/').trim_end_matches('/').to_string();
-        if t.is_empty() {
-            Err(serde::de::Error::custom("url segment must not be empty"))
-        } else {
-            Ok(UrlSegment(t))
-        }
     }
 }
 
@@ -703,6 +422,8 @@ mod tests {
             ("JELLYSWARRM_CATALOG_CACHE_FRESH_SECS", "60"),
             ("JELLYSWARRM_CATALOG_CACHE_MAX_AGE_SECS", "0"),
             ("JELLYSWARRM_CATALOG_CACHE_DISK_MB", "64"),
+            ("JELLYSWARRM_PRESERVE_UPSTREAM_DEVICE_IDS", "true"),
+            ("JELLYSWARRM_UI_ROUTE", "/manage/"),
             ("JELLYSWARRM_DEBUG_USER__USERNAME", "debug"),
             ("JELLYSWARRM_DEBUG_USER__PASSWORD", "secret"),
         ]);
@@ -712,6 +433,8 @@ mod tests {
         assert_eq!(config.catalog_cache_fresh_secs, 60);
         assert_eq!(config.catalog_cache_max_age_secs, 0);
         assert_eq!(config.catalog_cache_disk_mb, 64);
+        assert!(config.preserve_upstream_device_ids);
+        assert_eq!(&*config.ui_route, "manage");
         assert_eq!(config.debug_user.unwrap().username, "debug");
     }
 

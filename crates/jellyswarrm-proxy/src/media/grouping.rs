@@ -1,19 +1,38 @@
 //! Define media grouping and deduplication rules, separate from catalog-fetching workflows.
 use std::collections::{HashMap, HashSet};
 
+use serde_json::Value;
+
+use super::disjoint::DisjointSets;
 use crate::{
-    domain::ids::VirtualItemId,
-    media::identity::{MediaAlias, MediaKind, StableMediaGroup},
-    media::presentation::{CatalogItem, ItemPresentation},
-    protocol::models::{enums::BaseItemKind, MediaItem},
-    servers::compare_routes,
-    servers::storage::Server,
+    protocol::body::fields,
+    servers::{compare_routes, Server},
+};
+use jellyswarrm_catalog::{CatalogItem, ItemPresentation};
+use jellyswarrm_media::{
+    compare_dates, merge_playback_user_data, BaseItemKind, MediaAlias, MediaItem, MediaKind,
+    NamedEntry, Playback, VirtualItemId,
 };
 
 #[derive(Debug, Clone)]
 pub(crate) struct TaggedMediaItem {
     pub(crate) item: MediaItem,
     pub(crate) server: Server,
+}
+
+/// The position of the preferred server's copy among the usable ones.
+pub(crate) fn best_route(
+    copies: &[TaggedMediaItem],
+    usable: impl Fn(&MediaItem) -> bool,
+) -> Option<usize> {
+    copies
+        .iter()
+        .enumerate()
+        .filter(|(_, copy)| usable(&copy.item))
+        .max_by(|(_, left), (_, right)| {
+            compare_routes(&left.server, &left.item.id, &right.server, &right.item.id)
+        })
+        .map(|(index, _)| index)
 }
 
 #[derive(Debug)]
@@ -28,92 +47,72 @@ pub(crate) struct CatalogGroup<T> {
 #[derive(Debug)]
 pub(crate) struct MediaDedupPlan<T = TaggedMediaItem> {
     groups: Vec<CatalogGroup<T>>,
-    retain_titles: bool,
 }
 
+#[cfg(test)]
 impl MediaDedupPlan {
-    #[cfg(test)]
-    pub(crate) fn new(items: Vec<TaggedMediaItem>) -> Self {
-        let aliases = items
-            .iter()
-            .map(|tagged| MediaAlias::from_item(&tagged.item))
-            .collect::<Vec<_>>();
-        Self::with_aliases(items, aliases, false)
-    }
-
-    pub(crate) fn with_aliases(
-        items: Vec<TaggedMediaItem>,
-        aliases: Vec<std::collections::BTreeSet<MediaAlias>>,
-        retain_titles: bool,
-    ) -> Self {
-        assert_eq!(items.len(), aliases.len());
+    fn new(items: Vec<TaggedMediaItem>) -> Self {
         Self::group(
-            items.into_iter().zip(aliases).map(|(tagged, aliases)| {
-                let fallback = if aliases.is_empty() {
-                    duplicate_key(&tagged.item)
-                } else {
-                    String::new()
-                };
-                (tagged, aliases, fallback)
-            }),
-            retain_titles,
+            items
+                .into_iter()
+                .map(|tagged| {
+                    let aliases = MediaAlias::from_item(&tagged.item);
+                    let fallback = duplicate_key(&tagged.item);
+                    (tagged, aliases, fallback)
+                })
+                .collect::<Vec<_>>()
+                .into_iter(),
         )
     }
 
-    pub(crate) fn collapse(
-        self,
-        stable_groups: &HashMap<VirtualItemId, StableMediaGroup>,
-    ) -> Vec<CatalogItem> {
-        let retain_titles = self.retain_titles;
-        self.joined(stable_groups, |member| member.item.id.as_str().into())
+    fn collapse(self, merged_ids: &HashMap<VirtualItemId, VirtualItemId>) -> Vec<CatalogItem> {
+        self.joined(merged_ids, |member| member.item.id.as_str().into())
             .into_iter()
-            .flat_map(|group| group.collapse(stable_groups, retain_titles))
+            .flat_map(|group| group.collapse(merged_ids, false).0)
             .collect()
     }
 }
 
 impl<T> MediaDedupPlan<T> {
-    pub(crate) fn group(
-        items: impl ExactSizeIterator<Item = (T, std::collections::BTreeSet<MediaAlias>, String)>,
-        retain_titles: bool,
+    pub(crate) fn group<A: IntoIterator<Item = MediaAlias>>(
+        items: impl ExactSizeIterator<Item = (T, A, String)>,
     ) -> Self {
-        let mut parents = (0..items.len()).collect::<Vec<_>>();
+        let mut sets = DisjointSets::new(items.len());
         let mut alias_owners = HashMap::new();
         let mut fallback_owners = HashMap::new();
         let mut members = Vec::with_capacity(items.len());
         for (index, (item, aliases, fallback)) in items.enumerate() {
-            let has_aliases = !aliases.is_empty();
+            let mut aliases = aliases.into_iter().peekable();
+            let has_aliases = aliases.peek().is_some();
             if has_aliases {
                 for alias in aliases {
                     if let Some(owner) = alias_owners.insert(alias, index) {
-                        union(&mut parents, owner, index);
+                        sets.union(owner, index);
                     }
                 }
             } else if let Some(owner) = fallback_owners.insert(fallback, index) {
-                union(&mut parents, owner, index);
+                sets.union(owner, index);
             }
             members.push((item, has_aliases));
         }
         drop((alias_owners, fallback_owners));
-        // Union always picks the earliest root. Reuse its slot for the group index.
+        // The first member of a set opens its group, so earlier members are placed.
+        let mut positions = Vec::with_capacity(members.len());
         let mut groups = Vec::<CatalogGroup<T>>::new();
         for (index, (item, has_media_aliases)) in members.into_iter().enumerate() {
-            let parent = parents[index];
-            if parent == index {
-                parents[index] = groups.len();
+            let first = sets.find(index);
+            if first == index {
+                positions.push(groups.len());
                 groups.push(CatalogGroup {
                     has_media_aliases,
                     members: vec![item],
                 });
             } else {
-                parents[index] = parents[parent];
-                groups[parents[index]].members.push(item);
+                positions.push(positions[first]);
+                groups[positions[first]].members.push(item);
             }
         }
-        Self {
-            groups,
-            retain_titles,
-        }
+        Self { groups }
     }
 
     pub(crate) fn into_groups(self) -> Vec<CatalogGroup<T>> {
@@ -122,33 +121,18 @@ impl<T> MediaDedupPlan<T> {
 
     pub(crate) fn joined(
         self,
-        stable_groups: &HashMap<VirtualItemId, StableMediaGroup>,
+        merged_ids: &HashMap<VirtualItemId, VirtualItemId>,
         id: impl Fn(&T) -> VirtualItemId,
     ) -> Vec<CatalogGroup<T>> {
-        if stable_groups.is_empty() {
+        if merged_ids.is_empty() {
             return self.groups;
         }
         let mut groups: Vec<CatalogGroup<T>> = Vec::new();
         let mut stable_indexes = HashMap::new();
         for group in self.groups {
-            let stable_group = group
-                .members
-                .iter()
-                .map(|member| stable_groups.get(&id(member)))
-                .collect::<Option<Vec<_>>>()
-                .and_then(|groups| {
-                    let first = groups.first().copied()?;
-                    (group.has_media_aliases
-                        && first.published
-                        && !first.ambiguous
-                        && groups.iter().all(|group| *group == first))
-                    .then_some(first)
-                });
             // The persisted alias bridge may be absent from this response.
-            if let Some(stable_group) = stable_group {
-                let index = *stable_indexes
-                    .entry(&stable_group.virtual_media_id)
-                    .or_insert(groups.len());
+            if let Some(merged) = group.stable(merged_ids, &id) {
+                let index = *stable_indexes.entry(merged).or_insert(groups.len());
                 if index < groups.len() {
                     groups[index].members.extend(group.members);
                     continue;
@@ -162,96 +146,66 @@ impl<T> MediaDedupPlan<T> {
 }
 
 impl<T> CatalogGroup<T> {
+    /// The persisted ID of the item that all members are copies of.
+    fn stable<'a>(
+        &self,
+        merged_ids: &'a HashMap<VirtualItemId, VirtualItemId>,
+        id: impl Fn(&T) -> VirtualItemId,
+    ) -> Option<&'a VirtualItemId> {
+        let mut ids = self.members.iter().map(|m| merged_ids.get(&id(m)));
+        let first = ids.next()??;
+        (self.has_media_aliases && ids.all(|id| id == Some(first))).then_some(first)
+    }
+
     pub(crate) fn try_load<E>(
-        self,
-        load: impl FnMut(T) -> Result<TaggedMediaItem, E>,
+        &self,
+        load: impl FnMut(&T) -> Result<TaggedMediaItem, E>,
     ) -> Result<CatalogGroup<TaggedMediaItem>, E> {
         Ok(CatalogGroup {
             has_media_aliases: self.has_media_aliases,
-            members: self
-                .members
-                .into_iter()
-                .map(load)
-                .collect::<Result<_, _>>()?,
+            members: self.members.iter().map(load).collect::<Result<_, _>>()?,
         })
     }
 }
 
 impl CatalogGroup<TaggedMediaItem> {
+    /// If collapsed, return the preferred copy so shared progress uses the same route.
     pub(crate) fn collapse(
         self,
-        stable_groups: &HashMap<VirtualItemId, StableMediaGroup>,
+        merged_ids: &HashMap<VirtualItemId, VirtualItemId>,
         retain_titles: bool,
-    ) -> Vec<CatalogItem> {
-        let group = self;
-        if !group.has_media_aliases {
-            return label_duplicate_group(group.members);
-        }
-        let distinct_servers = group
-            .members
-            .iter()
-            .map(|member| member.server.id)
-            .collect::<HashSet<_>>();
-        let is_unambiguous_group = distinct_servers.len() == group.members.len()
-            || group
+    ) -> (Vec<CatalogItem>, Option<usize>) {
+        let merged = self.stable(merged_ids, |member| member.item.id.as_str().into());
+        let Some(merged) = merged.filter(|_| {
+            let mut servers = HashSet::new();
+            self.members
+                .iter()
+                .all(|member| member.item.item_type == BaseItemKind::Episode)
+                || self
+                    .members
+                    .iter()
+                    .all(|member| servers.insert(member.server.id))
+        }) else {
+            return (label_duplicate_group(self.members), None);
+        };
+        let presentation = if retain_titles && self.members.len() > 1 {
+            let titles = self
                 .members
                 .iter()
-                .all(|member| member.item.item_type == BaseItemKind::Episode);
-
-        let stable_group = group
-            .members
-            .iter()
-            .map(|member| stable_groups.get(&VirtualItemId::from(member.item.id.as_str())))
-            .collect::<Option<Vec<_>>>()
-            .and_then(|groups| {
-                let first = groups.first().copied()?;
-                groups.iter().all(|group| *group == first).then_some(first)
-            });
-        match (is_unambiguous_group, stable_group) {
-            (true, Some(stable_group)) if stable_group.published && !stable_group.ambiguous => {
-                let presentation = if retain_titles && group.members.len() > 1 {
-                    ItemPresentation::Merged(
-                        group
-                            .members
-                            .iter()
-                            .flat_map(|m| m.item.name.iter().chain(&m.item.original_title))
-                            .cloned()
-                            .collect(),
-                    )
-                } else {
-                    ItemPresentation::Original
-                };
-                vec![CatalogItem {
-                    item: merge_media_group(group.members, stable_group.virtual_media_id.as_str()),
-                    presentation,
-                }]
-            }
-            _ => label_duplicate_group(group.members),
-        }
-    }
-}
-
-fn find(parents: &mut [usize], index: usize) -> usize {
-    if parents[index] != index {
-        parents[index] = find(parents, parents[index]);
-    }
-    parents[index]
-}
-
-fn union(parents: &mut [usize], left: usize, right: usize) {
-    let left = find(parents, left);
-    let right = find(parents, right);
-    if left != right {
-        let (root, child) = if left < right {
-            (left, right)
+                .flat_map(|m| m.item.name.iter().chain(&m.item.original_title));
+            ItemPresentation::Merged(titles.cloned().collect())
         } else {
-            (right, left)
+            ItemPresentation::Original
         };
-        parents[child] = root;
+        let (item, best) = merge_media_group(self.members, merged.as_str());
+        (vec![CatalogItem { item, presentation }], Some(best))
     }
 }
 
-pub(crate) fn merge_media_group(mut members: Vec<TaggedMediaItem>, group_id: &str) -> MediaItem {
+pub(crate) fn merge_media_group(
+    mut members: Vec<TaggedMediaItem>,
+    group_id: &str,
+) -> (MediaItem, usize) {
     let advertises_versions = members.iter().any(|member| {
         MediaKind::from_item_kind(&member.item.item_type)
             .is_some_and(|kind| kind.has_media_sources())
@@ -262,21 +216,27 @@ pub(crate) fn merge_media_group(mut members: Vec<TaggedMediaItem>, group_id: &st
         .sum::<i64>()
         .min(i32::MAX as i64) as i32;
 
-    let best_index = members
-        .iter()
-        .enumerate()
-        .max_by(|(_, left), (_, right)| {
-            compare_routes(&left.server, &left.item.id, &right.server, &right.item.id)
-        })
-        .expect("media group is never empty")
-        .0;
+    let best_index = best_route(&members, |_| true).expect("media group is never empty");
 
-    let mut best = members.swap_remove(best_index);
+    let mut best = members.remove(best_index);
     if advertises_versions {
         merge_playback_user_data(
             &mut best.item.user_data,
             members.iter().map(|member| member.item.user_data.as_ref()),
         );
+    } else if let Some(data) = &mut best.item.user_data {
+        let others = members.iter().filter_map(|m| m.item.user_data.as_ref());
+        others.for_each(|other| data.add_preferences(other));
+    }
+
+    for copy in &members {
+        merge_genres(&mut best.item, &copy.item);
+        let added = |item: &MediaItem| item.last_media_added().map(str::to_owned);
+        let (known, other) = (added(&best.item), added(&copy.item));
+        if compare_dates(other.as_deref(), known.as_deref()).is_gt() {
+            let name = "DateLastMediaAdded".to_owned();
+            best.item.extra.insert(name, other.into());
+        }
     }
 
     best.item.id = group_id.to_string();
@@ -287,68 +247,40 @@ pub(crate) fn merge_media_group(mut members: Vec<TaggedMediaItem>, group_id: &st
     if advertises_versions {
         best.item.media_source_count = Some(media_source_count);
     }
-    best.item
+    (best.item, best_index)
 }
 
-/// Preserve the preferred copy's non-playback preferences, but take playback
-/// fields together from the most recently played copy. In particular, a newer
-/// completion (zero position) must beat an older, partially watched version.
-/// Older servers can omit LastPlayedDate; only then use evidence of playback
-/// as a fallback, keeping the preferred copy on ties. The returned index
-/// identifies the winner when the preferred copy is candidate zero.
-pub(crate) fn merge_playback_user_data<'a>(
-    base: &mut Option<crate::protocol::models::UserData>,
-    candidates: impl IntoIterator<Item = Option<&'a crate::protocol::models::UserData>>,
-) -> usize {
-    let mut selected = 0;
-    fn rank(
-        data: &crate::protocol::models::UserData,
-    ) -> (Option<chrono::DateTime<chrono::FixedOffset>>, bool) {
-        (
-            data.last_played_date
-                .as_deref()
-                .and_then(|date| chrono::DateTime::parse_from_rfc3339(date).ok()),
-            data.played || data.play_count > 0 || data.playback_position_ticks > 0,
-        )
-    }
-
-    for (index, candidate) in candidates.into_iter().enumerate() {
-        let Some(candidate) = candidate else { continue };
-        let Some(current) = base else {
-            selected = index;
-            *base = Some(candidate.clone());
+/// Add the genres that only `copy` has, so that the title is found by them.
+fn merge_genres(item: &mut MediaItem, copy: &MediaItem) {
+    let same_name = |left: &Value, right: &Value| match (left.as_str(), right.as_str()) {
+        (Some(left), Some(right)) => NamedEntry::same_name(left, right),
+        _ => left == right,
+    };
+    let same_id = |left: &Value, right: &Value| left["Id"] == right["Id"];
+    type Same<'a> = &'a dyn Fn(&Value, &Value) -> bool;
+    for (field, same) in [
+        ("Genres", &same_name as Same<'_>),
+        ("GenreItems", &same_id as Same<'_>),
+    ] {
+        let genres = copy.extra.get(field).and_then(Value::as_array);
+        let Some(genres) = genres.filter(|genres| !genres.is_empty()) else {
             continue;
         };
-        if rank(candidate) > rank(current) {
-            selected = index;
-            current.playback_position_ticks = candidate.playback_position_ticks;
-            current.play_count = candidate.play_count;
-            current.played = candidate.played;
-            current.played_percentage = candidate.played_percentage;
-            current.last_played_date = candidate.last_played_date.clone();
+        let known = item.extra.entry(field.to_owned());
+        if let Value::Array(known) = known.or_insert_with(|| Value::Array(Vec::new())) {
+            for genre in genres {
+                if !known.iter().any(|known| same(known, genre)) {
+                    known.push(genre.clone());
+                }
+            }
         }
     }
-    selected
-}
-
-pub(crate) fn label_duplicates(items: Vec<TaggedMediaItem>) -> Vec<CatalogItem> {
-    let mut group_indexes: HashMap<String, usize> = HashMap::new();
-    let mut groups: Vec<Vec<TaggedMediaItem>> = Vec::new();
-    for tagged in items {
-        let key = duplicate_key(&tagged.item);
-        if let Some(&index) = group_indexes.get(&key) {
-            groups[index].push(tagged);
-        } else {
-            group_indexes.insert(key, groups.len());
-            groups.push(vec![tagged]);
-        }
-    }
-
-    groups.into_iter().flat_map(label_duplicate_group).collect()
 }
 
 fn label_duplicate_group(group: Vec<TaggedMediaItem>) -> Vec<CatalogItem> {
-    if group.len() == 1 {
+    // The server's name does not tell its own items apart.
+    let first = group.first().map(|tagged| tagged.server.id);
+    if group.iter().all(|tagged| Some(tagged.server.id) == first) {
         return group.into_iter().map(|tagged| tagged.item.into()).collect();
     }
 
@@ -371,35 +303,26 @@ pub(crate) fn duplicate_key(item: &MediaItem) -> String {
     }
 
     let name = normalized_name(item);
-    let year = item
-        .production_year
-        .map(i64::from)
-        .or_else(|| {
-            item.extra
-                .get("ProductionYear")
-                .or_else(|| item.extra.get("productionYear"))
-                .and_then(serde_json::Value::as_i64)
-        })
-        .unwrap_or_default();
+    let year = item.production_year.unwrap_or_default();
+    if let (BaseItemKind::Season, Some(series)) = (&item.item_type, &item.series_name) {
+        let (series, number) = (normalize_title(series), item.number("IndexNumber"));
+        return format!("content:season:{series}:{number:?}:{name}");
+    }
     format!("content:title:{name}:{year}:{:?}", item.item_type)
 }
 
 fn episode_duplicate_key(item: &MediaItem) -> String {
-    if let Some(user_key) = item.user_data.as_ref().and_then(|data| {
-        let key = data.key.as_deref()?.trim();
-        if key.is_empty() || key.chars().all(|character| character == '0') {
-            None
-        } else {
-            Some(key.to_string())
-        }
-    }) {
-        return format!("episode:userkey:{user_key}");
+    let user_key = item.user_data.as_ref().and_then(|data| data.key.as_deref());
+    let user_key = user_key.map(str::trim);
+    // Placeholders are empty or all zeros.
+    if let Some(key) = user_key.filter(|key| key.chars().any(|character| character != '0')) {
+        return format!("episode:userkey:{key}");
     }
 
-    if let Some(provider_key) = provider_identity(item) {
-        let season = episode_number(item, "ParentIndexNumber");
-        let episode = episode_number(item, "IndexNumber");
-        return format!("episode:provider:{provider_key}:s{season}:e{episode}");
+    let number = |field| item.number(field).unwrap_or(0) as i32;
+    let (season, episode) = (number("ParentIndexNumber"), number("IndexNumber"));
+    if let Some(provider) = provider_identity(item) {
+        return format!("episode:provider:{provider}:s{season}:e{episode}");
     }
 
     let series = item
@@ -408,38 +331,17 @@ fn episode_duplicate_key(item: &MediaItem) -> String {
         .map(normalize_title)
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| normalized_name(item));
-    let season = episode_number(item, "ParentIndexNumber");
-    let episode = episode_number(item, "IndexNumber");
     format!("episode:fallback:{series}:s{season}:e{episode}")
 }
 
-fn episode_number(item: &MediaItem, field: &str) -> i32 {
-    item.extra
-        .get(field)
-        .or_else(|| {
-            item.extra.get(match field {
-                "ParentIndexNumber" => "parentIndexNumber",
-                _ => "indexNumber",
-            })
-        })
-        .and_then(|value| value.as_i64())
-        .unwrap_or(0) as i32
-}
-
 fn provider_identity(item: &MediaItem) -> Option<String> {
-    let provider_ids = item.provider_ids.as_ref()?.as_object()?;
-    for preferred in ["Tmdb", "Imdb", "Tvdb"] {
-        for (key, value) in provider_ids {
-            if key.eq_ignore_ascii_case(preferred) {
-                if let Some(id) = value.as_str() {
-                    if !id.is_empty() {
-                        return Some(format!("{}:{id}", preferred.to_ascii_lowercase()));
-                    }
-                }
-            }
-        }
-    }
-    None
+    let ids = item.provider_ids.as_ref()?;
+    ["Tmdb", "Imdb", "Tvdb"].into_iter().find_map(|provider| {
+        let id = fields(ids, provider)
+            .filter_map(|id| id.as_str())
+            .find(|id| !id.is_empty())?;
+        Some(format!("{}:{id}", provider.to_ascii_lowercase()))
+    })
 }
 
 fn normalized_name(item: &MediaItem) -> String {
@@ -453,35 +355,29 @@ fn normalized_name(item: &MediaItem) -> String {
 }
 
 fn normalize_title(value: &str) -> String {
-    let value = value.trim();
-
-    value
-        .to_ascii_lowercase()
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() {
-                character
-            } else {
-                ' '
-            }
-        })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    let value = value.to_ascii_lowercase();
+    let words = value.split(|character: char| !character.is_ascii_alphanumeric());
+    let words: Vec<_> = words.filter(|word| !word.is_empty()).collect();
+    words.join(" ")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::collections::BTreeSet;
 
-    use crate::{
-        config::MediaStreamingMode,
-        domain::ids::ServerId,
-        media::identity::{MediaKind, MediaProvider},
-        servers::url::ServerUrl,
-    };
+    use jellyswarrm_media::{MediaKind, MediaProvider, ServerId};
+
+    use crate::{config::MediaStreamingMode, servers::url::ServerUrl};
+
+    use super::*;
+
+    fn label_duplicates(items: Vec<TaggedMediaItem>) -> Vec<CatalogItem> {
+        let items = items.into_iter().map(|tagged| {
+            let key = duplicate_key(&tagged.item);
+            (tagged, BTreeSet::new(), key)
+        });
+        MediaDedupPlan::group(items.collect::<Vec<_>>().into_iter()).collapse(&HashMap::new())
+    }
 
     fn tagged(server_id: i64, priority: i32, name: &str, provider: &str) -> TaggedMediaItem {
         let item: MediaItem = serde_json::from_value(serde_json::json!({
@@ -505,23 +401,12 @@ mod tests {
             url: ServerUrl::parse("http://example:8096").unwrap(),
             priority,
             media_streaming_mode: MediaStreamingMode::Redirect,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
         }
     }
 
-    fn stable_group(member_count: usize) -> StableMediaGroup {
-        StableMediaGroup {
-            virtual_media_id: "aggregate-id".into(),
-            active_member_count: member_count,
-            ambiguous: false,
-            published: member_count > 1,
-        }
-    }
-
-    fn assignments(ids: &[&str], member_count: usize) -> HashMap<VirtualItemId, StableMediaGroup> {
-        ids.iter()
-            .map(|id| ((*id).into(), stable_group(member_count)))
+    fn merged_ids(copies: &[&str]) -> HashMap<VirtualItemId, VirtualItemId> {
+        let ids = copies.iter();
+        ids.map(|id| ((*id).into(), "aggregate-id".into()))
             .collect()
     }
 
@@ -531,10 +416,8 @@ mod tests {
             tagged(1, 100, "Title [Server 1]", "42"),
             tagged(2, 50, "Title [Extended]", "42"),
         ];
-        let merged = MediaDedupPlan::new(members).collapse(&assignments(
-            &["1-Title [Server 1]", "2-Title [Extended]"],
-            2,
-        ));
+        let merged = MediaDedupPlan::new(members)
+            .collapse(&merged_ids(&["1-Title [Server 1]", "2-Title [Extended]"]));
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].name.as_deref(), Some("Title [Server 1]"));
     }
@@ -650,7 +533,7 @@ mod tests {
             tagged(1, 50, "The Thing", "same"),
             tagged(2, 100, "The Thing", "same"),
         ]);
-        let merged = plan.collapse(&assignments(&["1-The Thing", "2-The Thing"], 2));
+        let merged = plan.collapse(&merged_ids(&["1-The Thing", "2-The Thing"]));
 
         assert_eq!(merged.len(), 1);
         assert_eq!(
@@ -664,7 +547,7 @@ mod tests {
 
     #[test]
     fn dedup_uses_the_canonical_server_order_for_equal_priorities() {
-        let assignments = assignments(&["3-Same Movie", "1-Same Movie"], 2);
+        let assignments = merged_ids(&["3-Same Movie", "1-Same Movie"]);
         let merged = MediaDedupPlan::new(vec![
             tagged(3, 100, "Same Movie", "same"),
             tagged(1, 100, "Same Movie", "same"),
@@ -687,7 +570,7 @@ mod tests {
 
     #[test]
     fn same_server_copies_are_never_collapsed() {
-        let assignments = assignments(&["1-Same Movie"], 3);
+        let assignments = merged_ids(&["1-Same Movie"]);
         let plan = MediaDedupPlan::new(vec![
             tagged(1, 100, "Same Movie", "same"),
             tagged(1, 100, "Same Movie", "same"),
@@ -702,7 +585,7 @@ mod tests {
     #[test]
     fn persisted_multi_server_group_keeps_aggregate_id_when_one_server_is_absent() {
         let merged = MediaDedupPlan::new(vec![tagged(1, 100, "Same Movie", "same")])
-            .collapse(&assignments(&["1-Same Movie"], 2));
+            .collapse(&merged_ids(&["1-Same Movie"]));
 
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].id, "aggregate-id");
@@ -716,7 +599,7 @@ mod tests {
         last.item.provider_ids = Some(serde_json::json!({"Imdb": "tt123"}));
         last.item.media_source_count = Some(3);
         // A persisted third member carries both Tmdb:42 and Imdb:tt123.
-        let stable_groups = assignments(&["1-First", "bridge", "3-Preferred"], 3);
+        let stable_groups = merged_ids(&["1-First", "bridge", "3-Preferred"]);
 
         for members in [vec![first.clone(), last.clone()], vec![last, first]] {
             let plan = MediaDedupPlan::new(members);
@@ -740,11 +623,8 @@ mod tests {
             tagged(1, 100, "Same Movie", "same"),
             tagged(2, 100, "Same Movie", "same"),
         ]);
-        let mut stable_groups = assignments(&["1-Same Movie", "2-Same Movie"], 2);
-        stable_groups
-            .get_mut(&"2-Same Movie".into())
-            .unwrap()
-            .virtual_media_id = "different-aggregate".into();
+        let mut stable_groups = merged_ids(&["1-Same Movie", "2-Same Movie"]);
+        stable_groups.insert("2-Same Movie".into(), "different-aggregate".into());
 
         let visible = plan.collapse(&stable_groups);
 
@@ -834,7 +714,7 @@ mod tests {
             },
         ]);
 
-        let merged = plan.collapse(&assignments(&["first", "bridge", "last"], 3));
+        let merged = plan.collapse(&merged_ids(&["first", "bridge", "last"]));
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].id, "aggregate-id");
     }
@@ -865,7 +745,7 @@ mod tests {
             typed_tagged(1, 100, "s1", "Series", "tv-1"),
             typed_tagged(2, 100, "s2", "Series", "tv-1"),
         ]);
-        let merged = plan.collapse(&assignments(&["s1", "s2"], 2));
+        let merged = plan.collapse(&merged_ids(&["s1", "s2"]));
 
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].id, "aggregate-id");
@@ -879,7 +759,7 @@ mod tests {
             typed_tagged(1, 100, "e1", "Episode", "ep-9"),
             typed_tagged(2, 100, "e2", "Episode", "ep-9"),
         ]);
-        let merged = plan.collapse(&assignments(&["e1", "e2"], 2));
+        let merged = plan.collapse(&merged_ids(&["e1", "e2"]));
 
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].id, "aggregate-id");

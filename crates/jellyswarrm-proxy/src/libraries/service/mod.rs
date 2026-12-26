@@ -13,10 +13,10 @@ use uuid::Uuid;
 
 use crate::persistence::epochs::EpochCache;
 use crate::{
-    domain::ids::ServerId,
-    media::storage::{MappedMember, MediaStorageService},
+    media::storage::{Copies, MappedMember, MediaStorageService},
     servers::storage::ServerStorageService,
 };
+use jellyswarrm_media::ServerId;
 
 pub(crate) fn normalize_library_id(id: &str) -> String {
     match Uuid::parse_str(id) {
@@ -140,12 +140,12 @@ fn resolution(
     catalog_scope_key: String,
 ) -> VirtualLibraryResolution {
     if members.is_empty() {
-        VirtualLibraryResolution::Empty { name }
+        VirtualLibraryResolution::Empty
     } else {
         VirtualLibraryResolution::Resolved(ResolvedVirtualLibrary {
             name,
             mixed,
-            members,
+            members: members.into(),
             catalog_scope_key,
         })
     }

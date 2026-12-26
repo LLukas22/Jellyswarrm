@@ -4,6 +4,5 @@
 mod commands;
 pub(crate) mod models;
 pub(crate) mod service;
-mod transitions;
 pub(crate) use commands::QueueAccessSnapshot;
 pub(crate) use service::SyncPlayService;

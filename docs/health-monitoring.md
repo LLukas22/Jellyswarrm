@@ -10,8 +10,8 @@ Jellyswarrm exposes two unauthenticated monitoring endpoints:
 These endpoints always live at the root, even when `url_prefix` is configured, and
 do not depend on the availability or configuration of upstream Jellyfin servers.
 
-The incoming monitoring handlers live in `src/http/health.rs` in the proxy crate.
-`src/http/router.rs` attaches them outside prefix and authentication/session layers;
+The incoming monitoring handlers live in `src/handlers/system.rs` in the proxy crate.
+`src/router.rs` attaches them outside prefix and authentication/session layers;
 backend health tracking is separately owned by `src/servers/storage.rs`.
 
 ## Docker health check

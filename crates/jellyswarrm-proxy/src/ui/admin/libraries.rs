@@ -1,40 +1,47 @@
 //! Manage virtual-library grouping, discovery, and member assignments in the administrative UI.
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc, time::Instant};
 
 use askama::Template;
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
-    response::{Html, IntoResponse, Response},
+    response::{IntoResponse, Response},
     Form,
 };
+use futures_util::{stream, StreamExt};
+use jellyswarrm_media::ServerId;
 use serde::Deserialize;
+use tokio::sync::Mutex;
 use tracing::{error, info};
 
 use crate::{
-    domain::ids::ServerId,
-    http::state::ManagementState,
+    auth::temporary_login::{AdminLoginError, AdminLogins},
     libraries::service::{collection_types_compatible, AssignLibraryError},
-    persistence::epochs::LIBRARIES,
+    persistence::epochs::{self, LIBRARIES},
+    servers::Server,
+    services::Services,
+    ui::{
+        library_views::{discovered, LibraryViews, ViewError, WINDOW},
+        render,
+        state::ManagementState,
+        UiError, UiResult,
+    },
 };
 
 #[derive(Template)]
 #[template(path = "admin/libraries.html")]
-pub(crate) struct LibrariesPageTemplate {
-    board: String,
+struct LibrariesPageTemplate {
+    merge_control: MergeLibrariesControlTemplate,
+    board: LibraryGroupsListTemplate,
     revision: u64,
-    pub(crate) merge_libraries: bool,
-    pub(crate) has_merge_libraries_error: bool,
-    pub(crate) merge_libraries_error: String,
-    pub(crate) ui_route: String,
+    ui_route: String,
 }
 
 #[derive(Template)]
 #[template(path = "admin/merge_libraries_control.html")]
 struct MergeLibrariesControlTemplate {
     merge_libraries: bool,
-    has_merge_libraries_error: bool,
-    merge_libraries_error: String,
+    error: Option<&'static str>,
     ui_route: String,
 }
 
@@ -115,60 +122,39 @@ pub(crate) struct UpdateMergeLibrariesForm {
     pub(crate) merge_libraries: bool,
 }
 
-pub(crate) async fn libraries_page(State(state): State<ManagementState>) -> impl IntoResponse {
-    let merge_libraries = state.settings.read().await.merge_libraries;
+pub(crate) async fn libraries_page(State(state): State<ManagementState>) -> UiResult {
     let revision = LIBRARIES.current();
-    let board = match render_library_groups_list(&state).await {
-        Ok(html) => html,
-        Err(message) => return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response(),
-    };
-    let template = LibrariesPageTemplate {
-        board,
+    Ok(render(LibrariesPageTemplate {
+        merge_control: merge_control(&state, None).await,
+        board: library_board(&state, None).await?,
         revision,
-        merge_libraries,
-        has_merge_libraries_error: false,
-        merge_libraries_error: String::new(),
         ui_route: state.paths.ui_route(),
-    };
-    crate::ui::render(template)
+    }))
 }
 
-fn render_merge_libraries_control(
-    merge_libraries: bool,
-    ui_route: String,
-    error_message: Option<&str>,
-) -> Response {
-    let template = MergeLibrariesControlTemplate {
-        merge_libraries,
-        has_merge_libraries_error: error_message.is_some(),
-        merge_libraries_error: error_message.unwrap_or_default().to_string(),
-        ui_route,
-    };
-    crate::ui::render(template)
+async fn merge_control(
+    state: &ManagementState,
+    error: Option<&'static str>,
+) -> MergeLibrariesControlTemplate {
+    MergeLibrariesControlTemplate {
+        merge_libraries: state.config.read().await.merge_libraries,
+        error,
+        ui_route: state.paths.ui_route(),
+    }
 }
 
 pub(crate) async fn update_merge_libraries(
     State(state): State<ManagementState>,
     Form(form): Form<UpdateMergeLibrariesForm>,
 ) -> Response {
-    let ui_route = state.paths.ui_route();
-    let save_result = state
+    let saved = state
         .configuration
-        .set_library_merging(form.merge_libraries)
-        .await;
-
-    match save_result {
-        Ok(()) => render_merge_libraries_control(form.merge_libraries, ui_route, None),
-        Err(error) => {
-            error!("Failed to save automatic library merging setting: {error}");
-            let current_value = state.settings.read().await.merge_libraries;
-            render_merge_libraries_control(
-                current_value,
-                ui_route,
-                Some("Could not save this setting. The previous behavior is still active."),
-            )
-        }
-    }
+        .set_library_merging(form.merge_libraries);
+    let error = saved.await.err().map(|error| {
+        error!("Failed to save automatic library merging setting: {error}");
+        "Could not save this setting. The previous behavior is still active."
+    });
+    render(merge_control(&state, error).await)
 }
 
 #[derive(Deserialize)]
@@ -181,68 +167,43 @@ pub(crate) struct BoardCheck {
 pub(crate) async fn check_libraries(
     State(state): State<ManagementState>,
     Query(check): Query<BoardCheck>,
-) -> Response {
-    let issues = state.library_administration.refresh_if_due().await;
+) -> UiResult {
+    let issues = state.library_administration.discover(false).await;
     if issues.is_empty() && check.revision == LIBRARIES.current() {
-        return StatusCode::NO_CONTENT.into_response();
+        return Ok(StatusCode::NO_CONTENT.into_response());
     }
-    discovery_response(&state, issues).await
+    discovered_board(&state, issues).await
 }
 
-pub(crate) async fn library_groups_list(State(state): State<ManagementState>) -> impl IntoResponse {
-    let issues = state.library_administration.refresh().await;
-    discovery_response(&state, issues).await
+pub(crate) async fn library_groups_list(State(state): State<ManagementState>) -> UiResult {
+    let issues = state.library_administration.discover(true).await;
+    discovered_board(&state, issues).await
 }
 
-async fn discovery_response(
-    state: &ManagementState,
-    issues: Vec<crate::application::admin::libraries::DiscoveryIssue>,
-) -> Response {
-    let errors = issues.into_iter().map(discovery_message).collect();
-    match render_library_groups_list_with_errors(state, Some(errors)).await {
-        Ok(html) => Html(html).into_response(),
-        Err(message) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Html(format!("<div class=\"alert alert-error\">{message}</div>")),
-        )
-            .into_response(),
-    }
+async fn discovered_board(state: &ManagementState, issues: Vec<String>) -> UiResult {
+    Ok(render(library_board(state, Some(issues)).await?))
 }
 
-async fn library_groups_response(state: &ManagementState) -> Response {
-    match render_library_groups_list(state).await {
-        Ok(html) => Html(html).into_response(),
-        Err(message) => (StatusCode::INTERNAL_SERVER_ERROR, message).into_response(),
-    }
+async fn updated_board(state: &ManagementState) -> UiResult {
+    Ok(render(library_board(state, None).await?))
 }
 
-async fn render_library_groups_list(state: &ManagementState) -> Result<String, String> {
-    render_library_groups_list_with_errors(state, None).await
-}
-
-async fn render_library_groups_list_with_errors(
+async fn library_board(
     state: &ManagementState,
     discovery_errors: Option<Vec<String>>,
-) -> Result<String, String> {
-    let configured = state
-        .virtual_library_service
-        .index()
-        .await
-        .map_err(|e| format!("Failed to load groups: {e}"))?;
-
+) -> Result<LibraryGroupsListTemplate, sqlx::Error> {
+    let configured = state.virtual_library_service.index().await?;
     let server_names = state
         .server_storage
         .list_servers()
-        .await
-        .map_err(|error| format!("Failed to load servers: {error}"))?
+        .await?
         .into_iter()
         .map(|server| (server.id, server.name))
         .collect::<HashMap<_, _>>();
     let discovered = state
         .virtual_library_service
         .list_discovered_libraries()
-        .await
-        .map_err(|error| format!("Failed to load discovered libraries: {error}"))?;
+        .await?;
     let mut group_views = Vec::with_capacity(configured.groups.len());
     for (group, records) in &configured.groups {
         let members = records
@@ -301,127 +262,61 @@ async fn render_library_groups_list_with_errors(
             .then_with(|| left.library_name.cmp(&right.library_name))
     });
 
-    let template = LibraryGroupsListTemplate {
+    Ok(LibraryGroupsListTemplate {
         groups: group_views,
         discovered_libraries: discovered_views,
         ui_route: state.paths.ui_route(),
         discovery_errors,
-    };
-
-    template
-        .render()
-        .map_err(|e| format!("Template error: {e}"))
-}
-
-fn discovery_message(issue: crate::application::admin::libraries::DiscoveryIssue) -> String {
-    use crate::application::admin::libraries::DiscoveryStage;
-    let server = issue.server.unwrap_or_default();
-    match issue.stage {
-        DiscoveryStage::Servers => "Could not load servers. Library discovery is incomplete.".into(),
-        DiscoveryStage::Users => "Could not load mapped users. Library discovery is incomplete.".into(),
-        DiscoveryStage::AdminCredentials => format!("{server}: could not load administrator credentials. Library discovery is incomplete."),
-        DiscoveryStage::Mapping => format!("{server}: could not load a user mapping. Library discovery is incomplete."),
-        DiscoveryStage::Authentication | DiscoveryStage::Inventory => match issue.user {
-            Some(user) => format!("{server}: could not refresh libraries for {user}. Showing previously discovered libraries where available."),
-            None => format!("{server}: could not fetch a complete library inventory. Showing previously discovered libraries where available."),
-        },
-        DiscoveryStage::Persistence => format!("{server}: could not save discovered libraries."),
-    }
+    })
 }
 
 pub(crate) async fn create_group(
     State(state): State<ManagementState>,
     Form(form): Form<CreateGroupForm>,
-) -> Response {
-    if form.name.trim().is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Html("<div class=\"alert alert-error\">Group name is required</div>"),
-        )
-            .into_response();
+) -> UiResult {
+    let name = form.name.trim();
+    if name.is_empty() {
+        return Err(UiError::invalid("Group name is required"));
     }
-
-    match state
-        .virtual_library_service
-        .create_group(form.name.trim())
-        .await
-    {
-        Ok(group) => {
-            info!("Created library group: {}", group.name);
-            library_groups_response(&state).await
-        }
-        Err(e) => {
-            error!("Failed to create library group: {}", e);
-            let message = if e.to_string().contains("UNIQUE constraint failed") {
-                "A group with that name already exists"
-            } else {
-                "Failed to create library group"
-            };
-            (
-                StatusCode::BAD_REQUEST,
-                Html(format!("<div class=\"alert alert-error\">{message}</div>")),
-            )
-                .into_response()
-        }
-    }
+    let created = state.virtual_library_service.create_group(name).await;
+    let group = created.map_err(|error| {
+        error!("Failed to create library group: {error}");
+        let exists = error.to_string().contains("UNIQUE constraint failed");
+        UiError::invalid(if exists {
+            "A group with that name already exists"
+        } else {
+            "Failed to create library group"
+        })
+    })?;
+    info!("Created library group: {}", group.name);
+    updated_board(&state).await
 }
 
 pub(crate) async fn delete_group(
     State(state): State<ManagementState>,
     Path(virtual_id): Path<String>,
-) -> Response {
-    match state
+) -> UiResult {
+    let deleted = state
         .virtual_library_service
         .delete_group(&virtual_id)
         .await
-    {
-        Ok(true) => library_groups_response(&state).await,
-        Ok(false) => (
-            StatusCode::NOT_FOUND,
-            Html("<div class=\"alert alert-error\">Group not found</div>"),
-        )
-            .into_response(),
-        Err(e) => {
-            error!("Failed to delete library group: {}", e);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Html("<div class=\"alert alert-error\">Failed to delete group</div>"),
-            )
-                .into_response()
-        }
-    }
+        .map_err(UiError::failed("Failed to delete group"))?;
+    UiError::ensure_found(deleted, "Group not found")?;
+    updated_board(&state).await
 }
 
 pub(crate) async fn assign_library(
     State(state): State<ManagementState>,
     Form(form): Form<AssignLibraryForm>,
-) -> Response {
+) -> UiResult {
     let server_id = ServerId::new(form.server_id);
-    let library = match state
-        .virtual_library_service
+    let libraries = &state.virtual_library_service;
+    let library = libraries
         .get_discovered_library(server_id, &form.library_id)
         .await
-    {
-        Ok(Some(library)) => library,
-        Ok(None) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Html("<div class=\"alert alert-error\">Real library not found.</div>"),
-            )
-                .into_response();
-        }
-        Err(error) => {
-            error!("Failed to load library before assignment: {error}");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Html("<div class=\"alert alert-error\">Failed to assign library.</div>"),
-            )
-                .into_response();
-        }
-    };
-
-    match state
-        .virtual_library_service
+        .map_err(UiError::failed("Failed to assign library."))?
+        .ok_or(UiError::not_found("Real library not found."))?;
+    libraries
         .add_member(
             &form.group_virtual_id,
             server_id,
@@ -430,115 +325,292 @@ pub(crate) async fn assign_library(
             &library.collection_type,
         )
         .await
-    {
-        Ok(()) => library_groups_response(&state).await,
-        Err(AssignLibraryError::CollectionTypeMismatch {
-            group_type,
-            library_type,
-        }) => (
-            StatusCode::CONFLICT,
-            Html(format!(
-                "<div class=\"alert alert-error\">This virtual library contains {group_type} libraries, not {} libraries.</div>",
-                if library_type.is_empty() { "mixed" } else { &library_type }
-            )),
-        )
-            .into_response(),
-        Err(AssignLibraryError::GroupNotFound) => (
-            StatusCode::NOT_FOUND,
-            Html("<div class=\"alert alert-error\">Virtual library not found.</div>".to_string()),
-        )
-            .into_response(),
-        Err(AssignLibraryError::Database(error)) => {
-            error!("Failed to assign library to group: {error}");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Html("<div class=\"alert alert-error\">Failed to assign library.</div>".to_string()),
-            )
-                .into_response()
-        }
-    }
+        .map_err(|error| match error {
+            AssignLibraryError::CollectionTypeMismatch {
+                group_type,
+                library_type,
+            } => {
+                let library_type = if library_type.is_empty() {
+                    "mixed"
+                } else {
+                    &library_type
+                };
+                let message = format!("This virtual library contains {group_type} libraries, not {library_type} libraries.");
+                UiError::new(StatusCode::CONFLICT, message)
+            }
+            AssignLibraryError::GroupNotFound => UiError::not_found("Virtual library not found."),
+            AssignLibraryError::Database(error) => {
+                UiError::failed("Failed to assign library.")(error)
+            }
+        })?;
+    updated_board(&state).await
 }
 
 pub(crate) async fn rename_group(
     State(state): State<ManagementState>,
     Path(virtual_id): Path<String>,
     Form(form): Form<RenameGroupForm>,
-) -> Response {
+) -> UiResult {
     if form.name.trim().is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Html("<div class=\"alert alert-error\">Display name is required</div>"),
-        )
-            .into_response();
+        return Err(UiError::invalid("Display name is required"));
     }
-
-    match state
+    let renamed = state
         .virtual_library_service
         .rename_group(&virtual_id, form.name.trim())
         .await
-    {
-        Ok(true) => library_groups_response(&state).await,
-        Ok(false) => (
-            StatusCode::NOT_FOUND,
-            Html("<div class=\"alert alert-error\">Group not found</div>"),
-        )
-            .into_response(),
-        Err(e) => {
-            error!("Failed to rename library group: {}", e);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Html("<div class=\"alert alert-error\">Failed to rename group</div>"),
-            )
-                .into_response()
-        }
-    }
+        .map_err(UiError::failed("Failed to rename group"))?;
+    UiError::ensure_found(renamed, "Group not found")?;
+    updated_board(&state).await
 }
 
 pub(crate) async fn remove_member(
     State(state): State<ManagementState>,
     Path(group_virtual_id): Path<String>,
     Form(form): Form<RemoveMemberForm>,
-) -> Response {
+) -> UiResult {
     let server_id = ServerId::new(form.server_id);
-
-    match state
+    let removed = state
         .virtual_library_service
         .remove_member(&group_virtual_id, server_id, &form.library_id)
         .await
-    {
-        Ok(true) => library_groups_response(&state).await,
-        Ok(false) => (
-            StatusCode::NOT_FOUND,
-            Html("<div class=\"alert alert-error\">Library assignment not found</div>"),
-        )
-            .into_response(),
-        Err(e) => {
-            error!("Failed to remove library from group: {}", e);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Html("<div class=\"alert alert-error\">Failed to remove library</div>"),
-            )
-                .into_response()
+        .map_err(UiError::failed("Failed to remove library"))?;
+    UiError::ensure_found(removed, "Library assignment not found")?;
+    updated_board(&state).await
+}
+
+#[derive(PartialEq, Eq)]
+struct DiscoveryKey {
+    url: String,
+    revision: u64,
+    admin: Option<(i64, chrono::DateTime<chrono::Utc>)>,
+    mappings: Option<epochs::Stamp>,
+}
+type LastDiscovery = Arc<Mutex<Option<(DiscoveryKey, Instant)>>>;
+
+const NO_CREDENTIALS: &str =
+    "could not load administrator credentials. Library discovery is incomplete.";
+const NO_INVENTORY: &str = "could not fetch a complete library inventory. Showing previously discovered libraries where available.";
+
+/// Finds the libraries of every server. An administrator sees all of them, so
+/// their list replaces the stored one. Linked users may see fewer, so theirs
+/// only add to it.
+#[derive(Clone)]
+pub(crate) struct LibraryAdministration {
+    services: Services,
+    views: LibraryViews,
+    admins: AdminLogins,
+    checks: moka::sync::Cache<ServerId, LastDiscovery>,
+}
+
+impl LibraryAdministration {
+    pub(crate) fn new(services: Services, views: LibraryViews, admins: AdminLogins) -> Self {
+        Self {
+            services,
+            views,
+            admins,
+            checks: moka::sync::Cache::new(1024),
         }
+    }
+
+    /// Ask every server for its libraries, unless a recent answer still counts
+    /// and nobody insists. Returns what went wrong, for the page.
+    pub(crate) async fn discover(&self, force: bool) -> Vec<String> {
+        let servers = match self.services.server_storage.list_servers().await {
+            Ok(servers) => servers,
+            Err(error) => {
+                error!("Could not list servers for library discovery: {error}");
+                return vec!["Could not load servers. Library discovery is incomplete.".into()];
+            }
+        };
+        stream::iter(servers)
+            .map(|server| async move {
+                let refreshed = self.refresh_server(&server, force).await;
+                let issues = refreshed.unwrap_or_else(|issue| vec![issue.into()]);
+                stream::iter(issues).map(move |issue| format!("{}: {issue}", server.name))
+            })
+            .buffered(4)
+            .flatten()
+            .collect()
+            .await
+    }
+
+    async fn refresh_server(
+        &self,
+        server: &Server,
+        force: bool,
+    ) -> Result<Vec<String>, &'static str> {
+        // Serialize writes per backend. A slow inventory may never overwrite a
+        // newer explicit refresh, and concurrent page opens share its result.
+        let slot = self.checks.get_with(server.id, Default::default);
+        let mut last = slot.lock().await;
+        let admin = self.services.server_storage.get_server_admin(server.id);
+        let admin = admin.await.map_err(|_| NO_CREDENTIALS)?;
+        let key = DiscoveryKey {
+            url: server.url.as_str().to_owned(),
+            revision: self.views.revision(server.id),
+            admin: admin.as_ref().map(|a| (a.id, a.updated_at)),
+            mappings: admin.is_none().then(|| epochs::stamp(&[&epochs::AUTH])),
+        };
+        let recent = |(previous, at): &(DiscoveryKey, Instant)| {
+            *previous == key && at.elapsed() < WINDOW && self.views.caching_enabled()
+        };
+        if !force && last.as_ref().is_some_and(recent) {
+            return Ok(Vec::new());
+        }
+        *last = None;
+        let issues = if admin.is_some() {
+            self.discover_admin(server).await?;
+            Vec::new()
+        } else {
+            self.discover_mapped(server, force).await?
+        };
+        if issues.is_empty() {
+            *last = Some((key, Instant::now()));
+        }
+        Ok(issues)
+    }
+
+    async fn discover_admin(&self, server: &Server) -> Result<(), &'static str> {
+        let login = self.admins.open(server, "libraries").await;
+        let login = login.map_err(|error| match error {
+            AdminLoginError::Backend(_) => NO_INVENTORY,
+            _ => NO_CREDENTIALS,
+        })?;
+        let folders = login.client.get_media_folders(None).await;
+        login.close().await;
+        let libraries: Vec<_> = folders
+            .map_err(|_| NO_INVENTORY)?
+            .into_iter()
+            .filter_map(|folder| discovered(server.id, folder))
+            .collect();
+        self.services
+            .virtual_library_service
+            .replace_discovered_libraries(server.id, &libraries)
+            .await
+            .map_err(|_| "could not save discovered libraries.")
+    }
+
+    async fn discover_mapped(
+        &self,
+        server: &Server,
+        force: bool,
+    ) -> Result<Vec<String>, &'static str> {
+        let users = self.services.user_authorization.mapped_users(server.id);
+        let users = users
+            .await
+            .map_err(|_| "could not load mapped users. Library discovery is incomplete.")?;
+        let mut issues = Vec::new();
+        for user in users {
+            let refreshed = self.views.refresh_mapped_inventory(&user.id, server, force);
+            match refreshed.await {
+                Ok(()) => {}
+                Err(ViewError::Storage) => issues
+                    .push("could not load a user mapping. Library discovery is incomplete.".into()),
+                Err(_) => issues.push(format!(
+                    "could not refresh libraries for {}. Showing previously discovered libraries where available.",
+                    user.original_username
+                )),
+            }
+        }
+        Ok(issues)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use wiremock::{
+        matchers::{method, path},
+        Mock, MockServer, ResponseTemplate,
+    };
+
+    use crate::{
+        config::MediaStreamingMode, domain::security::Password,
+        libraries::service::DiscoveredLibrary, test_support::MediaFixture,
+    };
+
     use super::*;
 
-    fn render_control(enabled: bool) -> String {
-        MergeLibrariesControlTemplate {
-            merge_libraries: enabled,
-            has_merge_libraries_error: false,
-            merge_libraries_error: String::new(),
-            ui_route: "admin".to_string(),
-        }
-        .render()
-        .unwrap()
+    #[tokio::test]
+    async fn additive_or_failed_discovery_preserves_inventory_but_complete_admin_inventory_can_prune(
+    ) {
+        let upstream = MockServer::start().await;
+        let fixture = MediaFixture::in_memory().await;
+        let services = &fixture.services;
+        let registry = &services.server_storage;
+        let libraries = &services.virtual_library_service;
+        let id = registry
+            .add_server("Backend", &upstream.uri(), 100, MediaStreamingMode::Proxy)
+            .await
+            .unwrap();
+        libraries
+            .track_discovered_libraries(&[DiscoveredLibrary {
+                server_id: id,
+                original_library_id: "existing".into(),
+                name: "Movies".into(),
+                collection_type: "movies".into(),
+            }])
+            .await
+            .unwrap();
+        let password = Password::from("admin-key");
+        let operation = LibraryAdministration::new(
+            services.clone(),
+            LibraryViews::new(services.clone()),
+            AdminLogins::new(registry.clone(), &password, reqwest::Client::new()),
+        );
+        assert!(operation.discover(true).await.is_empty());
+        assert_eq!(
+            libraries.list_discovered_libraries().await.unwrap().len(),
+            1
+        );
+        registry
+            .add_server_admin(
+                id,
+                "admin",
+                &AdminLogins::key(&password)
+                    .encrypt(&"password".into())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        Mock::given(method("POST")).and(path("/Users/AuthenticateByName"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"AccessToken":"admin-token", "User":{"Id":"admin", "Name":"Admin"}})))
+            .mount(&upstream).await;
+        // Unmatched inventory fetch fails: not evidence for deleting old rows.
+        let problems = operation.discover(true).await;
+        assert!(problems
+            .iter()
+            .any(|problem| problem == &format!("Backend: {NO_INVENTORY}")));
+        assert_eq!(
+            libraries.list_discovered_libraries().await.unwrap().len(),
+            1
+        );
+        Mock::given(method("GET"))
+            .and(path("/Library/MediaFolders"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"Items":[]})))
+            .mount(&upstream)
+            .await;
+        assert!(operation.discover(true).await.is_empty());
+        let reads = upstream.received_requests().await.unwrap().len();
+        assert!(operation.discover(false).await.is_empty());
+        assert_eq!(upstream.received_requests().await.unwrap().len(), reads);
+        assert!(operation.discover(true).await.is_empty());
+        assert!(upstream.received_requests().await.unwrap().len() > reads);
+        assert!(libraries
+            .list_discovered_libraries()
+            .await
+            .unwrap()
+            .is_empty());
     }
 
-    fn render_library_board() -> String {
+    fn control(enabled: bool) -> MergeLibrariesControlTemplate {
+        MergeLibrariesControlTemplate {
+            merge_libraries: enabled,
+            error: None,
+            ui_route: "admin".to_string(),
+        }
+    }
+
+    fn board() -> LibraryGroupsListTemplate {
         LibraryGroupsListTemplate {
             groups: vec![LibraryGroupView {
                 virtual_id: "group-id".to_string(),
@@ -566,13 +638,11 @@ mod tests {
             ui_route: "admin".to_string(),
             discovery_errors: None,
         }
-        .render()
-        .unwrap()
     }
 
     #[test]
     fn automatic_merge_control_is_checked_when_enabled() {
-        let html = render_control(true);
+        let html = control(true).render().unwrap();
 
         assert!(html.contains("name=\"merge_libraries\""));
         assert!(html.contains("checked"));
@@ -581,7 +651,7 @@ mod tests {
 
     #[test]
     fn automatic_merge_control_is_unchecked_when_disabled() {
-        let html = render_control(false);
+        let html = control(false).render().unwrap();
 
         assert!(html.contains("name=\"merge_libraries\""));
         assert!(!html.contains("checked"));
@@ -591,17 +661,18 @@ mod tests {
     #[test]
     fn libraries_page_contains_one_automatic_merge_control() {
         let html = LibrariesPageTemplate {
-            board: String::new(),
+            merge_control: control(true),
+            board: board(),
             revision: 42,
-            merge_libraries: true,
-            has_merge_libraries_error: false,
-            merge_libraries_error: String::new(),
             ui_route: "admin".to_string(),
         }
         .render()
         .unwrap();
 
         assert_eq!(html.matches("name=\"merge_libraries\"").count(), 1);
+        // Both parts are markup, not escaped text.
+        assert!(html.contains("<article id=\"merge-libraries-control\""));
+        assert!(html.contains("<div class=\"library-board\""));
     }
 
     #[test]
@@ -626,7 +697,7 @@ mod tests {
 
     #[test]
     fn library_board_renders_draggable_libraries_and_drop_zones() {
-        let html = render_library_board();
+        let html = board().render().unwrap();
 
         assert!(html.contains("data-library-card"));
         assert!(html.contains("data-library-drag-handle"));
@@ -638,7 +709,7 @@ mod tests {
 
     #[test]
     fn library_board_keeps_an_accessible_assignment_form() {
-        let html = render_library_board();
+        let html = board().render().unwrap();
 
         assert!(html.contains("class=\"library-assignment-form\""));
         assert!(html.contains("name=\"group_virtual_id\""));
@@ -649,7 +720,7 @@ mod tests {
 
     #[test]
     fn library_board_offers_search_filters_and_pagination() {
-        let html = render_library_board();
+        let html = board().render().unwrap();
         assert!(html.contains("data-library-search"));
         assert!(html.contains("data-library-server-filter"));
         assert!(html.contains("data-library-assignment-filter"));

@@ -17,7 +17,7 @@ impl Paths {
         Self {
             logs: data.join("logs"),
             db: data.join("jellyswarrm.db"),
-            config: data.join(super::DEFAULT_CONFIG_FILENAME),
+            config: data.join("jellyswarrm.toml"),
             dev_config: data.join("jellyswarrm.dev.toml"),
             data,
             #[cfg(test)]
