@@ -1,6 +1,6 @@
 //! How items are named for the client, decided after identity translation and
 //! grouping and applied when a page is built.
-use jellyswarrm_media::MediaItem;
+use jellyswarrm_media::{MediaItem, NamedKind};
 
 #[derive(Debug, Clone)]
 pub enum ItemPresentation {
@@ -116,8 +116,10 @@ impl ItemNamePolicy {
         renamed
     }
 
+    /// A genre, studio, person or year belongs to no server.
     fn renames(self, item: &MediaItem) -> bool {
         self == Self::IncludeServerName
+            && NamedKind::from_item_kind(&item.item_type).is_none()
             && !item
                 .collection_type
                 .as_ref()

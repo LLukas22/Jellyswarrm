@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+data/
+data-*/
+snapshots/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal

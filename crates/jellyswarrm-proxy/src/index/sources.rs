@@ -13,8 +13,8 @@ use crate::{
         normalize_library_id, VirtualLibraryAccessScope, VirtualLibraryResolution,
     },
     media::{
-        scope::MediaScopeKind,
-        storage::{MappedMember, MediaMapping},
+        scope::{MediaScopeKind, WHOLE_CATALOG},
+        storage::{best_per_server, MappedMember, MediaMapping},
     },
     request::ClientRequest,
     servers::storage::Server,
@@ -172,6 +172,14 @@ pub(super) async fn resolve_plan(
         }
     }
 
+    let mut entry = None;
+    if let Some(id) = parent {
+        let copies = state.media_storage.named_entry(&id.into()).await?;
+        if !copies.is_empty() {
+            entry = Some(request_targets(request, id, &best_per_server(&copies))?);
+        }
+    }
+
     request.context.some_sessions()?;
     let endpoint = query.endpoint();
     let combine = if endpoint.is_library_root() {
@@ -206,7 +214,7 @@ pub(super) async fn resolve_plan(
             Some(kind) => {
                 // Keep one identity scope across windows, terms and missing sessions.
                 let resource = if kind == MediaScopeKind::Catalog {
-                    "all".to_owned()
+                    WHOLE_CATALOG.to_owned()
                 } else {
                     parent.map(normalize_library_id).unwrap_or_default()
                 };
@@ -219,7 +227,14 @@ pub(super) async fn resolve_plan(
             None => Combine::Interleave,
         }
     };
-    Ok(CatalogPlan::Listing(Sources::all(request, combine)))
+    Ok(CatalogPlan::Listing(match entry {
+        Some((targets, skipped)) => Sources {
+            targets,
+            skipped,
+            combine,
+        },
+        None => Sources::all(request, combine),
+    }))
 }
 
 /// Keep session order stable for both index identity and backend fetches.

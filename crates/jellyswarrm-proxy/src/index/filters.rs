@@ -1,4 +1,4 @@
-//! Ask the sources for filter options, and keep facet IDs with their owner.
+//! Ask the sources for filter options, and each source only for what it has.
 use jellyswarrm_catalog::{CatalogEndpoint, CatalogQuery};
 use serde_json::{json, Value};
 
@@ -8,12 +8,12 @@ use crate::{
         request_policy::replace_aggregate_parent_id,
         sources::{resolve_plan, CatalogFetchTarget, CatalogPlan},
     },
-    protocol::url::{query_list, remove_query},
+    protocol::url::{query_list, remove_query, NAMED_ENTRY_QUERY_TAGS},
     request::ClientRequest,
     services::Services,
 };
 
-/// Facet IDs remain source-owned. Partition OR lists for each backend instead
+/// Not every server has every entry. Partition OR lists for each backend instead
 /// of sending another server's virtual IDs (or accidentally dropping a filter).
 pub(super) async fn restrict_named_ids(
     state: &Services,
@@ -22,8 +22,6 @@ pub(super) async fn restrict_named_ids(
 ) -> Result<bool, ApplicationError> {
     let guide = CatalogEndpoint::from_url(url) == CatalogEndpoint::LiveTvPrograms;
     const FILTERS: &[&str] = &[
-        "GenreIds",
-        "StudioIds",
         "ArtistIds",
         "AlbumArtistIds",
         "ContributingArtistIds",
@@ -31,7 +29,7 @@ pub(super) async fn restrict_named_ids(
         "AlbumIds",
         "ExcludeArtistIds",
     ];
-    let keys = FILTERS.iter().copied();
+    let keys = NAMED_ENTRY_QUERY_TAGS.iter().chain(FILTERS).copied();
     for key in keys.chain(guide.then_some("ChannelIds")) {
         let ids = query_list(url, key);
         if ids.is_empty() {
@@ -125,12 +123,25 @@ pub(super) async fn fetch_filters(
         for (key, value) in fields {
             match value {
                 Value::Array(options) => {
+                    let genres = key.eq_ignore_ascii_case("Genres");
                     let entry = merged
                         .entry(key)
                         .or_insert_with(|| Value::Array(Vec::new()));
                     if let Some(values) = entry.as_array_mut() {
                         for option in options {
-                            if !values.contains(&option) {
+                            // Servers can spell the name of an entry differently.
+                            let known = |value: &Value| match option.get("Id") {
+                                Some(id) => value.get("Id") == Some(id),
+                                // Servers ignore the case of a genre to filter by, but
+                                // not the punctuation. Other spellings must stay listed.
+                                None => match (value.as_str(), option.as_str()) {
+                                    (Some(value), Some(option)) if genres => {
+                                        value.to_lowercase() == option.to_lowercase()
+                                    }
+                                    _ => *value == option,
+                                },
+                            };
+                            if !values.iter().any(known) {
                                 values.push(option);
                             }
                         }

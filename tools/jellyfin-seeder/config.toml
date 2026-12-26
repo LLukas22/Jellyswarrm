@@ -1,0 +1,68 @@
+[environment]
+name = "jellyswarrm-stress"
+data_dir = "./data"
+seed = 42
+
+[dataset]
+include_movies = true
+include_tv_movies = true
+include_tv_series = true
+include_tv_miniseries = true
+include_episodes = true
+include_shorts = false
+include_adult = true
+include_ratings = true
+include_akas = false
+
+# Zero means unlimited (entire selected IMDb catalogue).
+max_movies = 0
+max_series = 0
+max_episodes = 0
+
+[distribution]
+instances = 50
+overlap = 0.20
+partition_by_series = true
+partial_series_overlap = false
+# Fraction of episodes copied to a secondary server when partial_series_overlap = true.
+partial_overlap_fraction = 0.50
+
+[jellyfin]
+image = "jellyfin/jellyfin:12.4"
+base_port = 18096
+username = "benchmark"
+password = "benchmark-local-only"
+bind_address = "127.0.0.1"
+network_name = "jellyswarrm-seeder-net"
+# Opt-in: allow Jellyfin to fetch real posters/plots from TMDb/remote providers (small sets only).
+fetch_remote_metadata = false
+# Keep .NET heap bounded when running up to 50 containers on a single host.
+dotnet_gc_heap_hard_limit_percent = "75"
+# SQLite cache_size PRAGMA (-65536 = 64 MiB in RAM per Jellyfin instance).
+sqlite_cache_size = "-65536"
+
+[resources]
+memory_limit_gb = 2
+cpu_limit = 2.0
+scan_concurrency = 3
+provision_concurrency = 3
+api_concurrency = 10
+api_page_size = 1000
+media_batch_size = 25000
+# Stop each server after initial scan during large batch seeding to conserve RAM.
+stop_after_scan = true
+
+[media]
+# Use zero-byte .disc placeholder files by default to minimize disk usage (no FFmpeg needed).
+mode = "disc"
+duration_seconds = 10
+width = 320
+height = 240
+max_links_per_inode = 30000
+# Group titles into two-character bucket subdirectories for large libraries.
+bucket_directories = true
+
+[benchmark]
+enabled = true
+latency_samples = 50
+concurrency = 10

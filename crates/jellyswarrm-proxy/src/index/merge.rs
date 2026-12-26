@@ -3,7 +3,7 @@
 //! stays here is only what ordering and merging need. Rows whose public form
 //! differs from the backend's are loaded again, rewritten and stored anew.
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{hash_map::Entry, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -12,7 +12,7 @@ use jellyswarrm_catalog::{
 };
 use jellyswarrm_media::{
     normalize_media_id, BaseItemKind, ItemId, MediaAlias, MediaItem, MediaKind, MediaObservation,
-    PersonalData, SeriesPosition, UserData, VirtualItemId,
+    NamedKind, PersonalData, SeriesPosition, UserData, VirtualItemId,
 };
 
 use crate::{
@@ -35,6 +35,7 @@ use crate::{
         storage::{InventoryUpdate, MediaCatalogSnapshot, ReconciliationGeneration},
     },
     request::ClientRequest,
+    servers::compare_routes,
     services::Services,
 };
 
@@ -64,6 +65,7 @@ pub(super) struct Merging {
 pub(super) struct Page {
     keys: Vec<SortKey>,
     items: PreparedItems,
+    entries: Vec<(usize, ItemId)>,
     facts: Facts,
 }
 
@@ -83,6 +85,10 @@ impl RowReader {
                 None => sort.key(item),
             })
             .collect();
+        let entries = items.iter().enumerate();
+        let entries = entries.filter(|(_, item)| is_named_entry(item));
+        let entries = entries.map(|(position, item)| (position, ItemId::new(&item.id)));
+        let entries = entries.collect();
         let facts = self
             .merging
             .as_ref()
@@ -95,6 +101,7 @@ impl RowReader {
         Ok(Page {
             keys,
             items,
+            entries,
             facts: facts.unwrap_or_default(),
         })
     }
@@ -172,7 +179,10 @@ impl Merging {
             facts.rows.push(Row {
                 id,
                 kind: MediaKind::from_item_kind(&item.item_type),
-                fallback: if aliases.is_empty() {
+                // The ID already says whether two of these are the same.
+                fallback: if is_named_entry(item) {
+                    item.id.clone()
+                } else if aliases.is_empty() {
                     duplicate_key(item)
                 } else {
                     String::new()
@@ -199,6 +209,8 @@ impl Merging {
 pub(super) struct Rows {
     pub(super) list: ItemList,
     pub(super) keys: Vec<SortKey>,
+    /// The genres, studios, people and years among them.
+    entries: Vec<(usize, ItemId)>,
     facts: Facts,
 }
 
@@ -207,6 +219,7 @@ impl Rows {
         Self {
             list,
             keys: Vec::new(),
+            entries: Vec::new(),
             facts: Facts::default(),
         }
     }
@@ -215,6 +228,9 @@ impl Rows {
         let start = self.keys.len();
         self.keys.extend(page.keys);
         self.list.extend_prepared(page.items);
+        let entries = page.entries.into_iter();
+        self.entries
+            .extend(entries.map(|(position, id)| (start + position, id)));
         self.facts.rows.extend(page.facts.rows);
         self.facts.resumes.extend(page.facts.resumes);
         for (id, children) in page.facts.series {
@@ -241,6 +257,37 @@ impl Rows {
             listed.extend(self.facts.rows.iter().map(|row| row.id.normalized()));
         }
     }
+}
+
+fn is_named_entry(item: &MediaItem) -> bool {
+    NamedKind::from_item_kind(&item.item_type).is_some()
+}
+
+/// The rows of each source to leave out, because a preferred server shows the same
+/// genre, studio, person or year, or the same server did before.
+pub(super) fn repeated_entries(sources: &[FetchedSource<Rows>]) -> Vec<HashSet<usize>> {
+    let mut repeated = vec![HashSet::new(); sources.len()];
+    let mut shown = HashMap::<ItemId, (usize, usize)>::new();
+    for (index, source) in sources.iter().enumerate() {
+        for &(position, id) in &source.items.entries {
+            match shown.entry(id) {
+                Entry::Vacant(entry) => {
+                    entry.insert((index, position));
+                }
+                Entry::Occupied(mut entry) => {
+                    let (other, other_position) = *entry.get();
+                    let preferred = compare_routes(&source.server, "", &sources[other].server, "");
+                    if preferred.is_gt() {
+                        entry.insert((index, position));
+                        repeated[other].insert(other_position);
+                    } else {
+                        repeated[index].insert(position);
+                    }
+                }
+            }
+        }
+    }
+    repeated
 }
 
 impl FetchedSource<Rows> {
@@ -522,16 +569,19 @@ impl Merge<'_> {
         let mut keys = Vec::new();
         let mut rows = Vec::new();
         let mut sources = Vec::new();
-        for source in fetched {
+        let repeated = repeated_entries(&fetched);
+        for (source, repeated) in fetched.into_iter().zip(repeated) {
             let Rows {
                 list,
                 keys: source_keys,
                 mut facts,
+                ..
             } = source.items;
             let start = merged.items.len();
             merged.items.append(list);
             sources.push(
                 (start..merged.items.len())
+                    .filter(|position| !repeated.contains(&(position - start)))
                     .map(|position| (position, servers.len()))
                     .collect(),
             );

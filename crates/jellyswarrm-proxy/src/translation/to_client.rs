@@ -1,12 +1,13 @@
 //! A backend's JSON response as the client understands it.
 use std::collections::{BTreeSet, HashMap};
 
-use jellyswarrm_media::normalize_media_id;
+use jellyswarrm_media::{normalize_media_id, NamedEntry, NamedKind};
 use serde_json::Value;
 
 use super::Translator;
 use crate::{
     error::ApplicationError,
+    media::storage::NamedIds,
     protocol::url::matches_case_insensitive,
     servers::Server,
     translation::json::{
@@ -33,12 +34,25 @@ impl Translator {
         server: &Server,
         token: Option<&str>,
     ) -> Result<Translated, sqlx::Error> {
-        let mut ids = BTreeSet::new();
+        self.genres_to_client(payload, server, token, NamedKind::Genre)
+            .await
+    }
+
+    /// [`Self::to_client`] for a document that lists genres of the kind `genres`
+    /// without an item to tell it by.
+    pub(crate) async fn genres_to_client(
+        &self,
+        payload: &mut Value,
+        server: &Server,
+        token: Option<&str>,
+        genres: NamedKind,
+    ) -> Result<Translated, sqlx::Error> {
+        let mut ids = NamedIds::new();
         let mut urls = HashMap::new();
         walk(payload, |field, value| {
             match (Rewrite::of(field), value.as_str(), field.key()) {
                 (Some(Rewrite::MediaKey), _, Some(id)) | (Some(Rewrite::MediaId), Some(id), _) => {
-                    ids.insert(normalize_media_id(id));
+                    ids.insert(normalize_media_id(id), None);
                 }
                 (Some(Rewrite::DeliveryUrl), Some(url), _) => {
                     urls.insert(url.to_owned(), None);
@@ -47,6 +61,7 @@ impl Translator {
             }
             None
         });
+        name_entries(payload, genres, None, &mut ids);
         let ids = self.media.virtual_media_ids(ids, server).await?;
         for (url, translated) in &mut urls {
             *translated = self.delivery_url(url, server, token).await?;
@@ -106,6 +121,61 @@ impl Translator {
             *user = known.into();
         }
         Ok(())
+    }
+}
+
+/// Note in `ids` which of them are genres, studios, people and years, by the names
+/// in `value`. It lists entries of the kind `listed`, if any, and its own genres
+/// are `genres`.
+fn name_entries(value: &Value, genres: NamedKind, listed: Option<NamedKind>, ids: &mut NamedIds) {
+    let fields = match value {
+        Value::Object(fields) => fields,
+        Value::Array(items) => {
+            for item in items {
+                name_entries(item, genres, listed, ids);
+            }
+            return;
+        }
+        _ => return,
+    };
+    let (mut kind, mut name, mut entry_ids) = (None, None, [None; 2]);
+    for (key, value) in fields {
+        let Value::String(text) = value else { continue };
+        let text = Some(text.as_str());
+        // Search hints have both IDs.
+        match key.len() {
+            2 if key.eq_ignore_ascii_case("Id") => entry_ids[0] = text,
+            6 if key.eq_ignore_ascii_case("ItemId") => entry_ids[1] = text,
+            4 if key.eq_ignore_ascii_case("Name") => name = text,
+            4 if key.eq_ignore_ascii_case("Type") => kind = text,
+            _ => {}
+        }
+    }
+    // People state their role as their type.
+    let named = listed.or_else(|| NamedKind::from_type(kind?));
+    if let Some(entry) = named.and_then(|named| NamedEntry::new(named, name?)) {
+        for id in entry_ids.into_iter().flatten() {
+            if let Some(known) = ids.get_mut(&normalize_media_id(id)) {
+                *known = Some(entry.clone());
+            }
+        }
+    }
+    let genres = kind.map_or(genres, NamedKind::genre_of);
+    for (key, value) in fields {
+        if !value.is_object() && !value.is_array() {
+            continue;
+        }
+        // Items have the names of their genres in `Genres`, filters have entries.
+        let listed = if matches_case_insensitive(key, &["GenreItems", "Genres"]) {
+            Some(genres)
+        } else if key.eq_ignore_ascii_case("Studios") {
+            Some(NamedKind::Studio)
+        } else if key.eq_ignore_ascii_case("People") {
+            Some(NamedKind::Person)
+        } else {
+            None
+        };
+        name_entries(value, genres, listed, ids);
     }
 }
 
@@ -421,6 +491,51 @@ mod tests {
                 assert_eq!(payload["Items"][0]["MediaSources"][0]["Name"], "Version");
                 assert_eq!(payload["Items"][1]["Name"], "Live TV");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn genres_get_the_kind_that_jellyfin_gives_them() {
+        let (state, server) = create_test_state().await;
+        let titles = |kind: &str| {
+            json!({"Type": kind, "Id": format!("title-{kind}"),
+                "GenreItems": [{"Id": format!("genre-of-{kind}"), "Name": "Jazz"}]})
+        };
+        let kinds = ["Movie", "MusicVideo", "Audio", "AudioBook", "MusicAlbum"];
+        let mut payload = json!({
+            "Items": kinds.map(titles),
+            "SearchHints": [{"ItemId": "hint", "Id": "hint", "Type": "MusicGenre", "Name": "JAZZ"},
+                {"ItemId": "artist", "Id": "artist", "Type": "MusicArtist", "Name": "Jazz"},
+                {"ItemId": "person", "Id": "person", "Type": "Person", "Name": "Jazz"}],
+        });
+        let translation = &state.translation;
+        translation
+            .to_client(&mut payload, &server, None)
+            .await
+            .unwrap();
+        let genre = |index: usize| payload["Items"][index]["GenreItems"][0]["Id"].clone();
+        assert_ne!(genre(0), genre(1));
+        for (index, kind) in kinds.iter().enumerate().skip(2) {
+            assert_eq!(genre(index), genre(1), "{kind}");
+        }
+        let hints = &payload["SearchHints"];
+        assert_eq!(hints[0]["ItemId"], genre(1));
+        assert_eq!(hints[0]["Id"], genre(1));
+        // Artists have the ID of their own server.
+        let artist = hints[1]["Id"].as_str().unwrap().into();
+        assert!(state.media_storage.item(&artist).await.unwrap().is_some());
+        assert_ne!(hints[2]["Id"], hints[1]["Id"]);
+
+        for (kind, expected) in [
+            (NamedKind::Genre, genre(0)),
+            (NamedKind::MusicGenre, genre(1)),
+        ] {
+            let mut filters = json!({"Genres": [{"Id": format!("{kind:?}"), "Name": "Jazz"}]});
+            translation
+                .genres_to_client(&mut filters, &server, None, kind)
+                .await
+                .unwrap();
+            assert_eq!(filters["Genres"][0]["Id"], expected);
         }
     }
 

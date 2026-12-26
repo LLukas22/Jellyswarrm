@@ -43,6 +43,7 @@ regressions; use `just http-test` for the complete HTTP suite.
 | `mutations.rs`, `bodies.rs` | State changes and JSON ID translation |
 | `resources.rs`, `hls.rs` | Streaming, playlists, subtitles, images, ranges |
 | `preferences.rs`, `editing.rs` | Client settings and metadata edits |
+| `named_entries.rs` | Genres, studios, people and years shared by all servers |
 | `live_tv.rs` | Guides, channel filters, recording identities |
 | `management.rs` | Management route, roles and linking a backend account with Quick Connect |
 | `client_auth.rs` | Client-specific password and Quick Connect requests, saved-token access, and logout |

@@ -9,7 +9,9 @@ use crate::{
     SortPolicy,
 };
 pub use home::MAX_BOUNDED_ROW_LIMIT;
-use jellyswarrm_media::{BaseItemKind, ItemId, MediaItem, PersonalData, UserData};
+use jellyswarrm_media::{
+    BaseItemKind, ItemId, MediaItem, NamedEntry, NamedKind, PersonalData, UserData,
+};
 pub(crate) use relations::NextEpisode;
 pub use relations::Selection;
 
@@ -118,7 +120,7 @@ impl Filters {
                     || title
                         .genres
                         .iter()
-                        .any(|v| self.genres.iter().any(|g| g.eq_ignore_ascii_case(v))))
+                        .any(|v| self.genres.iter().any(|g| NamedEntry::same_name(g, v))))
                 && (self.tags.is_empty()
                     || title
                         .tags
@@ -666,7 +668,7 @@ impl Index<'_> {
         projection: Projection,
     ) -> Option<serde_json::Value> {
         use serde_json::json;
-        use std::collections::BTreeSet;
+        use std::collections::{BTreeSet, HashSet};
         let (positions, total) = self.page(request, None)?;
         if projection == Projection::Filters2 {
             return facets::options(positions.into_iter().map(|i| self.rows.title(i)));
@@ -706,6 +708,11 @@ impl Index<'_> {
             ratings.extend(title.rating.as_deref());
             years.extend(title.year);
         }
+        // Filtering by one spelling finds the titles with the others.
+        let mut listed = HashSet::new();
+        genres.retain(|name| {
+            NamedEntry::new(NamedKind::Genre, name).is_none_or(|entry| listed.insert(entry))
+        });
         Some(json!({"Genres":genres,"Tags":tags,"OfficialRatings":ratings,"Years":years}))
     }
 

@@ -17,6 +17,9 @@ pub(crate) enum MediaScopeKind {
     Row,
 }
 
+/// The [`MediaScopeKind::Catalog`] of everything on all servers.
+pub(crate) const WHOLE_CATALOG: &str = "all";
+
 impl MediaScopeKind {
     /// The persisted name of this view of `resource`, a library or merged item.
     /// It names no viewer, so everybody gets the same IDs.

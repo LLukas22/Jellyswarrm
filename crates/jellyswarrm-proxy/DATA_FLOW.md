@@ -1,276 +1,119 @@
-# How Jellyswarrm serves media requests
+# How requests are answered
 
-Jellyswarrm keeps **one copy of every library** and builds **one local catalog**
-from the copies for all users with the same access. What a single user watched
-is a thin layer on top, added when they look at something. One scan serves all
-of these users, and one catalog can answer many different requests. Once a TV
-library is indexed, listing seasons, browsing episodes and finding the next
-episode all use the same local data.
+Jellyswarrm keeps **one copy of every library** and builds listings from the copies.
+Users with the same access share both. What each user watched is a thin layer on top.
+Most browsing therefore needs no request to a Jellyfin server.
 
-Jellyfin still owns the media files, playback negotiation and saved changes.
-The proxy uses the IDs established during indexing to route those operations
-to the right server.
+Jellyfin still owns the media files, playback and every saved change. For the
+modules named here, see [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ```mermaid
 flowchart TD
-    Servers[Jellyfin servers] -->|one user per library, then only changes| Copies[One copy of every library]
-    Copies --> Merge[Group copies of a title across servers]
-    Merge --> Index[Local catalog for everybody with the same access]
-    Client[Client request] --> Access[Authenticate and check access]
-    Access -->|Catalog read| Read{Does the index cover the request?}
-    Index --> Read
-    Watched[What the viewer watched] -->|loaded when they visit| Page
-    Read -->|Yes| Page[Select and render the requested results]
-    Read -->|Missing data| Fetch[Reuse a saved response or query Jellyfin]
-    Fetch -->|Complete inventory| Merge
-    Fetch -->|Requested results| Reply[Client response]
-    Page --> Reply
-    Access -->|Playback or write| Owner[Route to the authorized owner]
-    Owner --> Reply
+    Servers[Jellyfin servers] -->|read once, then only changes| Copies[One copy of every library]
+    Copies -->|merge the servers| Listings[Listings, shared by users with the same access]
+    Client[Client request] --> Access[Check access]
+    Access -->|browse| Covered{Do the listings cover it?}
+    Listings --> Covered
+    Covered -->|yes| Page[Pick the page, add what the user watched]
+    Covered -->|no| Ask[Ask the servers and merge]
+    Access -->|play or change| Owner[Send to the server that has the item]
 ```
 
-## 1. Build the index
+## 1. Reading the libraries
 
-Two steps lead to a viewer's catalog. The [indexer](src/indexer/mod.rs) reads
-the servers, and [`prepare`](src/index/prepare.rs) builds the listings from what
-it holds. The second step asks the servers for no items.
+`indexer/` reads each library **once for everybody who sees the same in it**:
 
-### Read each library once
+1. **Who sees what?** `GET /Users` returns all permissions. Accounts with the same
+   restrictions form a group. Settings the proxy does not know count as
+   restrictions too, so that nobody sees too much.
+2. **Read.** One account of the group reads its libraries, and the lists of people,
+   artists, genres, studios and years. Playlists and channels are private: they are
+   read for each active account, never shared and never saved to disk.
+3. **Keep a copy** in memory and on disk, with virtual IDs and without anything a user
+   watched.
 
-A saved login can start the shared scan on each backend. Only client requests
-for regular browsing since startup count as viewer activity. Home rows alone
-do not start scans for additional access groups. The [follower](src/indexer/follow.rs)
-keeps one shared reader and the accounts used in the past hour. Additional
-access groups are read as their viewers arrive.
+After startup only one account per server reads, with a saved login if nobody is signed
+in. Other groups follow when one of their users starts browsing. Home rows alone do
+not count.
 
-1. **Find out who sees what.** One `GET /Users` returns every account's
-   permissions. The [planner](src/indexer/plan.rs) uses the index crate’s
-   [access rules](../jellyswarrm-index/src/access.rs) to group accounts by
-   restrictions such as age limits and blocked tags. The group shares one set
-   of library keys. Each account keeps its own key for playlists and channels.
-   An unknown permission separates accounts to avoid granting extra access.
-   If a server hides its account list, only the selected reader and active
-   accounts are asked for their own permissions.
-2. **Read.** One account of each group [reads](src/indexer/sync.rs) every library
-   that somebody in the group can open, and the lists of people, artists, album
-   artists, genres, studios and years. Only active accounts have their own
-   playlists and channels scanned.
-3. **Keep one copy.** The [copy](../jellyswarrm-index/src/copy.rs) has translated
-   IDs and no watched state. Each page contributes compact rows with the original
-   backend IDs. Counts from the reading account let the index check whether
-   it can derive show and season progress from playable episodes. The [indexer](src/indexer/copy.rs) tracks which
-   changes each version reflects. Copies that share an item store it once.
-   Shared scans exclude playlists and TV channels. The indexer rejects any
-   shared copy that contains them, including copies [on disk](src/indexer/disk.rs).
+## 2. Building listings
 
-If nobody is signed in yet, the indexer signs in with a saved mapping, reads
-everything once and signs out again. The copies also supply the
-[admin statistics](src/statistics/mod.rs) with the items each server has.
+`index/` builds a listing when somebody first asks for it:
 
-### Build the listings
+1. Find the user's libraries, and which of them are merged.
+2. Take the items from the copies, or from the servers if the copies lack something.
+3. Find copies of the same title and show them as one.
 
-A [listing](src/index/build.rs) is built when a client asks for it. For viewers
-who used the catalog in the last ten minutes, the proxy also prepares common
-listings after a change, as long as the cache has room. It can ask for their
-library folders. If a listing cannot be built from shared copies, it waits for
-a client request. The first viewer who needs a listing builds it for everybody
-with the same access.
+Another user gets the same listing if theirs would be identical. Common listings of
+users who browsed in the last ten minutes are rebuilt in the background after a change.
 
-1. **Discover libraries.** The proxy reads the viewer's folders and resolves
-   [library groups](src/index/library_root.rs). A compatible
-   manual assignment takes precedence over automatic grouping. A library
-   with one source keeps that owner.
-2. **Take the items.** [`fetch`](src/index/fetch.rs) reads them from the copies.
-   The [query](../jellyswarrm-index/src/query.rs) selects the copies permitted
-   by the account’s view. If the [indexer](src/indexer/read.rs) cannot supply
-   the complete set or the query needs other data, the proxy asks Jellyfin.
-3. **Publish the result.** The proxy [reconciles identities](src/index/media_reconciliation.rs)
-   before indexing. During the scan it records season and episode numbers,
-   including episode ranges, so it can match children once their series has
-   a shared ID without decoding their payloads again. When several copies become one visible title, the proxy
-   keeps the member IDs needed to select a particular copy later. The title has
-   the [same ID for every viewer](src/media/storage/inventory.rs), also for those
-   who may only use some of its copies. The database holds it once, and for each
-   viewer only which lists of items apply to them.
-4. **Share it.** Another viewer gets the [same listing](src/index/shared.rs) if
-   they would build exactly that: the same libraries with the same access, in the
-   same version, and the same copies merged. Otherwise they get one of their own.
-   Private playlists are an example, as only their owner has them.
+**What a user watched** is loaded only for the items on the page. Filters and sorting
+that depend on it, such as "unplayed", load the full history first, because a part of
+it could give wrong results.
 
-### Add what the viewer watched
+## 3. Answering a read
 
-The [media model](../jellyswarrm-media/src/item.rs) declares which fields
-identify the item, which belong to the viewer and which move together when
-another copy has newer playback. The shared listing keeps the identifiers.
-Each backend account has one [sparse overlay](src/indexer/account.rs).
+A token gives the user and their backend accounts. Knowing an item's ID never
+grants access.
 
-For ordinary bounded browsing, the proxy filters and sorts the shared index
-first. The [row map](../jellyswarrm-index/src/viewer.rs) traces the selected
-positions back to their authorized backend IDs, including every copy of a
-merged title. Each account fetches only missing IDs, up to 100 per request.
-Overlapping pages reuse known items, including those with no progress.
-Concurrent readers share the load.
+A listing can answer more than the request it was built for. A complete TV library
+also answers its seasons, episodes, search, filters, counts, Latest and Next Up.
 
-Personal filters and sorts need progress before selection. These reads,
-unbounded listings and requests that would exceed three ID batches per
-account use five parallel filtered history queries, paged as needed. This
-replaces partial coverage. A partial result can never decide membership,
-order or totals for a history query. Jellyfin announcements update the same
-overlay. The [proxy](src/index/shared.rs) reuses the rendered view until
-coverage or progress changes.
-
-Home rows can use complete history already in memory. They never start a
-history load. Plain counts, empty pages and metadata requests with
-`EnableUserData=false` skip hydration unless selection depends on it.
-
-If a server takes longer than two seconds to tell what the viewer watched, the
-page does not wait any longer. It shows what was known before, or asks for the
-items on the page alone. Layers that nobody used for ten minutes are freed at
-the next cleanup, and what a viewer watched an hour after their last request.
-
-### What is kept
-
-The local catalog consists of **complete listings and their indexes**.
-The [item store](../jellyswarrm-catalog/src/item_store.rs) holds translated
-metadata. The [index](../jellyswarrm-catalog/src/search.rs) points into a listing
-by ID, searchable name and parent relationship. A series lookup can go
-straight to its children without scanning every title.
-
-Devices signed in as the same viewer share everything. Viewers with the same
-access share the items, the [rows and the index](../jellyswarrm-catalog/src/rows.rs)
-over them. Viewers with different access still share the items both of them see.
-The proxy adds the caller's token to delivery URLs when it serves the response.
-
-## 2. Answer a read
-
-At [login](src/handlers/accounts.rs), the client receives a proxy token.
-On later requests the proxy [resolves the token or API key](src/request/caller.rs)
-to a viewer and their available backend accounts. A client-visible item ID
-alone never grants access.
-
-For a catalog read, the proxy checks whether a cached listing covers the
-requested library, item types, fields, filters and grouping rules. It can reuse a saved page for an
-identical request or [derive a new result](src/index/read/index.rs)
-from a broader inventory. Filtering, grouping and sorting happen before
-pagination. Only the requested page needs to be rendered.
-
-| Client request | How the proxy answers it locally |
+| Not answered from listings | Instead |
 |---|---|
-| `/UserViews`, `/Library/MediaFolders` | Page through the viewer's grouped library roots. |
-| `/Items`, `/Items/Counts`, `/Trailers` | Search, filter or count visible rows. An `Ids` batch checks each ID, fetches missing items from their owners and restores request order. |
-| `/Shows/{id}/Seasons`, `/Shows/{id}/Episodes`, album tracks | Follow the [indexed parent links](../jellyswarrm-catalog/src/search/relations.rs) and order children by season, episode, disc or track. |
-| `/Items/Latest`, `/Shows/Upcoming` | Latest uses creation dates and can group by show or album. Upcoming uses episode premiere dates starting at midnight UTC yesterday. |
-| `/UserItems/{id}/UserData`, `/UserItems/Resume`, `/Shows/NextUp` | Use current viewer progress. Rewatching, ambiguous episode history and requests to exclude active sessions need Jellyfin. |
-| `/Search/Hints` and named directory lookups | Combine enabled directories and media before paging. A [named lookup](src/index/read/index.rs) needs one exact match before server labels are added. |
-| `/Items/Filters`, `/Items/Filters2` | Derive options from covered rows. Filters2 needs translated genre IDs and stream languages. The indexer reads no streams, so this often needs a backend response. |
+| A field or option the listings lack | Ask the servers and merge the results |
+| Item details | Always ask the owner, because Jellyfin returns more than a listing has |
+| Continue Watching or Next Up without current progress | Ask for the servers' own lists, only as much as needed |
+| Recommendations, playlist order, collections | Ask Jellyfin, which decides these |
+| Everything else | Pass it to the one server it belongs to |
 
-### When the index cannot answer
+Two rules keep this correct:
 
-The proxy preserves the original client request. A missing field, an
-unsupported option or an incomplete inventory can require a different
-source of data. A missing index entry alone cannot establish that a library is empty.
+- **Only a complete, unfiltered listing proves that a server lacks something.** A home
+  row, search, filter or genre says nothing about the rest, so it must not remove
+  anything from what is stored.
+- **Slow servers do not block a page for long.** It then shows the previous data, or
+  what the other servers returned.
 
-- **Catalog queries** can reuse an existing query snapshot or read the
-  authorized servers and combine their results. A complete recursive
-  listing can become a new index. A bounded home row, search result or
-  partial scan cannot establish what else exists in the library.
-- **Home feeds** use the local index when it has the data needed, including
-  current progress. Otherwise the proxy asks Jellyfin for the native feed.
-  Limited Continue Watching, Next Up and recommended programs requests fetch
-  at most the offset plus the limit per backend. A short uncounted first page
-  of `/Items` also keeps its limit and playback filters. For merged playback
-  results, the proxy checks known sibling IDs or shows on other servers,
-  except when the request is scoped to a library or series.
-  After five seconds the reader gets the previous result or a page from the
-  sources that answered. Late answers can supply the next read.
-  A window counts the merged candidates it received. With an explicit
-  `EnableTotalRecordCount=true` or no limit, the proxy can page through
-  the native feed for the full count. Continue Watching never expands into
-  a recursive library listing.
-- **Item details and ancestors** always come from the owner. Jellyfin
-  returns its full DTO for `/Items/{id}` whatever `Fields` asks for, and
-  translates physical folders into library roots that a listing never contains.
-  The [detail module](src/details/mod.rs) reconciles versions.
-- **Backend-defined results** such as recommendations, playlist order,
-  collection membership and grouping options come from Jellyfin. The
-  [forwarder](src/handlers/forward.rs) can reuse eligible
-  responses for up to 30 seconds. Filter and detail documents have a
-  separate cache of up to five minutes. Access and translation still run.
-- **Other forwarded requests** normally go to one authorized server.
-  The [translator](src/translation/mod.rs) replaces virtual
-  IDs and proxy credentials with the selected server's IDs and credentials,
-  and translates the response back for the client.
+## 4. Playing and saving
 
-## 3. Play media and save changes
-
-Consider a film with copies on two servers. The viewer sees one title in
-the catalog. The next requests have different destinations.
-
-| Action | Destination and effect |
+| Action | What happens |
 |---|---|
-| Open Continue Watching | The index supplies the title and progress when current. The proxy remembers which copy supplied that progress. |
-| Start or resume playback | GET or POST `/Items/{id}/PlaybackInfo` goes to the [selected server](src/handlers/playback/negotiation.rs). An explicit source wins, then a matching resume position, then episode continuity where applicable. The proxy records the returned source and session IDs. |
-| Fetch the stream | [Delivery](src/handlers/playback/resources.rs) follows the selected source and session. Redirect mode sends progressive playback and downloads to Jellyfin with a 307. [HLS](src/upstream/hls.rs) serves playlists with direct segment URLs and no media relay fallback. Proxy mode streams the bytes through Jellyswarrm. |
-| Report progress or stop | `/Sessions/Playing`, `/Sessions/Playing/Progress` and `/Sessions/Playing/Stopped` go to the server playing the copy. A successful report advances the viewer's progress revision. |
-| Mark the merged film watched or unwatched | The proxy applies the change to every authorized copy. A request targeting an individual member changes only that copy. |
+| Start playback | One copy is chosen: the version the client names, else the one with the resume position, else the server of the previous episode. With `prefer_best_version` the user's last choice or the best version comes next. Otherwise the server with the highest priority plays. |
+| Stream | Goes to the server that was chosen. The client gets a redirect, or the bytes pass through the proxy, depending on the delivery mode. |
+| Report progress | Goes to the server that is playing. |
+| Mark as watched | Applies to every copy the user can access. For a single version, only to that one. |
+| Remote control, SyncPlay | Stay inside Jellyswarrm, which tells the other clients over their WebSocket. |
 
-Remote control stays inside Jellyswarrm. For example, `POST /Sessions/{id}/Playing`
-asks another connected client to play an item. The [session handlers](src/handlers/sessions/operations.rs)
-check access, device capabilities and SyncPlay rules, then queue a
-WebSocket message. The receiving client starts its own playback request.
+## 5. Staying current
 
-## 4. Keep the index current
+Jellyfin announces changes over a WebSocket. While it is connected, the proxy asks for
+nothing unless it hears of a change. Permissions are the exception.
 
-Jellyfin announces changes over a WebSocket. While all connections are up, the
-proxy asks a server for nothing unless it hears of a change. The one exception
-are permissions, which Jellyfin before 12.1 does not announce.
-
-| What changed | What happens next |
+| Change | Reaction |
 |---|---|
-| Items were added, edited or removed | `LibraryChanged` names them. For each affected library the [indexer](src/indexer/sync.rs) asks for the items saved since its last look, and for the total. If the total does not fit twice in a row, it reads that library again. Before others get what changed, one `GET /Users/{id}` makes sure that the account that asked still sees the same as they do. |
-| A viewer's permissions | `UserUpdated` makes the indexer ask for the permissions again. The viewer may now share other copies. Listings from before the change are not served any more. If the server does not tell the new permissions, the viewer's reads go to the server until it does. Jellyfin before 12.1 only announces a new name. While somebody uses such a server, one `GET /Users` every `catalog_cache_fresh_secs` finds the rest. |
-| Account settings through the proxy | Jellyfin announces no change of a user's own settings, such as grouped libraries. The indexer asks for the permissions again, and the client's next read waits for that. |
-| A library was added or removed | The indexer asks for the library lists again, and reads only what is new. |
-| Progress, favorite or rating | `UserDataChanged` contains the new state, so nothing has to be asked and no listing is rebuilt. The viewer's next page is drawn with a new layer. After a change through the proxy, that page waits for the announcement. A listing that was read from a server instead of the copies has no such layer: a browse page refreshes the user data of its own items, and reads whose membership or order depends on progress need current data. |
-| A client changes a library through the proxy | The proxy does not wait for the announcement. That client's next read waits until the change is in. If the server cannot be asked about it, the client's reads go to the server until a later look succeeds. |
-| People, genres, studios and years | Jellyfin never announces these. They are checked after a library changed, at most every 30 minutes. |
-| A connection was lost | After it is back, the indexer looks at everything that account reads, and asks for the permissions again. Until the server tells them, its reads go to the server. While it is down and somebody uses the server, that happens every `catalog_cache_fresh_secs`. |
-| The indexer fails for a server | An error is logged, and reads go to the server. After a minute, the indexer starts over with it. |
-| Restart | One reader per backend checks access and refreshes the [saved copies](src/indexer/disk.rs) it can use. Other access groups wait for a client request. Listings, viewer activity and watched states start empty. The first read that needs personal data loads it. |
+| Items added, edited or removed | Ask for what was saved since the last look, and for the total. If the total is still off by the same amount a minute later, read the library again. |
+| Watched, favorite or rating | The announcement contains the new state. Nothing is asked. |
+| Permissions | Ask for them again and stop using the user's old listings. Jellyfin before 12.1 does not announce this, so the proxy checks regularly while the server is in use. |
+| People, artists, genres, studios, years | Never announced. Checked after a library changed, at most every 30 minutes. |
+| A change made through the proxy | That account's next read waits briefly for it. If it does not arrive, the read goes to the server. |
+| Connection lost | Check regularly while the server is in use, and once when it is back. |
+| Restart | Load the shared copies from disk and ask only for changes. |
 
-After a change, a cached listing is rebuilt from the copies when somebody asks
-for it. The request waits up to one second for that. If it takes longer, the
-previous listing answers, up to its maximum age. A home feed can likewise read
-an index that is at most ten minutes old. Any other derived result requires a
-current index. A failed refresh leaves the previous complete listing intact.
+A listing that was not rebuilt in the background is rebuilt at the next request. If that
+takes more than a second, or needs the servers, the previous one is served meanwhile. A
+listing that lacks a failed server is always rebuilt first once it is due.
 
-See [catalog settings](../../docs/config.md) for memory, disk and refresh
-limits. Setting `catalog_cache_size_mb` to `0` disables the indexer and all
-catalog caching. Then every request goes to the servers.
+The times and cache sizes are [settings](../../docs/config.md). With
+`catalog_cache_size_mb` at `0` there is no index, and all browsing goes to the servers.
 
-## Trace a request
+## Finding out what happened
 
-Start with the [route table](src/router.rs). Modern and legacy listing routes
-share `library::listing`. The `/Items/Counts` handler and the
-[catch-all](src/handlers/forward.rs) name their operation, and
-[`read.rs`](src/index/read.rs) tries the index before the operation's own
-fallback. On a hit, the proxy returns JSON immediately.
-On a miss, a listing's [plan](src/index/read/plan.rs) names the
-snapshot that answers it and [`page.rs`](src/index/read/page.rs)
-serves the page, building the snapshot first when there is none.
-Conditional and ranged requests through the catch-all keep the backend's
-status and headers.
-
-The [index reads](src/index/read/index.rs) log
-`Served page from catalog index` for derived pages and `Indexed item lookup`
-for ID lookups at debug level.
-
-The [HTTP tests](tests/http/pipeline/virtual_libraries.rs) load a catalog
-from two mock servers and check which later requests reach them. Run them
-with this command from the repository root.
-
-```sh
-cargo test -p jellyswarrm-proxy --lib http_tests::pipeline::virtual_libraries
-```
-
-For the module layout, see [Proxy architecture](ARCHITECTURE.md).
+| Log message | Meaning |
+|---|---|
+| `Planned the library index` | Which account reads which library |
+| `Updated the library index` | What was read, and with how many requests |
+| `The library index misses changes. Reading the library again` | The number of items did not fit, twice in a row |
+| `Read a listing from the backend that the library index does not hold` | The copies could not answer a request |
+| `The library index broke down. Starting it again soon` | A bug, with its panic message above. Reads go to the servers meanwhile. |
+| `Served page from catalog index` (debug) | A listing answered another request than its own |

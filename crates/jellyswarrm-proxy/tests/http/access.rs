@@ -6,7 +6,7 @@ use wiremock::{
 };
 
 /// Give the second viewer an account on the first server only.
-async fn map_other_viewer(f: &Fixture) {
+pub(super) async fn map_other_viewer(f: &Fixture) {
     let allowed = f
         .state
         .media_storage

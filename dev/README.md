@@ -216,3 +216,25 @@ Jellyfin state is stored in `dev/data/jellyfin-*`. Seerr state is stored in the
 Compose-managed `seerr-config` volume. `just down` preserves both; `just reset`
 removes only the Jellyfin state and runs initialization again. Tracked media and
 Seerr state are preserved by both commands.
+
+## Large-scale IMDb dummy-media setup (no real media)
+
+If you want to test or benchmark Jellyswarrm against many Jellyfin instances and
+large libraries (from 3,000 items up to the full IMDb catalogue across 50 servers)
+without any real media files, use the standalone seeder in
+[`tools/jellyfin-seeder/`](../tools/jellyfin-seeder/README.md):
+
+```bash
+just seeder-plan full
+just seeder-create full
+just seeder-proxy
+```
+
+Pass another profile (`smoke`, `small`, `medium`, `large`, `extreme`) for smaller
+runs, or set `SEEDER_DATA_DIR=/mnt/1tb/jellyfin-seeder` to store generated media
+and Jellyfin databases on a larger disk.
+
+The seeder hardlinks a single tiny FFmpeg-generated black MP4 (or `.disc`
+placeholders), generates local XML NFOs from official IMDb datasets, provisions
+the Jellyfin instances via API, and exports a ready-to-use `jellyswarrm.toml`,
+`jellyswarrm.dev.toml`, and `servers.json`.

@@ -16,7 +16,7 @@ use crate::{
     libraries::service::VirtualLibraryResolution,
     media::{
         grouping::{merge_media_group, TaggedMediaItem},
-        storage::{Copies, MediaStorageService},
+        storage::{best_per_server, Copies, MediaStorageService},
     },
     protocol::url::remove_query,
     request::ClientRequest,
@@ -26,6 +26,8 @@ use crate::{
 struct RequestedItem {
     id: String,
     aggregate: bool,
+    /// A genre, studio, person or year, which each server returns by `id`.
+    named: bool,
     library_name: Option<String>,
     /// Empty if the caller may use none of them.
     copies: Copies,
@@ -60,11 +62,20 @@ impl RequestedItems {
                 .virtual_library_service
                 .resolve(&id, request.context.access_scope())
                 .await?;
+            let mut named = false;
             let (copies, library_name) = match library {
                 VirtualLibraryResolution::Resolved(library) => {
                     (library.members, Some(library.name))
                 }
-                _ => (media.copies(&id.as_str().into(), viewer).await?, None),
+                _ => {
+                    let entry = media.named_entry(&id.as_str().into()).await?;
+                    named = !entry.is_empty();
+                    let copies = match named {
+                        true => best_per_server(&entry),
+                        false => media.copies(&id.as_str().into(), viewer).await?,
+                    };
+                    (copies, None)
+                }
             };
             let scope = request.context.access_scope();
             let visible = scope.is_some_and(|scope| {
@@ -75,6 +86,7 @@ impl RequestedItems {
             entries.push(RequestedItem {
                 aggregate: library_name.is_none() && group.is_some(),
                 library_name,
+                named,
                 copies: if visible { copies } else { Copies::default() },
                 id,
             });
@@ -226,7 +238,8 @@ impl RequestedItems {
             for source in catalog.sources {
                 for item in source.items.into_items() {
                     let server = source.server.clone();
-                    fetched.insert(item.id.clone(), TaggedMediaItem { item, server });
+                    let key = (server.id, item.id.clone());
+                    fetched.insert(key, TaggedMediaItem { item, server });
                 }
             }
         }
@@ -239,15 +252,20 @@ impl RequestedItems {
                 .copies
                 .iter()
                 .filter_map(|member| {
-                    fetched
-                        .get(member.mapping.virtual_media_id.as_str())
-                        .cloned()
+                    let id = match entry.named {
+                        true => &entry.id,
+                        false => member.mapping.virtual_media_id.as_str(),
+                    };
+                    fetched.get(&(member.server.id, id.to_owned())).cloned()
                 })
                 .collect::<Vec<_>>();
             if members.is_empty() {
                 continue;
             }
-            if let Some(name) = entry.library_name {
+            if entry.named {
+                // Copies come in order of preference.
+                items.push(members.swap_remove(0).item.into());
+            } else if let Some(name) = entry.library_name {
                 items.push(crate::index::library_root::merge_virtual_library_items(
                     members, name, entry.id,
                 )?);

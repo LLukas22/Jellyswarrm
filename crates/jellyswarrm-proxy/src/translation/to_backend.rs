@@ -15,7 +15,8 @@ use crate::{
         url::{
             contains_id, join_server_url, matches_case_insensitive, path_media_ids,
             path_media_source, rewrite_path, selected_media_source, strip_url_prefix,
-            API_KEY_QUERY_TAGS, MEDIA_ID_QUERY_TAGS, USER_ID_PATH_TAGS, USER_ID_QUERY_TAGS,
+            API_KEY_QUERY_TAGS, MEDIA_ID_QUERY_TAGS, NAMED_ENTRY_QUERY_TAGS, USER_ID_PATH_TAGS,
+            USER_ID_QUERY_TAGS,
         },
     },
     request::caller::AuthorizedTarget,
@@ -115,6 +116,9 @@ impl Translator {
         let mut pairs = Vec::new();
         for (key, value) in url.query_pairs() {
             let translated = match target.session() {
+                _ if matches_case_insensitive(&key, NAMED_ENTRY_QUERY_TAGS) => {
+                    self.backend_entry_list(target, &value).await?
+                }
                 _ if matches_case_insensitive(&key, MEDIA_ID_QUERY_TAGS) => {
                     self.backend_media_list(target, &value).await?
                 }
@@ -179,6 +183,34 @@ impl Translator {
             let media = self.backend_media(target, id).await?;
             known |= media.is_some();
             backend_ids.push(media.unwrap_or_else(|| id.to_owned()));
+        }
+        Ok(known.then(|| backend_ids.join(",")))
+    }
+
+    /// A server that spells a name in two ways has two entries for it, and its
+    /// titles belong to either.
+    async fn backend_entry_list(
+        &self,
+        target: &AuthorizedTarget,
+        ids: &str,
+    ) -> Result<Option<String>, sqlx::Error> {
+        let (server, scope) = (target.server().id, target.access_scope());
+        if scope.is_some_and(|scope| !scope.allows(server)) {
+            return Ok(None);
+        }
+        let mut known = false;
+        let mut backend_ids = Vec::new();
+        for id in ids.split(',').map(str::trim).filter(|id| !id.is_empty()) {
+            let copies = self.libraries.copies(&id.into(), scope).await?;
+            let before = backend_ids.len();
+            let on_server = copies.iter().filter(|copy| copy.server.id == server);
+            backend_ids
+                .extend(on_server.map(|copy| copy.mapping.original_media_id.as_str().to_owned()));
+            if backend_ids.len() == before {
+                backend_ids.push(id.to_owned());
+            } else {
+                known = true;
+            }
         }
         Ok(known.then(|| backend_ids.join(",")))
     }

@@ -4,12 +4,14 @@ pub(crate) mod sources;
 #[cfg(test)]
 mod tests;
 use anyhow::anyhow;
+use http::StatusCode;
 use serde_json::Value;
 
 use crate::{
     details::sources::{merge_media_detail, normalize_detail_member, DetailMergeContext},
     error::ApplicationError,
     libraries::service::{ResolvedVirtualLibrary, VirtualLibraryResolution},
+    media::storage::{Copies, MappedMember},
     protocol::url::{contains_id, ensure_query_list_values},
     request::ClientRequest,
     servers::Server,
@@ -58,11 +60,12 @@ pub(crate) async fn get_item_detail(
     let (mut response, server) = match answer {
         Ok(response) => (response, target.server().clone()),
         Err(error) if error.allows_detail_fallback() => {
-            let Some(library) = resolve_library(state, &input, library_id).await? else {
-                return Err(error);
+            let members = match resolve_library(state, &input, library_id).await? {
+                Some(library) => library.members,
+                None => entry_copies(state, &input, library_id, &error).await?,
             };
             let failed = (target.server(), failed_id.as_deref());
-            fetch_from_other_member(state, &input, &request, library, failed)
+            fetch_from_other_member(state, &input, &request, &members, failed)
                 .await?
                 .ok_or(error)?
         }
@@ -118,16 +121,37 @@ async fn resolve_library(
     })
 }
 
+/// A server can delete a genre, studio, person or year that others still have.
+/// Returns the caller's copies of it if that is what the `error` can mean.
+async fn entry_copies(
+    state: &Services,
+    input: &ClientRequest,
+    id: Option<&str>,
+    error: &ApplicationError,
+) -> Result<Copies, ApplicationError> {
+    let (Some(id), Some(scope)) = (id, input.context.access_scope()) else {
+        return Ok(Copies::default());
+    };
+    if !matches!(error, ApplicationError::UpstreamStatus(status) if *status == StatusCode::NOT_FOUND)
+    {
+        return Ok(Copies::default());
+    }
+    let copies = state.media_storage.named_entry(&id.into()).await?;
+    let copies = copies.iter();
+    let copies = copies.filter(|copy| scope.allows(copy.server.id));
+    Ok(copies.cloned().collect())
+}
+
 /// Visibility can change after a root refresh, or a client may open a saved ID
 /// first. Any other member the caller may use describes the library as well.
 async fn fetch_from_other_member(
     state: &Services,
     input: &ClientRequest,
     request: &reqwest::Request,
-    library: ResolvedVirtualLibrary,
+    members: &[MappedMember],
     (failed_server, failed_id): (&Server, Option<&str>),
 ) -> Result<Option<(Value, Server)>, ApplicationError> {
-    let mut members: Vec<_> = library.members.iter().collect();
+    let mut members: Vec<_> = members.iter().collect();
     members.sort_by(|a, b| b.compare_route(a));
     for member in members {
         let id = member.mapping.original_media_id.as_str();

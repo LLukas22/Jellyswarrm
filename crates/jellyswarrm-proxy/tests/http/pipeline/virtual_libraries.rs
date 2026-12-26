@@ -929,7 +929,7 @@ async fn indexed_filters2_and_facet_queries_use_translated_ids_and_stream_langua
     )
     .await;
     let modern = catalog(&f, "/Items/Filters2?IncludeItemTypes=Movie").await;
-    assert_eq!(modern["Genres"].as_array().unwrap().len(), 2);
+    assert_eq!(modern["Genres"].as_array().unwrap().len(), 1);
     assert_eq!(modern["AudioLanguages"].as_array().unwrap().len(), 2);
     assert_eq!(modern["SubtitleLanguages"][0]["Value"], "spa");
     let item = &all["Items"][0];
@@ -940,6 +940,8 @@ async fn indexed_filters2_and_facet_queries_use_translated_ids_and_stream_langua
         .unwrap()
         .iter()
         .any(|g| g["Id"] == genre));
+    let query = format!("/Items?Recursive=true&IncludeItemTypes=Movie&GenreIds={genre}");
+    assert_eq!(catalog(&f, &query).await["TotalRecordCount"], 2);
     let language = item["MediaStreams"][0]["Language"].as_str().unwrap();
     let query = format!(
         "/Items?Recursive=true&IncludeItemTypes=Movie&GenreIds={genre}\

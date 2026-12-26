@@ -258,6 +258,10 @@ pub(crate) static MEDIA_ID_PATH_TAGS: &[&str] = &[
 ];
 
 // Image Tag values are opaque cache tokens, not media identities.
+/// Filters by genre, studio and person, which are one entry on all servers. They
+/// are among [`MEDIA_ID_QUERY_TAGS`] too.
+pub(crate) const NAMED_ENTRY_QUERY_TAGS: &[&str] = &["GenreIds", "StudioIds", "PersonIds"];
+
 pub(crate) static MEDIA_ID_QUERY_TAGS: &[&str] = &[
     "AlbumId",
     "AlbumIds",

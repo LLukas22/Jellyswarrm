@@ -121,18 +121,18 @@ async fn read_derived(
     read_projection(state, request, query, projection).await
 }
 
-/// Series detail and single-channel/genre guides identify one upstream item.
+/// Series detail and single-channel guides identify one upstream item.
 /// Query only its owning server so unrelated programs cannot enter the result.
 pub(crate) async fn get_live_tv_programs(
     state: &Services,
     preprocessed: ClientRequest,
 ) -> Result<CatalogResponse, ApplicationError> {
     let url = preprocessed.http.url();
-    let single_scoped_id = url.query_pairs().any(|(key, value)| {
-        (key.eq_ignore_ascii_case("ChannelIds") || key.eq_ignore_ascii_case("GenreIds"))
+    let one_channel = url.query_pairs().any(|(key, value)| {
+        key.eq_ignore_ascii_case("ChannelIds")
             && value.split(',').filter(|id| !id.trim().is_empty()).count() == 1
     });
-    if has_query_key(url, &["LibrarySeriesId"]) || single_scoped_id {
+    if has_query_key(url, &["LibrarySeriesId"]) || one_channel {
         owner_answer(state, preprocessed).await
     } else {
         get_catalog(state, preprocessed).await

@@ -64,7 +64,7 @@ use hyper::body::Bytes;
 use jellyswarrm_catalog::{
     CatalogQuery, ItemStore, Pagination, RawPage, ScopeKeys, SearchRequest, StoredListing,
 };
-use jellyswarrm_media::ServerId;
+use jellyswarrm_media::{NamedKind, ServerId};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -77,7 +77,7 @@ use crate::{
         shared::{SharedListing, SharedListings, View, Viewed},
     },
     indexer::{Followed, Indexer, Topic},
-    protocol::url::matches_case_insensitive,
+    protocol::url::{matches_case_insensitive, query_list},
     services::Services,
 };
 
@@ -432,6 +432,15 @@ impl Snapshot {
     }
 }
 
+/// The kind of the genres in the filters of a listing: Jellyfin looks for music
+/// genres if the listing is limited to one type of music.
+fn listed_genres(url: &url::Url) -> NamedKind {
+    match query_list(url, "IncludeItemTypes").as_slice() {
+        [kind] if !kind.eq_ignore_ascii_case("AudioBook") => NamedKind::genre_of(kind),
+        _ => NamedKind::Genre,
+    }
+}
+
 /// Stop charging evicted listings to the budget, then drop them outside any
 /// cache lock. Readers may still hold them.
 fn release(snapshots: impl IntoIterator<Item = Arc<Snapshot>>) {
@@ -593,6 +602,10 @@ impl CatalogSnapshots {
             .path_segments()
             .and_then(Iterator::last)
             .is_some_and(|path| matches_case_insensitive(path, &["Filters", "Filters2"]));
+        let genres = match filters {
+            true => listed_genres(request.url()),
+            false => NamedKind::Genre,
+        };
         let identity = self.document_identity(&state.indexer, &request, target);
         let cached = identity.and_then(|identity| self.document(identity));
         let hit = cached.is_some();
@@ -605,7 +618,9 @@ impl CatalogSnapshots {
         let mut payload: serde_json::Value =
             serde_json::from_str(&document).map_err(ApplicationError::InvalidUpstreamJson)?;
         let translation = &state.translation;
-        translation.to_client(&mut payload, server, token).await?;
+        translation
+            .genres_to_client(&mut payload, server, token, genres)
+            .await?;
         // An incomplete playable detail cannot establish the resume position.
         let folder = matches!(
             payload["Type"].as_str(),

@@ -105,6 +105,99 @@ impl MediaKind {
     }
 }
 
+/// The things Jellyfin identifies by their name alone. The same name is the same
+/// entry on every server, so these share one ID ([`NamedEntry`]).
+///
+/// `MusicArtist` is left out on purpose, although Jellyfin finds artists by name
+/// too. Copies of an artist are already merged by their MusicBrainz ID
+/// ([`MediaKind::MusicArtist`]), which tells two artists of the same name apart.
+/// Songs and albums link to their artists by name and ID only, so merging by name
+/// could not, and one artist would get two competing identities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum NamedKind {
+    Genre,
+    MusicGenre,
+    Studio,
+    Person,
+    Year,
+}
+
+impl NamedKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Genre => "genre",
+            Self::MusicGenre => "musicgenre",
+            Self::Studio => "studio",
+            Self::Person => "person",
+            Self::Year => "year",
+        }
+    }
+
+    /// The kind of items with this `Type`.
+    pub fn from_type(name: &str) -> Option<Self> {
+        match name {
+            "Genre" => Some(Self::Genre),
+            "MusicGenre" => Some(Self::MusicGenre),
+            "Studio" => Some(Self::Studio),
+            "Person" => Some(Self::Person),
+            "Year" => Some(Self::Year),
+            _ => None,
+        }
+    }
+
+    pub fn from_item_kind(kind: &BaseItemKind) -> Option<Self> {
+        Self::from_type(kind.as_str())
+    }
+
+    /// The kind of the genres that an item of this `Type` lists.
+    pub fn genre_of(item: &str) -> Self {
+        const MUSIC: [&str; 5] = [
+            "Audio",
+            "AudioBook",
+            "MusicAlbum",
+            "MusicArtist",
+            "MusicVideo",
+        ];
+        if MUSIC.iter().any(|music| music.eq_ignore_ascii_case(item)) {
+            Self::MusicGenre
+        } else {
+            Self::Genre
+        }
+    }
+}
+
+/// What a genre, studio, person or year is, whichever server names it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct NamedEntry {
+    pub kind: NamedKind,
+    /// Equal for all spellings that are one entry on a Jellyfin server.
+    pub key: String,
+}
+
+impl NamedEntry {
+    /// `None` if nothing is left of the name. Jellyfin derives an entry's ID from
+    /// the folder it would keep the entry in, so names that lead to the same
+    /// folder are the same entry, such as "Warner Bros." and "Warner Bros".
+    pub fn new(kind: NamedKind, name: &str) -> Option<Self> {
+        let key: String = Self::key_of(name).collect();
+        (!key.is_empty()).then_some(Self { kind, key })
+    }
+
+    /// Whether two names of the same kind are one entry. Allocates nothing, for
+    /// comparing the names of a whole library.
+    pub fn same_name(left: &str, right: &str) -> bool {
+        let mut key = Self::key_of(left).peekable();
+        left == right || (key.peek().is_some() && key.eq(Self::key_of(right)))
+    }
+
+    fn key_of(name: &str) -> impl Iterator<Item = char> + '_ {
+        let invalid = |c: char| c < ' ' || "\"<>|:*?\\/".contains(c);
+        let folder = name.trim_matches(move |c: char| invalid(c) || c.is_whitespace());
+        let folder = folder.trim_end_matches('.').chars();
+        folder.flat_map(move |c| if invalid(c) { ' ' } else { c }.to_lowercase())
+    }
+}
+
 /// Only provider identities or numbered children of a matched series can
 /// authorize cross-server substitution. Titles alone never establish identity.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]

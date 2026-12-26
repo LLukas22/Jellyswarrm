@@ -3,6 +3,8 @@ use std::str::FromStr;
 
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
+use jellyswarrm_media::NamedKind;
+
 use crate::persistence::MIGRATOR;
 
 use super::{inventory::Evidence, *};
@@ -1761,7 +1763,10 @@ async fn batched_mappings_match_single_mappings_and_skip_existing_ones() {
         "00000000000000000000000000000002",
         "00000000000000000000000000000003",
     ];
-    let wanted = || ids.map(jellyswarrm_media::normalize_media_id).into();
+    let wanted = || {
+        ids.map(|id| (jellyswarrm_media::normalize_media_id(id), None))
+            .into()
+    };
     let found = service.virtual_media_ids(wanted(), &server).await.unwrap();
     assert_eq!(
         found.created.iter().collect::<Vec<_>>(),
@@ -1804,10 +1809,156 @@ async fn batched_mappings_match_single_mappings_and_skip_existing_ones() {
         .unwrap();
     assert_eq!(count, 3);
     // A page of a scan must not displace the IDs clients ask for.
-    let page = (0..=500).map(|id| format!("scan-{id}")).collect();
+    let page = (0..=500).map(|id| (format!("scan-{id}"), None)).collect();
     other.virtual_media_ids(page, &server).await.unwrap();
     other.virtual_ids.run_pending_tasks().await;
     assert_eq!(other.virtual_ids.entry_count(), 3);
+}
+
+/// Look up what `server` calls these entries, as translation does.
+async fn named(
+    service: &MediaStorageService,
+    server: &Server,
+    entries: &[(&str, NamedKind, &str)],
+) -> Vec<String> {
+    let wanted = entries
+        .iter()
+        .map(|(id, kind, name)| ((*id).to_owned(), NamedEntry::new(*kind, name)));
+    let found = service.virtual_media_ids(wanted.collect(), server).await;
+    let found = found.unwrap();
+    let ids = entries.iter().map(|(id, ..)| found.get(id).unwrap());
+    ids.map(str::to_owned).collect()
+}
+
+#[tokio::test]
+async fn an_entry_has_one_id_for_all_spellings_and_servers() {
+    use NamedKind::*;
+    let (pool, service) = migrated_service().await;
+    let first = create_test_server_with_url(&pool, "http://first:8096").await;
+    let second = create_test_server_with_url(&pool, "http://second:8096").await;
+    let entries = [
+        ("drama", Genre, "Drama"),
+        ("music", MusicGenre, "Drama"),
+        ("comedy", Genre, "Comédie"),
+        ("warner", Studio, "Warner Bros."),
+    ];
+    let ids = named(&service, &first, &entries).await;
+    assert_eq!(ids.iter().collect::<HashSet<_>>().len(), 4);
+    let others = [
+        ("d1", Genre, "drama"),
+        ("d2", Genre, "DRAMA."),
+        ("c", Genre, "COMÉDIE"),
+        ("w", Studio, "Warner Bros"),
+    ];
+    let same = named(&service, &second, &others).await;
+    assert_eq!(same, [&ids[0], &ids[0], &ids[2], &ids[3]].map(Clone::clone));
+
+    // Every copy also keeps its own ID, which stands for nothing else.
+    let shared = VirtualItemId::from(ids[0].as_str());
+    assert!(service.item(&shared).await.unwrap().is_none());
+    let copies = service.copies(&shared, None).await.unwrap();
+    assert_eq!(copies.len(), 3);
+    for copy in copies.iter() {
+        let own = &copy.mapping.virtual_media_id;
+        assert_ne!(own, &shared);
+        assert_eq!(service.copies(own, None).await.unwrap().len(), 1);
+        assert!(service.named_entry(own).await.unwrap().is_empty());
+    }
+    assert_eq!(best_per_server(&copies).len(), 2);
+
+    // The ID outlives the servers.
+    for server in [&first, &second] {
+        let delete = sqlx::query("DELETE FROM servers WHERE id = ?");
+        let delete = delete.bind(server.id.as_i64()).execute(&pool);
+        delete.await.unwrap();
+        crate::persistence::epochs::SERVERS.bump();
+    }
+    assert!(service.copies(&shared, None).await.unwrap().is_empty());
+    let third = create_test_server_with_url(&pool, "http://third:8096").await;
+    assert_eq!(named(&service, &third, &entries).await, ids);
+    assert_no_foreign_key_violations(&pool).await;
+}
+
+#[tokio::test]
+async fn an_item_is_linked_once_when_a_document_first_names_it() {
+    let (pool, service) = migrated_service().await;
+    let server = create_test_server(&pool).await;
+    let own = service.virtual_media_id("genre", &server).await.unwrap();
+    assert!(service
+        .named_entry(&own.as_str().into())
+        .await
+        .unwrap()
+        .is_empty());
+    let entry = [("genre", NamedKind::Genre, "Drama")];
+    let shared = named(&service, &server, &entry).await;
+    assert_ne!(shared[0], own);
+    // Also for a document that does not name it, and in another process.
+    let other = MediaStorageService::new(pool.clone());
+    for service in [&service, &other] {
+        let known = service.virtual_media_id("genre", &server).await.unwrap();
+        assert_eq!(shared, [known]);
+    }
+    let copies = service.copies(&own.as_str().into(), None).await.unwrap();
+    assert_eq!(copies[0].mapping.virtual_media_id.as_str(), own);
+
+    // Known entries need no write, nor the database at all once they are cached.
+    let changes = "SELECT total_changes()";
+    let before: i64 = sqlx::query_scalar(changes).fetch_one(&pool).await.unwrap();
+    let renamed = [("genre", NamedKind::Genre, "Tragedy")];
+    let fresh = MediaStorageService::new(pool.clone());
+    assert_eq!(named(&fresh, &server, &renamed).await, shared);
+    let after: i64 = sqlx::query_scalar(changes).fetch_one(&pool).await.unwrap();
+    assert_eq!(before, after);
+    pool.close().await;
+    assert_eq!(named(&fresh, &server, &entry).await, shared);
+}
+
+#[tokio::test]
+async fn a_cached_id_follows_a_link_from_a_scan_or_a_slower_lookup() {
+    let (pool, service) = migrated_service().await;
+    let server = create_test_server(&pool).await;
+    let own = service.virtual_media_id("genre", &server).await.unwrap();
+    let key = format!("genre|{}", server.id);
+    let stale = service.virtual_ids.get(&key).await.unwrap();
+    assert_eq!(stale.id, own);
+    let mut page: NamedIds = (0..=500).map(|id| (format!("scan-{id}"), None)).collect();
+    page.insert("genre".into(), NamedEntry::new(NamedKind::Genre, "Drama"));
+    let found = service.virtual_media_ids(page, &server).await.unwrap();
+    let shared = found.get("genre").unwrap();
+    assert_ne!(shared, own);
+    let known = || service.virtual_media_id("genre", &server);
+    assert_eq!(known().await.unwrap(), shared);
+    service.remember_virtual_id("genre", &server, &stale).await;
+    assert_eq!(known().await.unwrap(), shared);
+}
+
+#[tokio::test]
+async fn servers_that_name_an_entry_at_the_same_time_share_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = SqliteConnectOptions::new()
+        .filename(dir.path().join("test.db"))
+        .create_if_missing(true)
+        .foreign_keys(true)
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);
+    let pool = SqlitePoolOptions::new().connect_with(options).await;
+    let pool = pool.unwrap();
+    MIGRATOR.run(&pool).await.unwrap();
+    let mut tasks = tokio::task::JoinSet::new();
+    for n in 0..8 {
+        let server = create_test_server_with_url(&pool, &format!("http://s{n}:8096")).await;
+        for _ in 0..2 {
+            let (server, service) = (server.clone(), MediaStorageService::new(pool.clone()));
+            tasks.spawn(async move {
+                named(&service, &server, &[("p", NamedKind::Person, "An Actor")]).await
+            });
+        }
+    }
+    let ids: HashSet<_> = tasks.join_all().await.into_iter().collect();
+    assert_eq!(ids.len(), 1);
+    let service = MediaStorageService::new(pool);
+    let shared = ids.into_iter().next().unwrap().remove(0);
+    let copies = service.copies(&shared.into(), None).await.unwrap();
+    assert_eq!(copies.len(), 8);
 }
 
 #[tokio::test]

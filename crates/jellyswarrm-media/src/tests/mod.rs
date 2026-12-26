@@ -1,5 +1,5 @@
 //! Verify media serialization and deserialization against representative payloads.
-use crate::{BaseItemKind, ItemsResponseWithCount, MediaItem, MediaSource};
+use crate::{BaseItemKind, ItemsResponseWithCount, MediaItem, MediaSource, NamedEntry, NamedKind};
 use serde_json::{json, Value};
 use std::fs;
 
@@ -208,4 +208,25 @@ fn person_fixture_preserves_kind_and_name() {
     let person: MediaItem = fixture("person");
     assert_eq!(person.item_type, BaseItemKind::Person);
     assert_eq!(person.name.as_deref(), Some("Jared Harris"));
+}
+
+#[test]
+fn names_that_jellyfin_keeps_in_one_folder_are_one_entry() {
+    let key = |name| NamedEntry::new(NamedKind::Studio, name).map(|entry| entry.key);
+    for (name, expected) in [
+        ("Warner Bros.", "warner bros"),
+        (" Warner Bros ", "warner bros"),
+        ("COMÉDIE", "comédie"),
+        ("Sci-Fi/Fantasy", "sci-fi fantasy"),
+        ("a\"<>|:*?\\/\u{1}b", "a          b"),
+        ("...And Justice", "...and justice"),
+    ] {
+        assert_eq!(key(name).as_deref(), Some(expected), "{name}");
+        assert!(NamedEntry::same_name(name, expected), "{name}");
+    }
+    for name in ["", "  ", "...", "?/", "\u{1}"] {
+        assert_eq!(key(name), None, "{name:?}");
+        assert!(!NamedEntry::same_name(name, "."), "{name:?}");
+    }
+    assert!(!NamedEntry::same_name("Drama", "Dramas"));
 }

@@ -1,6 +1,8 @@
 //! Define media grouping and deduplication rules, separate from catalog-fetching workflows.
 use std::collections::{HashMap, HashSet};
 
+use serde_json::Value;
+
 use super::disjoint::DisjointSets;
 use crate::{
     protocol::body::fields,
@@ -8,7 +10,8 @@ use crate::{
 };
 use jellyswarrm_catalog::{CatalogItem, ItemPresentation};
 use jellyswarrm_media::{
-    merge_playback_user_data, BaseItemKind, MediaAlias, MediaItem, MediaKind, VirtualItemId,
+    merge_playback_user_data, BaseItemKind, MediaAlias, MediaItem, MediaKind, NamedEntry,
+    VirtualItemId,
 };
 
 #[derive(Debug, Clone)]
@@ -223,6 +226,10 @@ pub(crate) fn merge_media_group(
         );
     }
 
+    for copy in &members {
+        merge_genres(&mut best.item, &copy.item);
+    }
+
     best.item.id = group_id.to_string();
     if let Some(data) = &mut best.item.user_data {
         data.item_id = Some(group_id.to_string());
@@ -232,6 +239,33 @@ pub(crate) fn merge_media_group(
         best.item.media_source_count = Some(media_source_count);
     }
     (best.item, best_index)
+}
+
+/// Add the genres that only `copy` has, so that the title is found by them.
+fn merge_genres(item: &mut MediaItem, copy: &MediaItem) {
+    let same_name = |left: &Value, right: &Value| match (left.as_str(), right.as_str()) {
+        (Some(left), Some(right)) => NamedEntry::same_name(left, right),
+        _ => left == right,
+    };
+    let same_id = |left: &Value, right: &Value| left["Id"] == right["Id"];
+    type Same<'a> = &'a dyn Fn(&Value, &Value) -> bool;
+    for (field, same) in [
+        ("Genres", &same_name as Same<'_>),
+        ("GenreItems", &same_id as Same<'_>),
+    ] {
+        let genres = copy.extra.get(field).and_then(Value::as_array);
+        let Some(genres) = genres.filter(|genres| !genres.is_empty()) else {
+            continue;
+        };
+        let known = item.extra.entry(field.to_owned());
+        if let Value::Array(known) = known.or_insert_with(|| Value::Array(Vec::new())) {
+            for genre in genres {
+                if !known.iter().any(|known| same(known, genre)) {
+                    known.push(genre.clone());
+                }
+            }
+        }
+    }
 }
 
 fn label_duplicate_group(group: Vec<TaggedMediaItem>) -> Vec<CatalogItem> {

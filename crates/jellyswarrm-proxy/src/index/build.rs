@@ -28,7 +28,10 @@ use crate::{
         sources::{Combine, Sources},
     },
     indexer::blocking,
-    media::storage::ReconciliationGeneration,
+    media::{
+        scope::{MediaScopeKind, WHOLE_CATALOG},
+        storage::ReconciliationGeneration,
+    },
     request::ClientRequest,
     services::Services,
 };
@@ -49,6 +52,12 @@ pub(super) async fn listing(
         Combine::Copies { scope, show } => {
             let deduplicate = state.deduplicate_media_enabled().await;
             policy.reconcile_playback = deduplicate;
+            // A genre or person opened as a folder is only a part of the servers
+            // that this scope covers. It must not count as a list of all they have.
+            let in_folder = sources.targets.iter().any(|target| target.parent.is_some());
+            if in_folder && *scope == MediaScopeKind::Catalog.key(WHOLE_CATALOG) {
+                policy.inventory_types.clear();
+            }
             merging = Some(Merging {
                 scope: scope.clone(),
                 deduplicate,
@@ -114,12 +123,17 @@ pub(super) async fn build(
     let mut items = ItemList::new(state.catalog_snapshots.store.clone());
     // Sorting and indexing can take seconds on large inventories.
     blocking(move || {
+        let repeated = merge::repeated_entries(&sources);
         let rows = sources
             .into_iter()
-            .map(|source| {
+            .zip(repeated)
+            .map(|(source, repeated)| {
                 let start = items.len();
                 items.append(source.items.list);
-                (start..).zip(source.items.keys).collect()
+                (start..)
+                    .zip(source.items.keys)
+                    .filter(|(position, _)| !repeated.contains(&(position - start)))
+                    .collect()
             })
             .collect();
         let rows = interleave_sources(rows, |(_, key): &(_, SortKey)| key.is_live_tv_view());

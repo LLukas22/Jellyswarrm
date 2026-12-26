@@ -28,7 +28,7 @@ async fn filter_routes_union_options_and_translate_filter_ids() {
     for (index, upstream) in f.upstreams.iter().enumerate() {
         Mock::given(method("GET")).and(path("/Items/Filters"))
             .and(query_param("ParentId", LIBRARY_ID))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"Genres":[format!("Genre {index}"),"Shared"],"Tags":[format!("tag-{index}")],"Years":[2025+index],"OfficialRatings":["PG"]})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"Genres":[format!("Genre {index}"),(["Shared","shared"][index]),(["Drama","Drama."][index])],"Tags":[format!("tag-{index}")],"Years":[2025+index],"OfficialRatings":["PG"]})))
             .mount(upstream).await;
         Mock::given(method("GET")).and(path("/Items/Filters2"))
             .and(query_param("ParentId", LIBRARY_ID))
@@ -40,20 +40,23 @@ async fn filter_routes_union_options_and_translate_filter_ids() {
         &format!("/Items/Filters?ParentId={library}&UserId={}", f.user.id),
     )
     .await;
-    assert_eq!(legacy["Genres"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        legacy["Genres"],
+        json!(["Genre 0", "Shared", "Drama", "Genre 1", "Drama."])
+    );
     assert_eq!(legacy["Tags"].as_array().unwrap().len(), 2);
     assert_eq!(legacy["OfficialRatings"], json!(["PG"]));
     let modern = catalog(&f, &format!("/Items/Filters2?ParentId={library}")).await;
     let genres = modern["Genres"].as_array().unwrap();
     assert_eq!(genres.len(), 2);
     for genre in genres {
-        assert!(f
+        assert!(!f
             .state
             .media_storage
-            .item(&genre["Id"].as_str().unwrap().into())
+            .named_entry(&genre["Id"].as_str().unwrap().into())
             .await
             .unwrap()
-            .is_some());
+            .is_empty());
     }
     // A failed backend does not make the other member's options disappear.
     Mock::given(path("/Items/Filters2"))

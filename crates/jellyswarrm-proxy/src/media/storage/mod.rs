@@ -1,6 +1,6 @@
 //! Own persisted media storage, its caches, and narrow mapping/version/inventory exports.
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
     time::Duration,
 };
@@ -12,7 +12,9 @@ use crate::domain::ids::BackendItemId;
 use crate::domain::security::generate_token;
 use crate::persistence::epochs::EpochCache;
 use crate::servers::storage::Server;
-use jellyswarrm_media::{MediaAlias, MediaKind, MediaObservation, ServerId, VirtualItemId};
+use jellyswarrm_media::{
+    MediaAlias, MediaKind, MediaObservation, NamedEntry, ServerId, VirtualItemId,
+};
 use moka::future::Cache;
 
 mod models;
@@ -25,11 +27,21 @@ pub(crate) use models::{
 /// The backend items behind one virtual ID.
 pub(crate) type Copies = Arc<[MappedMember]>;
 
+/// The preferred copy on each server, best server first. A server that spells a
+/// name in two ways has two copies of that entry.
+pub(crate) fn best_per_server(copies: &[MappedMember]) -> Copies {
+    let mut copies = copies.to_vec();
+    copies.sort_by(|a, b| b.compare_route(a));
+    let mut servers = HashSet::new();
+    copies.retain(|copy| servers.insert(copy.server.id));
+    copies.into()
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct MediaStorageService {
     pool: SqlitePool,
     /// Virtual IDs by backend ID and server, for the documents clients ask for.
-    virtual_ids: Cache<String, String>,
+    virtual_ids: Cache<String, VirtualId>,
     media_version_reconciliation: Arc<tokio::sync::Mutex<()>>,
     /// Reconciliation generations handed out from a block reserved in the
     /// persistent clock, so starting a scan does not write.
@@ -38,6 +50,7 @@ pub(crate) struct MediaStorageService {
     /// rows never change, but deleting a server deletes its mappings and the
     /// joined server rows can change, so these follow the server registry.
     items: EpochCache<String, Copies>,
+    named_entries: EpochCache<String, Copies>,
     version_groups: EpochCache<String, Option<MediaVersionGroup>>,
     version_members: EpochCache<(i64, Option<String>), Copies>,
     source_routes: EpochCache<(i64, String), Option<MediaMapping>>,
@@ -56,6 +69,10 @@ const GENERATION_BLOCK: i64 = 4096;
 
 const MAPPING_DOMAINS: &[&crate::persistence::epochs::Epoch] =
     &[&crate::persistence::epochs::SERVERS];
+const NAMED_ENTRY_DOMAINS: &[&crate::persistence::epochs::Epoch] = &[
+    &crate::persistence::epochs::SERVERS,
+    &crate::persistence::epochs::NAMED_ENTRIES,
+];
 const VERSION_DOMAINS: &[&crate::persistence::epochs::Epoch] = &[
     &crate::persistence::epochs::SERVERS,
     &crate::persistence::epochs::MEDIA_VERSIONS,
@@ -63,6 +80,8 @@ const VERSION_DOMAINS: &[&crate::persistence::epochs::Epoch] = &[
 
 mod inventory;
 mod mappings;
+pub(crate) use mappings::NamedIds;
+use mappings::VirtualId;
 mod versions;
 
 impl MediaStorageService {
@@ -76,6 +95,7 @@ impl MediaStorageService {
             media_version_reconciliation: Arc::new(tokio::sync::Mutex::new(())),
             generations: Arc::default(),
             items: EpochCache::new(MAPPING_DOMAINS, 100_000, IDLE),
+            named_entries: EpochCache::new(NAMED_ENTRY_DOMAINS, 50_000, IDLE),
             version_groups: EpochCache::new(VERSION_DOMAINS, 100_000, IDLE),
             version_members: EpochCache::new(VERSION_DOMAINS, 50_000, IDLE),
             source_routes: EpochCache::new(VERSION_DOMAINS, 50_000, IDLE),

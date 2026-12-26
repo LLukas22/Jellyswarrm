@@ -47,6 +47,7 @@ mod latency;
 mod live_tv;
 mod management;
 mod mutations;
+mod named_entries;
 mod pipeline;
 mod preferences;
 mod resources;

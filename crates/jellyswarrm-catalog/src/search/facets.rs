@@ -1,9 +1,9 @@
-//! Genre IDs are client IDs after translation. Keep source-specific IDs
-//! distinct even when two libraries use the same display name.
+//! Genre IDs are client IDs after translation, so a genre has the same one on all
+//! servers, however they spell it.
 use super::{MediaItem, Title};
-use jellyswarrm_media::normalize_media_id;
+use jellyswarrm_media::{normalize_media_id, NamedEntry};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 #[derive(PartialEq, Eq)]
 pub(super) struct Facets {
@@ -13,11 +13,9 @@ pub(super) struct Facets {
 
 impl Facets {
     pub(super) fn new(item: &MediaItem, merged: bool) -> Option<Box<Self>> {
-        // The representative copy cannot describe every version's streams
-        // or every server's translated genre IDs.
-        if merged || item.media_source_count.is_some_and(|count| count > 1) {
-            return None;
-        }
+        // A merged title lists the genres of all copies, but the representative
+        // copy cannot describe every version's streams.
+        let versions = merged || item.media_source_count.is_some_and(|count| count > 1);
         let genres = item
             .extra
             .get("GenreItems")
@@ -34,7 +32,8 @@ impl Facets {
                     .collect::<Option<Vec<_>>>()
                     .map(Vec::into_boxed_slice)
             });
-        let languages = item.media_streams.as_ref().map(|streams| {
+        let streams = item.media_streams.as_ref().filter(|_| !versions);
+        let languages = streams.map(|streams| {
             streams
                 .iter()
                 .filter_map(|stream| {
@@ -113,7 +112,7 @@ pub(super) fn options<'a>(items: impl Iterator<Item = &'a Title>) -> Option<Valu
         if title
             .genres
             .iter()
-            .any(|g| !names.iter().any(|(name, _)| name.eq_ignore_ascii_case(g)))
+            .any(|g| !names.iter().any(|(name, _)| NamedEntry::same_name(name, g)))
         {
             return None;
         }
@@ -127,6 +126,8 @@ pub(super) fn options<'a>(items: impl Iterator<Item = &'a Title>) -> Option<Valu
             }
         }
     }
+    let mut listed = HashSet::new();
+    genres.retain(|(_, id)| listed.insert(id));
     let languages = |codes: BTreeSet<&str>| {
         codes
             .into_iter()
