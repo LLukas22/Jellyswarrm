@@ -103,7 +103,11 @@ pub(crate) mod as_json {
         targets: Vec<CatalogFetchTarget>,
         skipped: usize,
     ) -> Result<serde_json::Value, ApplicationError> {
-        let combine = Combine::Copies { scope, show: None };
+        let combine = Combine::Copies {
+            scope,
+            show: None,
+            home: None,
+        };
         get_merged(state, preprocessed, targets, skipped, combine).await
     }
 
@@ -135,6 +139,7 @@ pub(crate) mod as_json {
         let combine = Combine::Copies {
             scope: MediaScopeKind::Aggregate.key(&aggregate_id),
             show: Some(aggregate_id),
+            home: None,
         };
         get_merged(state, preprocessed, targets, skipped, combine).await
     }

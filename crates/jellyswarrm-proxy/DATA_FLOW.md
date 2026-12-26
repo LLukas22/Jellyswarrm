@@ -49,7 +49,8 @@ users who browsed in the last ten minutes are rebuilt in the background after a 
 
 **What a user watched** is loaded only for the items on the page. Filters and sorting
 that depend on it, such as "unplayed", load the full history first, because a part of
-it could give wrong results.
+it could give wrong results. Latest does too for users who hide what they have played,
+which is Jellyfin's default.
 
 ## 3. Answering a read
 
@@ -81,7 +82,7 @@ Two rules keep this correct:
 |---|---|
 | Start playback | One copy is chosen: the version the client names, else the one with the resume position, else the server of the previous episode. With `prefer_best_version` the user's last choice or the best version comes next. Otherwise the server with the highest priority plays. |
 | Stream | Goes to the server that was chosen. The client gets a redirect, or the bytes pass through the proxy, depending on the delivery mode. |
-| Report progress | Goes to the server that is playing. |
+| Report progress | Goes to the server that is playing. Jellyfin announces a new position only when playback ends, so an item that is already in Continue Watching takes it from the report. |
 | Mark as watched | Applies to every copy the user can access. For a single version, only to that one. |
 | Remote control, SyncPlay | Stay inside Jellyswarrm, which tells the other clients over their WebSocket. |
 

@@ -102,7 +102,6 @@ lenient! {
     include_server_name_in_media: bool,
     timeout: u64,
     ui_route: UrlSegment,
-    media_streaming_mode: MediaStreamingMode,
     server_background_check_interval_secs: u64,
     auto_create_users_on_login: bool,
     merge_libraries: bool,
@@ -178,9 +177,6 @@ pub(crate) struct AppConfig {
 
     pub(crate) url_prefix: Option<UrlSegment>,
 
-    #[serde(deserialize_with = "lenient::media_streaming_mode")]
-    pub(crate) media_streaming_mode: MediaStreamingMode,
-
     #[serde(deserialize_with = "lenient::server_background_check_interval_secs")]
     pub(crate) server_background_check_interval_secs: u64,
 
@@ -254,7 +250,6 @@ impl Default for AppConfig {
             timeout: 20,
             ui_route: "ui".into(),
             url_prefix: None,
-            media_streaming_mode: MediaStreamingMode::default(),
             server_background_check_interval_secs: 30,
             auto_create_users_on_login: true,
             login_idle_expiry_days: 0,
@@ -428,7 +423,6 @@ mod tests {
             ("JELLYSWARRM_CATALOG_CACHE_MAX_AGE_SECS", "0"),
             ("JELLYSWARRM_CATALOG_CACHE_DISK_MB", "64"),
             ("JELLYSWARRM_PRESERVE_UPSTREAM_DEVICE_IDS", "true"),
-            ("JELLYSWARRM_MEDIA_STREAMING_MODE", "redirect"),
             ("JELLYSWARRM_UI_ROUTE", "/manage/"),
             ("JELLYSWARRM_DEBUG_USER__USERNAME", "debug"),
             ("JELLYSWARRM_DEBUG_USER__PASSWORD", "secret"),
@@ -440,7 +434,6 @@ mod tests {
         assert_eq!(config.catalog_cache_max_age_secs, 0);
         assert_eq!(config.catalog_cache_disk_mb, 64);
         assert!(config.preserve_upstream_device_ids);
-        assert_eq!(config.media_streaming_mode, MediaStreamingMode::Redirect);
         assert_eq!(&*config.ui_route, "manage");
         assert_eq!(config.debug_user.unwrap().username, "debug");
     }

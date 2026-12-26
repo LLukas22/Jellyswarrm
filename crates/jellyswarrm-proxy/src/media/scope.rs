@@ -37,4 +37,14 @@ impl MediaScopeKind {
         };
         format!("{kind}:{resource}")
     }
+
+    /// Orders the persisted names by how well an item's ID from there names it
+    /// anywhere else: first that of its library, which clients browse.
+    pub(crate) fn standing(key: &str) -> u8 {
+        match key.split(':').next() {
+            Some("configured" | "automatic") => 0,
+            Some("catalog") => 1,
+            _ => 2,
+        }
+    }
 }

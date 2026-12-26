@@ -317,22 +317,13 @@ impl MediaAlias {
             provider_id,
         }])
     }
-
-    /// A numbered season belongs to its matched series regardless of its
-    /// localized title or missing/inconsistent season-level provider metadata.
-    /// Missing numbers must not be confused with season zero (specials).
-    pub fn for_season(item: &MediaItem, series_group_id: &str) -> Option<Self> {
-        (item.item_type == BaseItemKind::Season).then_some(())?;
-        Some(SeriesPosition::of(item)?.alias(series_group_id))
-    }
-
-    pub fn for_episode(item: &MediaItem, series_group_id: &str) -> Option<Self> {
-        (item.item_type == BaseItemKind::Episode).then_some(())?;
-        Some(SeriesPosition::of(item)?.alias(series_group_id))
-    }
 }
 
 /// A child's coordinates can be read before its series has a merged ID.
+///
+/// A numbered season belongs to its matched series regardless of its
+/// localized title or missing/inconsistent season-level provider metadata.
+/// Missing numbers must not be confused with season zero (specials).
 #[derive(Clone, Copy)]
 pub enum SeriesPosition {
     Season(i64),
@@ -432,6 +423,10 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn in_series(item: &MediaItem, series: &str) -> Option<MediaAlias> {
+        Some(SeriesPosition::of(item)?.alias(series))
+    }
+
     #[test]
     fn music_aliases_distinguish_releases_and_ignore_shared_artist_and_album_tags() {
         let aliases = |kind: &str, ids: serde_json::Value| {
@@ -478,20 +473,20 @@ mod tests {
         };
         let single = item(json!(null));
         assert_eq!(
-            MediaAlias::for_episode(&single, "show"),
-            MediaAlias::for_episode(&item(json!(1)), "show")
+            in_series(&single, "show"),
+            in_series(&item(json!(1)), "show")
         );
         assert_ne!(
-            MediaAlias::for_episode(&single, "show"),
-            MediaAlias::for_episode(&item(json!(2)), "show")
+            in_series(&single, "show"),
+            in_series(&item(json!(2)), "show")
         );
         assert!(MediaAlias::from_item(&single).is_disjoint(&MediaAlias::from_item(&item(json!(2)))));
         assert_ne!(
-            MediaAlias::for_episode(&item(json!(2)), "show"),
-            MediaAlias::for_episode(&item(json!(3)), "show")
+            in_series(&item(json!(2)), "show"),
+            in_series(&item(json!(3)), "show")
         );
         for end in [json!(0), json!(-1), json!("2"), json!(1.5)] {
-            assert!(MediaAlias::for_episode(&item(end.clone()), "show").is_none());
+            assert!(in_series(&item(end.clone()), "show").is_none());
             assert!(MediaAlias::from_item(&item(end)).is_empty());
         }
     }
@@ -507,30 +502,21 @@ mod tests {
         };
         let english = item("Rebirth", json!(1), json!(1));
         let german = item("Wiedergeburt", json!(1), json!(1));
-        let alias = MediaAlias::for_episode(&english, "show").unwrap();
-        assert_eq!(
-            Some(alias.clone()),
-            MediaAlias::for_episode(&german, "show")
-        );
+        let alias = in_series(&english, "show").unwrap();
+        assert_eq!(Some(alias.clone()), in_series(&german, "show"));
+        assert_ne!(Some(alias.clone()), in_series(&german, "other"));
         assert_ne!(
             Some(alias.clone()),
-            MediaAlias::for_episode(&german, "other")
-        );
-        assert_ne!(
-            Some(alias.clone()),
-            MediaAlias::for_episode(&item("Next", json!(1), json!(2)), "show")
+            in_series(&item("Next", json!(1), json!(2)), "show")
         );
         for invalid in [json!(null), json!(-1), json!("1"), json!(1.5)] {
             assert_eq!(
-                MediaAlias::for_episode(&item("Invalid", invalid.clone(), json!(1)), "show"),
+                in_series(&item("Invalid", invalid.clone(), json!(1)), "show"),
                 None
             );
-            assert_eq!(
-                MediaAlias::for_episode(&item("Invalid", json!(1), invalid), "show"),
-                None
-            );
+            assert_eq!(in_series(&item("Invalid", json!(1), invalid), "show"), None);
         }
-        assert!(MediaAlias::for_episode(&item("Special", json!(0), json!(1)), "show").is_some());
+        assert!(in_series(&item("Special", json!(0), json!(1)), "show").is_some());
         assert_eq!(
             MediaAlias::parse_storage(&alias.storage_provider(), &alias.provider_id),
             Some(alias)
@@ -548,18 +534,12 @@ mod tests {
         };
         let english = season("Season 1", 1, json!({"Tmdb": "100"}));
         let german = season("Staffel 1", 1, json!({"Imdb": "tt200"}));
-        let alias = MediaAlias::for_season(&english, "show-a").unwrap();
-        assert_eq!(
-            Some(alias.clone()),
-            MediaAlias::for_season(&german, "show-a")
-        );
+        let alias = in_series(&english, "show-a").unwrap();
+        assert_eq!(Some(alias.clone()), in_series(&german, "show-a"));
+        assert_ne!(Some(alias.clone()), in_series(&german, "show-b"));
         assert_ne!(
             Some(alias.clone()),
-            MediaAlias::for_season(&german, "show-b")
-        );
-        assert_ne!(
-            Some(alias.clone()),
-            MediaAlias::for_season(&season("Season 2", 2, json!({"Tmdb": "100"})), "show-a")
+            in_series(&season("Season 2", 2, json!({"Tmdb": "100"})), "show-a")
         );
         assert_eq!(
             MediaAlias::parse_storage(&alias.storage_provider(), &alias.provider_id),
@@ -574,17 +554,15 @@ mod tests {
                 "Id": "season", "Type": "Season", "IndexNumber": number
             }))
             .unwrap();
-            assert_eq!(MediaAlias::for_season(&item, "show"), None);
+            assert_eq!(in_series(&item, "show"), None);
         }
         let missing = serde_json::from_value(json!({"Id": "season", "Type": "Season"})).unwrap();
-        assert_eq!(MediaAlias::for_season(&missing, "show"), None);
+        assert_eq!(in_series(&missing, "show"), None);
         let specials =
             serde_json::from_value(json!({"Id": "season", "Type": "Season", "IndexNumber": 0}))
                 .unwrap();
         assert_eq!(
-            MediaAlias::for_season(&specials, "show")
-                .unwrap()
-                .provider_id,
+            in_series(&specials, "show").unwrap().provider_id,
             "show:season:0"
         );
     }

@@ -232,11 +232,6 @@ impl MediaStorageService {
         Ok(written)
     }
 
-    /// Canonical form of a wire ID that has not entered a typed namespace yet.
-    pub(crate) fn normalize_uuid(s: &str) -> String {
-        jellyswarrm_media::normalize_media_id(s)
-    }
-
     /// Every backend item behind a virtual ID: the item itself, or each copy of a
     /// named entry or of a merged item as in [`Self::get_media_version_members`].
     /// Empty for an unknown ID.

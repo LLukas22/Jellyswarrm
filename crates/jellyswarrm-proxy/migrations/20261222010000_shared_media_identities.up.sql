@@ -291,14 +291,22 @@ FROM (
     GROUP BY source.id
 );
 
+-- A list only one user saw is their own. They have several of a library if they
+-- opened a show under more than one of its IDs, so only the latest is.
 INSERT INTO shared_catalog_sources (id, scope_id, source_key, audience, server_id)
-SELECT source.id, list.scope_id, source.source_key,
-       CASE WHEN COUNT(list.viewer) = 1 THEN 'viewer:' || MAX(list.viewer)
-            ELSE 'before-sharing:' || source.id END,
-       source.server_id
-FROM shared_lists list
-JOIN movie_catalog_sources source ON source.id = list.source_id
-GROUP BY source.id;
+SELECT id, scope_id, source_key,
+       CASE WHEN viewer IS NOT NULL
+                AND id = MAX(id) OVER (PARTITION BY scope_id, source_key, viewer)
+            THEN 'viewer:' || viewer
+            ELSE 'before-sharing:' || id END,
+       server_id
+FROM (
+    SELECT source.id, list.scope_id, source.source_key, source.server_id,
+           CASE WHEN COUNT(list.viewer) = 1 THEN MAX(list.viewer) END AS viewer
+    FROM shared_lists list
+    JOIN movie_catalog_sources source ON source.id = list.source_id
+    GROUP BY source.id
+);
 
 INSERT INTO shared_catalog_sightings (source_id, media_mapping_id, generation)
 SELECT sighting.source_id, sighting.media_mapping_id, sighting.generation

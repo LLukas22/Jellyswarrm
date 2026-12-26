@@ -147,7 +147,8 @@ async fn settings(
     });
     match users.await {
         Ok(users) => {
-            let settings: Option<_> = users.into_iter().map(User::settings).collect();
+            let users = users.into_iter().filter(|user| !user.is_locked_out());
+            let settings: Option<_> = users.map(User::settings).collect();
             if let Some(settings) = settings {
                 return Ok(settings);
             }

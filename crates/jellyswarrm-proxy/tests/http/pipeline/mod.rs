@@ -4,7 +4,7 @@ mod media_paths;
 mod regressions;
 mod virtual_libraries;
 use crate::media::storage::{MediaCatalogSnapshot, MediaVersionSourceObservation, VersionCoverage};
-use jellyswarrm_media::{MediaAlias, MediaObservation};
+use jellyswarrm_media::{MediaObservation, SeriesPosition};
 use std::sync::atomic::{AtomicBool, Ordering};
 use wiremock::{
     matchers::{method, path},
@@ -71,10 +71,9 @@ async fn same_server_episode_selection_survives_streams_and_all_playback_reports
         json!({"Id": "episode", "Type": "Episode", "ParentIndexNumber": 1, "IndexNumber": 1}),
     )
     .unwrap();
-    let aliases =
-        std::collections::BTreeSet::from([
-            MediaAlias::for_episode(&episode, "matched-series").unwrap()
-        ]);
+    let aliases = std::collections::BTreeSet::from([SeriesPosition::of(&episode)
+        .unwrap()
+        .alias("matched-series")]);
     let generation = f
         .state
         .media_storage

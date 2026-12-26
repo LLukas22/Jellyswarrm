@@ -254,14 +254,23 @@ async fn tell_indexer(state: &Services, prepared: &Prepared, upstream: &url::Url
     };
     match prepared.request.route.writes {
         WriteEffect::None => {}
-        // Jellyfin does not announce progress during playback.
-        WriteEffect::Playback if is_progress(upstream.path()) => {}
         WriteEffect::Playback | WriteEffect::UserData => {
             let item = match &prepared.report {
                 Some(report) => report.backend_item(state).await,
                 None => written_item(upstream),
             };
-            indexer.watched_state_written(session, server, item.as_deref())
+            // Jellyfin does not announce progress during playback.
+            if is_progress(upstream.path()) {
+                let ticks = prepared
+                    .report
+                    .as_ref()
+                    .and_then(|report| report.resume_ticks);
+                if let (Some(item), Some(ticks)) = (item, ticks) {
+                    indexer.progress_reported(session, server, &item, ticks);
+                }
+            } else {
+                indexer.watched_state_written(session, server, item.as_deref());
+            }
         }
         WriteEffect::Accounts => indexer.accounts_written(session, server),
         WriteEffect::Inventory => {

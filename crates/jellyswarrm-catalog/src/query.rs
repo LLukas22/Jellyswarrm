@@ -135,6 +135,16 @@ fn is_user_scoped(path: &str) -> bool {
     last_segment(parent_path(parent_path(path))).eq_ignore_ascii_case("Users")
 }
 
+/// Whether only collections or playlists are asked for. If the named library
+/// has none, Jellyfin lists those of all libraries instead.
+pub fn asks_only_for_lists(kinds: &[impl AsRef<str>]) -> bool {
+    let is_list = |kind: &_| {
+        let mut lists = ["BoxSet", "Playlist"].iter();
+        lists.any(|list| AsRef::<str>::as_ref(kind).eq_ignore_ascii_case(list))
+    };
+    !kinds.is_empty() && kinds.iter().all(is_list)
+}
+
 /// Only display and paging parameters: no ParentId, Recursive or filters.
 pub fn has_only_presentation_parameters(url: &url::Url) -> bool {
     url.query_pairs().all(|(key, _)| presentation_key(&key))
@@ -277,6 +287,14 @@ impl CatalogQuery {
         let viewer = normalize_media_id(viewer);
         self.parameters.retain_mut(|(key, value)| {
             if key.eq_ignore_ascii_case("UserId") && normalize_media_id(value) == viewer {
+                return false;
+            }
+            // Clients differ in whether they spell out these defaults.
+            if value.eq_ignore_ascii_case("true")
+                && ["EnableImages", "EnableUserData"]
+                    .iter()
+                    .any(|default| key.eq_ignore_ascii_case(default))
+            {
                 return false;
             }
             if key.eq_ignore_ascii_case("ParentId") {

@@ -9,11 +9,14 @@ use jellyswarrm_index::{
     Answer, Missing, Question, Resolved,
 };
 
+use jellyswarrm_media::normalize_media_id;
+
 use super::{blocking, shape, CopyState, Followed, Indexer};
 use crate::{
     auth::service::AuthorizationSession,
     error::ApplicationError,
     media::storage::{Access, Indexed},
+    protocol::url::{contains_id, query_list},
     servers::Server,
     services::Services,
 };
@@ -28,7 +31,7 @@ pub(crate) struct Found {
     resolved: Resolved,
     indexed: Indexed,
     /// What the copies for everybody with the same access held. A later change
-    /// has a higher number.
+    /// has a higher number. 0 if the account may open no library.
     pub(crate) version: u64,
 }
 
@@ -76,6 +79,13 @@ impl Indexer {
         url: &url::Url,
         library: Option<&str>,
     ) -> Option<Found> {
+        // Whether an account may see another one's library is up to the backend.
+        let users = contains_id(url, "Users");
+        let mut users = users.into_iter().chain(query_list(url, "UserId"));
+        let own = [session.user_id.as_str(), &session.original_user_id].map(normalize_media_id);
+        if users.any(|user| !own.contains(&normalize_media_id(&user))) {
+            return None;
+        }
         let backend = self.backend(server)?;
         let question = Question::parse(url, library)?;
         if backend.shape != shape(state, server).await {
@@ -101,7 +111,7 @@ impl Followed {
             if self.account.is_planned() && !self.backend.is_behind(&self.account) {
                 let view = self.account.view()?;
                 let write = self.account.last_write();
-                let mut version = None;
+                let mut version = 0;
                 let mut as_of = None;
                 let lookup = |key: &CopyKey| {
                     let copies = self.backend.copies();
@@ -111,7 +121,7 @@ impl Followed {
                         _ => return Err(Missing::Unavailable),
                     };
                     if key.source != Source::Own {
-                        version = version.max(Some(copy.version));
+                        version = version.max(copy.version);
                     }
                     // Jellyfin announces changes together, so the latest answer
                     // tells us about every copy.
@@ -131,7 +141,7 @@ impl Followed {
                                 as_of: as_of?,
                                 access,
                             },
-                            version: version?,
+                            version,
                         });
                     }
                     Err(Missing::Unavailable) => return None,

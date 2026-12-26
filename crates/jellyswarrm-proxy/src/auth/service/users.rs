@@ -12,6 +12,7 @@ pub(crate) enum LoginScreenError {
 
 impl UserAuthorizationService {
     /// Create or get a user by username without changing an existing credential.
+    #[cfg(any(test, debug_assertions))]
     pub(crate) async fn get_or_create_user(
         &self,
         username: &str,

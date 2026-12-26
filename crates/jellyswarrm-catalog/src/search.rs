@@ -5,8 +5,8 @@ mod facets;
 mod home;
 mod relations;
 use crate::{
-    personal::Personal, rows::Rows, CatalogEndpoint, CatalogQuery, Pagination, Projection,
-    SortPolicy,
+    personal::Personal, query::asks_only_for_lists, rows::Rows, CatalogEndpoint, CatalogQuery,
+    Pagination, Projection, SortPolicy,
 };
 pub use home::MAX_BOUNDED_ROW_LIMIT;
 use jellyswarrm_media::{
@@ -142,6 +142,9 @@ pub struct SearchRequest {
     /// Only items that premiere at or after this Unix time in seconds.
     pub upcoming_since: Option<i64>,
     pub excluded_kinds: Vec<String>,
+    /// Nothing that is missing, and folders only if their kind is asked for.
+    only_files: bool,
+    hides_played: bool,
     filters: Filters,
     pub scope: SearchScope,
     /// An inventory with other ones is not for this request.
@@ -156,6 +159,7 @@ impl SearchRequest {
     /// even if the response omits UserData.
     pub fn uses_user_data(&self) -> bool {
         self.filters.user_state()
+            || self.hides_played
             || self.scope.sort.is_personal()
             || matches!(self.selection, Some(Selection::NextUp { .. }))
     }
@@ -343,6 +347,8 @@ impl SearchRequest {
             exact_name: false,
             upcoming_since: None,
             excluded_kinds: Vec::new(),
+            only_files: false,
+            hides_played: false,
             filters,
             term,
             page: query.pagination,
@@ -394,6 +400,13 @@ impl SearchRequest {
             || self.scope.image_limit.is_some()
     }
 
+    /// Jellyfin adds these rules to Latest. `hides_played` is a setting of the
+    /// viewer, for clients that do not choose.
+    pub fn restrict_to_latest(&mut self, hides_played: bool) {
+        self.only_files = true;
+        self.hides_played = hides_played && self.filters.played.is_none();
+    }
+
     pub(crate) fn is_resume(&self) -> bool {
         self.filters.resumable && self.selection.is_none() && self.term.is_none()
     }
@@ -402,6 +415,7 @@ impl SearchRequest {
     pub fn is_inventory(&self) -> bool {
         self.upcoming_since.is_none()
             && self.excluded_kinds.is_empty()
+            && !self.only_files
             && self.term.is_none()
             && !self.filters.active()
             && self.scope.sort != SortPolicy::Random
@@ -457,7 +471,16 @@ impl SearchRequest {
                     || !self.scope.kinds.is_empty()
                         && self.scope.kinds.iter().all(|k| inventory.kinds.contains(k)))
         };
+        // An answer from elsewhere is a listing of its own.
+        let elsewhere = self.scope.has_parent && asks_only_for_lists(&self.scope.kinds) && {
+            let mut kinds = (0..index.rows.len()).map(|row| index.rows.title(row).kind.as_str());
+            !kinds.any(|kind| {
+                let mut wanted = self.scope.kinds.iter();
+                wanted.any(|wanted| wanted.eq_ignore_ascii_case(kind))
+            })
+        };
         coverage
+            && !elsewhere
             && self.accepts_projection(inventory)
             && (self.filters.genres.is_empty() || inventory.fields.iter().any(|f| f == "genres"))
             && (self.filters.tags.is_empty() || inventory.fields.iter().any(|f| f == "tags"))
@@ -494,9 +517,13 @@ pub(crate) struct Title {
 }
 
 impl Title {
-    fn is_container(&self) -> bool {
-        use BaseItemKind::{BoxSet, Folder, Playlist, Season, Series};
-        matches!(self.kind, Series | Season | BoxSet | Playlist | Folder)
+    /// Does not play itself, only what is in it does.
+    fn is_folder(&self) -> bool {
+        use BaseItemKind::*;
+        matches!(
+            self.kind,
+            Series | Season | BoxSet | Playlist | Folder | MusicAlbum | MusicArtist | PhotoAlbum
+        )
     }
 
     pub(crate) fn bytes(&self) -> usize {
@@ -609,7 +636,6 @@ pub(crate) struct Inventory {
     pub(crate) scope: SearchScope,
     /// Every item that plays has a watched state.
     knows_states: bool,
-    latest: Option<(Box<[usize]>, usize)>,
 }
 
 impl Inventory {
@@ -617,20 +643,11 @@ impl Inventory {
         // Without its state, an item that plays may be one to resume. A
         // narrower request may still be answerable, so let normal filtering
         // decide whether the row is relevant.
-        let unknown = |title: &Title| title.state.is_none() && !title.is_container();
-        let mut inventory = Self {
+        let unknown = |title: &Title| title.state.is_none() && !title.is_folder();
+        Self {
             scope,
             knows_states: !(0..rows.len()).any(|row| unknown(rows.title(row))),
-            latest: None,
-        };
-        let index = Index {
-            scope: &inventory.scope,
-            inventory: &inventory,
-            rows,
-            personal: &Personal::default(),
-        };
-        inventory.latest = index.find_latest();
-        inventory
+        }
     }
 }
 
@@ -779,6 +796,18 @@ impl Index<'_> {
                 .excluded_kinds
                 .iter()
                 .any(|k| k.eq_ignore_ascii_case(title.kind.as_str()))
+            {
+                continue;
+            }
+            if request.only_files
+                && (title.missing || request.scope.kinds.is_empty() && title.is_folder())
+            {
+                continue;
+            }
+            // Jellyfin always lists the newest albums, whoever heard them.
+            if request.hides_played
+                && title.kind != BaseItemKind::Audio
+                && self.state(position)?.played
             {
                 continue;
             }

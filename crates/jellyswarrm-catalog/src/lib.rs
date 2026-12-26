@@ -65,7 +65,9 @@ pub use listing::StoredListing;
 pub use page::{Pagination, RawPage, ResponseShape};
 pub use presentation::{CatalogItem, ItemNamePolicy, ItemPresentation};
 pub use projection::{Criteria, Projection, SearchHints};
-pub use query::{has_only_presentation_parameters, CatalogEndpoint, CatalogQuery};
+pub use query::{
+    asks_only_for_lists, has_only_presentation_parameters, CatalogEndpoint, CatalogQuery,
+};
 pub use saved::SavedItems;
 pub use search::{Index, ScopeKeys, SearchRequest, SearchScope, Selection, MAX_BOUNDED_ROW_LIMIT};
 pub use sort::{SortKey, SortPolicy};

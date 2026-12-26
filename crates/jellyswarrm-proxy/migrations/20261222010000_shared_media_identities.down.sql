@@ -109,13 +109,19 @@ SELECT scope.id,
 FROM movie_catalog_scopes scope
 LEFT JOIN movie_catalog_viewers viewer ON viewer.id =
     (SELECT MIN(id) FROM movie_catalog_viewers WHERE scope_id = scope.id);
-INSERT INTO viewer_catalog_sources (id, scope_id, source_key, server_id)
-SELECT source.id, source.scope_id, source.source_key, source.server_id
+-- A user can have read several lists of a library, which become one.
+CREATE TEMP TABLE kept_lists AS
+SELECT source.id AS source_id,
+       MIN(source.id) OVER (PARTITION BY source.scope_id, source.source_key) AS kept_id
 FROM movie_catalog_sources source
 WHERE source.id IN (
     SELECT source_id FROM movie_catalog_viewer_sources
     WHERE viewer_id IN (SELECT MIN(id) FROM movie_catalog_viewers GROUP BY scope_id)
 ) OR source.scope_id NOT IN (SELECT scope_id FROM movie_catalog_viewers);
+INSERT INTO viewer_catalog_sources (id, scope_id, source_key, server_id)
+SELECT source.id, source.scope_id, source.source_key, source.server_id
+FROM movie_catalog_sources source
+WHERE source.id IN (SELECT kept_id FROM kept_lists);
 INSERT INTO viewer_version_groups (id, scope_id, published)
 SELECT id, scope_id, published FROM movie_version_groups;
 INSERT INTO viewer_version_group_ids (virtual_media_id, group_id, canonical)
@@ -129,9 +135,12 @@ INSERT INTO viewer_version_aliases SELECT * FROM movie_version_aliases;
 INSERT INTO viewer_version_sources (scope_id, group_id, member_mapping_id, source_mapping_id)
 SELECT scope_id, group_id, member_mapping_id, source_mapping_id FROM movie_version_sources;
 INSERT INTO viewer_catalog_sightings (source_id, scope_id, media_mapping_id, generation)
-SELECT source.id, source.scope_id, sighting.media_mapping_id, sighting.generation
-FROM viewer_catalog_sources source
-JOIN movie_catalog_sightings sighting ON sighting.source_id = source.id;
+SELECT source.id, source.scope_id, sighting.media_mapping_id, MAX(sighting.generation)
+FROM kept_lists list
+JOIN viewer_catalog_sources source ON source.id = list.kept_id
+JOIN movie_catalog_sightings sighting ON sighting.source_id = list.source_id
+GROUP BY source.id, sighting.media_mapping_id;
+DROP TABLE temp.kept_lists;
 
 DROP VIEW movie_catalog_seen;
 DROP VIEW movie_catalog_active;

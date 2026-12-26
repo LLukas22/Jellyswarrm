@@ -66,7 +66,7 @@ pub(super) async fn complete_playback_window(
     let storage = &state.media_storage;
     let viewer = Some(scope.user_id());
     let groups = storage
-        .media_parent_groups(listed.clone(), viewer, None)
+        .media_parent_groups(listed.clone(), viewer, &[])
         .await?;
     let mut copies = HashMap::<_, Vec<String>>::new();
     for group in groups.into_values().collect::<HashSet<_>>() {

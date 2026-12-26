@@ -55,6 +55,9 @@ pub(super) struct RowReader {
 pub(super) struct Merging {
     /// Names the identities that copies are merged under.
     pub(super) scope: String,
+    /// Where the merged item is listed whose contents these are. They are listed
+    /// there too, and keep that identity.
+    pub(super) home: Option<String>,
     /// Whether copies become one item. Otherwise they are only labelled.
     pub(super) deduplicate: bool,
     /// The merged show whose seasons or episodes these are.
@@ -328,9 +331,12 @@ pub(super) async fn build(
     let storage = &state.media_storage;
     let Merging {
         scope,
+        home,
         deduplicate,
         series_group,
     } = merging;
+    let mut scopes: Vec<&str> = home.as_deref().into_iter().collect();
+    scopes.push(&scope);
     let policy = Arc::clone(&reader.policy);
     let endpoint = policy.endpoint();
     let Fetched {
@@ -347,7 +353,7 @@ pub(super) async fn build(
     let mut stable = HashMap::new();
     let mut published = None;
     if deduplicate {
-        sources = match_shows(state, sources, &scope, generation, &viewer).await?;
+        sources = match_shows(state, sources, &scope, &scopes, generation, &viewer).await?;
         let authoritative = !policy.inventory_types.is_empty();
         let observations = sources
             .iter()
@@ -358,7 +364,7 @@ pub(super) async fn build(
         storage
             .apply_inventory_update(&scope, &viewer, generation, update)
             .await?;
-        stable = storage.merged_ids(&scope, &viewer).await?;
+        stable = storage.merged_ids(&scope, home.as_deref(), &viewer).await?;
     }
     let published = published.map(|inventory| {
         let rows = sources.iter().flat_map(|source| &source.items.facts.rows);
@@ -377,16 +383,18 @@ pub(super) async fn build(
         .flat_map(|source| source.items.facts.links.keys().cloned())
         .collect();
     let parents = storage
-        .media_parent_groups(links, Some(&viewer), Some(&scope))
+        .media_parent_groups(links, Some(&viewer), &scopes)
         .await?;
-    // A copy's episode ID collapses to a different public ID. Find the queue
-    // anchor among the episodes this viewer just merged.
+    // The client may know the queue anchor by the ID of a copy or by one from
+    // another listing. Find it among the episodes this viewer just merged.
     let mut start_id = policy.episode_start_id.clone();
     if let Some(id) = &start_id {
-        let merged = storage
-            .get_media_parent_group_id(&id.as_str().into(), Some(&viewer), Some(&scope))
-            .await?;
-        start_id = merged.map(VirtualItemId::into_string).or(start_id);
+        let id = VirtualItemId::from(id.as_str());
+        let ids = storage.listed_ids(&id, &viewer, &scopes).await?;
+        let mut merged = ids
+            .into_iter()
+            .filter(|id| stable.values().any(|listed| listed == id));
+        start_id = merged.next().map(VirtualItemId::into_string).or(start_id);
     }
 
     let items = ItemList::new(state.catalog_snapshots.store.clone());
@@ -460,6 +468,7 @@ async fn match_shows(
     state: &Services,
     mut sources: Vec<FetchedSource<Rows>>,
     scope: &str,
+    scopes: &[&str],
     generation: ReconciliationGeneration,
     viewer: &str,
 ) -> Result<Vec<FetchedSource<Rows>>, ApplicationError> {
@@ -489,7 +498,7 @@ async fn match_shows(
     // single copy of it.
     let parents = state
         .media_storage
-        .media_parent_groups(series, None, Some(scope))
+        .media_parent_groups(series, None, scopes)
         .await?;
     blocking(move || {
         for source in &mut sources {

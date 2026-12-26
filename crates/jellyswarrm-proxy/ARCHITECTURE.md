@@ -102,7 +102,9 @@ Clients only see virtual IDs, and these are **the same for every user**:
   MusicBrainz ID (see `NamedKind` in `jellyswarrm-media`).
 
 What differs per user is only which copies they may use. A title can have another ID in
-another view, for example in a library that merges fewer servers.
+another view, for example in a library that merges fewer servers. The seasons and episodes
+of a show, and the tracks of an album, keep the ID they have in the library it was opened
+from.
 
 In code, `copies()` of the media storage finds the backend items behind any ID a client
 sends. `item()` only knows the ID of a single copy. The tables named `movie_*` hold every

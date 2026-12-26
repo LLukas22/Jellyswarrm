@@ -173,6 +173,12 @@ impl Followed {
             && (recently || connected())
     }
 
+    /// Whether Latest leaves out what the account has played. `None` if the
+    /// backend did not tell.
+    pub(crate) fn hides_played(&self) -> Option<bool> {
+        Some(self.account.view()?.hides_played())
+    }
+
     /// Whether this is no longer how the indexer knows the account, because the
     /// server was changed or everybody signed out. Then it never tells of a
     /// change again.
@@ -350,6 +356,21 @@ impl Indexer {
                 copies.any(|copy| copy.data.is_watched_alone(*item))
             });
             backend.account(session).expect_change(item);
+        }
+    }
+
+    /// A client reported that it played `item`, named by the backend's ID, up to
+    /// a position.
+    pub(crate) fn progress_reported(
+        &self,
+        session: &AuthorizationSession,
+        server: &Server,
+        item: &str,
+        ticks: i64,
+    ) {
+        if let Some(backend) = self.backend(server) {
+            let account = backend.account(session);
+            account.progressed(ItemId::new(item), ticks);
         }
     }
 
@@ -538,12 +559,8 @@ fn server_digest(server: &Server) -> u64 {
 async fn settings_digest(state: &Services) -> u64 {
     let config = state.config.read().await;
     digest(format!(
-        "{:?}|{:?}|{:?}|{:?}|{:?}",
-        config.url_prefix,
-        config.public_address,
-        config.server_id,
-        config.server_name,
-        config.media_streaming_mode,
+        "{:?}|{:?}|{:?}|{:?}",
+        config.url_prefix, config.public_address, config.server_id, config.server_name,
     ))
 }
 

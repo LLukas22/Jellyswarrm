@@ -47,8 +47,12 @@ pub(crate) enum Combine {
     Root { automatic: bool },
     /// Copies of the same media become one item, under the identities
     /// published for `scope`. `show` is the merged show whose seasons or
-    /// episodes these are.
-    Copies { scope: String, show: Option<String> },
+    /// episodes these are, and `home` the scope that lists what these belong to.
+    Copies {
+        scope: String,
+        show: Option<String>,
+        home: Option<String>,
+    },
 }
 
 impl Sources {
@@ -154,6 +158,7 @@ pub(super) async fn resolve_plan(
                     combine: Combine::Copies {
                         scope: library.catalog_scope_key,
                         show: None,
+                        home: None,
                     },
                 }));
             }
@@ -222,6 +227,7 @@ pub(super) async fn resolve_plan(
                 Combine::Copies {
                     scope: kind.key(&resource),
                     show: None,
+                    home: None,
                 }
             }
             None => Combine::Interleave,
@@ -279,6 +285,7 @@ pub(super) async fn merged_item(
         combine: Combine::Copies {
             scope: MediaScopeKind::Aggregate.key(&id),
             show: is_show.then_some(id),
+            home: Some(group.scope),
         },
     }))
 }

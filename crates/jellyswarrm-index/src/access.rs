@@ -72,6 +72,7 @@ impl Libraries {
                 audience: digest(id),
             },
             home: settings.home,
+            hides_played: settings.hides_played,
         })
     }
 }
@@ -82,6 +83,7 @@ pub struct View {
     libraries: Arc<Libraries>,
     own: CopyKey,
     home: u64,
+    hides_played: bool,
 }
 
 impl View {
@@ -96,8 +98,18 @@ impl View {
             .then(|| self.libraries.keys().chain([&self.own]))
     }
 
+    /// Whether Latest leaves out what the account has played.
+    pub fn hides_played(&self) -> bool {
+        self.hides_played
+    }
+
     pub(super) fn access(&self) -> u64 {
         self.libraries.access
+    }
+
+    /// Digest of the libraries, which can change without a change of access.
+    pub(super) fn contents(&self) -> u64 {
+        digest(self.libraries.keys().collect::<Vec<_>>())
     }
 
     pub(super) fn library(&self, id: &str) -> Option<&CopyKey> {
@@ -219,6 +231,8 @@ pub struct Settings {
     pub access: Access,
     /// Digest of [`HOME_SETTINGS`].
     home: u64,
+    /// See [`View::hides_played`].
+    hides_played: bool,
 }
 
 /// Digests of an account's settings. Accounts with equal ones see the same.
@@ -306,6 +320,15 @@ pub struct User {
 }
 
 impl User {
+    /// Whether the backend refuses everything the account asks for, always or
+    /// at some times of the day.
+    pub fn is_locked_out(&self) -> bool {
+        let setting = |name: &str| self.policy.as_ref()?.get(name);
+        let schedules = setting("AccessSchedules").and_then(Value::as_array);
+        setting("IsDisabled") == Some(&Value::Bool(true))
+            || schedules.is_some_and(|schedules| !schedules.is_empty())
+    }
+
     /// `None` if the backend does not tell what the account may see.
     pub fn settings(self) -> Option<(String, Settings)> {
         let policy = self.policy?;
@@ -315,6 +338,8 @@ impl User {
         let settings = Settings {
             access: Access::of([&policy, &configuration]),
             home: digest(home.collect::<Vec<_>>()),
+            // This is Jellyfin's default.
+            hides_played: configuration.get("HidePlayedInLatest") != Some(&Value::Bool(false)),
         };
         Some((normalize_media_id(&self.id), settings))
     }

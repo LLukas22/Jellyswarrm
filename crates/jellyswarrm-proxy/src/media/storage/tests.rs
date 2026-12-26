@@ -3,7 +3,7 @@ use std::str::FromStr;
 
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
-use jellyswarrm_media::NamedKind;
+use jellyswarrm_media::{NamedKind, SeriesPosition};
 
 use crate::persistence::MIGRATOR;
 
@@ -84,7 +84,7 @@ async fn episode_continuity_parent_uses_persisted_viewer_scoped_unambiguous_iden
                 .map(|member| MediaObservation {
                     virtual_media_id: member.virtual_media_id.clone(),
                     kind: MediaKind::Episode,
-                    aliases: BTreeSet::from([MediaAlias::for_episode(&episode, parent).unwrap()]),
+                    aliases: BTreeSet::from([SeriesPosition::of(&episode).unwrap().alias(parent)]),
                 })
                 .collect(),
         }];
@@ -156,9 +156,9 @@ async fn episode_continuity_parent_uses_persisted_viewer_scoped_unambiguous_iden
                 observations: vec![MediaObservation {
                     virtual_media_id: members[0].virtual_media_id.clone(),
                     kind: MediaKind::Episode,
-                    aliases: BTreeSet::from([
-                        MediaAlias::for_episode(&episode, "other-show").unwrap()
-                    ]),
+                    aliases: BTreeSet::from([SeriesPosition::of(&episode)
+                        .unwrap()
+                        .alias("other-show")]),
                 }],
             }],
             false,
@@ -738,7 +738,7 @@ async fn parent_navigation_accepts_filtered_subsets_but_rejects_incomparable_gro
         .await
         .unwrap();
     assert!(service
-        .get_media_parent_group_id(member, Some("viewer"), None)
+        .get_media_parent_group_id(member, Some("viewer"), &[])
         .await
         .unwrap()
         .is_none());
@@ -755,7 +755,7 @@ async fn parent_navigation_accepts_filtered_subsets_but_rejects_incomparable_gro
         .unwrap();
     assert_eq!(
         service
-            .get_media_parent_group_id(member, Some("viewer"), None)
+            .get_media_parent_group_id(member, Some("viewer"), &[])
             .await
             .unwrap()
             .as_ref()
@@ -763,7 +763,7 @@ async fn parent_navigation_accepts_filtered_subsets_but_rejects_incomparable_gro
         Some(groups[member].virtual_media_id.as_str())
     );
     assert!(service
-        .get_media_parent_group_id(member, Some("another-viewer"), None)
+        .get_media_parent_group_id(member, Some("another-viewer"), &[])
         .await
         .unwrap()
         .is_none());
@@ -1276,20 +1276,20 @@ async fn media_groups_have_stable_ids_and_exact_source_routes() {
     // not borrow an aggregate from another viewer's catalog.
     assert_eq!(
         service
-            .get_media_parent_group_id(&primary_mapping.virtual_media_id, Some("user"), None)
+            .get_media_parent_group_id(&primary_mapping.virtual_media_id, Some("user"), &[])
             .await
             .unwrap(),
         Some(aggregate_id.clone())
     );
     assert_eq!(
         service
-            .get_media_parent_group_id(&sibling_mapping.virtual_media_id, Some("user"), None)
+            .get_media_parent_group_id(&sibling_mapping.virtual_media_id, Some("user"), &[])
             .await
             .unwrap(),
         Some(aggregate_id.clone())
     );
     assert!(service
-        .get_media_parent_group_id(&primary_mapping.virtual_media_id, Some("other"), None)
+        .get_media_parent_group_id(&primary_mapping.virtual_media_id, Some("other"), &[])
         .await
         .unwrap()
         .is_none());

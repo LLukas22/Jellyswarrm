@@ -85,16 +85,18 @@ impl Backend {
         let Some(view) = account.view() else {
             return false;
         };
-        let ids = |ids: &HashSet<String>| ids.iter().map(|id| ItemId::new(id)).collect::<Vec<_>>();
+        let ids = |ids: &[String]| ids.iter().map(|id| ItemId::new(id)).collect::<Vec<_>>();
         let mut removed = ids(&change.removed);
         let mut named = ids(&change.updated);
         // New items are unknown. Where they went usually is not.
-        let places = if change.parents.is_empty() {
-            &change.added
-        } else {
-            &change.parents
+        let libraries = match change.added.is_empty() {
+            true => Vec::new(),
+            false => ids(&change.libraries),
         };
-        named.extend(ids(places));
+        if libraries.is_empty() || !libraries.iter().all(|id| view.is_library(*id)) {
+            let parents = Some(&change.parents).filter(|parents| !parents.is_empty());
+            named.extend(ids(parents.unwrap_or(&change.added)));
+        }
         // A client may have removed it through the proxy, so that no copy
         // knows it any more. Only a removed library is news then.
         removed.retain(|id| view.is_library(*id) || self.copies_know(*id));
@@ -125,7 +127,13 @@ impl Backend {
                 continue;
             };
             unknown.retain(|id| !copy.data.knows(*id));
-            if named.iter().any(|id| copy.data.knows(*id)) {
+            let library = match &key.source {
+                Source::Library(id) => Some(ItemId::new(id)),
+                _ => None,
+            };
+            if named.iter().any(|id| copy.data.knows(*id))
+                || library.is_some_and(|id| libraries.contains(&id))
+            {
                 touched.push(key);
             } else {
                 rest.push(key);

@@ -1,9 +1,6 @@
 //! One WebSocket connection to a backend, as one of its accounts. Jellyfin
 //! tells each account what changed for it.
-use std::{
-    collections::HashSet,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use jellyswarrm_media::UserData;
@@ -37,14 +34,17 @@ pub(super) enum Event {
 #[serde(default)]
 pub(super) struct LibraryChange {
     #[serde(rename = "ItemsAdded")]
-    pub(super) added: HashSet<String>,
+    pub(super) added: Vec<String>,
     #[serde(rename = "ItemsUpdated")]
-    pub(super) updated: HashSet<String>,
+    pub(super) updated: Vec<String>,
     #[serde(rename = "ItemsRemoved")]
-    pub(super) removed: HashSet<String>,
+    pub(super) removed: Vec<String>,
     /// The folders, seasons or shows that `added` went into.
     #[serde(rename = "FoldersAddedTo")]
-    pub(super) parents: HashSet<String>,
+    pub(super) parents: Vec<String>,
+    /// The libraries that items were added to or removed from.
+    #[serde(rename = "CollectionFolders")]
+    pub(super) libraries: Vec<String>,
 }
 
 impl Event {
@@ -178,6 +178,7 @@ mod tests {
                 updated: ids(&["show"]),
                 removed: ids(&["old"]),
                 parents: ids(&["season"]),
+                libraries: ids(&["library"]),
             })))
         );
         // An unreadable message must not hide that something changed.

@@ -285,7 +285,7 @@ fn keep_own_source(sources: &mut Vec<MediaSource>, item: &BackendItemId) {
     let item = item.normalized();
     let own = sources
         .iter()
-        .position(|source| MediaStorageService::normalize_uuid(&source.id) == item.as_str())
+        .position(|source| jellyswarrm_media::normalize_media_id(&source.id) == item.as_str())
         .unwrap_or(0);
     if own < sources.len() {
         sources.swap(0, own);

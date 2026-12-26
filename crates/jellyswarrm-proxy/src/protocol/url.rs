@@ -278,6 +278,7 @@ pub(crate) static MEDIA_ID_QUERY_TAGS: &[&str] = &[
     "MediaSourceId",
     "SeasonId",
     "startItemId",
+    "AdjacentTo",
     "IDs",
     "EntryIds",
     "PlaylistItemId",

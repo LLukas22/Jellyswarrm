@@ -50,29 +50,10 @@ impl Index<'_> {
 
     fn next_up(&self) -> Option<&[NextEpisode]> {
         let next_up = self.personal.next_up.get_or_init(|| {
-            let next = relations::next_episodes(self, self.episodes(), false, None, true);
+            let next = relations::next_episodes(self, self.episodes(), false);
             next.map(Vec::into_boxed_slice)
         });
         next_up.as_deref()
-    }
-
-    /// The first rows of Latest, which is the same for everybody, and how many
-    /// there are.
-    pub(super) fn find_latest(&self) -> Option<(Box<[usize]>, usize)> {
-        if !self.scope.fields.iter().any(|f| f == "datecreated") {
-            return None;
-        }
-        // Jellyfin Web asks for the whole library on parent-scoped Latest.
-        // On the global inventory only prepare the grouped episode feed.
-        let rows = if self.scope.has_parent {
-            (0..self.rows.len()).collect()
-        } else {
-            self.episodes().collect()
-        };
-        let mut rows = Selection::GroupedLatest.select(self, rows)?;
-        let total = rows.len();
-        rows.truncate(MAX_BOUNDED_ROW_LIMIT);
-        Some((rows.into_boxed_slice(), total))
     }
 
     pub(super) fn home_window(
@@ -122,39 +103,10 @@ impl Index<'_> {
                 cutoff,
                 resumable,
             } => {
-                if cutoff.is_none() && *resumable {
-                    let rows = self.next_up()?;
-                    return Some((
-                        rows[window(rows.len())]
-                            .iter()
-                            .map(|(_, pos)| *pos)
-                            .collect(),
-                        rows.len(),
-                    ));
-                }
-                let mut positions = Vec::with_capacity(limit);
-                let mut total = 0;
-                for (date, pos) in self.next_up()? {
-                    if cutoff.is_some_and(|minimum| date.0 < Some(minimum)) {
-                        break;
-                    }
-                    if !resumable && self.state(*pos)?.resumable {
-                        continue;
-                    }
-                    if total >= page.start_index && positions.len() < limit {
-                        positions.push(*pos);
-                    }
-                    total += 1;
-                }
-                Some((positions, total))
-            }
-            Selection::GroupedLatest
-                if (self.scope.has_parent && request.scope.kinds.is_empty())
-                    || (!self.scope.has_parent && request.scope.kinds == ["episode"]) =>
-            {
-                let (rows, total) = self.inventory.latest.as_ref()?;
-                let end = page.start_index.saturating_add(limit).min(*total);
-                Some((rows.get(page.start_index.min(end)..end)?.to_vec(), *total))
+                let next = self.next_up()?.iter();
+                let wanted = next.filter(|next| next.wanted(*cutoff, *resumable));
+                let rows: Vec<_> = wanted.map(|next| next.row).collect();
+                Some((rows[window(rows.len())].to_vec(), rows.len()))
             }
             _ => None,
         }

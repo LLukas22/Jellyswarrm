@@ -1885,7 +1885,6 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -1909,7 +1908,6 @@ dependencies = [
  "anyhow",
  "argon2",
  "askama",
- "async-trait",
  "axum",
  "axum-login",
  "base64 0.22.1",

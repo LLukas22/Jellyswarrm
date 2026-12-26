@@ -15,6 +15,10 @@ pub(crate) struct MediaVersionGroup {
     pub(crate) virtual_media_id: VirtualItemId,
     /// The ID it is listed under. Others are from before a merge.
     pub(crate) canonical_id: VirtualItemId,
+    /// The view of the catalog that it belongs to, see [`MediaScopeKind::key`].
+    ///
+    /// [`MediaScopeKind::key`]: crate::media::scope::MediaScopeKind::key
+    pub(crate) scope: String,
 }
 
 /// One backend's copy of an item.
@@ -242,6 +246,7 @@ impl<'r> sqlx::FromRow<'r, SqliteRow> for MediaVersionGroup {
             id: row.try_get("id")?,
             virtual_media_id: VirtualItemId::from(row.try_get::<String, _>("virtual_media_id")?),
             canonical_id: VirtualItemId::from(row.try_get::<String, _>("canonical_id")?),
+            scope: row.try_get("scope")?,
         })
     }
 }

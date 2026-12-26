@@ -136,27 +136,6 @@ pub(crate) struct User {
     pub(crate) extra: std::collections::HashMap<String, serde_json::Value>,
 }
 
-#[skip_serializing_none]
-#[multi_case_struct(pascal, camel)]
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub(crate) struct UserConfiguration {
-    pub(crate) play_default_audio_track: bool,
-    pub(crate) subtitle_language_preference: String,
-    pub(crate) display_missing_episodes: bool,
-    pub(crate) grouped_folders: Vec<String>,
-    pub(crate) subtitle_mode: String,
-    pub(crate) display_collections_view: bool,
-    pub(crate) enable_local_password: bool,
-    pub(crate) ordered_views: Vec<String>,
-    pub(crate) latest_items_excludes: Vec<String>,
-    pub(crate) my_media_excludes: Vec<String>,
-    pub(crate) hide_played_in_latest: bool,
-    pub(crate) remember_audio_selections: bool,
-    pub(crate) remember_subtitle_selections: bool,
-    pub(crate) enable_next_episode_auto_play: bool,
-    pub(crate) cast_receiver_id: String,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum SyncPlayUserAccessType {
     CreateAndJoinGroups,

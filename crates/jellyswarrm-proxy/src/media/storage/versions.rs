@@ -5,6 +5,7 @@ use super::{
     models::{numbered, select_members, visible},
     *,
 };
+use crate::media::scope::MediaScopeKind;
 
 impl MediaStorageService {
     /// Resolve episode continuity from persisted catalog identity, not the
@@ -77,10 +78,12 @@ impl MediaStorageService {
     ) -> Result<Option<MediaVersionGroup>, sqlx::Error> {
         sqlx::query_as(
             "SELECT asked.group_id AS id, asked.virtual_media_id,
-                    current.virtual_media_id AS canonical_id
+                    current.virtual_media_id AS canonical_id, scope.scope_key AS scope
              FROM movie_version_group_ids asked
              JOIN movie_version_group_ids current ON current.group_id = asked.group_id
                  AND current.canonical = 1
+             JOIN movie_version_groups g ON g.id = asked.group_id
+             JOIN movie_catalog_scopes scope ON scope.id = g.scope_id
              WHERE asked.virtual_media_id = ?",
         )
         .bind(virtual_media_id.normalized().into_string())
@@ -144,8 +147,12 @@ impl MediaStorageService {
             return Ok(None);
         }
         let group = sqlx::query_as(
-            "SELECT group_id AS id, virtual_media_id, virtual_media_id AS canonical_id
-             FROM movie_version_group_ids WHERE group_id = ? AND canonical = 1",
+            "SELECT ids.group_id AS id, ids.virtual_media_id,
+                    ids.virtual_media_id AS canonical_id, scope.scope_key AS scope
+             FROM movie_version_group_ids ids
+             JOIN movie_version_groups g ON g.id = ids.group_id
+             JOIN movie_catalog_scopes scope ON scope.id = g.scope_id
+             WHERE ids.group_id = ? AND ids.canonical = 1",
         )
         .bind(group)
         .fetch_one(&self.pool)
@@ -193,26 +200,50 @@ impl MediaStorageService {
         Ok(shown)
     }
 
+    #[cfg(test)]
     pub(crate) async fn get_media_parent_group_id(
         &self,
         virtual_media_id: &VirtualItemId,
         viewer: Option<&str>,
-        preferred_scope: Option<&str>,
+        scopes: &[&str],
     ) -> Result<Option<VirtualItemId>, sqlx::Error> {
         let id = virtual_media_id.normalized();
         Ok(self
-            .media_parent_groups(HashSet::from([id.clone()]), viewer, preferred_scope)
+            .media_parent_groups(HashSet::from([id.clone()]), viewer, scopes)
             .await?
             .remove(&id))
     }
 
+    /// What `id` may be listed as in one of `scopes`: itself, or the merged item
+    /// that it, another copy of it or the owner of this version is part of.
+    pub(crate) async fn listed_ids(
+        &self,
+        id: &VirtualItemId,
+        viewer: &str,
+        scopes: &[&str],
+    ) -> Result<Vec<VirtualItemId>, sqlx::Error> {
+        let copies = self.copies(id, Some(viewer)).await?;
+        let copies = copies.iter().map(|copy| &copy.mapping.virtual_media_id);
+        let mut members: Vec<_> = copies.map(VirtualItemId::normalized).collect();
+        if let Some((_, owner)) = self.get_media_version_detail_route(id, viewer).await? {
+            members.push(owner.virtual_media_id.normalized());
+        }
+        let wanted = members.iter().cloned().collect();
+        let mut groups = self
+            .media_parent_groups(wanted, Some(viewer), scopes)
+            .await?;
+        let groups = members.iter().filter_map(|member| groups.remove(member));
+        Ok(std::iter::once(id.normalized()).chain(groups).collect())
+    }
+
     /// The merged items that `requested` series, seasons or albums are part of
-    /// for `viewer`, or for anybody if there is none.
+    /// for `viewer`, or for anybody if there is none. The first of `scopes`
+    /// that has one names it.
     pub(crate) async fn media_parent_groups(
         &self,
         requested: HashSet<VirtualItemId>,
         viewer: Option<&str>,
-        preferred_scope: Option<&str>,
+        scopes: &[&str],
     ) -> Result<HashMap<VirtualItemId, VirtualItemId>, sqlx::Error> {
         #[derive(FromRow)]
         struct Candidate {
@@ -220,29 +251,36 @@ impl MediaStorageService {
             mapping_id: i64,
             group_id: i64,
             canonical_id: String,
-            preferred: bool,
+            scope: String,
         }
 
         let mut result = HashMap::new();
         let requested: Vec<_> = requested.iter().map(VirtualItemId::as_str).collect();
         const BATCH_ROWS: usize = 500;
         for chunk in requested.chunks(BATCH_ROWS) {
-            let candidates = sqlx::query_as::<_, Candidate>(
+            let mut candidates = sqlx::query_as::<_, Candidate>(
                 "SELECT mapping.virtual_media_id AS requested, mapping.id AS mapping_id,
                         g.id AS group_id, ids.virtual_media_id AS canonical_id,
-                        scope.scope_key IS ?2 AS preferred
+                        scope.scope_key AS scope
                  FROM json_each(?1) AS wanted
                  JOIN media_mappings mapping ON mapping.virtual_media_id = wanted.value
                  JOIN movie_version_members member ON member.media_mapping_id = mapping.id
                  JOIN movie_version_groups g ON g.id = member.group_id AND g.published = 1
                  JOIN movie_version_group_ids ids ON ids.group_id = g.id AND ids.canonical = 1
-                 JOIN movie_catalog_scopes scope ON scope.id = g.scope_id
-                 ORDER BY g.id",
+                 JOIN movie_catalog_scopes scope ON scope.id = g.scope_id",
             )
             .bind(serde_json::json!(chunk).to_string())
-            .bind(preferred_scope)
             .fetch_all(&self.pool)
             .await?;
+            let preferred = |scope: &str| scopes.iter().position(|preferred| *preferred == scope);
+            candidates.sort_unstable_by_key(|group| {
+                let preferred = preferred(&group.scope).unwrap_or(scopes.len());
+                (
+                    preferred,
+                    MediaScopeKind::standing(&group.scope),
+                    group.group_id,
+                )
+            });
             let groups: HashSet<_> = candidates.iter().map(|group| group.group_id).collect();
             let groups: Vec<_> = groups.into_iter().collect();
             let shown = self.shown_copies(&groups, viewer).await?;
@@ -256,13 +294,10 @@ impl MediaStorageService {
                 }
             }
             for (id, groups) in by_item {
-                // Prefer this catalog. Otherwise only a superset of every
-                // observation is unambiguous. Preserve group ID order for ties.
-                let preferred = groups.iter().find(|(group, _)| group.preferred);
-                let selected = preferred.or_else(|| {
-                    let mut candidates = groups.iter();
-                    candidates
-                        .find(|(_, copies)| groups.iter().all(|(_, other)| other.is_subset(copies)))
+                // Otherwise only a superset of every observation is unambiguous.
+                let selected = groups.iter().find(|(group, copies)| {
+                    preferred(&group.scope).is_some()
+                        || groups.iter().all(|(_, other)| other.is_subset(copies))
                 });
                 if let Some((group, _)) = selected {
                     let merged = VirtualItemId::from(group.canonical_id.as_str());

@@ -16,7 +16,7 @@ use crate::{
     libraries::service::VirtualLibraryResolution,
     media::{
         grouping::{merge_media_group, TaggedMediaItem},
-        storage::{best_per_server, Copies, MediaStorageService},
+        storage::{best_per_server, Copies},
     },
     protocol::url::remove_query,
     request::ClientRequest,
@@ -50,7 +50,7 @@ impl RequestedItems {
                     .split(',')
                     .map(str::trim)
                     .filter(|id| !id.is_empty())
-                    .map(MediaStorageService::normalize_uuid)
+                    .map(jellyswarrm_media::normalize_media_id)
             })
             .collect::<Vec<_>>();
         let media = &state.media_storage;
@@ -300,6 +300,7 @@ impl RequestedItems {
                 state,
                 items.iter_mut().map(|item| &mut item.item),
                 scope.user_id(),
+                &[],
             )
             .await?;
         }

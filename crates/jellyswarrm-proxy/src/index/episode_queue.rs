@@ -84,34 +84,18 @@ impl WebEpisodeQueue {
         let mut selected = exact;
         if selected.is_none() {
             let media = &state.media_storage;
-            let viewer = Some(self.viewer.as_str());
             let series = media.get_media_version_group(&self.series).await?;
-            let scope =
-                series.map(|series| MediaScopeKind::Aggregate.key(series.canonical_id.as_str()));
+            let shows = series.map(|series| {
+                let own = MediaScopeKind::Aggregate.key(series.canonical_id.as_str());
+                [series.scope, own]
+            });
+            let scopes: Vec<_> = shows.iter().flatten().map(String::as_str).collect();
             let anchor = VirtualItemId::from(self.anchor.as_str());
-            let mut members = vec![anchor.clone()];
-            let copies = media.copies(&anchor, viewer).await?;
-            let copies = copies.iter();
-            members.extend(copies.map(|copy| copy.mapping.virtual_media_id.clone()));
-            if let Some((_, owner)) = media
-                .get_media_version_detail_route(&anchor, &self.viewer)
-                .await?
-            {
-                members.push(owner.virtual_media_id);
-            }
-            for member in members {
-                if let Some(group) = media
-                    .get_media_parent_group_id(&member, viewer, scope.as_deref())
-                    .await?
-                {
-                    selected = items
-                        .iter()
-                        .position(|item| item["Id"].as_str() == Some(group.as_str()));
-                    if selected.is_some() {
-                        break;
-                    }
-                }
-            }
+            let ids = media.listed_ids(&anchor, &self.viewer, &scopes).await?;
+            selected = ids.iter().find_map(|id| {
+                let mut listed = items.iter();
+                listed.position(|item| item["Id"].as_str() == Some(id.as_str()))
+            });
         }
         let total = items.len();
         let start = match (exact, selected) {

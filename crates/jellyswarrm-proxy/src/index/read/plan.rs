@@ -68,7 +68,9 @@ impl IndexQuery {
                 .is_some_and(|n| n <= MAX_BOUNDED_ROW_LIMIT)
                 && search.scope.sort != SortPolicy::Random
             {
-                search.home_key = Some(Sha256::digest(query.metadata_identity()).into());
+                // Latest of the same view can come with or without what was played.
+                let identity = (query.metadata_identity(), search.uses_user_data());
+                search.home_key = Some(Sha256::digest(format!("{identity:?}")).into());
             }
         }
     }
@@ -213,14 +215,13 @@ impl<'a> Planner<'a> {
         let outage = snapshots.observe_servers(&viewer, usable);
         let config = state.config.read().await;
         let mut identity = format!(
-            "{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}",
+            "{}|{}|{:?}|{:?}|{:?}|{:?}",
             config.deduplicate_media,
             config.include_server_name_in_media,
             config.server_id,
             config.url_prefix,
             config.public_address,
-            config.server_name,
-            config.media_streaming_mode
+            config.server_name
         );
         let deduplicate = config.deduplicate_media;
         drop(config);
@@ -284,6 +285,15 @@ impl<'a> Planner<'a> {
             wants_user_data: !query.has_value("EnableUserData", "false"),
             mode: self.mode,
         }
+    }
+
+    /// Whether the viewer's accounts want Latest without what they played, as
+    /// is Jellyfin's default. `None` if they differ or it is not known yet.
+    pub(super) fn hides_played(&self) -> Option<bool> {
+        let accounts = self.accounts.iter().flat_map(|accounts| accounts.iter());
+        let mut hides = accounts.map(Followed::hides_played);
+        let first = hides.next().unwrap_or(Some(true))?;
+        hides.all(|other| other == Some(first)).then_some(first)
     }
 
     /// Playback changes neither the libraries nor the people in them. Keep

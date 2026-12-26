@@ -1261,16 +1261,8 @@
   margin-bottom: 1rem;
 }
 
-/* User Key */
-.user-key {
-  font-size: .6rem;
-  opacity: .6;
-  word-break: break-all;
-  padding-top: .25em;
-}
-
 /* Danger Text/Icon */
-.text-danger, .danger {
+.danger {
   color: var(--pico-del-color, #d9534f);
 }
 i.danger {

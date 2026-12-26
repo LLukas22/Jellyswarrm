@@ -31,7 +31,7 @@ pub(crate) struct PlaybackReport {
     action: PlaybackSessionAction,
     member: VirtualItemId,
     source: Option<VirtualItemId>,
-    resume_ticks: Option<i64>,
+    pub(crate) resume_ticks: Option<i64>,
     session_change: Option<SessionChange>,
 }
 

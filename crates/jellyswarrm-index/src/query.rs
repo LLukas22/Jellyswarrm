@@ -1,6 +1,6 @@
 //! Decide which requests the available library copies can answer, and select
 //! only the items and fields the client asked for.
-use jellyswarrm_catalog::{CatalogEndpoint, CatalogError, CatalogQuery};
+use jellyswarrm_catalog::{asks_only_for_lists, CatalogEndpoint, CatalogError, CatalogQuery};
 use jellyswarrm_media::{ItemId, MediaItem, PersonalData};
 use std::{
     collections::{HashMap, HashSet},
@@ -42,8 +42,9 @@ pub struct Resolved {
     question: Arc<Question>,
     copies: Vec<Arc<LibraryCopy>>,
     audience: u64,
-    /// Two accounts may share a listing if their private items match too.
-    own: Option<u64>,
+    /// What a listing of everything covers: the libraries, and the private
+    /// items. Two accounts may share it if these match too.
+    everything: Option<(u64, u64)>,
 }
 
 impl Resolved {
@@ -53,7 +54,7 @@ impl Resolved {
 
     /// The same for everybody who gets this listing from the same copies.
     pub fn identity(&self) -> impl std::fmt::Debug + '_ {
-        (self.audience, self.own, &*self.question)
+        (self.audience, self.everything, &*self.question)
     }
 
     pub fn select(&self) -> Answer {
@@ -337,7 +338,7 @@ impl Question {
         view: &View,
         mut lookup: impl FnMut(&CopyKey) -> Result<Arc<LibraryCopy>, Missing>,
     ) -> Result<Resolved, Missing> {
-        let (copies, audience, own) = match &self.scope {
+        let (copies, audience, everything) = match &self.scope {
             Scope::Everything => {
                 let keys = view.all().ok_or(Missing::Unavailable)?;
                 let mut own = None;
@@ -345,7 +346,7 @@ impl Question {
                     .map(|key| {
                         let copy = lookup(key)?;
                         if key == view.own() {
-                            own = Some(copy.digest());
+                            own = Some((view.contents(), copy.digest()));
                         }
                         Ok(copy)
                     })
@@ -370,21 +371,15 @@ impl Question {
             question: Arc::clone(self),
             copies,
             audience,
-            own,
+            everything,
         })
     }
 
-    /// Asked only for collections or playlists, Jellyfin lists all of them,
-    /// whatever library was named.
+    /// See [`asks_only_for_lists`].
     fn is_elsewhere(&self, copies: &[Arc<LibraryCopy>]) -> bool {
-        let linked = |kind: &String| {
-            let mut kinds = ["BoxSet", "Playlist"].iter();
-            kinds.any(|linked| kind.eq_ignore_ascii_case(linked))
-        };
         let listed = |copy: &Arc<LibraryCopy>| !copy.select(|kind| self.accepts(kind)).is_empty();
         matches!(self.scope, Scope::Library(_))
-            && !self.kinds.is_empty()
-            && self.kinds.iter().all(linked)
+            && asks_only_for_lists(&self.kinds)
             && !copies.iter().any(listed)
     }
 }

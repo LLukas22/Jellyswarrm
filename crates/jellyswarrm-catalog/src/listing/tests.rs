@@ -422,6 +422,8 @@ fn viewers_share_the_items_but_not_what_they_played() {
     assert_eq!(next_up(&first), ["e2"]);
     assert_eq!(next_up(&second), ["e3"]);
     assert!(next_up(&third).is_empty());
+    // An episode that was skipped does not come back.
+    assert_eq!(next_up(&viewer(&library, &[("e2", 1)], &[])), ["e3"]);
 
     // Pages hold the viewer's own state.
     for (listing, expected) in [

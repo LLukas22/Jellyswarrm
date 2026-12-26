@@ -261,7 +261,7 @@ async fn filtered_views_add_routes_and_incomplete_metadata_preserves_them() {
         .remove("CollectionType");
     views("/UserViews?EnableImages=false", incomplete).await;
     check_routes(added).await;
-    views("/UserViews?EnableImages=true", library_items(1)).await;
+    views("/UserViews?EnableImageTypes=Primary", library_items(1)).await;
     assert!(matches!(
         state
             .virtual_library_service
@@ -851,6 +851,77 @@ async fn episode_playback_queue_spans_servers_and_applies_start_before_paginatio
 }
 
 #[tokio::test]
+async fn a_show_lists_its_episodes_under_the_ids_they_have_in_their_library() {
+    let (state, _pool, sessions, upstreams) = setup().await;
+    state.config.write().await.merge_libraries = true;
+    let libraries = &state.virtual_library_service;
+    let library = libraries.create_group("Shows").await.unwrap();
+    for (upstream, (_, server)) in upstreams.iter().zip(&sessions) {
+        let id = &library.virtual_id;
+        let added = libraries.add_member(id, server.id, "library", "Shows", "tvshows");
+        added.await.unwrap();
+        let episodes = [1, 2, 3].map(|number| {
+            json!({"Id": format!("episode-{number}"), "Type": "Episode", "SeriesId": "series",
+                "Name": format!("Episode {number}"), "ParentIndexNumber": 1, "IndexNumber": number})
+        });
+        let show = json!({"Id": "series", "Type": "Series", "Name": "Show", "ProviderIds": {"Tvdb": "42"}});
+        let all = std::iter::once(&show).chain(&episodes).collect::<Vec<_>>();
+        for (route, items) in [
+            ("/Items", json!(all)),
+            ("/Shows/series/Episodes", json!(episodes)),
+        ] {
+            let total = items.as_array().unwrap().len();
+            let page = json!({"Items": items, "TotalRecordCount": total, "StartIndex": 0});
+            Mock::given(path(route))
+                .respond_with(ResponseTemplate::new(200).set_body_json(page))
+                .mount(upstream)
+                .await;
+        }
+    }
+    let ids = |page: &Value| {
+        let items = page["Items"].as_array().unwrap().iter();
+        let ids = items.map(|item| item["Id"].as_str().unwrap().to_owned());
+        ids.collect::<Vec<_>>()
+    };
+    // The same show has other IDs in the list of all libraries, which is older.
+    let list = async |url: &str| get_catalog(&state, request(url, &sessions)).await.unwrap();
+    let everywhere = ids(&list("/Items?Recursive=true&SortBy=SortName").await);
+    let library = format!("/Items?ParentId={}&Recursive=true", library.virtual_id);
+    let listed = ids(&list(&format!("{library}&SortBy=SortName")).await);
+    assert_eq!(listed.len(), 4);
+    let (episodes, show) = (&listed[..3], &listed[3]);
+    assert!(!everywhere.contains(show));
+    // The index holds no media sources, so the backends are asked.
+    for (anchor, expected) in [
+        (None, episodes),
+        (Some(&episodes[1]), &episodes[1..]),
+        (Some(&everywhere[1]), &episodes[1..]),
+    ] {
+        let mut url = format!("/Shows/{show}/Episodes?Fields=MediaSources");
+        if let Some(anchor) = anchor {
+            url = format!("{url}&StartItemId={anchor}");
+        }
+        let page = get_show_children(&state, request(&url, &sessions));
+        let page = page.await.unwrap();
+        assert_eq!(ids(&page), expected, "{url}");
+        assert_eq!(page["Items"][0]["SeriesId"], **show);
+    }
+    // Without a hint, an item leads to the show that its library lists.
+    let copy = state
+        .media_storage
+        .get_or_create_media_mapping(&"series".into(), &sessions[0].1)
+        .await
+        .unwrap()
+        .virtual_media_id;
+    let parents = state.media_storage.media_parent_groups(
+        std::collections::HashSet::from([copy.clone()]),
+        Some("viewer"),
+        &[],
+    );
+    assert_eq!(parents.await.unwrap()[&copy].as_str(), show);
+}
+
+#[tokio::test]
 async fn client_pages_are_applied_after_scanning_capped_catalogs() {
     for (kind, endpoint) in [
         ("search", "/Items?SearchTerm=movie"),
@@ -1136,7 +1207,7 @@ async fn search_first_show_children_merge_and_keep_viewer_scoped_parent_links() 
         assert_eq!(
             state
                 .media_storage
-                .get_media_parent_group_id(&mapping.virtual_media_id, Some("viewer"), None)
+                .get_media_parent_group_id(&mapping.virtual_media_id, Some("viewer"), &[])
                 .await
                 .unwrap()
                 .as_ref()
@@ -1145,7 +1216,7 @@ async fn search_first_show_children_merge_and_keep_viewer_scoped_parent_links() 
         );
         assert!(state
             .media_storage
-            .get_media_parent_group_id(&mapping.virtual_media_id, Some("other-viewer"), None)
+            .get_media_parent_group_id(&mapping.virtual_media_id, Some("other-viewer"), &[])
             .await
             .unwrap()
             .is_none());
@@ -2270,7 +2341,8 @@ async fn home_windows_follow_playback_and_keep_filters_and_offsets_separate() {
             let id = format!("episode-{i}-{n}");
             items.push(json!({
                 "Id":id, "Name":id, "Type":"Episode", "MediaType":"Video",
-                "SeriesId":series, "IndexNumber":n, "ParentIndexNumber":1,
+                "SeriesId":series, "SeasonId":format!("season-{i}"),
+                "IndexNumber":n, "ParentIndexNumber":1,
                 "DateCreated":format!("2026-02-0{}T00:00:00Z",i+1),
                 "UserData":{"PlaybackPositionTicks":if n==2 { 10 } else { 0 },
                     "Played":n==1, "PlayCount":u32::from(n==1),

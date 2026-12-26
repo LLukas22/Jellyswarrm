@@ -30,6 +30,10 @@ fn list(items: Vec<Value>) -> ResponseTemplate {
         .set_body_json(json!({"TotalRecordCount": items.len(), "StartIndex": 0, "Items": items}))
 }
 
+fn unplayed(key: &str) -> Value {
+    json!({"PlaybackPositionTicks":0,"PlayCount":0,"IsFavorite":false,"Played":false,"Key":key})
+}
+
 /// Honours `StartIndex` and `Limit` like Jellyfin, reporting `total` as given.
 fn paged(items: Vec<Value>, total: usize) -> impl Fn(&wiremock::Request) -> ResponseTemplate {
     move |request: &wiremock::Request| {
@@ -856,9 +860,9 @@ async fn album_tracks_use_the_index_and_details_stay_with_the_owner() {
     for (i, server) in f.upstreams.iter().enumerate() {
         let items = if i == 0 {
             vec![
-                json!({"Id":"album","Type":"MusicAlbum","Name":"Record","Overview":"Notes","Path":"/music"}),
-                json!({"Id":"track2","Type":"Audio","Name":"Alpha","AlbumId":"album","IndexNumber":2,"ParentIndexNumber":1,"DateCreated":"2026-03-01T00:00:00Z"}),
-                json!({"Id":"track1","Type":"Audio","Name":"Bravo","AlbumId":"album","IndexNumber":1,"ParentIndexNumber":1,"DateCreated":"2026-03-02T00:00:00Z"}),
+                json!({"Id":"album","Type":"MusicAlbum","Name":"Record","Overview":"Notes","Path":"/music","DateCreated":"2026-03-01T00:00:00Z"}),
+                json!({"Id":"track2","Type":"Audio","Name":"Alpha","AlbumId":"album","IndexNumber":2,"ParentIndexNumber":1,"DateCreated":"2026-03-01T00:00:00Z","UserData":unplayed("track2")}),
+                json!({"Id":"track1","Type":"Audio","Name":"Bravo","AlbumId":"album","IndexNumber":1,"ParentIndexNumber":1,"DateCreated":"2026-03-02T00:00:00Z","UserData":unplayed("track1")}),
             ]
         } else {
             Vec::new()
@@ -1319,8 +1323,10 @@ async fn web_latest_reads_the_right_library_window_from_the_merged_index() {
             .respond_with(list(vec![
                 json!({"Id":"movie", "Type":"Movie", "Name":"Shared",
                     "ProviderIds":{"Tmdb":"123"}, "Path":"/shared",
+                    "UserData":unplayed("movie"),
                     "DateCreated":"2026-01-03T00:00:00Z"}),
                 json!({"Id":"other", "Type":"Movie", "Name":format!("Movie {i}"),
+                    "UserData":unplayed("other"),
                     "Path":format!("/other/{i}"),
                     "DateCreated":format!("2026-01-0{}T00:00:00Z",i+1)}),
             ]))

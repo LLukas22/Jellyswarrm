@@ -687,6 +687,7 @@ mod tests {
             combine: Combine::Copies {
                 scope: "scope".into(),
                 show: show.map(str::to_owned),
+                home: None,
             },
             ..Sources::one(target)
         }

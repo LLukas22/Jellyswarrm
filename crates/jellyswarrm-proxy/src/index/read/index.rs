@@ -79,9 +79,12 @@ pub(in crate::index) async fn read_projection(
         criteria.page,
     );
     let sources = complete_sources(state, request, &listing).await?;
-    let mut index = Planner::new(state, request, &sources, query)
-        .await
-        .index(listing, sources.scope());
+    let planner = Planner::new(state, request, &sources, query).await;
+    let mut index = planner.index(listing, sources.scope());
+    if projection == Latest {
+        let hides_played = planner.hides_played()?;
+        index.search.as_mut()?.restrict_to_latest(hides_played);
+    }
     if matches!(projection, Latest | Resume | NextUp) {
         index.home_window(query);
     }

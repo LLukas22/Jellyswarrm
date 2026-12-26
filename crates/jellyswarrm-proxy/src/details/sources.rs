@@ -79,10 +79,21 @@ pub(crate) async fn merge_media_detail(
     }
     let mut item: MediaItem = response_json_to_payload(payload.take())?;
     if let Some(scope) = scope {
-        preserve_media_parent_groups(state, [&mut item], scope.user_id()).await?;
+        let home = group.as_ref().map(|group| group.scope.as_str());
+        preserve_media_parent_groups(state, [&mut item], scope.user_id(), home.as_slice()).await?;
     }
     if let Some(group) = group {
-        merge_versions(state, &detail, &group, is_merged, &mut item).await?;
+        // Other copies of a show, season, album or artist add nothing to it.
+        let kind = MediaKind::from_item_kind(&item.item_type);
+        if !is_merged || kind.is_some_and(MediaKind::has_media_sources) {
+            merge_versions(state, &detail, &group, is_merged, &mut item).await?;
+        }
+        if is_merged {
+            item.id = group.virtual_media_id.into_string();
+            if let Some(data) = &mut item.user_data {
+                data.item_id = Some(item.id.clone());
+            }
+        }
     }
     *payload = serde_json::to_value(item).map_err(ApplicationError::Serialization)?;
     Ok(())
@@ -128,17 +139,10 @@ async fn merge_versions(
         }
     }
     if is_merged {
-        item.id = group.virtual_media_id.as_str().to_owned();
-        let kind = MediaKind::from_item_kind(&item.item_type);
-        if kind.is_some_and(|kind| kind.has_media_sources()) {
-            let progress = copies.iter().map(|copy| copy.user_data.as_ref());
-            let latest = merge_playback_user_data(&mut item.user_data, progress);
-            if let Some(source) = resume_source(state, detail.request, &copies[latest]).await {
-                preselect_version(&mut sources, Some(source));
-            }
-        }
-        if let Some(data) = &mut item.user_data {
-            data.item_id = Some(item.id.clone());
+        let progress = copies.iter().map(|copy| copy.user_data.as_ref());
+        let latest = merge_playback_user_data(&mut item.user_data, progress);
+        if let Some(source) = resume_source(state, detail.request, &copies[latest]).await {
+            preselect_version(&mut sources, Some(source));
         }
     }
 
@@ -345,6 +349,7 @@ pub(crate) async fn preserve_media_parent_groups<'a>(
     state: &Services,
     items: impl IntoIterator<Item = &'a mut MediaItem>,
     viewer: &str,
+    scopes: &[&str],
 ) -> Result<(), ApplicationError> {
     let links = navigation_links(items);
     let ids = links
@@ -353,7 +358,7 @@ pub(crate) async fn preserve_media_parent_groups<'a>(
         .collect();
     let parents = state
         .media_storage
-        .media_parent_groups(ids, Some(viewer), None)
+        .media_parent_groups(ids, Some(viewer), scopes)
         .await?;
     for id in links {
         if let Some(aggregate) = parents.get(&VirtualItemId::from(id.as_str()).normalized()) {

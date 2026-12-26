@@ -1,8 +1,8 @@
 //! Narrow views of the configuration: what startup builds from, and what a
 //! request may read. AppConfig remains the persisted/backwards-compatible file envelope.
 use super::{
-    AppConfig, DebugUser, MediaStreamingMode, PreconfiguredServer, SessionKey, UrlSegment,
-    CATALOG_CACHE_FRESH_SECS, CATALOG_CACHE_MAX_AGE_SECS,
+    AppConfig, DebugUser, PreconfiguredServer, SessionKey, UrlSegment, CATALOG_CACHE_FRESH_SECS,
+    CATALOG_CACHE_MAX_AGE_SECS,
 };
 use crate::domain::security::Password;
 
@@ -86,7 +86,6 @@ pub(crate) struct RequestSettings {
     pub(crate) public_address: String,
     pub(crate) server_name: String,
     pub(crate) include_server_name_in_media: bool,
-    pub(crate) media_streaming_mode: MediaStreamingMode,
     pub(crate) auto_create_users_on_login: bool,
     pub(crate) merge_libraries: bool,
     pub(crate) deduplicate_media: bool,
@@ -113,7 +112,6 @@ impl SettingsView {
             public_address: config.public_address.clone(),
             server_name: config.server_name.clone(),
             include_server_name_in_media: config.include_server_name_in_media,
-            media_streaming_mode: config.media_streaming_mode,
             auto_create_users_on_login: config.auto_create_users_on_login,
             merge_libraries: config.merge_libraries,
             deduplicate_media: config.deduplicate_media,

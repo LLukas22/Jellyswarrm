@@ -49,7 +49,7 @@ pub(super) async fn listing(
             let automatic = *automatic;
             return library_root::build(state, request, sources, policy, automatic).await;
         }
-        Combine::Copies { scope, show } => {
+        Combine::Copies { scope, show, home } => {
             let deduplicate = state.deduplicate_media_enabled().await;
             policy.reconcile_playback = deduplicate;
             // A genre or person opened as a folder is only a part of the servers
@@ -60,6 +60,7 @@ pub(super) async fn listing(
             }
             merging = Some(Merging {
                 scope: scope.clone(),
+                home: home.clone(),
                 deduplicate,
                 series_group: show.clone(),
             });

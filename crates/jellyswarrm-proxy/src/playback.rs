@@ -508,7 +508,7 @@ impl PlaybackRegistry {
         session_id: &str,
         item_id: &str,
     ) -> Option<PlaybackSession> {
-        let item_id = crate::media::storage::MediaStorageService::normalize_uuid(item_id);
+        let item_id = jellyswarrm_media::normalize_media_id(item_id);
         let sessions = self.live_sessions().await;
 
         sessions

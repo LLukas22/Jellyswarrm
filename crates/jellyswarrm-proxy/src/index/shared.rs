@@ -287,10 +287,11 @@ impl SharedListing {
         };
         let storage = &state.media_storage;
         let (scope, viewer) = (&merging.scope, request.context.viewer_key());
+        let home = merging.home.as_deref();
         let access = sources.iter().map(|source| source.found.indexed().access);
         let inventory = published.inventory.clone().seen_with(access);
         let stored = storage.adopt_inventory(scope, viewer, generation, &inventory);
-        Ok(stored.await? && self.merges_like(&storage.merged_ids(scope, viewer).await?))
+        Ok(stored.await? && self.merges_like(&storage.merged_ids(scope, home, viewer).await?))
     }
 
     /// Whether the same listed copies are part of the same merged items.

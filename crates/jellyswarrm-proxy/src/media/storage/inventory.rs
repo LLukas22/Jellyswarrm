@@ -296,15 +296,17 @@ impl MediaStorageService {
 
     /// The public ID of each copy that `viewer` sees as part of a merged item.
     /// Copies that share a server stay apart, unless they are encodings of one
-    /// numbered episode.
+    /// numbered episode. An item that `home` lists too, with all these
+    /// copies, has its ID from there.
     pub(crate) async fn merged_ids(
         &self,
         scope_key: &str,
+        home: Option<&str>,
         viewer: &str,
     ) -> Result<HashMap<VirtualItemId, VirtualItemId>, sqlx::Error> {
         let ids = sqlx::query_as::<_, (String, String)>(concat!(
             "WITH shown AS (
-                SELECT member.group_id, mapping.virtual_media_id, mapping.server_id
+                SELECT member.group_id, mapping.id, mapping.virtual_media_id, mapping.server_id
                 FROM movie_catalog_scopes scope
                 JOIN movie_version_groups g ON g.scope_id = scope.id AND g.published
                 JOIN movie_version_members member ON member.group_id = g.id
@@ -314,8 +316,18 @@ impl MediaStorageService {
                     WHERE seen.viewer = ?2 AND seen.scope_id = member.scope_id
                       AND seen.media_mapping_id = member.media_mapping_id)
             )
-            SELECT shown.virtual_media_id, ids.virtual_media_id
-            FROM (SELECT group_id FROM shown GROUP BY group_id
+            SELECT shown.virtual_media_id, COALESCE((
+                SELECT listed.virtual_media_id
+                FROM shown copy
+                JOIN movie_catalog_scopes home ON home.scope_key = ?3
+                JOIN movie_version_members member ON member.scope_id = home.id
+                    AND member.media_mapping_id = copy.id
+                JOIN movie_version_groups g ON g.id = member.group_id AND g.published
+                JOIN movie_version_group_ids listed ON listed.group_id = g.id AND listed.canonical = 1
+                WHERE copy.group_id = merged.group_id
+                GROUP BY g.id HAVING COUNT(*) = merged.copies
+            ), ids.virtual_media_id)
+            FROM (SELECT group_id, COUNT(*) AS copies FROM shown GROUP BY group_id
                   HAVING COUNT(*) = COUNT(DISTINCT server_id) OR ",
             numbered!("shown.group_id"),
             ") AS merged
@@ -324,6 +336,7 @@ impl MediaStorageService {
         ))
         .bind(scope_key)
         .bind(viewer)
+        .bind(home)
         .fetch_all(&self.pool)
         .await?;
         let ids = ids.into_iter();

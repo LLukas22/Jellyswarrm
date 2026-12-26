@@ -34,6 +34,16 @@ use crate::{
 pub(super) const ACTIVE_FOR: Duration = Duration::from_secs(3600);
 /// How long after a failure to ask for the watched state again.
 const RETRY_AFTER: Duration = Duration::from_secs(10);
+/// Episodes that were started but neither finished nor left to resume.
+/// Jellyfin has no filter for them, but lists them first by date.
+const STARTED_EPISODES: &[(&str, &str)] = &[
+    ("Recursive", "true"),
+    ("IncludeItemTypes", "Episode"),
+    ("Filters", "IsUnplayed"),
+    ("SortBy", "DatePlayed"),
+    ("SortOrder", "Descending"),
+    ("Limit", "100"),
+];
 /// Keep request URLs short. After a few distinct windows, use the same
 /// filtered history as a personal sort, bounding calls for deep scrolling.
 const IDS_PER_BATCH: usize = 100;
@@ -465,6 +475,30 @@ impl Account {
         }
     }
 
+    /// A client reported how far it has played. Jellyfin only announces that
+    /// once playback ends, but an item it already lists to resume moves along.
+    pub(super) fn progressed(&self, item: ItemId, ticks: i64) {
+        let mut watched = lock(&self.watched);
+        let Some(loaded) = &mut watched.loaded else {
+            return;
+        };
+        let position = |data: &Arc<PersonalData>| data.playback_position_ticks;
+        let before = loaded.watched.items.get(&item).map_or(0, position);
+        if before <= 0 || before == ticks {
+            return;
+        }
+        let current = Arc::make_mut(&mut loaded.watched);
+        current.version = next_revision();
+        let data = current.items.get_mut(&item).map(Arc::make_mut);
+        let data = data.expect("the item has a position");
+        data.playback_position_ticks = ticks;
+        if let Some(percentage) = &mut data.played_percentage {
+            *percentage = (*percentage * ticks as f64 / before as f64).min(100.0);
+        }
+        drop(watched);
+        self.changed(Topic::UserData);
+    }
+
     pub(super) fn mark_stale(&self) {
         let mut watched = lock(&self.watched);
         watched.missed = true;
@@ -657,13 +691,13 @@ impl Account {
         Ok(current)
     }
 
-    /// Decode just the requested IDs and their personal fields.
-    async fn load_ids(
+    /// The answer to one query, decoding just the IDs and the personal fields.
+    async fn load_page(
         &self,
         state: &Services,
         server: &Server,
-        ids: &[ItemId],
-    ) -> Result<WatchedItems, ApplicationError> {
+        query: &[(&str, &str)],
+    ) -> Result<Vec<(ItemId, Option<Arc<PersonalData>>)>, ApplicationError> {
         #[derive(serde::Deserialize)]
         struct Page {
             #[serde(rename = "Items", alias = "items")]
@@ -676,40 +710,47 @@ impl Account {
             #[serde(rename = "UserData", alias = "userData")]
             data: Option<PersonalData>,
         }
-        let mut pending: HashSet<_> = ids.iter().copied().collect();
-        let mut query = String::with_capacity(pending.len() * 33);
-        for id in &pending {
-            if !query.is_empty() {
-                query.push(',');
-            }
-            write!(query, "{id}").expect("writing to a string");
-        }
-        let request = super::get(
-            &self.session(),
-            server,
-            "Items",
-            &[
-                ("Ids", &query),
-                ("EnableUserData", "true"),
-                ("EnableImages", "false"),
-                ("EnableTotalRecordCount", "false"),
-                ("Limit", &pending.len().to_string()),
-            ],
-        );
+        let mut query = query.to_vec();
+        query.extend([
+            ("EnableUserData", "true"),
+            ("EnableImages", "false"),
+            ("EnableTotalRecordCount", "false"),
+        ]);
+        let request = super::get(&self.session(), server, "Items", &query);
         let permits = state.indexer.scan_permits(server.id);
         let _permit = permits.acquire().await;
         let timeout = Duration::from_secs(state.config.read().await.timeout.clamp(1, 300));
         let fetch = crate::upstream::execute_json_request(&state.reqwest_client, request);
         let page: Page = tokio::time::timeout(timeout, fetch).await??;
+        let items = page.items.into_iter().map(|item| {
+            let data = item.data.filter(|data| *data != PersonalData::default());
+            (ItemId::new(&item.id), data.map(Arc::new))
+        });
+        Ok(items.collect())
+    }
+
+    async fn load_ids(
+        &self,
+        state: &Services,
+        server: &Server,
+        ids: &[ItemId],
+    ) -> Result<WatchedItems, ApplicationError> {
+        let mut pending: HashSet<_> = ids.iter().copied().collect();
+        let mut names = String::with_capacity(pending.len() * 33);
+        for id in &pending {
+            if !names.is_empty() {
+                names.push(',');
+            }
+            write!(names, "{id}").expect("writing to a string");
+        }
+        let limit = pending.len().to_string();
+        let query = [("Ids", names.as_str()), ("Limit", &limit)];
         let mut items = WatchedItems::new();
-        for item in page.items {
-            let id = ItemId::new(&item.id);
+        for (id, data) in self.load_page(state, server, &query).await? {
             if !pending.remove(&id) {
                 return Err(ApplicationError::NotIndexed);
             }
-            if let Some(data) = item.data.filter(|d| *d != PersonalData::default()) {
-                items.insert(id, Arc::new(data));
-            }
+            items.extend(data.map(|data| (id, data)));
         }
         if !pending.is_empty() {
             return Err(ApplicationError::NotIndexed);
@@ -769,8 +810,14 @@ impl Account {
             Ok::<_, ApplicationError>(found)
         });
         // Somebody waits for this.
-        let found = futures_util::future::try_join_all(queries).await?;
-        let watched: HashMap<_, _> = found.into_iter().flatten().collect();
+        let (found, started) = tokio::try_join!(
+            futures_util::future::try_join_all(queries),
+            self.load_page(state, server, STARTED_EPISODES),
+        )?;
+        let started = started
+            .into_iter()
+            .filter_map(|(id, data)| Some((id, data?)));
+        let watched: HashMap<_, _> = found.into_iter().flatten().chain(started).collect();
         tracing::debug!(server = %server.name, items = watched.len(), "Loaded an account's watched state");
         Ok(watched)
     }
@@ -787,6 +834,7 @@ fn is_blank(state: &UserData) -> bool {
         && !state.is_favorite
         && state.playback_position_ticks == 0
         && state.play_count == 0
+        && state.last_played_date.is_none()
         && state.likes.is_none()
         && state.rating.is_none()
 }

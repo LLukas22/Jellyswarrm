@@ -44,7 +44,7 @@ impl Shelf {
 
     /// The ID each copy is listed under for `viewer`.
     async fn listed(&self, viewer: &str) -> HashMap<VirtualItemId, VirtualItemId> {
-        self.service.merged_ids(SCOPE, viewer).await.unwrap()
+        self.service.merged_ids(SCOPE, None, viewer).await.unwrap()
     }
 
     async fn servers(&self, id: &VirtualItemId, viewer: &str) -> Vec<ServerId> {
@@ -108,7 +108,7 @@ async fn everybody_gets_the_same_id_but_only_the_copies_they_may_see() {
     assert!(shelf.listed("dave").await.is_empty());
 
     let parent = async |viewer, copy| {
-        let parent = shelf.service.get_media_parent_group_id(copy, viewer, None);
+        let parent = shelf.service.get_media_parent_group_id(copy, viewer, &[]);
         parent.await.unwrap()
     };
     assert_eq!(parent(Some("bob"), shelf.copy(0)).await.as_ref(), Some(id));
@@ -120,6 +120,30 @@ async fn everybody_gets_the_same_id_but_only_the_copies_they_may_see() {
     let members = "SELECT COUNT(*) FROM movie_version_members";
     assert_eq!(shelf.count(members).await, 3);
     assert_no_foreign_key_violations(&shelf.pool).await;
+}
+
+#[tokio::test]
+async fn an_id_from_elsewhere_has_to_stand_for_all_copies() {
+    let shelf = Shelf::new().await;
+    let scan = async |scope, copies| {
+        let generation = shelf.service.begin_media_reconciliation().await.unwrap();
+        let service = &shelf.service;
+        let scan = service.reconcile_media_catalog(scope, "alice", generation, copies, true);
+        scan.await.unwrap();
+    };
+    let ids = async |scope, home| {
+        let ids = shelf.service.merged_ids(scope, home, "alice").await;
+        ids.unwrap().into_values().collect::<HashSet<_>>()
+    };
+    scan("aggregate:show", &shelf.copies).await;
+    let own = ids("aggregate:show", None).await;
+    // The library does not know the third copy yet.
+    scan(SCOPE, &shelf.copies[..2]).await;
+    assert_eq!(ids("aggregate:show", Some(SCOPE)).await, own);
+    scan(SCOPE, &shelf.copies).await;
+    let library = ids(SCOPE, None).await;
+    assert_ne!(library, own);
+    assert_eq!(ids("aggregate:show", Some(SCOPE)).await, library);
 }
 
 #[tokio::test]
@@ -413,6 +437,21 @@ async fn ids_from_when_every_user_had_their_own_still_work() {
         INSERT INTO movie_catalog_sightings (source_id, scope_id, media_mapping_id, generation)
         SELECT id * 100 + server_id, id, copy, 1 FROM copies;
 
+        -- Alice also opened the show under IDs it had before, and every time
+        -- it had other contents.
+        INSERT INTO movie_version_group_ids (virtual_media_id, group_id, canonical)
+        VALUES ('show-first', 11, 0), ('show-second', 11, 0);
+        INSERT INTO movie_catalog_scopes (id, scope_key)
+        VALUES (13, 'aggregate:show-first:alice'), (14, 'aggregate:show-second:alice');
+        INSERT INTO movie_catalog_sources (id, scope_id, source_key, server_id)
+        SELECT scope.id * 100 + server_id, scope.id, 'library-' || server_id, server_id
+        FROM copies JOIN movie_catalog_scopes scope ON scope.id IN (13, 14)
+        WHERE copies.id = 11;
+        INSERT INTO movie_version_members (scope_id, media_mapping_id, media_kind)
+        SELECT 14, copy, kind FROM copies WHERE id = 11;
+        INSERT INTO movie_catalog_sightings (source_id, scope_id, media_mapping_id, generation)
+        SELECT 1400 + server_id, 14, copy, 1 FROM copies WHERE id = 11;
+
         DROP TABLE copies;
         DROP TABLE views;
         DROP TABLE viewers;",
@@ -449,6 +488,9 @@ async fn ids_from_when_every_user_had_their_own_still_work() {
     for episode in listed.values() {
         assert_eq!(episode.virtual_media_id.as_str(), "episode-alice");
     }
+    assert_no_foreign_key_violations(&pool).await;
+    // The way back leaves every user one list of each library.
+    MIGRATOR.undo(&pool, 20261222000000).await.unwrap();
     assert_no_foreign_key_violations(&pool).await;
 }
 
