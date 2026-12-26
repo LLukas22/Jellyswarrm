@@ -120,66 +120,37 @@ reset:
 urls:
     @printf '%-12s %s\n' 'Movies 1' 'http://localhost:8096' 'Shows 1' 'http://localhost:8097' 'Music 1' 'http://localhost:8098' 'Movies 2' 'http://localhost:8099' 'Shows 2' 'http://localhost:8100' 'Music 2' 'http://localhost:8101' 'Caddy' 'http://localhost:8000' 'Seerr' 'http://localhost:5055' 'Proxy target' 'http://host.docker.internal:3000'
 
-# --- IMDb dummy-media multi-instance seeder (tools/jellyfin-seeder) ---
-# Override storage location (e.g. a larger Btrfs disk) with SEEDER_DATA_DIR=/mnt/1tb/jellyfin-seeder
+# --- Optional opt-in IMDb top-titles test setup (dev/imdb-seeder) ---
 
-seeder_dir := env("SEEDER_DATA_DIR", justfile_directory() / "tools/jellyfin-seeder/data")
+imdb_dir := env("IMDB_SEEDER_DATA_DIR", justfile_directory() / "dev/imdb-seeder/data")
 
-# Estimate host resources and run preflight checks (profiles: smoke, small, medium, large, extreme, full).
-seeder-plan profile="smoke":
-    uv --directory tools/jellyfin-seeder run seeder plan --profile {{profile}} --data-dir "{{seeder_dir}}"
+# Opt-in: create a multi-server Jellyfin cluster with top IMDb movies & series (.disc + NFO).
+imdb-create: doctor
+    uv --directory dev/imdb-seeder run imdb-seeder create --data-dir "{{imdb_dir}}"
 
-# Download and cache the official IMDb datasets.
-seeder-download:
-    uv --directory tools/jellyfin-seeder run seeder download --data-dir "{{seeder_dir}}"
+# Start or stop the optional IMDb Jellyfin test containers.
+imdb-start: doctor
+    uv --directory dev/imdb-seeder run imdb-seeder start --data-dir "{{imdb_dir}}"
 
-# Process IMDb datasets, partition across servers, generate dummy media/NFOs and Compose file.
-seeder-generate profile="smoke":
-    uv --directory tools/jellyfin-seeder run seeder generate --profile {{profile}} --data-dir "{{seeder_dir}}"
+imdb-stop:
+    uv --directory dev/imdb-seeder run imdb-seeder stop --data-dir "{{imdb_dir}}"
 
-# Provision and scan all generated Jellyfin instances (bounded concurrency, resumable).
-seeder-provision profile="smoke": doctor
-    uv --directory tools/jellyfin-seeder run seeder provision --profile {{profile}} --data-dir "{{seeder_dir}}"
+# Show provisioning and live scan status for the optional IMDb cluster.
+imdb-status:
+    uv --directory dev/imdb-seeder run imdb-seeder status --data-dir "{{imdb_dir}}"
 
-# Run the full end-to-end IMDb seeder workflow (download -> generate -> provision -> validate -> export).
-seeder-create profile="smoke": doctor
-    uv --directory tools/jellyfin-seeder run seeder create --profile {{profile}} --data-dir "{{seeder_dir}}"
+# Start Jellyswarrm (debug build: auto-creates user + maps all IMDb servers).
+imdb-proxy:
+    JELLYSWARRM_DATA_DIR="{{imdb_dir}}/export" cargo run --package jellyswarrm-proxy
 
-# Start or stop all generated IMDb seeder Jellyfin instances.
-seeder-start profile="smoke": doctor
-    uv --directory tools/jellyfin-seeder run seeder start --profile {{profile}} --data-dir "{{seeder_dir}}"
+# Start Jellyswarrm (release build; log in once at http://localhost:3000 as benchmark / benchmark-local-only).
+imdb-proxy-release:
+    JELLYSWARRM_DATA_DIR="{{imdb_dir}}/export" cargo run --release --package jellyswarrm-proxy
 
-seeder-stop profile="smoke":
-    uv --directory tools/jellyfin-seeder run seeder stop --profile {{profile}} --data-dir "{{seeder_dir}}"
-
-# Validate all seeded Jellyfin libraries against the SQLite manifest.
-seeder-validate profile="smoke":
-    uv --directory tools/jellyfin-seeder run seeder validate --profile {{profile}} --data-dir "{{seeder_dir}}"
-
-# Run Jellyfin (and optional Jellyswarrm) benchmarks and export JSON + CSV results.
-seeder-benchmark jellyswarrm_url="http://127.0.0.1:3000" profile="smoke":
-    uv --directory tools/jellyfin-seeder run seeder benchmark --profile {{profile}} --data-dir "{{seeder_dir}}" --jellyswarrm-url "{{jellyswarrm_url}}"
-
-# Show IMDb seeder provisioning, validation, and container status.
-seeder-status profile="smoke":
-    uv --directory tools/jellyfin-seeder run seeder status --profile {{profile}} --data-dir "{{seeder_dir}}"
-
-# Export servers.json, jellyswarrm.toml, and jellyswarrm.dev.toml for connecting Jellyswarrm.
-seeder-export profile="smoke":
-    uv --directory tools/jellyfin-seeder run seeder export --profile {{profile}} --data-dir "{{seeder_dir}}"
-
-# Start Jellyswarrm (debug build: auto-creates debug_user + maps all seeded servers).
-seeder-proxy:
-    JELLYSWARRM_DATA_DIR="{{seeder_dir}}/export" cargo run --package jellyswarrm-proxy
-
-# Start Jellyswarrm (release build for benchmarking; log in at http://localhost:3000 with benchmark/benchmark-local-only).
-seeder-proxy-release:
-    JELLYSWARRM_DATA_DIR="{{seeder_dir}}/export" cargo run --release --package jellyswarrm-proxy
-
-# Run the IMDb seeder test suite.
-seeder-test:
-    uv --directory tools/jellyfin-seeder run pytest
+# Run the optional IMDb seeder unit tests.
+imdb-test:
+    uv --directory dev/imdb-seeder run pytest
 
 # Stop containers and remove all generated IMDb seeder data.
-seeder-destroy profile="smoke":
-    uv --directory tools/jellyfin-seeder run seeder destroy --profile {{profile}} --data-dir "{{seeder_dir}}" --confirm
+imdb-destroy:
+    uv --directory dev/imdb-seeder run imdb-seeder destroy --data-dir "{{imdb_dir}}" --confirm

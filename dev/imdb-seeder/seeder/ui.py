@@ -1,4 +1,4 @@
-"""Rich-based progress bars, live TUI dashboards, and formatted tables."""
+"""Rich progress bars and live TUI dashboard for the IMDb seeder."""
 
 from __future__ import annotations
 
@@ -106,27 +106,8 @@ class ProvisioningTui:
         table.add_column("Stage", no_wrap=True)
         table.add_column("Elapsed / Scan", justify="right", no_wrap=True)
 
-        # Show all servers when <= 15, otherwise show all active/failed plus recent completed.
-        all_rows = sorted(self.rows.values(), key=lambda r: r.server_id)
-        if len(all_rows) <= 15:
-            visible = all_rows
-        else:
-            visible_ids: list[int] = []
-            for r in all_rows:
-                if r.status in ("in_progress", "failed"):
-                    visible_ids.append(r.server_id)
-            recent_done = [r for r in all_rows if r.status == "completed"][-5:]
-            for r in recent_done:
-                if r.server_id not in visible_ids:
-                    visible_ids.append(r.server_id)
-            upcoming = [r for r in all_rows if r.status == "pending"][:3]
-            for r in upcoming:
-                if r.server_id not in visible_ids:
-                    visible_ids.append(r.server_id)
-            visible = [self.rows[sid] for sid in sorted(visible_ids)]
-
         now = time.monotonic()
-        for r in visible:
+        for r in sorted(self.rows.values(), key=lambda item: item.server_id):
             if r.status == "completed":
                 stage = "[green]completed[/green]"
             elif r.status == "failed":
@@ -143,13 +124,7 @@ class ProvisioningTui:
             else:
                 elapsed_str = "-"
 
-            table.add_row(
-                r.name,
-                str(r.port),
-                f"{r.expected_items:,}",
-                stage,
-                elapsed_str,
-            )
+            table.add_row(r.name, str(r.port), f"{r.expected_items:,}", stage, elapsed_str)
 
         return Group(
             Panel(
@@ -193,63 +168,3 @@ class ProvisioningTui:
             self._progress.advance(self._overall_task, 1)
         if self._live is not None:
             self._live.update(self._render())
-
-
-def print_plan_panel(report: dict[str, Any]) -> None:
-    """Render preflight & resource estimates as a Rich panel + table."""
-    table = Table(show_header=False, box=None, padding=(0, 2))
-    table.add_column("Metric", style="bold cyan")
-    table.add_column("Value")
-
-    table.add_row("Environment", f"{report['environment']} (profile: {report['profile']})")
-    table.add_row(
-        "Topology",
-        f"{report['instances']} servers | overlap={report['overlap']:.0%} | "
-        f"partial_series={report['partial_series_overlap']}",
-    )
-    table.add_row("Media mode", str(report["media_mode"]))
-    table.add_row("Data directory", str(report["data_dir"]))
-    table.add_row("Est. media copies", f"{report['estimated_media_copies']:,}")
-    table.add_row("Est. disk usage", f"~{report['estimated_disk_gb']} GiB")
-    table.add_row("Host free disk", f"{report['host_free_disk_gb']} GiB")
-    if report.get("host_ram_gb") is not None:
-        table.add_row(
-            "Host RAM / sum limits",
-            f"{report['host_ram_gb']} GiB / {report['estimated_max_ram_gb']} GiB",
-        )
-    table.add_row(
-        "Checks",
-        f"Docker={'[green]ok[/green]' if report['docker_available'] else '[red]missing[/red]'}  "
-        f"Ports={'[green]free[/green]' if not report['busy_ports'] else '[red]busy[/red]'}",
-    )
-
-    console.print(Panel(table, title="[bold]Seeder Plan & Preflight[/bold]", border_style="cyan"))
-    for warn in report.get("warnings") or []:
-        console.print(f"[bold yellow]Warning:[/bold yellow] {warn}")
-
-
-def print_validation_table(reports: list[Any]) -> None:
-    """Render per-server validation results as a Rich table."""
-    table = Table(title="Jellyfin Library Validation", header_style="bold magenta")
-    table.add_column("Server", style="cyan")
-    table.add_column("Status")
-    table.add_column("Movies", justify="right")
-    table.add_column("Series", justify="right")
-    table.add_column("Episodes", justify="right")
-    table.add_column("Missing", justify="right")
-    table.add_column("Unexpected", justify="right")
-    table.add_column("Duplicates", justify="right")
-
-    for r in reports:
-        status = "[green]PASS[/green]" if r.passed else "[red]FAIL[/red]"
-        table.add_row(
-            r.server_name,
-            status,
-            f"{r.actual_movies:,}/{r.expected_movies:,}",
-            f"{r.actual_series:,}/{r.expected_series:,}",
-            f"{r.actual_episodes:,}/{r.expected_episodes:,}",
-            str(r.missing_count),
-            str(r.unexpected_count),
-            str(r.duplicate_count),
-        )
-    console.print(table)

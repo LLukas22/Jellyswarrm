@@ -1,7 +1,7 @@
 [project]
-name = "jellyfin-seeder"
+name = "imdb-seeder"
 version = "0.1.0"
-description = "Automated, reproducible IMDb-backed multi-instance Jellyfin test environment seeder for Jellyswarrm"
+description = "Optional opt-in IMDb top-titles multi-instance Jellyfin test seeder for Jellyswarrm"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
@@ -12,12 +12,11 @@ dependencies = [
 ]
 
 [project.scripts]
-seeder = "seeder.__main__:main"
+imdb-seeder = "seeder.__main__:main"
 
 [dependency-groups]
 dev = [
     "pytest>=8.3.0",
-    "pytest-asyncio>=0.25.0",
     "ruff>=0.9.0",
 ]
 
@@ -30,8 +29,6 @@ packages = ["seeder"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-asyncio_mode = "auto"
-asyncio_default_fixture_loop_scope = "function"
 
 [tool.ruff]
 line-length = 100

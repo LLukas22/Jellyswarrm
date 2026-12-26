@@ -1,10 +1,9 @@
-"""Docker Compose generation and container lifecycle helpers."""
+"""Docker Compose generation, Btrfs NOCOW setup, and Jellyfin SQLite tuning."""
 
 from __future__ import annotations
 
 import array
 import fcntl
-import logging
 import os
 import subprocess
 from pathlib import Path
@@ -14,27 +13,6 @@ import yaml
 
 from seeder.config import SeederConfig
 
-log = logging.getLogger(__name__)
-
-
-def resolve_image_digest(image: str) -> str | None:
-    """Resolve the local RepoDigest for a Docker image, or None if unavailable."""
-    try:
-        proc = subprocess.run(
-            ["docker", "image", "inspect", "--format", "{{index .RepoDigests 0}}", image],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode == 0:
-            digest = proc.stdout.strip()
-            return digest or None
-    except FileNotFoundError:
-        return None
-    return None
-
-
-# Linux ioctl constants for FS_IOC_GETFLAGS / FS_IOC_SETFLAGS and FS_NOCOW_FL.
 _FS_IOC_GETFLAGS = 0x80086601
 _FS_IOC_SETFLAGS = 0x40086602
 _FS_NOCOW_FL = 0x00800000
@@ -57,7 +35,7 @@ def _try_set_nocow(directory: Path) -> None:
 
 
 def prepare_server_config_dir(config_dir: Path, *, sqlite_cache_size: str = "-65536") -> None:
-    """Prepare a server's Jellyfin config directory with Btrfs NOCOW and fast SQLite pragmas."""
+    """Prepare a server's config dir with Btrfs NOCOW and fast Jellyfin 12.4 SQLite pragmas."""
     cfg_sub = config_dir / "config"
     data_sub = config_dir / "data"
     config_dir.mkdir(parents=True, exist_ok=True)
@@ -101,11 +79,7 @@ def prepare_server_config_dir(config_dir: Path, *, sqlite_cache_size: str = "-65
         )
 
 
-def build_compose_dict(
-    config: SeederConfig, *, image_override: str | None = None
-) -> dict[str, Any]:
-    """Build the Docker Compose dictionary for all configured Jellyfin instances."""
-    image = image_override or config.jellyfin.image
+def build_compose_dict(config: SeederConfig) -> dict[str, Any]:
     uid = os.getuid() if hasattr(os, "getuid") else 1000
     gid = os.getgid() if hasattr(os, "getgid") else 1000
     mem_limit = f"{int(config.resources.memory_limit_gb * 1024)}m"
@@ -129,7 +103,7 @@ def build_compose_dict(
             env["JELLYFIN_SQLITE_CACHE_SIZE"] = config.jellyfin.sqlite_cache_size
 
         service: dict[str, Any] = {
-            "image": image,
+            "image": config.jellyfin.image,
             "container_name": f"{config.environment.name}-{name}",
             "user": f"{uid}:{gid}",
             "environment": env,
@@ -150,15 +124,11 @@ def build_compose_dict(
             },
             "logging": {
                 "driver": "json-file",
-                "options": {
-                    "max-size": "10m",
-                    "max-file": "2",
-                },
+                "options": {"max-size": "10m", "max-file": "2"},
             },
             "networks": [config.jellyfin.network_name],
         }
         if not config.jellyfin.fetch_remote_metadata:
-            # Prevent any accidental remote metadata/artwork fetches from stalling scans.
             service["extra_hosts"] = [
                 "api.themoviedb.org:127.0.0.1",
                 "image.tmdb.org:127.0.0.1",
@@ -174,29 +144,22 @@ def build_compose_dict(
 
     return {
         "services": services,
-        "networks": {
-            config.jellyfin.network_name: {
-                "driver": "bridge",
-            }
-        },
+        "networks": {config.jellyfin.network_name: {"driver": "bridge"}},
     }
 
 
-def write_compose_file(config: SeederConfig, *, image_override: str | None = None) -> Path:
-    """Write `<data_dir>/compose.yaml` and return its path."""
-    compose_dict = build_compose_dict(config, image_override=image_override)
+def write_compose_file(config: SeederConfig) -> Path:
     config.compose_path.parent.mkdir(parents=True, exist_ok=True)
-    rendered = yaml.safe_dump(compose_dict, sort_keys=False)
-    config.compose_path.write_text(rendered, encoding="utf-8")
-    log.info("Wrote Docker Compose configuration to %s", config.compose_path)
+    config.compose_path.write_text(
+        yaml.safe_dump(build_compose_dict(config), sort_keys=False),
+        encoding="utf-8",
+    )
     return config.compose_path
 
 
-def _compose_base_cmd(config: SeederConfig) -> list[str]:
+def _compose_cmd(config: SeederConfig) -> list[str]:
     if not config.compose_path.exists():
-        raise FileNotFoundError(
-            f"Compose file not found: {config.compose_path}. Run `seeder generate` first."
-        )
+        raise FileNotFoundError(f"Compose file not found: {config.compose_path}")
     return [
         "docker",
         "compose",
@@ -208,51 +171,34 @@ def _compose_base_cmd(config: SeederConfig) -> list[str]:
 
 
 def compose_up(
-    config: SeederConfig,
-    services: list[str] | None = None,
-    *,
-    quiet: bool = False,
+    config: SeederConfig, services: list[str] | None = None, *, quiet: bool = False
 ) -> None:
-    cmd = [*_compose_base_cmd(config), "up", "--detach", "--remove-orphans"]
-    if services:
-        cmd.extend(services)
+    cmd = [*_compose_cmd(config), "up", "--detach", "--remove-orphans", *(services or [])]
     if quiet:
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
-            raise RuntimeError(
-                f"docker compose up failed (exit {proc.returncode}): {proc.stderr.strip()}"
-            )
+            raise RuntimeError(f"docker compose up failed: {proc.stderr.strip()}")
     else:
         subprocess.run(cmd, check=True)
 
 
 def compose_stop(
-    config: SeederConfig,
-    services: list[str] | None = None,
-    *,
-    quiet: bool = False,
+    config: SeederConfig, services: list[str] | None = None, *, quiet: bool = False
 ) -> None:
-    cmd = [*_compose_base_cmd(config), "stop"]
-    if services:
-        cmd.extend(services)
+    cmd = [*_compose_cmd(config), "stop", *(services or [])]
     if quiet:
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
-            raise RuntimeError(
-                f"docker compose stop failed (exit {proc.returncode}): {proc.stderr.strip()}"
-            )
+            raise RuntimeError(f"docker compose stop failed: {proc.stderr.strip()}")
     else:
         subprocess.run(cmd, check=True)
 
 
 def compose_down(config: SeederConfig) -> None:
-    if not config.compose_path.exists():
-        return
-    cmd = [*_compose_base_cmd(config), "down", "--remove-orphans"]
-    subprocess.run(cmd, check=True)
+    if config.compose_path.exists():
+        subprocess.run([*_compose_cmd(config), "down", "--remove-orphans"], check=True)
 
 
 def compose_ps(config: SeederConfig) -> str:
-    cmd = [*_compose_base_cmd(config), "ps", "--all"]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    proc = subprocess.run([*_compose_cmd(config), "ps", "--all"], capture_output=True, text=True)
     return proc.stdout

@@ -5,7 +5,3 @@ __pycache__/
 .ruff_cache/
 data/
 data-*/
-snapshots/
-*.sqlite
-*.sqlite-shm
-*.sqlite-wal

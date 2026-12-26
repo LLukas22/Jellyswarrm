@@ -135,8 +135,7 @@ but continues to enforce the virtual user's normal upstream permissions. No
 backend administrator account is needed, and other clients continue to see the
 virtual account as non-administrative. Seerr stores a dedicated read-only
 Jellyswarrm API key and discovers the merged Movies and Shows libraries through
-their virtual IDs. See
-[`SEERR-COMPATIBILITY.md`](SEERR-COMPATIBILITY.md) for the supported API surface.
+their virtual IDs.
 
 ## Commands
 
@@ -217,24 +216,19 @@ Compose-managed `seerr-config` volume. `just down` preserves both; `just reset`
 removes only the Jellyfin state and runs initialization again. Tracked media and
 Seerr state are preserved by both commands.
 
-## Large-scale IMDb dummy-media setup (no real media)
+## Optional opt-in IMDb top-titles setup (no real media)
 
-If you want to test or benchmark Jellyswarrm against many Jellyfin instances and
-large libraries (from 3,000 items up to the full IMDb catalogue across 50 servers)
-without any real media files, use the standalone seeder in
-[`tools/jellyfin-seeder/`](../tools/jellyfin-seeder/README.md):
+As an optional opt-in alternative to the default `just setup` real-media stack,
+[`dev/imdb-seeder/`](imdb-seeder/README.md) seeds a configurable number of local
+Jellyfin instances with the **top IMDb movies and series** (ranked by vote count
+and rating) using zero-byte `.disc` placeholders and local XML NFOs:
 
 ```bash
-just seeder-plan full
-just seeder-create full
-just seeder-proxy
+just imdb-create
+just imdb-proxy
 ```
 
-Pass another profile (`smoke`, `small`, `medium`, `large`, `extreme`) for smaller
-runs, or set `SEEDER_DATA_DIR=/mnt/1tb/jellyfin-seeder` to store generated media
-and Jellyfin databases on a larger disk.
-
-The seeder hardlinks a single tiny FFmpeg-generated black MP4 (or `.disc`
-placeholders), generates local XML NFOs from official IMDb datasets, provisions
-the Jellyfin instances via API, and exports a ready-to-use `jellyswarrm.toml`,
-`jellyswarrm.dev.toml`, and `servers.json`.
+By default it seeds the top 1,000 movies and top 1,000 series across 3 servers
+with 20% overlap (`--fetch-remote-metadata` is available if you also want
+Jellyfin to fetch real posters and plots from TMDb). Nothing is created unless
+you explicitly run it.
