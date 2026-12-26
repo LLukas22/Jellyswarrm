@@ -1,4 +1,46 @@
-# Development Environment
+# Development Guide
+
+## Building from source
+
+Clone the repository with its submodules:
+
+```bash
+git clone --recurse-submodules https://github.com/LLukas22/Jellyswarrm.git
+```
+
+In an existing clone, run `git submodule update --init` instead.
+
+To build and start the Docker image from your checkout, run `docker compose up -d`
+in the repository root.
+
+For a native build with the embedded web client, install Rust (the version in
+`rust-toolchain.toml`), Node.js 24, and [just](https://just.systems/). Then run:
+
+```bash
+just ui
+cargo build --locked --release
+```
+
+`just ui` runs `npm ci`, builds the production web client, and replaces the
+embedded assets in `crates/jellyswarrm-proxy/static/`, including UI version and
+commit metadata. Run it again after updating the UI submodule or editing the UI.
+Cargo only builds Rust; it never invokes npm or git.
+
+The management UI shows the short commit hash of the build below the version. It
+is read from the `.git` directory; when building without one, set
+`JELLYSWARRM_BUILD_COMMIT` to the commit hash, or the line is left out.
+
+For Rust-only development, `cargo check`, `cargo clippy`, and `cargo test` work
+without Node.js or a UI build. A missing UI gets a development placeholder.
+Release builds reject this placeholder: build the real UI with `just ui` first.
+For deliberately UI-less release checks only, set
+`JELLYSWARRM_ALLOW_PLACEHOLDER_UI=1` (not for deployment).
+
+To run the dependency policy locally, install `cargo-deny` and run `just audit`.
+Security advisories and unapproved licenses fail the check. Duplicate versions
+and unmaintained transitive dependencies are reported as warnings.
+
+## Test environment
 
 A Docker Compose environment for testing Jellyswarrm against two independent
 Jellyfin servers for each library type: Movies, TV Shows, and Music. All six
@@ -7,7 +49,7 @@ their configuration, users, item databases, and caches isolated. A Seerr instanc
 is included for developing the Jellyfin API compatibility needed by
 [issue #95](https://github.com/LLukas22/Jellyswarrm/issues/95).
 
-## Quick start
+### Quick start
 
 From the repository root:
 
@@ -153,6 +195,22 @@ just reset    # Recreate Jellyfin state; preserve media and Seerr state
 ```
 
 Use `just log jellyfin-movies-2` to follow one service.
+
+## HTTP contract tests
+
+These run the web-client API contracts against mock servers, without Docker, a
+browser, or a UI build:
+
+```bash
+just http-test          # Both scenarios, focused regressions and route inventory checks
+just http-test-normal   # Separate libraries on connected servers
+just http-test-merged   # Merged libraries with deduplicated media
+```
+
+They follow movies, episodes and audio from library discovery through media
+details, playback negotiation, and direct/HLS delivery in proxy and redirect
+modes. See the [HTTP test guide](../crates/jellyswarrm-proxy/tests/http/README.md)
+for coverage and fixture details.
 
 ## Integration tests
 
