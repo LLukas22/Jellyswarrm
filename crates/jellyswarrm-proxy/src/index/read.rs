@@ -78,15 +78,16 @@ pub(crate) async fn get_item_counts(
     request: ClientRequest,
 ) -> Result<Value, ApplicationError> {
     let counts = IndexRead::Projection(Projection::Counts);
-    if let Some(counts) = try_index(state, &request, &counts).await? {
-        return Ok(counts);
-    }
-    // One server can tell its own counts. Never read whole libraries for this.
-    if prepare::everything(state, &request).await {
+    // What is prepared in the background can outdate a listing while it is built.
+    for _ in 0..3 {
         if let Some(counts) = try_index(state, &request, &counts).await? {
             return Ok(counts);
         }
+        if !prepare::everything(state, &request).await {
+            break;
+        }
     }
+    // One server can tell its own counts. Never read whole libraries for this.
     get_item_detail(state, request, false).await
 }
 

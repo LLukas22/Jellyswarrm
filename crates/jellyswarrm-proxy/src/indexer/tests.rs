@@ -1038,7 +1038,12 @@ async fn a_merged_show_and_its_seasons_count_the_episodes_of_all_servers() {
     let similar = world.request("alice", &format!("Items/{show}/Similar?{fields}"));
     let similar = crate::details::get_item_list(&world.state, similar).await;
     for list in [favorites, similar.unwrap()] {
-        assert_eq!(counts(&list), (show.clone(), 1, 4, 4));
+        let (id, seasons, episodes, unplayed) = counts(&list);
+        assert_eq!((seasons, episodes, unplayed), (1, 4, 4));
+        // It has another ID in its library, which may not be listed yet.
+        let id = id.into();
+        let copies = world.state.media_storage.copies(&id, None).await;
+        assert_eq!(copies.unwrap().len(), 2);
     }
 }
 
