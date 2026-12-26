@@ -29,10 +29,10 @@ To connect your Jellyfin servers to Jellyswarrm, follow these steps:
 
 You can change the streaming mode for an existing server directly from the server list. To remove a server, simply click the **Delete** button next to the one you want to remove.  
 
-#### Federarated Servers
+#### Federated Servers
 
 <p align="center">
-  <img src="./images/federated.png" alt="Add User with Federation" width="90%">
+  <img src="./images/federated.png" alt="Two federated servers and one without admin credentials" width="90%">
 </p>
 
 
@@ -160,6 +160,14 @@ When deleting a user, you can optionally choose to **Delete from all servers**, 
 
 ## Browsing and refreshing libraries
 
+<p align="center">
+  <img src="./images/libraries.png" alt="Real libraries grouped into virtual libraries" width="90%">
+</p>
+
+With **Automatic grouping**, libraries whose names and types match appear as one.
+To combine others, create a virtual library on the admin **Libraries** page and
+drag real libraries into it.
+
 **My Media** shows each mapped server separately. Recently viewed folders and
 counts appear when the page opens. Uncached servers load independently, and
 opening a folder loads its first 20 items. An unavailable count is omitted.
@@ -189,5 +197,7 @@ The **Settings** section lets you configure global options that affect how Jelly
 
 - **Public Address** – The external address reported to Jellyfin clients.  
 - **Server Name** – The display name shown to users when they log in.  
-- **Add Server Name to Title** – When enabled, Jellyswarrm will append the server name to media titles in the format:  
+- **Add Server Names to Media** – When enabled, Jellyswarrm will append the server name to media titles in the format:  
   `Title [Server Name]`.  
+- **Auto Create Users On Login** – See [Automatic Mapping](#automatic-mapping-login).  
+- **Merge Duplicate Movies, Shows and Music Across Servers** and **Preselect the Best Version** – See `deduplicate_media` and `prefer_best_version` in [config.md](config.md).  

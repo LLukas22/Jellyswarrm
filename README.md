@@ -7,50 +7,69 @@
 <br/>
 <br/>
 <a href="https://www.gnu.org/licenses/old-licenses/gpl-2.0.html">
-<img alt="MIT License" src="https://img.shields.io/badge/License-GPL_v2-blue.svg"/>
+<img alt="GPL v2 License" src="https://img.shields.io/badge/License-GPL_v2-blue.svg"/>
 </a>
 <a href="https://github.com/LLukas22/Jellyswarrm/releases">
 <img alt="Current Release" src="https://img.shields.io/github/release/LLukas22/Jellyswarrm.svg"/>
 </a>
 </p>
 
-Jellyswarrm is a reverse proxy that lets you combine multiple Jellyfin servers into one place. If you’ve got libraries spread across different locations or just want everything together, Jellyswarrm makes it easy to access all your media from a single interface.
-
----
+Jellyswarrm is a reverse proxy that combines several Jellyfin servers into one. Connect your own servers and those of your friends, and your Jellyfin apps see a single server with one login and one set of libraries.
 
 <p align="center">
-  <!-- Full-width library view -->
-  <img src="./media/library.png" alt="Library" width="90%">
+  <img src="./media/home.webp" alt="Jellyfin home screen with the merged libraries of three servers" width="90%">
 </p>
 
 <p align="center">
-  <!-- Side-by-side smaller views, same height -->
-  <img src="./media/servers.png" alt="Server Selection" height="250px" style="margin-right:10px;">
-  <img src="./media/users.png" alt="User Mappings" height="250px" style="margin-right:10px;">
-  <img src="./media/user_page.png" alt="Settings" height="250px">
+  <img src="./media/movies.webp" alt="A merged movie library, with a badge on titles that several servers have" width="45%">
+  <img src="./media/movie.webp" alt="A movie with a version selector to choose the server and quality" width="45%">
 </p>
+
+<p align="center">
+  <img src="./media/servers.png" alt="Server management" width="45%">
+  <img src="./media/titles.png" alt="Titles ranked by how many servers have them" width="45%">
+</p>
+
+<p align="center"><sub>Three demo servers with sample files. Posters and artwork from <a href="https://www.themoviedb.org/">TMDB</a>.</sub></p>
+
+## How it works
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./media/how-it-works-dark.svg">
+    <img src="./media/how-it-works-light.svg" alt="Your apps browse Jellyswarrm's local index, which the indexer keeps current. Streams come directly from the Jellyfin server (Redirect) or through Jellyswarrm (Proxy)." width="720">
+  </picture>
+</p>
+
+You browse and press play in Jellyswarrm. Its indexer reads your servers in the background, so most pages open without asking them. How the stream reaches you is set per server:
+
+* **Redirect** – Straight from the Jellyfin server to your app. Your devices must be able to reach that server.
+* **Proxy** – Through Jellyswarrm, for servers your devices cannot reach.
 
 ## Features
 
-> [!WARNING]
-> Jellyswarrm is still in **development**. If you run into issues, please report them on the [GitHub Issues page](https://github.com/LLukas22/Jellyswarrm/issues).
+**Watching**
 
-### ✅ Working
+* **Merged libraries** – Libraries with the same name and type become one, or group them yourself on the Libraries page.
+* **No duplicates** – A movie, show, album or track that several servers have is listed once. Pick the server and quality with Jellyfin's own version selector, or let Jellyswarrm [preselect the best version](docs/config.md#configuration-options).
+* **One home screen** – *Continue Watching*, *Next Up* and *Recently Added* cover all servers, and so do search, genres and studios.
+* **Works with your apps** – Jellyswarrm presents itself as a normal Jellyfin server and includes the Jellyfin web client.
+* **SyncPlay and remote control** – Watch together and control your other devices, whichever server the media is on.
+* **Quick Connect** – Sign in on one device by approving a code on another.
 
-* **Unified Library Access** – Browse media from multiple Jellyfin servers in one place.
-* **Direct Playback** – Play content straight from the original server without extra overhead.
-* **User Mapping** – Link accounts across servers for a consistent user experience.
-* **API Compatibility** – Appears as a normal Jellyfin server, so existing apps and tools still work.
-* **Server Federation** – Automatically sync users across connected servers.
-* **User Page** – Personal dashboard for managing credentials and libraries. 
-* **[Bandwidth diagnostics](docs/ui.md#connection-speeds)** – See estimated transfer rates between devices, Jellyswarrm and backend servers on the admin Servers page.
-* **QuickConnect** – Sign in on one device by approving the code from another authenticated device.
-* **Websocket Support** – Needed for real-time features like SyncPlay 
+**Running it**
 
+* **Gentle on your servers** – A local index answers most browsing, so Jellyfin is mainly asked for what changed.
+* **[User mapping and federation](docs/ui.md#user-management--federation)** – Link existing accounts, or create a user on all your servers at once.
+* **[Library statistics](docs/ui.md#library-statistics)** – See what each server holds, its size, and which titles are available where.
+* **[Connection speeds](docs/ui.md#connection-speeds)** – Find the slow link between devices, Jellyswarrm and your servers.
 
-### ⚠️ In Progress
-* **Automatic Bitrate Adjustment** – Stream quality based on network conditions isn’t supported yet.
-* **Media Management** – Features like adding or deleting media libraries through Jellyswarrm are not implemented yet.
+**Not supported yet**
+
+* **Automatic bitrate adjustment** – Quality does not adapt to network conditions.
+* **Media management** – Libraries and media cannot be added or deleted through Jellyswarrm.
+
+Something not working? Please report it on the [issues page](https://github.com/LLukas22/Jellyswarrm/issues).
 
 ---
 
@@ -159,7 +178,7 @@ just setup
 ```
 
 See the [development environment guide](dev/README.md) for URLs, credentials,
-commands, Seerr compatibility status, and media licenses. Debug builds
+commands, Seerr setup, and media licenses. Debug builds
 automatically register all six local servers from `data/jellyswarrm.dev.toml`.
 
 ### HTTP Contract Tests
