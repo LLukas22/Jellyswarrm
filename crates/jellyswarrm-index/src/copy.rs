@@ -12,7 +12,11 @@ use jellyswarrm_media::{ItemId, MediaItem, PersonalData, UserData};
 use serde::{Deserialize, Serialize};
 use serde_json::Map;
 
-use crate::{digest, WatchedItems};
+use crate::{
+    digest,
+    show::{place, show_progress, Contents},
+    WatchedItems,
+};
 
 /// The backend's own IDs of an item and of what it belongs to. Translation
 /// replaces them.
@@ -51,7 +55,7 @@ pub const PRIVATE_TYPES: &str = "Playlist,TvChannel";
 /// Everything a listing can ask for that does not depend on the account and
 /// stays small. Details like streams are not in here.
 pub const FIELDS: &str = "CanDelete,DateCreated,Genres,ItemCounts,MediaSourceCount,\
-    Overview,ParentId,Path,PrimaryImageAspectRatio,ProviderIds,SortName,Tags";
+    OriginalTitle,Overview,ParentId,Path,PrimaryImageAspectRatio,ProviderIds,SortName,Tags";
 
 /// A version of a copy. It never changes: updates make a new one, which
 /// shares the unchanged items.
@@ -65,6 +69,8 @@ pub struct LibraryCopy {
     folders: HashSet<ItemId>,
     /// The number of episodes in each show and season.
     episodes: HashMap<ItemId, u32>,
+    /// The number of seasons in each show that have episodes.
+    seasons: HashMap<ItemId, u32>,
     /// This server lists a collection in place of its movies unless told
     /// otherwise, which the copy does not.
     pub(super) groups_collections: bool,
@@ -98,6 +104,8 @@ struct Row {
     parent: ItemId,
     /// Position in [`LibraryCopy::kinds`].
     kind: usize,
+    /// See [`place`]. 0 for anything but episodes and seasons.
+    place: u64,
     /// Counts for the progress of its show and season.
     playable_episode: bool,
     /// Only UUIDs can be reconstructed from their compact index key.
@@ -131,6 +139,7 @@ pub struct Batch {
 /// What a page task takes from an item before it goes to the store.
 struct Facts {
     kind: Kind,
+    place: u64,
     playable_episode: bool,
     /// What the reading account has watched.
     played: bool,
@@ -176,6 +185,7 @@ impl Batch {
                 season: ItemId::of(ids.season.as_deref()),
                 parent: ItemId::of(ids.parent.as_deref()),
                 kind: facts.kind.intern(&mut self.kinds),
+                place: facts.place,
                 playable_episode: facts.playable_episode,
                 state: State::Item,
             };
@@ -233,6 +243,10 @@ impl Facts {
         let text = |name: &str| item.extra.get(name).and_then(|value| value.as_str());
         let name = item.item_type.as_str().to_owned();
         let facts = Self {
+            place: match name.as_str() {
+                "Episode" | "Season" => place(item),
+                _ => 0,
+            },
             playable_episode: name == "Episode" && text("LocationType") != Some("Virtual"),
             kind: Kind {
                 media: text("MediaType").map(str::to_owned),
@@ -249,13 +263,6 @@ impl Facts {
         item.extra.remove("CurrentProgram");
         facts
     }
-}
-
-/// The state of a show or season follows from its episodes.
-fn show_progress(data: &mut PersonalData, played: u32, all: u32) {
-    data.unplayed_item_count = i32::try_from(all - played).ok();
-    data.played = all > 0 && played == all;
-    data.played_percentage = (all > 0).then(|| f64::from(played) / f64::from(all) * 100.0);
 }
 
 impl LibraryCopy {
@@ -277,8 +284,16 @@ impl LibraryCopy {
             row.count_episode(&mut episodes);
             folders.extend(row.parents().filter(|id| !positions.contains_key(id)));
         }
+        let mut seasons = HashMap::new();
+        for row in &rows {
+            // Only seasons are in a show themselves and have episodes.
+            if row.series != ItemId::NONE && episodes.contains_key(&row.id) {
+                *seasons.entry(row.series).or_default() += 1;
+            }
+        }
         Self {
             episodes,
+            seasons,
             items,
             rows: rows.into_boxed_slice(),
             kinds,
@@ -405,6 +420,11 @@ impl LibraryCopy {
         self.positions.contains_key(&id) || self.folders.contains(&id)
     }
 
+    /// Whether the item itself is listed.
+    pub fn lists(&self, id: ItemId) -> bool {
+        self.positions.contains_key(&id)
+    }
+
     /// Whether the item is listed and has a watched state of its own, unlike a
     /// show, whose state is that of its episodes.
     pub fn is_watched_alone(&self, id: ItemId) -> bool {
@@ -495,6 +515,75 @@ impl LibraryCopy {
             }
         }
         touched
+    }
+
+    /// How many seasons or episodes are directly in the show or season at
+    /// `position`, and how many episodes in total. `None` for anything else.
+    pub(super) fn sizes(&self, position: u32) -> Option<(u32, u32)> {
+        let row = &self.rows[position as usize];
+        let episodes = self.episodes.get(&row.id).copied().unwrap_or_default();
+        match self.kinds[row.kind].name.as_str() {
+            "Series" => Some((
+                self.seasons.get(&row.id).copied().unwrap_or_default(),
+                episodes,
+            )),
+            "Season" => Some((episodes, episodes)),
+            _ => None,
+        }
+    }
+
+    /// What is in the shows and seasons among `wanted`, by the number that each
+    /// has there. Those only the backend knows the state of are left out.
+    /// `state` tells what the viewer did with the item at a position.
+    pub fn contents(
+        &self,
+        wanted: impl IntoIterator<Item = (ItemId, usize)>,
+        state: impl Fn(u32, ItemId) -> Option<Arc<PersonalData>>,
+    ) -> HashMap<usize, Contents> {
+        let known = |id: &ItemId| {
+            let position = self.positions.get(id);
+            position.is_some_and(|row| self.rows[*row as usize].state == State::Episodes)
+        };
+        let wanted = wanted.into_iter().filter(|(id, _)| known(id));
+        let wanted: HashMap<ItemId, usize> = wanted.collect();
+        let mut contents = HashMap::<usize, Contents>::new();
+        if wanted.is_empty() {
+            return contents;
+        }
+        contents.extend(wanted.values().map(|number| (*number, Contents::default())));
+        for (position, row) in (0..).zip(&self.rows) {
+            if row.playable_episode {
+                for number in [row.series, row.season]
+                    .iter()
+                    .filter_map(|id| wanted.get(id))
+                {
+                    let contents = contents.get_mut(number).expect("all wanted are there");
+                    contents.episodes.push((row.place, state(position, row.id)));
+                }
+            } else if self.episodes.contains_key(&row.id) {
+                if let Some(number) = wanted.get(&row.series) {
+                    let contents = contents.get_mut(number).expect("all wanted are there");
+                    contents.seasons.push(row.place);
+                }
+            }
+        }
+        contents
+    }
+
+    /// The watched episodes that count for listed shows and seasons: the
+    /// position of each of these, the place in it and what the viewer did.
+    pub(super) fn played_in<'a>(
+        &'a self,
+        watched: &'a WatchedItems,
+    ) -> impl Iterator<Item = (u32, u64, &'a Arc<PersonalData>)> {
+        watched.iter().flat_map(move |(id, data)| {
+            let row = self.positions.get(id);
+            let row = row.map(|position| &self.rows[*position as usize]);
+            let row = row.filter(|row| row.playable_episode);
+            let containers = row.map(|row| [row.series, row.season].map(|id| (id, row.place)));
+            let containers = containers.into_iter().flatten();
+            containers.filter_map(move |(id, place)| Some((*self.positions.get(&id)?, place, data)))
+        })
     }
 
     /// The ID that clients know the item at `position` by.

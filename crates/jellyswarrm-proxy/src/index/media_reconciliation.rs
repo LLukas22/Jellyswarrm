@@ -1,10 +1,13 @@
 //! The rules that identify copies of a title: by its own IDs, by its show and by
 //! what each server's playback feed leaves out.
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
-use futures_util::StreamExt;
+use futures_util::{future::join_all, StreamExt};
 use jellyswarrm_catalog::{CatalogEndpoint, CatalogItem, Pagination};
-use jellyswarrm_media::{BaseItemKind, ServerId};
+use jellyswarrm_media::{BaseItemKind, ServerId, VirtualItemId};
 
 use crate::{
     domain::ids::BackendItemId,
@@ -19,7 +22,7 @@ use crate::{
     media::storage::{
         InventorySourceEvidence, InventorySourceStatus, InventoryUpdate, MediaCatalogSnapshot,
     },
-    protocol::url::has_query_key,
+    protocol::url::{has_query_key, query_values},
     request::ClientRequest,
     services::Services,
 };
@@ -80,6 +83,7 @@ pub(super) async fn complete_playback_window(
     }
 
     let mut checks = Vec::new();
+    let mut targets = Vec::new();
     for (index, source) in sources.iter().enumerate() {
         let server = &source.server;
         let Some(ids) = copies.remove(&server.id) else {
@@ -88,6 +92,25 @@ pub(super) async fn complete_playback_window(
         let (session, _) = context
             .session_on(server.id)
             .ok_or(ApplicationError::Unavailable)?;
+        let target = CatalogFetchTarget {
+            session: session.clone(),
+            server: server.clone(),
+            parent: None,
+        };
+        targets.push(async move {
+            let ids = match shows {
+                true => started_shows(state, request, &target, ids).await,
+                false => Ok(ids),
+            };
+            (index, target, ids)
+        });
+    }
+    for (index, target, ids) in join_all(targets).await {
+        let target = Arc::new(target);
+        let Ok(ids) = ids else {
+            report.incomplete_source(target.server.id);
+            continue;
+        };
         // Jellyfin accepts several item IDs, but only one SeriesId for Next Up.
         let (key, size) = if shows { ("SeriesId", 1) } else { ("Ids", 100) };
         for ids in ids.chunks(size) {
@@ -104,11 +127,7 @@ pub(super) async fn complete_playback_window(
                 limit: Some(ids.len()),
             };
             normalize_upstream_pagination(url, page);
-            let target = CatalogFetchTarget {
-                session: session.clone(),
-                server: server.clone(),
-                parent: None,
-            };
+            let target = Arc::clone(&target);
             checks.push(async move { (index, fetch_page(state, &lookup, &target).await) });
         }
     }
@@ -124,6 +143,45 @@ pub(super) async fn complete_playback_window(
         }
     }
     Ok(())
+}
+
+/// The shows among `ids` that the viewer has watched something of on `target`.
+/// Asked for the next episode of any other, Jellyfin returns its first one, which
+/// says nothing about where the viewer is in the show.
+async fn started_shows(
+    state: &Services,
+    request: &reqwest::Request,
+    target: &CatalogFetchTarget,
+    ids: Vec<String>,
+) -> Result<Vec<String>, ApplicationError> {
+    let mut started = HashSet::new();
+    for ids in ids.chunks(100) {
+        let mut lookup = request
+            .try_clone()
+            .ok_or(ApplicationError::MissingIdentity("cloneable feed request"))?;
+        let url = lookup.url_mut();
+        url.set_path("/Items");
+        let user = query_values(request.url(), "UserId").next();
+        url.query_pairs_mut()
+            .clear()
+            .extend_pairs(user.map(|user| ("UserId", user)))
+            .append_pair("Ids", &ids.join(","))
+            .append_pair("Fields", "RecursiveItemCount")
+            .append_pair("EnableImages", "false")
+            .append_pair("EnableTotalRecordCount", "false");
+        let found = fetch_page(state, &lookup, target).await?;
+        let found = found.into_items().into_iter().filter(|show| {
+            let unplayed = show.user_data.as_ref().and_then(|d| d.unplayed_item_count);
+            let all = show.number("RecursiveItemCount");
+            // An older server may not tell.
+            !unplayed
+                .zip(all)
+                .is_some_and(|(left, all)| i64::from(left) >= all)
+        });
+        started.extend(found.map(|show| VirtualItemId::from(show.id).normalized()));
+    }
+    let is_started = |id: &String| started.contains(&VirtualItemId::from(id.as_str()).normalized());
+    Ok(ids.into_iter().filter(is_started).collect())
 }
 
 /// Identifies one source of a scope's inventory across scans.

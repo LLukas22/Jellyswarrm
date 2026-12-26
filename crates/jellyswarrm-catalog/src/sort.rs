@@ -27,6 +27,8 @@ pub enum SortPolicy {
 pub struct SortKey {
     pub(crate) title: Option<Title>,
     values: Box<[MediaSortValue<'static>]>,
+    /// Orders items that are equal otherwise, as Jellyfin does.
+    name: Option<MediaSortValue<'static>>,
     id: String,
     live_tv_view: bool,
 }
@@ -69,7 +71,9 @@ impl SortPolicy {
                     orders = vec![SortOrder::Descending];
                 }
                 // Each backend ranks its own recommendations.
-                CatalogEndpoint::RecommendedPrograms => return Self::PreserveUpstream,
+                CatalogEndpoint::RecommendedPrograms | CatalogEndpoint::Suggestions => {
+                    return Self::PreserveUpstream
+                }
                 _ => fields.push(ItemSortBy::SortName),
             }
         }
@@ -91,7 +95,10 @@ impl SortPolicy {
         self.sort(items, |left, right| {
             self.compare(
                 |_, field| left.cmp_by(right, field),
-                || left.id.cmp(&right.id),
+                || {
+                    let names = left.cmp_by(right, ItemSortBy::SortName);
+                    names.then_with(|| left.id.cmp(&right.id))
+                },
             )
         });
     }
@@ -148,6 +155,13 @@ impl SortPolicy {
             .unwrap_or_else(tie_breaker)
     }
 
+    /// Whether the criteria leave it open which of two names comes first.
+    fn needs_name(&self) -> bool {
+        use ItemSortBy::{Name, SortName};
+        let by_name = |criterion: &SortCriterion| matches!(criterion.field, Name | SortName);
+        matches!(self, Self::Fields(criteria) if !criteria.iter().any(by_name))
+    }
+
     /// The key of an item in a listing that is not indexed.
     pub fn key(&self, item: &MediaItem) -> SortKey {
         SortKey {
@@ -157,6 +171,9 @@ impl SortPolicy {
                 .iter()
                 .map(|criterion| item.sort_value(criterion.field).into_owned())
                 .collect(),
+            name: self
+                .needs_name()
+                .then(|| item.sort_value(ItemSortBy::SortName).into_owned()),
             id: item.id.clone(),
             live_tv_view: item.is_live_tv_user_view(),
         }
@@ -189,7 +206,11 @@ impl SortPolicy {
         self.sort(items, |(_, left), (_, right)| {
             self.compare(
                 |index, _| left.values[index].compare(&right.values[index]),
-                || left.id.cmp(&right.id),
+                || {
+                    let names = left.name.as_ref().zip(right.name.as_ref());
+                    let names = names.map_or(Ordering::Equal, |(l, r)| l.compare(r));
+                    names.then_with(|| left.id.cmp(&right.id))
+                },
             )
         });
     }
@@ -221,14 +242,16 @@ impl SortPolicy {
         let Self::Fields(criteria) = self else {
             return Vec::new();
         };
-        criteria
+        let fields = criteria
             .iter()
             .filter_map(|criterion| match criterion.field {
                 ItemSortBy::SortName => Some("SortName"),
                 ItemSortBy::DateCreated => Some("DateCreated"),
+                ItemSortBy::DateLastContentAdded => Some("DateLastMediaAdded"),
                 _ => None,
-            })
-            .collect()
+            });
+        let name = self.needs_name().then_some("SortName");
+        fields.chain(name).collect()
     }
 }
 
@@ -292,10 +315,7 @@ mod tests {
 
     #[test]
     fn unsupported_sort_does_not_replace_backend_order_with_name_or_id_order() {
-        for sort in [
-            "FutureBackendRank,SortName",
-            "DateLastContentAdded,SortName",
-        ] {
+        for sort in ["FutureBackendRank,SortName", "SeriesDatePlayed,SortName"] {
             let url = url::Url::parse(&format!("http://localhost/Items?SortBy={sort}")).unwrap();
             let items = vec![
                 named_media_item("z", "Zulu"),
@@ -303,6 +323,52 @@ mod tests {
             ];
             let result = sorted(&url, items);
             assert_eq!(item_ids(&result), vec!["z", "a"]);
+        }
+    }
+
+    #[test]
+    fn episodes_of_all_servers_are_ordered_by_show_first() {
+        let url = "http://localhost/Items?IncludeItemTypes=Episode&SortBy=SeriesSortName,SortName";
+        let episode = |id: &str, show: &str| MediaItem {
+            series_name: Some(show.into()),
+            ..named_media_item(id, id)
+        };
+        let items = vec![
+            episode("b1", "Beta"),
+            episode("a2", "Alpha"),
+            episode("b0", "Beta"),
+            episode("a1", "Alpha"),
+        ];
+        let result = sorted(&url.parse().unwrap(), items);
+        assert_eq!(item_ids(&result), vec!["a1", "a2", "b0", "b1"]);
+    }
+
+    #[test]
+    fn equal_items_follow_their_name_and_a_year_stands_for_a_missing_date() {
+        let item = |id: &str, name: &str, year, date: Option<&str>| MediaItem {
+            production_year: Some(year),
+            premiere_date: date.map(Into::into),
+            ..named_media_item(id, name)
+        };
+        let items = vec![
+            item("1", "Zulu", 2001, None),
+            item("2", "Later", 2001, Some("2001-06-01T00:00:00Z")),
+            item("3", "Alpha", 2001, None),
+            item("4", "Before", 2000, Some("2000-12-31T00:00:00Z")),
+        ];
+        for (order, expected) in [
+            ("Ascending", ["4", "3", "1", "2"]),
+            ("Descending", ["2", "3", "1", "4"]),
+        ] {
+            let url = format!("http://localhost/Items?SortBy=PremiereDate&SortOrder={order}");
+            let url = url.parse().unwrap();
+            assert_eq!(item_ids(&sorted(&url, items.clone())), expected);
+            let policy = SortPolicy::from_query(&CatalogQuery::from_url(&url));
+            let keys = items.iter().map(|item| policy.key(item)).enumerate();
+            let mut keys: Vec<_> = keys.collect();
+            policy.sort_compact(&mut keys);
+            let ids: Vec<_> = keys.iter().map(|(_, key)| key.id.as_str()).collect();
+            assert_eq!(ids, expected);
         }
     }
 
@@ -401,18 +467,23 @@ mod tests {
     }
 
     #[test]
-    fn playlist_updated_sort_preserves_upstream_ranking() {
+    fn recently_updated_lists_of_all_servers_come_first() {
         let url = url::Url::parse(
             "http://localhost/Users/u/Items?IncludeItemTypes=Playlist&SortBy=DateLastContentAdded,SortName&SortOrder=Descending",
         )
         .unwrap();
+        let list = |id: &str, name: &str, day: u8| {
+            let mut item = named_media_item(id, name);
+            let date = format!("2026-01-{day:02}T00:00:00Z");
+            item.extra.insert("DateLastMediaAdded".into(), date.into());
+            item
+        };
         let response = sorted(
             &url,
-            vec![
-                named_media_item("newer", "Alpha"),
-                named_media_item("older", "Zulu"),
-            ],
+            vec![list("older", "Zulu", 1), list("newer", "Alpha", 2)],
         );
+        let policy = SortPolicy::from_query(&CatalogQuery::from_url(&url));
+        assert!(policy.required_fields().contains(&"DateLastMediaAdded"));
 
         assert_eq!(item_ids(&response), vec!["newer", "older"]);
     }

@@ -249,7 +249,7 @@ const REFRESH_LOOKUP_IDS: usize = 100;
 /// Results are remembered on the snapshot at revision `current`, so later
 /// pages look up only items they have not refreshed since the last change.
 /// Return false if any lookup is missing so the next request retries it.
-/// On failure the page keeps its snapshot user data rather than failing.
+/// If a server fails or takes too long, its items keep their snapshot user data.
 pub(super) async fn refresh_user_data(
     state: &Services,
     template: ClientRequest,
@@ -321,7 +321,10 @@ pub(super) async fn refresh_user_data(
             let lookup = lookup.ok_or(ApplicationError::MissingIdentity("cloneable refresh"))?;
             let query = lookup.catalog_query();
             match item_lookup::RequestedItems::resolve(state, &lookup, &query).await? {
-                Some(requested) => requested.fetch(state, lookup, &query).await.map(Some),
+                Some(requested) => {
+                    let fetch = requested.fetch(state, lookup, &query, FEED_WAIT);
+                    fetch.await.map(Some)
+                }
                 None => Ok(None),
             }
         }

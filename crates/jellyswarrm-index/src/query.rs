@@ -11,6 +11,7 @@ use std::{
 use crate::{
     access::{CopyKey, View, DIRECTORIES},
     copy::Kind,
+    show::Contents,
     LibraryCopy, WatchedItems, FIELDS,
 };
 
@@ -33,6 +34,21 @@ const LISTED_KINDS: &[&str] = &[
     "Series",
     "Trailer",
     "TvChannel",
+    "Video",
+];
+
+/// Those of [`LISTED_KINDS`] that are no folders, or whose contents a copy counts.
+const COUNTED_KINDS: &[&str] = &[
+    "Audio",
+    "AudioBook",
+    "Book",
+    "Episode",
+    "Movie",
+    "MusicVideo",
+    "Photo",
+    "Season",
+    "Series",
+    "Trailer",
     "Video",
 ];
 
@@ -146,11 +162,21 @@ impl Answer {
         let part = &self.parts[page.part];
         let rows = &part.rows[page.rows.clone()];
         let mut items = part.copy.read(rows)?;
+        let fields = &self.question.fields;
         for (item, row) in items.iter_mut().zip(rows) {
+            if let Some((children, episodes)) = part.copy.sizes(*row) {
+                if fields.child_count {
+                    item.child_count = children.try_into().ok();
+                }
+                if fields.recursive_item_count {
+                    let name = "RecursiveItemCount".to_owned();
+                    item.extra.insert(name, episodes.into());
+                }
+            }
             if let (Some(data), Some(own)) = (&mut item.user_data, part.touched.get(row)) {
                 data.put_personal(own);
             }
-            self.question.fields.apply(item);
+            fields.apply(item);
         }
         Ok(items)
     }
@@ -176,6 +202,49 @@ impl Answer {
                         Some((offset + row, data))
                     })
             })
+    }
+
+    /// The watched episodes of listed shows and seasons, see
+    /// [`LibraryCopy::played_in`], with the numbers of these.
+    pub(super) fn played_in<'a>(
+        &'a self,
+        watched: &'a WatchedItems,
+    ) -> impl Iterator<Item = (usize, u64, &'a Arc<PersonalData>)> + 'a {
+        let mut start = 0;
+        self.parts.iter().flat_map(move |Part { copy, rows, .. }| {
+            let offset = start;
+            start += rows.len();
+            copy.played_in(watched)
+                .filter_map(move |(position, place, data)| {
+                    let row = rows.binary_search(&position).ok()?;
+                    Some((offset + row, place, data))
+                })
+        })
+    }
+
+    /// What is in the listed shows and seasons, by their number.
+    pub fn contents(&self) -> HashMap<usize, Contents> {
+        let mut start = 0;
+        let mut contents = HashMap::new();
+        for Part {
+            copy,
+            rows,
+            touched,
+        } in &self.parts
+        {
+            let shows = (start..).zip(rows);
+            let shows = shows.filter(|(_, row)| copy.sizes(**row).is_some());
+            let shows = shows.map(|(number, row)| (copy.id(*row as usize), number));
+            contents.extend(copy.contents(shows, |row, _| touched.get(&row).cloned()));
+            start += rows.len();
+        }
+        contents
+    }
+
+    /// The number of episodes in the listed show or season.
+    pub(super) fn episodes_in(&self, number: usize) -> u32 {
+        let sizes = self.locate(number).and_then(|(copy, row)| copy.sizes(row));
+        sizes.map_or(0, |(_, episodes)| episodes)
     }
 
     fn locate(&self, mut number: usize) -> Option<(&LibraryCopy, u32)> {
@@ -234,6 +303,9 @@ struct Fields {
     overview: bool,
     provider_ids: bool,
     sort_name: bool,
+    /// Known for shows and seasons only.
+    child_count: bool,
+    recursive_item_count: bool,
     without_user_data: bool,
     image_types: Vec<String>,
     image_limit: Option<usize>,
@@ -291,6 +363,14 @@ impl Question {
                 "fields" => {
                     for field in values().filter(|field| !field.is_empty()) {
                         let held = |held: &str| held.eq_ignore_ascii_case(&field);
+                        if held("ChildCount") {
+                            question.fields.child_count = true;
+                            continue;
+                        }
+                        if held("RecursiveItemCount") {
+                            question.fields.recursive_item_count = true;
+                            continue;
+                        }
                         FIELDS.split(',').any(held).then_some(())?;
                         question.fields.path |= held("Path");
                         question.fields.overview |= held("Overview");
@@ -309,7 +389,25 @@ impl Question {
             let mut listed = LISTED_KINDS.iter();
             listed.any(|listed| kind.eq_ignore_ascii_case(listed))
         };
-        let answerable = recursive && people.is_none() && question.kinds.iter().all(listed);
+        // Other kinds of folders can hold what a copy does not list.
+        let counted = |kind: &String| {
+            let mut counted = COUNTED_KINDS.iter();
+            counted.any(|counted| kind.eq_ignore_ascii_case(counted))
+        };
+        let Fields {
+            child_count,
+            recursive_item_count,
+            without_user_data,
+            ..
+        } = question.fields;
+        let counts = !(child_count || recursive_item_count)
+            || !question.kinds.is_empty() && question.kinds.iter().all(counted);
+        let answerable = recursive
+            && people.is_none()
+            && question.kinds.iter().all(listed)
+            && counts
+            // Jellyfin leaves the count out then.
+            && !(recursive_item_count && without_user_data);
         // Collections only take the place of titles.
         let titles = ["Movie", "Series"].map(|name| Kind {
             name: name.into(),

@@ -1,10 +1,15 @@
 //! `Ids` is a lookup of client-facing identities, not a new deduplication scope.
 //! In particular, playback queues must not expand an aggregate into its copies.
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use jellyswarrm_catalog::{CatalogQuery, Pagination, ResponseShape, SortPolicy};
+use jellyswarrm_media::MediaKind;
 
 use crate::{
+    details::shows::complete_folder,
     error::ApplicationError,
     index::{
         fetch::fetch_items,
@@ -116,7 +121,7 @@ impl RequestedItems {
                 }
             })
         {
-            return self.fetch(state, request, &query).await;
+            return self.fetch(state, request, &query, Duration::MAX).await;
         }
         let mut parameters = query
             .parameters()
@@ -141,7 +146,7 @@ impl RequestedItems {
             .collect::<Vec<_>>();
         let mut indexed = index.items(state, &ids).await;
         if indexed.is_empty() {
-            return self.fetch(state, request, &query).await;
+            return self.fetch(state, request, &query, Duration::MAX).await;
         }
         self.0
             .retain(|entry| !indexed.contains_key(&entry.id) && !entry.copies.is_empty());
@@ -149,7 +154,7 @@ impl RequestedItems {
         // Apply the client's window once, after restoring mixed hits and misses.
         let page = std::mem::replace(&mut query.pagination, Pagination::unbounded());
         if !self.0.is_empty() {
-            match self.fetch(state, request, &query).await {
+            match self.fetch(state, request, &query, Duration::MAX).await {
                 Ok(mut result) => {
                     for item in result["Items"].as_array_mut().into_iter().flatten() {
                         if let Some(id) = item["Id"].as_str() {
@@ -179,11 +184,13 @@ impl RequestedItems {
     }
 
     /// The playback refresh path deliberately bypasses indexed user data.
+    /// A server that does not answer `within` this time counts as failed.
     pub(crate) async fn fetch(
         self,
         state: &Services,
         request: ClientRequest,
         query: &CatalogQuery,
+        within: Duration,
     ) -> Result<serde_json::Value, ApplicationError> {
         let mut policy = CatalogRequestPolicy::from_query(query);
         if !query.has("SortBy") {
@@ -216,7 +223,9 @@ impl RequestedItems {
                 .append_pair("Ids", &ids.join(","));
             let policy = &policy;
             fetches.push(async move {
-                fetch_items(state, &upstream_request, policy, Sources::one(target)).await
+                let fetch = fetch_items(state, &upstream_request, policy, Sources::one(target));
+                let fetched = tokio::time::timeout(within, fetch).await;
+                fetched.unwrap_or(Err(ApplicationError::Unavailable))
             });
         }
         let had_targets = !fetches.is_empty();
@@ -290,7 +299,12 @@ impl RequestedItems {
                         .await?;
                     }
                 }
-                items.push(merge_media_group(members, &entry.id).0.into());
+                let mut item = merge_media_group(members, &entry.id).0;
+                let kind = MediaKind::from_item_kind(&item.item_type);
+                if !kind.is_some_and(MediaKind::has_media_sources) {
+                    complete_folder(state, &request, &entry.copies, &mut item).await;
+                }
+                items.push(item.into());
             } else {
                 items.extend(members.into_iter().map(|member| member.item.into()));
             }

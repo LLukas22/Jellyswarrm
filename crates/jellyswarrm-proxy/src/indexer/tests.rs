@@ -26,7 +26,11 @@ use super::{socket::Event, Followed};
 use crate::{
     auth::service::{AuthorizationSession, LocalUser},
     config::{AppConfig, CatalogCacheSettings},
-    index::{self, as_json::get_catalog, snapshots::CatalogSnapshots},
+    index::{
+        self,
+        as_json::{get_catalog, get_show_children},
+        snapshots::CatalogSnapshots,
+    },
     libraries::service::VirtualLibraryAccessScope,
     protocol::authorization::Authorization,
     request::{caller::RequestContext, ClientRequest},
@@ -37,6 +41,8 @@ use crate::{
 
 const MOVIES: u128 = 1;
 const SHOWS: u128 = 2;
+/// The folder that holds the libraries.
+const ROOT: u128 = 98;
 
 fn id(n: u128) -> String {
     format!("{n:032x}")
@@ -60,6 +66,8 @@ struct Jellyfin {
     sockets: Vec<(String, mpsc::UnboundedSender<Message>)>,
     lists_accounts: bool,
     version: &'static str,
+    /// Tokens of logins that have ended.
+    ended: Vec<String>,
     fail_delta: bool,
     fail_users: bool,
     /// Never tell what an account watched.
@@ -86,6 +94,10 @@ impl Jellyfin {
         });
     }
 
+    fn knows(&self, request: &Request) -> bool {
+        self.accounts.contains_key(&account(request)) && !self.ended.contains(&token(request))
+    }
+
     fn opens(&self, account: &str, library: u128) -> bool {
         let policy = &self.accounts[account];
         !self.deleted.contains(&library) && policy["EnableAllFolders"] == true
@@ -104,7 +116,7 @@ impl Jellyfin {
     }
 
     fn answer(&self, account: &str, path: &str, query: &HashMap<String, String>) -> Response {
-        let library = |n, name: &str, kind: &str| json!({"Id": id(n), "Name": name, "Type": "CollectionFolder", "CollectionType": kind});
+        let library = |n, name: &str, kind: &str| json!({"Id": id(n), "Name": name, "Type": "CollectionFolder", "CollectionType": kind, "ParentId": id(ROOT)});
         match path {
             _ if self.fail_users && path.starts_with("/Users") => {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response()
@@ -143,6 +155,13 @@ impl Jellyfin {
                 return page(open.map(|(_, view)| view).collect(), query);
             }
             "/Items/Latest" => return Json(json!([])).into_response(),
+            _ if path.ends_with("/Seasons") => {
+                let show = path.split('/').nth(2).unwrap();
+                let items = self.items.iter().map(|item| &item.json);
+                let seasons =
+                    items.filter(|item| item["Type"] == "Season" && item["SeriesId"] == show);
+                return page(seasons.cloned().collect(), query);
+            }
             "/Items" => {}
             _ => return page(Vec::new(), query),
         }
@@ -167,7 +186,9 @@ impl Jellyfin {
             let state = self.watched.get(&key);
             let has = |name: &str| state.is_some_and(|state| state[name] == true);
             self.sees(account, item)
-                && parent.is_none_or(|parent| *parent == id(item.library))
+                && parent.is_none_or(|parent| {
+                    *parent == id(item.library) || item.json["SeriesId"] == *parent
+                })
                 && since.is_none_or(|since| item.saved >= since)
                 && !excluded
                     .is_some_and(|kinds| kinds.split(',').any(|kind| item.json["Type"] == kind))
@@ -185,7 +206,7 @@ impl Jellyfin {
         let items = items.map(|item| {
             let mut json = item.json.clone();
             json["UserData"] = self.state(account, json["Id"].as_str().unwrap());
-            if json["Type"] == "Series" {
+            if json["Type"] == "Series" || json["Type"] == "Season" {
                 json["UserData"]["UnplayedItemCount"] = self.unplayed(account, &json["Id"]).into();
             }
             json
@@ -200,10 +221,12 @@ impl Jellyfin {
         watched.cloned().unwrap_or(blank)
     }
 
-    fn unplayed(&self, account: &str, show: &Value) -> usize {
+    fn unplayed(&self, account: &str, folder: &Value) -> usize {
         let episodes = self.items.iter().map(|item| &item.json);
-        let episodes =
-            episodes.filter(|item| item["Type"] == "Episode" && item["SeriesId"] == *show);
+        let episodes = episodes.filter(|item| {
+            let parents = [&item["SeriesId"], &item["SeasonId"]];
+            item["Type"] == "Episode" && parents.contains(&folder)
+        });
         let states = episodes.map(|episode| self.state(account, episode["Id"].as_str().unwrap()));
         states.filter(|state| state["Played"] != true).count()
     }
@@ -230,7 +253,14 @@ fn page(items: Vec<Value>, query: &HashMap<String, String>) -> Response {
     Json(json!({"Items": items, "TotalRecordCount": total, "StartIndex": start})).into_response()
 }
 
+/// An account's name is the token of its first login. Those of others follow
+/// after a `#`.
 fn account(request: &Request) -> String {
+    let token = token(request);
+    token.split('#').next().unwrap_or_default().to_owned()
+}
+
+fn token(request: &Request) -> String {
     let header = request.headers().get("authorization");
     let header = header.and_then(|value| value.to_str().ok()).unwrap_or("");
     let token = header.split("Token=\"").nth(1).unwrap_or_default();
@@ -269,7 +299,7 @@ fn answer_now(jellyfin: &mut Jellyfin, request: &Request) -> Option<Response> {
     if !public {
         jellyfin.requests.push(format!("{account} {url}"));
     }
-    if !public && !jellyfin.accounts.contains_key(&account) {
+    if !public && !jellyfin.knows(request) {
         return Some(StatusCode::UNAUTHORIZED.into_response());
     }
     let hangs = jellyfin.hang_watched && query.contains_key("filters");
@@ -281,6 +311,9 @@ async fn connect(
     upgrade: WebSocketUpgrade,
     request: Request,
 ) -> Response {
+    if !jellyfin.lock().unwrap().knows(&request) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let account = account(&request);
     upgrade.on_upgrade(move |mut socket| async move {
         let (sender, mut messages) = mpsc::unbounded_channel();
@@ -309,10 +342,12 @@ impl Viewer {
             version: "1".into(),
             token: None,
         };
-        let (token, original) = (name.to_owned(), name.to_owned());
+        let original = name.split('#').next().unwrap().to_owned();
+        let token = name.to_owned();
         let login = auth.bind_fixture_login(&user.id, server, &device, token, original, None);
         login.await.unwrap();
-        let sessions = auth.sessions(&user.id, None).await.unwrap();
+        let mut sessions = auth.sessions(&user.id, None).await.unwrap();
+        sessions.retain(|(_, on)| on.id == server.id);
         let (session, server) = sessions.into_iter().next().unwrap();
         Self {
             user,
@@ -327,6 +362,8 @@ struct World {
     state: MediaFixture,
     jellyfin: Shared,
     viewers: HashMap<&'static str, Viewer>,
+    /// The sessions of all viewers on further servers.
+    also: Vec<(AuthorizationSession, Server)>,
     /// Where the proxy keeps its copies.
     dir: tempfile::TempDir,
     settings: CatalogCacheSettings,
@@ -367,15 +404,8 @@ async fn world_with(
     }
     arrange(&mut jellyfin);
     let jellyfin = Arc::new(Mutex::new(jellyfin));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let app = Router::new()
-        .route("/socket", get(connect))
-        .route("/Users/AuthenticateByName", post(authenticate))
-        .fallback(answer)
-        .with_state(Arc::clone(&jellyfin));
     let mut backend = JoinSet::new();
-    backend.spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let url = serve(&jellyfin, &mut backend).await;
 
     let config = AppConfig {
         include_server_name_in_media: false,
@@ -408,6 +438,7 @@ async fn world_with(
         state,
         jellyfin,
         viewers,
+        also: Vec::new(),
         dir: tempfile::tempdir().unwrap(),
         settings,
         proxy: JoinSet::new(),
@@ -415,6 +446,19 @@ async fn world_with(
     };
     world.run().await;
     world
+}
+
+/// Returns where it listens.
+async fn serve(jellyfin: &Shared, backend: &mut JoinSet<()>) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new()
+        .route("/socket", get(connect))
+        .route("/Users/AuthenticateByName", post(authenticate))
+        .fallback(answer)
+        .with_state(Arc::clone(jellyfin));
+    backend.spawn(async move { axum::serve(listener, app).await.unwrap() });
+    url
 }
 
 /// The proxy as it comes up on what is in `pool`.
@@ -515,14 +559,17 @@ impl World {
         } = &self.viewers[viewer];
         let url = format!("http://localhost/{path}").parse().unwrap();
         let request = reqwest::Request::new(reqwest::Method::GET, url);
+        let mut sessions = vec![(session.clone(), server.clone())];
+        sessions.extend(self.also.iter().cloned());
+        let servers: Vec<_> = sessions.iter().map(|(_, server)| server.id).collect();
         let context = RequestContext::new(
             &request,
             Some(crate::protocol::caller::JellyfinAuthorization::XEmbyToken(
                 user.fixture_token.clone(),
             )),
             Some(user.clone()),
-            Some(vec![(session.clone(), server.clone())]),
-            Some(VirtualLibraryAccessScope::new(&user.id, [server.id])),
+            Some(sessions),
+            Some(VirtualLibraryAccessScope::new(&user.id, servers)),
         );
         ClientRequest::new(request, context)
     }
@@ -790,9 +837,98 @@ async fn a_deleted_library_leaves_no_items_behind() {
         {
             let mut jellyfin = world.jellyfin();
             jellyfin.deleted.push(library);
-            jellyfin.announce_library(&json!({"ItemsRemoved": [id(library)]}));
+            // Jellyfin names what was in it and the folder it was in.
+            let items = jellyfin.items.iter().filter(|item| item.library == library);
+            let items: Vec<_> = items.map(|item| item.json["Id"].clone()).collect();
+            let root = [id(ROOT)];
+            jellyfin.announce_library(&json!({"ItemsRemoved": items, "ItemsUpdated": root,
+                "FoldersRemovedFrom": root}));
         }
         world.sees("alice", left).await;
+    }
+}
+
+#[tokio::test]
+async fn a_merged_show_and_its_seasons_count_the_episodes_of_all_servers() {
+    // Both have the season, but only one episode of it is on both.
+    let show = |jellyfin: &mut Jellyfin, episodes: std::ops::Range<u128>| {
+        jellyfin.items.clear();
+        let count = json!(episodes.end - episodes.start);
+        let ids = json!({"Tvdb": "1"});
+        let held = json!({"ProviderIds": ids, "ChildCount": 1, "RecursiveItemCount": count});
+        jellyfin.save(SHOWS, 20, "Series", "Show", held);
+        let held = json!({"SeriesId": id(20), "SeriesName": "Show", "IndexNumber": 1,
+            "ChildCount": count, "RecursiveItemCount": count,
+            "UserData": {"Key": "season", "UnplayedItemCount": count, "PlayCount": 0,
+                "PlaybackPositionTicks": 0, "IsFavorite": false, "Played": false}});
+        jellyfin.save(SHOWS, 19, "Season", "Season 1", held);
+        for n in episodes {
+            let episode = json!({"SeriesId": id(20), "SeasonId": id(19), "SeriesName": "Show",
+                "IndexNumber": n, "ParentIndexNumber": 1});
+            jellyfin.save(SHOWS, 20 + n, "Episode", &format!("Show {n}"), episode);
+        }
+    };
+    let accounts = [("alice", everything())];
+    let first = |jellyfin: &mut Jellyfin| show(jellyfin, 1..4);
+    let mut world = world_with(&accounts, CatalogCacheSettings::default(), first).await;
+    let mut other = Jellyfin {
+        lists_accounts: true,
+        version: "12.4.0",
+        accounts: HashMap::from([("alice".to_owned(), everything())]),
+        ..Jellyfin::default()
+    };
+    show(&mut other, 3..5);
+    let other = Arc::new(Mutex::new(other));
+    let url = serve(&other, &mut world._backend).await;
+    let server = world.state.add_server("Other", &url, 50).await;
+    world.state.server_storage.check_servers_health().await;
+    let user = world.viewers["alice"].user.clone();
+    let auth = &world.state.user_authorization;
+    auth.add_server_mapping(&user.id, &server, "alice", &"pw".into())
+        .await
+        .unwrap();
+    let viewer = Viewer::sign_in(&world.state, user, &server, "alice").await;
+    world.also.push((viewer.session, server));
+    world.indexed().await;
+    let (session, server) = &world.also[0];
+    eventually("the other index", || {
+        let account = world.state.indexer.account(session, server, true);
+        account.is_some_and(|account| account.has_items() && account.hears_changes())
+    })
+    .await;
+
+    let counts = |page: &Value| {
+        let items = page["Items"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "{page:#}");
+        let count = |value: &Value| value.as_i64().unwrap();
+        let item = &items[0];
+        (
+            item["Id"].as_str().unwrap().to_owned(),
+            count(&item["ChildCount"]),
+            count(&item["RecursiveItemCount"]),
+            count(&item["UserData"]["UnplayedItemCount"]),
+        )
+    };
+    let fields = "Fields=ChildCount,RecursiveItemCount";
+    let shows = format!("Items?Recursive=true&IncludeItemTypes=Series&{fields}");
+    let (show, seasons, episodes, unplayed) = counts(&world.get("alice", &shows).await);
+    assert_eq!((seasons, episodes, unplayed), (1, 4, 4));
+    let path = format!("Shows/{show}/Seasons?{fields}");
+    let (season, children, episodes, unplayed) = counts(
+        &get_show_children(&world.state, world.request("alice", &path))
+            .await
+            .unwrap(),
+    );
+    assert_eq!((children, episodes, unplayed), (4, 4, 4));
+    let listed = [
+        (format!("Ids={show}"), 1),
+        (format!("Ids={season}"), 4),
+        (format!("ParentId={show}&IncludeItemTypes=Season"), 4),
+    ];
+    for (filter, children) in listed {
+        let path = format!("Items?{filter}&{fields}");
+        let (_, found, episodes, unplayed) = counts(&world.get("alice", &path).await);
+        assert_eq!((found, episodes, unplayed), (children, 4, 4));
     }
 }
 
@@ -1013,8 +1149,17 @@ async fn an_account_without_libraries_is_known_to_have_nothing() {
 #[tokio::test]
 async fn an_account_that_can_be_locked_out_gets_nothing_from_the_index() {
     let evenings = json!([{"DayOfWeek": "Everyday", "StartHour": 18, "EndHour": 20}]);
-    for (setting, value) in [("IsDisabled", json!(true)), ("AccessSchedules", evenings)] {
-        let world = world(&[("alice", everything()), ("bob", everything())]).await;
+    let disabled = ("IsDisabled", json!(true));
+    let scheduled = ("AccessSchedules", evenings);
+    let cases = [
+        (disabled, true),
+        (scheduled.clone(), true),
+        (scheduled, false),
+    ];
+    for ((setting, value), lists_accounts) in cases {
+        let accounts = [("alice", everything()), ("bob", everything())];
+        let arrange = |jellyfin: &mut Jellyfin| jellyfin.lists_accounts = lists_accounts;
+        let world = world_with(&accounts, CatalogCacheSettings::default(), arrange).await;
         world.indexed().await;
         assert_eq!(world.films_and_shows("bob").await, ALL);
         {
@@ -1366,6 +1511,65 @@ async fn a_lost_connection_is_made_up_for() {
     world.settled().await;
     let requests = world.take_requests();
     assert!(scans(&requests, MOVIES).is_empty(), "{requests:#?}");
+    assert_eq!(world.jellyfin().sockets.len(), 1);
+    {
+        let mut jellyfin = world.jellyfin();
+        jellyfin.sockets.clear();
+        jellyfin.deleted.push(MOVIES);
+    }
+    world.sees("alice", &["Show"]).await;
+}
+
+#[tokio::test]
+async fn whoever_reads_the_libraries_can_lose_their_session() {
+    let world = world(&[("alice", everything()), ("bob", everything())]).await;
+    world.indexed().await;
+    let requests = world.take_requests();
+    let reader = scans(&requests, MOVIES)[0];
+    let other = if reader == "alice" { "bob" } else { "alice" };
+    let save = |jellyfin: &mut Jellyfin, n: u128| {
+        jellyfin.save(MOVIES, n, "Movie", &format!("Zoo {n}"), json!({}));
+        jellyfin.announce_library(&json!({"ItemsAdded": [id(n)]}));
+    };
+    {
+        // Nothing but the closed connection tells of it.
+        let mut jellyfin = world.jellyfin();
+        jellyfin.ended.push(reader.into());
+        jellyfin.sockets.retain(|(name, _)| name != reader);
+        save(&mut jellyfin, 12);
+    }
+    let mut films = ALL.to_vec();
+    films.push("Zoo 12");
+    eventually("the end of access", || {
+        !world.account(reader).unwrap().has_items()
+    })
+    .await;
+    world.sees(other, &films).await;
+    save(&mut world.jellyfin(), 13);
+    films.push("Zoo 13");
+    world.sees(other, &films).await;
+}
+
+#[tokio::test]
+async fn another_login_of_an_account_takes_over_from_one_that_ended() {
+    let world = world(&[("alice", everything())]).await;
+    world.indexed().await;
+    let Viewer { user, server, .. } = &world.viewers["alice"];
+    Viewer::sign_in(&world.state, user.clone(), server, "alice#2").await;
+    world.settled().await;
+    {
+        let mut jellyfin = world.jellyfin();
+        jellyfin.ended.push("alice".into());
+        jellyfin.sockets.clear();
+        jellyfin.save(MOVIES, 12, "Movie", "Zoo", json!({}));
+    }
+    eventually("the other login", || {
+        let account = world.account("alice").unwrap();
+        account.session().jellyfin_token == "alice#2" && account.has_items()
+    })
+    .await;
+    let films = ["Film", "Hidden film", "Show", "Zoo"];
+    world.sees("alice", &films).await;
     assert_eq!(world.jellyfin().sockets.len(), 1);
 }
 
@@ -1772,13 +1976,20 @@ async fn after_a_restart_only_changes_are_read() {
         .restart(async |world| {
             let mut jellyfin = world.jellyfin();
             jellyfin.items.retain(|item| item.json["Id"] != id(10));
+            jellyfin.save(MOVIES, 13, "Movie", "Newer film", json!({}));
         })
         .await;
     world.indexed().await;
-    world
-        .sees("bob", &["Hidden film", "New film", "Show"])
-        .await;
+    let left = ["Hidden film", "New film", "Newer film", "Show"];
+    world.sees("bob", &left).await;
+    world.settled().await;
     assert_eq!(scans(&world.take_requests(), MOVIES).len(), 1);
+
+    // Nor does it come back from the file.
+    world.restart(async |_| {}).await;
+    world.indexed().await;
+    assert_eq!(world.films_and_shows("bob").await, left);
+    assert!(scans(&world.take_requests(), MOVIES).is_empty());
 }
 
 #[tokio::test]

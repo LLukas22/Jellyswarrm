@@ -203,6 +203,9 @@ pub struct CatalogQuery {
     series_parent: Option<String>,
 }
 
+/// How many items Jellyfin's Latest has if the client does not say.
+const DEFAULT_LATEST: usize = 20;
+
 impl CatalogQuery {
     pub fn from_url(url: &url::Url) -> Self {
         let mut pagination = Pagination::unbounded();
@@ -227,10 +230,14 @@ impl CatalogQuery {
                 pairs.push((key.into_owned(), value.into_owned()));
             }
         }
-        Self {
+        let mut query = Self {
             series_parent,
             ..Self::new(url.path().to_string(), pairs, pagination)
+        };
+        if query.endpoint == CatalogEndpoint::Latest {
+            query.pagination.limit.get_or_insert(DEFAULT_LATEST);
         }
+        query
     }
 
     /// Criteria the proxy selects itself, such as the listing that answers a
@@ -346,7 +353,7 @@ impl CatalogQuery {
                     last_segment(self.path.trim_end_matches('/'))
                         .to_ascii_lowercase()
                         .as_str(),
-                    "persons" | "studios" | "genres" | "years"
+                    "persons" | "studios" | "genres" | "musicgenres" | "years"
                 ))
     }
 
@@ -893,6 +900,8 @@ mod tests {
                 limit: None,
             }
         );
+        let url = url::Url::parse("http://localhost/Items/Latest?ParentId=p").unwrap();
+        assert_eq!(CatalogQuery::from_url(&url).pagination.limit, Some(20));
     }
 
     #[test]

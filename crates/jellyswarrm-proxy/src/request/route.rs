@@ -35,8 +35,9 @@ pub(crate) enum RouteKind {
     LocalSession,
     /// `DELETE /Videos/ActiveEncodings`
     StopTranscode,
-    /// Marks `item` played or unplayed. It follows the `tag` segment.
-    WatchedState {
+    /// Marks `item` as played or a favorite, rates it, or takes that back. It
+    /// follows the `tag` segment.
+    ItemState {
         tag: &'static str,
         item: String,
     },
@@ -136,9 +137,9 @@ impl RouteKind {
         let get = method == Method::GET;
         let post = method == Method::POST;
         let delete = method == Method::DELETE;
-        let watched = |tag| Self::WatchedState {
+        let state = |tag, item: usize| Self::ItemState {
             tag,
-            item: segments[segments.len() - 1].clone(),
+            item: segments[item].clone(),
         };
         match names {
             ["sessions", "playing"] if post => Self::PlaybackReport(PlaybackSessionAction::Start),
@@ -158,8 +159,12 @@ impl RouteKind {
                 Self::LocalSession
             }
             ["videos", "activeencodings"] if delete => Self::StopTranscode,
-            ["users", _, "playeditems", _] if post || delete => watched("PlayedItems"),
-            ["userplayeditems", _] if post || delete => watched("UserPlayedItems"),
+            ["users", _, "playeditems", _] if post || delete => state("PlayedItems", 3),
+            ["userplayeditems", _] if post || delete => state("UserPlayedItems", 1),
+            ["users", _, "favoriteitems", _] if post || delete => state("FavoriteItems", 3),
+            ["userfavoriteitems", _] if post || delete => state("UserFavoriteItems", 1),
+            ["users", _, "items", _, "rating"] if post || delete => state("Items", 3),
+            ["useritems", _, "rating"] if post || delete => state("UserItems", 1),
             ["playlists", _] | ["playlists", _, "users"] | ["playlists", _, "users", _] if get => {
                 Self::PlaylistPermissions
             }
@@ -503,7 +508,7 @@ mod tests {
     fn single_paths_are_forwarded_with_their_own_rules() {
         use PlaybackSessionAction::*;
         let report = RouteKind::PlaybackReport;
-        let watched = |tag, item: &str| RouteKind::WatchedState {
+        let state = |tag, item: &str| RouteKind::ItemState {
             tag,
             item: item.into(),
         };
@@ -524,13 +529,34 @@ mod tests {
             (
                 Method::POST,
                 "/Users/u/PlayedItems/Id",
-                watched("PlayedItems", "Id"),
+                state("PlayedItems", "Id"),
             ),
             (
                 Method::DELETE,
                 "/userplayeditems/Id",
-                watched("UserPlayedItems", "Id"),
+                state("UserPlayedItems", "Id"),
             ),
+            (
+                Method::DELETE,
+                "/Users/u/FavoriteItems/Id",
+                state("FavoriteItems", "Id"),
+            ),
+            (
+                Method::POST,
+                "/UserFavoriteItems/Id",
+                state("UserFavoriteItems", "Id"),
+            ),
+            (
+                Method::POST,
+                "/Users/u/Items/Id/Rating",
+                state("Items", "Id"),
+            ),
+            (
+                Method::DELETE,
+                "/UserItems/Id/Rating",
+                state("UserItems", "Id"),
+            ),
+            (Method::POST, "/UserItems/Id/UserData", RouteKind::Other),
             (Method::GET, "/UserPlayedItems/Id", RouteKind::Other),
             (Method::GET, "/Playlists/id", RouteKind::PlaylistPermissions),
             (

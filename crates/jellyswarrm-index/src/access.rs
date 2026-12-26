@@ -32,6 +32,8 @@ pub struct CopyKey {
 #[derive(Debug, PartialEq)]
 pub struct Libraries {
     entries: Vec<(CopyKey, String)>,
+    /// The folder that holds all of them.
+    root: Option<ItemId>,
     access: u64,
     /// Grouped folders can hide a library from the list.
     complete: bool,
@@ -125,6 +127,12 @@ impl View {
         self.libraries.keys().any(
             |key| matches!(&key.source, Source::Library(library) if ItemId::new(library) == id),
         )
+    }
+
+    /// Whether `id` is the folder that holds the libraries. It changes whenever
+    /// one is added, renamed or removed.
+    pub fn is_root(&self, id: ItemId) -> bool {
+        self.libraries.root == Some(id)
     }
 
     /// Home screen changes alone do not revoke access.
@@ -265,6 +273,7 @@ impl Access {
     pub fn libraries(self, libraries: ItemsResponseVariants) -> Arc<Libraries> {
         let access = digest(self);
         let mut entries = Vec::new();
+        let mut root = None;
         let mut complete = true;
         let looks = digest(
             libraries
@@ -289,6 +298,7 @@ impl Access {
                 complete &= own;
                 continue;
             }
+            root = root.or(library.parent_id.as_deref().map(ItemId::new));
             // Whether a collection is visible depends on what it contains.
             let collections = kind == Some(&CollectionType::BoxSets);
             let key = CopyKey {
@@ -303,6 +313,7 @@ impl Access {
         }
         Arc::new(Libraries {
             entries,
+            root,
             access,
             complete,
             looks,

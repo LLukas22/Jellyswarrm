@@ -228,8 +228,10 @@ pub(super) async fn read_answer(
     store: Arc<ItemStore>,
     reader: &RowReader,
 ) -> Result<Rows, ApplicationError> {
+    let merges = reader.merging.as_ref().is_some_and(|m| m.deduplicate);
     let reader = Arc::new(reader.clone());
     let mut rows = Rows::new(ItemList::new(Arc::clone(&store)));
+    let source = Arc::clone(&answer);
     let pages = futures_util::stream::iter(answer.pages(scan::PAGE_SIZE)).map(|page| {
         let (answer, reader) = (Arc::clone(&answer), Arc::clone(&reader));
         let (store, server) = (Arc::clone(&store), server.to_owned());
@@ -238,6 +240,9 @@ pub(super) async fn read_answer(
     let mut pages = std::pin::pin!(pages.buffered(CONCURRENT_PAGES));
     while let Some(page) = pages.next().await {
         rows.extend(page??);
+    }
+    if merges {
+        rows.contents = blocking(move || source.contents()).await?;
     }
     Ok(rows)
 }

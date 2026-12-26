@@ -1,6 +1,8 @@
 //! Common home rows are computed from the final viewer-visible inventory, once
 //! per viewer and only if they ask.
 //! Unusual filters and windows still go through normal selection.
+use jellyswarrm_media::Playback;
+
 use super::{relations, BaseItemKind, Index, NextEpisode, Pagination, SearchRequest, Selection};
 
 /// Largest `Limit` treated as a bounded row. Home-screen rows ask for 12–24.
@@ -13,7 +15,7 @@ impl Index<'_> {
         let resume = self.personal.resume.get_or_init(|| {
             let rows = self.personal.rows().iter();
             let mut started: Vec<_> = rows
-                .filter(|(_, data)| data.playback_position_ticks > 0)
+                .filter(|(_, data)| data.is_resumable())
                 .map(|(row, data)| (*row, data.last_played_date.as_deref()))
                 .collect();
             let id = |row: u32| self.rows.title(row as usize).id;

@@ -16,7 +16,7 @@ use tokio::{sync::mpsc, task::AbortHandle};
 
 use super::{
     account::Account,
-    plan::{Plan, Rules},
+    plan::{own_settings, Plan, Rules},
     socket::{listen, Event},
     wait, Backend, CopyState, TICK,
 };
@@ -78,8 +78,9 @@ struct Follow {
     polled: Instant,
     /// When the backend was last asked what each account may see.
     asked: Option<Instant>,
-    /// State of the logins when `accounts` was last updated.
-    known: Option<Stamp>,
+    /// State of the logins when `accounts` was last updated, and how many of
+    /// the accounts were rejected.
+    known: Option<(Stamp, usize)>,
     /// A login of our own, while no client has one. Password logins end with
     /// their guard.
     borrowed: Option<Option<UncommittedLogin>>,
@@ -165,9 +166,7 @@ impl Follow {
                 // often come together, once the backend is back.
                 if self.asked.is_none_or(|asked| asked.elapsed() >= SETTLE) {
                     account.await_plan();
-                    if self.reload.is_none() {
-                        self.reload_soon(Reload::Accounts, SETTLE);
-                    }
+                    self.reload_soon(Reload::All, SETTLE);
                 }
             }
             Event::Permissions => self.reload_soon(Reload::Accounts, SETTLE),
@@ -203,6 +202,11 @@ impl Follow {
         let server = &self.backend.server;
         if !self.state.server_storage.is_online(server.id).await {
             self.give_up();
+            if !self.connections.is_empty() {
+                // Connect at once when it is back, whatever the last pause was.
+                self.connections.clear();
+                self.reload_soon(Reload::All, Duration::ZERO);
+            }
             return;
         }
         if let Err(error) = self.update_accounts().await {
@@ -223,6 +227,7 @@ impl Follow {
             let what = self.reload.take();
             let accounts = self.backend.participants();
             if accounts.is_empty() {
+                self.connections.clear();
                 self.give_up();
                 return;
             }
@@ -236,7 +241,14 @@ impl Follow {
                         server = %self.backend.server.name,
                         "Could not find out who sees which library"
                     );
-                    self.reload_soon(Reload::All, RETRY_AFTER);
+                    // Another login may still be good.
+                    let rejected = accounts.iter().any(|account| account.is_rejected());
+                    let pause = if rejected {
+                        Duration::ZERO
+                    } else {
+                        RETRY_AFTER
+                    };
+                    self.reload_soon(Reload::All, pause);
                     self.give_up();
                     return;
                 }
@@ -253,10 +265,13 @@ impl Follow {
 
     /// Take in who is signed in.
     async fn update_accounts(&mut self) -> Result<(), sqlx::Error> {
-        let stamp = epochs::stamp(&[&epochs::AUTH]);
-        if self.known == Some(stamp) {
+        let known = self.backend.accounts();
+        let rejected = known.iter().filter(|account| account.is_rejected());
+        let known = (epochs::stamp(&[&epochs::AUTH]), rejected.count());
+        if self.known == Some(known) {
             return Ok(());
         }
+        let rejected = self.known.is_some_and(|(_, before)| known.1 > before);
         let server = &self.backend.server;
         let auth = &self.state.user_authorization;
         let mut sessions = auth.sessions_on(server.id).await?;
@@ -267,7 +282,7 @@ impl Follow {
                 sessions.push((session, None));
             }
         }
-        self.known = Some(stamp);
+        self.known = Some(known);
         let mut accounts = self
             .backend
             .accounts
@@ -284,7 +299,7 @@ impl Follow {
         if self.borrowed.is_none() || !logins.is_empty() {
             accounts.retain(|id, _| logins.contains_key(id));
         }
-        let mut changed = accounts.len() != before;
+        let mut changed = rejected || accounts.len() != before;
         for (id, mut logins) in logins {
             match accounts.get(&id) {
                 Some(account) => {
@@ -386,7 +401,7 @@ impl Follow {
     /// Nobody can tell what the accounts may see. Let reads go to the backend.
     fn give_up(&self) {
         for account in self.backend.accounts() {
-            if !account.is_planned() {
+            if !account.is_planned() || account.is_rejected() {
                 account.forget_view();
             }
         }
@@ -465,9 +480,10 @@ impl Follow {
             let connection = self.connections.entry(account.id.clone());
             connection.or_insert_with(|| {
                 let (backend, report) = (Arc::clone(&self.backend), self.report.clone());
-                let listener = keep_listening(backend, Arc::clone(account), report.clone());
+                let (state, account) = (self.state.clone(), Arc::clone(account));
+                let listener = keep_listening(state, backend, account.clone(), report.clone());
                 Connection {
-                    account: Arc::clone(account),
+                    account,
                     task: tokio::spawn(listener).abort_handle(),
                     report,
                 }
@@ -476,7 +492,9 @@ impl Follow {
     }
 }
 
+/// Listen as `account` for as long as its session lasts.
 async fn keep_listening(
+    state: Services,
     backend: Arc<Backend>,
     account: Arc<Account>,
     report: mpsc::UnboundedSender<(Arc<Account>, Event)>,
@@ -484,10 +502,17 @@ async fn keep_listening(
     let mut pause = RECONNECT_AFTER;
     loop {
         let began = Instant::now();
-        listen(&backend.server, &account.session(), |event| {
+        let session = account.session();
+        let refused = listen(&backend.server, &session, |event| {
             let _ = report.send((Arc::clone(&account), event));
-        })
-        .await;
+        });
+        if refused.await {
+            // Something in between may just not know WebSockets.
+            let _ = own_settings(&state, &backend.server, &account).await;
+            if account.is_rejected() {
+                return;
+            }
+        }
         if began.elapsed() > MAX_RECONNECT_AFTER {
             pause = RECONNECT_AFTER;
         }

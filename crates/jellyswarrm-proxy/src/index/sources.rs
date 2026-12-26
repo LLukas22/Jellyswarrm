@@ -162,7 +162,10 @@ pub(super) async fn resolve_plan(
                     },
                 }));
             }
-            VirtualLibraryResolution::Empty => return Ok(CatalogPlan::Empty),
+            VirtualLibraryResolution::Empty => {
+                request.context.signed_in()?;
+                return Ok(CatalogPlan::Empty);
+            }
             VirtualLibraryResolution::Unknown => {}
         }
     }
@@ -198,6 +201,7 @@ pub(super) async fn resolve_plan(
             CatalogEndpoint::Resume => Some(MediaScopeKind::Resume),
             CatalogEndpoint::NextUp => Some(MediaScopeKind::NextUp),
             CatalogEndpoint::Latest => Some(MediaScopeKind::Latest),
+            CatalogEndpoint::Suggestions => Some(MediaScopeKind::Row),
             CatalogEndpoint::Items if query.is_uncounted_item_listing() => {
                 Some(MediaScopeKind::Row)
             }

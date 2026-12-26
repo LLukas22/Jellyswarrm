@@ -10,10 +10,11 @@ use crate::{
 };
 pub use home::MAX_BOUNDED_ROW_LIMIT;
 use jellyswarrm_media::{
-    BaseItemKind, ItemId, MediaItem, NamedEntry, NamedKind, PersonalData, UserData,
+    BaseItemKind, ItemId, MediaItem, NamedEntry, NamedKind, PersonalData, Playback, UserData,
 };
 pub(crate) use relations::NextEpisode;
 pub use relations::Selection;
+use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 
 /// For whom an inventory was built, and from which sources. Viewers can share
 /// the inventory itself, so the caller keeps this next to it.
@@ -150,8 +151,16 @@ pub struct SearchRequest {
     /// An inventory with other ones is not for this request.
     pub keys: ScopeKeys,
     pub page: Pagination,
-    term: Option<String>,
+    term: Option<Term>,
     ranked: bool,
+}
+
+/// What the client searches for.
+struct Term {
+    /// As written, in lower case.
+    written: String,
+    /// See [`clean_name`].
+    clean: String,
 }
 
 impl SearchRequest {
@@ -196,7 +205,12 @@ impl SearchRequest {
             match key.as_str() {
                 "api_key" | "apikey" | "enabletotalrecordcount" => continue,
                 "searchterm" if term.is_none() && !value.trim().is_empty() => {
-                    term = Some(value.trim().to_lowercase());
+                    let written = value.trim().to_lowercase();
+                    let clean = Some(clean_name(&written)).filter(|clean| !clean.is_empty());
+                    term = Some(Term {
+                        clean: clean.unwrap_or_else(|| written.clone()),
+                        written,
+                    });
                     continue;
                 }
                 "recursive" if value.eq_ignore_ascii_case("true") && !recursive => {
@@ -438,6 +452,7 @@ impl SearchRequest {
                         "primaryimageaspectratio"
                             | "candelete"
                             | "mediasourcecount"
+                            | "originaltitle"
                             | "datecreated"
                             | "genres"
                             | "tags"
@@ -494,6 +509,28 @@ impl SearchRequest {
     }
 }
 
+/// Marks within a word that people leave out when they search.
+const JOINING: [char; 6] = ['-', '\'', '’', '·', '‐', '‑'];
+
+/// A name without what searches ignore, like Jellyfin's `CleanName`: accents and
+/// punctuation.
+fn clean_name(name: &str) -> String {
+    let base = name.nfd().filter(|c| !is_combining_mark(*c));
+    let base = base.flat_map(|c| match c {
+        'ø' => ['o', '\0'],
+        'ł' => ['l', '\0'],
+        'đ' => ['d', '\0'],
+        'ı' => ['i', '\0'],
+        'ß' => ['s', 's'],
+        'æ' => ['a', 'e'],
+        'œ' => ['o', 'e'],
+        c if c.is_alphanumeric() => [c, '\0'],
+        _ => [' ', '\0'],
+    });
+    let base: String = base.filter(|c| *c != '\0').collect();
+    base.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// What the index knows of an item. The same for every viewer, so it is kept
 /// once, with the item.
 #[derive(PartialEq, Eq)]
@@ -509,6 +546,8 @@ pub(crate) struct Title {
     genres: Box<[String]>,
     tags: Box<[String]>,
     pub(crate) kind: BaseItemKind,
+    /// The spellings that a search finds it by. The first is its name in lower
+    /// case.
     names: Box<str>,
     missing: bool,
     /// How the item is stored: as nobody touched it. `None` if it has no
@@ -554,7 +593,7 @@ impl From<&UserData> for State {
         Self {
             favorite: data.is_favorite,
             played: data.played,
-            resumable: data.playback_position_ticks > 0,
+            resumable: data.is_resumable(),
         }
     }
 }
@@ -564,7 +603,7 @@ impl From<&PersonalData> for State {
         Self {
             favorite: data.is_favorite,
             played: data.played,
-            resumable: data.playback_position_ticks > 0,
+            resumable: data.is_resumable(),
         }
     }
 }
@@ -579,11 +618,16 @@ impl Title {
             .chain(aliases.unwrap_or_default())
         {
             let name = name.to_lowercase();
-            if !name.is_empty() && !names.split('\0').any(|n| n == name) {
-                if !names.is_empty() {
-                    names.push('\0');
+            let clean = clean_name(&name);
+            // "Spider-Man" is also found as one word.
+            let joined = clean_name(&name.replace(JOINING, ""));
+            for name in [name, clean, joined] {
+                if !name.is_empty() && !names.split('\0').any(|n| n == name) {
+                    if !names.is_empty() {
+                        names.push('\0');
+                    }
+                    names.push_str(&name);
                 }
-                names.push_str(&name);
             }
         }
         Self {
@@ -750,7 +794,7 @@ impl Index<'_> {
         if let Some(window) = self.home_window(request, page) {
             return Some(window);
         }
-        let term = request.term.as_deref().unwrap_or_default();
+        let term = request.term.as_ref().map_or("", |term| &term.clean);
         if request.selection.is_none()
             && request.is_inventory()
             && request.scope.kinds == self.scope.kinds
@@ -819,10 +863,12 @@ impl Index<'_> {
             if !request.filters.matches(self, position)? {
                 continue;
             }
-            if request.exact_name && title.names.split('\0').next() != Some(term) {
+            if request.exact_name
+                && title.names.split('\0').next() != request.term.as_ref().map(|t| &*t.written)
+            {
                 continue;
             }
-            if term.is_empty() {
+            if term.is_empty() || request.exact_name {
                 buckets[0].push(position);
                 continue;
             }
@@ -887,6 +933,48 @@ mod tests {
             listing.extend_values(std::iter::once(item)).unwrap();
         }
         listing.finish(rows, 2, ResponseShape::Counted, Some(scope))
+    }
+
+    #[test]
+    fn a_search_ignores_accents_and_punctuation() {
+        let item = |name: &str| serde_json::json!({"Id": "a", "Name": name, "Type": "Movie"});
+        for (name, terms, others) in [
+            (
+                "Amélie",
+                &["amelie", "AMÉLIE", "ämelie"][..],
+                &["amalie"][..],
+            ),
+            (
+                "Spider-Man: Homecoming",
+                &[
+                    "spider man",
+                    "spiderman",
+                    "spider-man",
+                    "spider-man: home",
+                    "man home",
+                ],
+                &["man spider"],
+            ),
+            (
+                "Schindler's List",
+                &["schindlers", "schindler's", "schindler s"],
+                &[],
+            ),
+            ("WALL·E", &["wall-e", "walle", "wall e"], &["valle"]),
+            ("L.A. Confidential", &["l.a. conf", "l a conf"], &[]),
+            ("???", &["???", "?"], &["!"]),
+        ] {
+            let title = Title::new(&serde_json::from_value(item(name)).unwrap(), None);
+            let finds = |term: &&str| {
+                let request = request(&format!("SearchTerm={}", term.replace(' ', "+")), 1);
+                let term = request.term.unwrap().clean;
+                title.names.split('\0').any(|name| name.contains(&term))
+            };
+            assert!(terms.iter().all(finds), "{name}: {terms:?}");
+            assert!(!others.iter().any(finds), "{name}: {others:?}");
+            // Reads by name still need the very same one.
+            assert_eq!(title.names.split('\0').next(), Some(&*name.to_lowercase()));
+        }
     }
 
     #[test]

@@ -12,6 +12,7 @@
 pub mod access;
 mod copy;
 mod query;
+mod show;
 mod viewer;
 
 #[cfg(test)]
@@ -21,7 +22,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 pub use copy::{BackendIds, Batch, LibraryCopy, PreparedPage, Reach, FIELDS, PRIVATE_TYPES};
 pub use query::{Answer, Missing, Page, Question, Resolved};
-pub use viewer::{RowMap, Touched, WatchedItems};
+pub use show::{Contents, Counts};
+pub use viewer::{Copies, RowMap, Touched, WatchedItems};
 
 /// Fingerprint used for copy identities in memory and on disk.
 pub fn digest(value: impl Hash) -> u64 {

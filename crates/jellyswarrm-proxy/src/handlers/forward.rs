@@ -142,7 +142,7 @@ async fn prepare(
 async fn send(state: &Services, prepared: Prepared) -> Result<Response<Bytes>, ApplicationError> {
     let request = &prepared.request;
     let target = &prepared.target;
-    if let RouteKind::WatchedState { tag, item } = &request.route.kind {
+    if let RouteKind::ItemState { tag, item } = &request.route.kind {
         if let Some(data) = update_all_copies(state, request, tag, item).await? {
             let json = serde_json::to_vec(&data).map_err(ApplicationError::Serialization)?;
             return Ok(json_response(json.into()));
@@ -376,8 +376,8 @@ async fn translate_response(
     Ok(())
 }
 
-/// Marking a merged item played or unplayed applies to every copy the viewer may
-/// use. `None` for an item that is not merged: it is forwarded like any other.
+/// Marking a merged item as played or a favorite, or rating it, applies to every
+/// copy the viewer may use. `None` for an item that is not merged: it is forwarded like any other.
 ///
 /// All requests are built before the first is sent, and a failed one is an
 /// error: never acknowledge a partial update as success.
@@ -419,7 +419,10 @@ async fn update_all_copies(
         let written = written_item(upstream.url());
         let mut data: Value = execute_json_request(&state.reqwest_client, upstream).await?;
         // Also invalidate after a partial write if a later member rejects it.
-        state.catalog_snapshots.playback_changed(scope.user_id());
+        match request.route.writes {
+            WriteEffect::UserData => state.catalog_snapshots.user_data_changed(scope.user_id()),
+            _ => state.catalog_snapshots.playback_changed(scope.user_id()),
+        }
         let server = target.server();
         if let Some(session) = target.session() {
             let indexer = &state.indexer;

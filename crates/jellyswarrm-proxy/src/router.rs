@@ -127,6 +127,7 @@ fn routes() -> Router<Services> {
                 .route("/{item_id}/Episodes", get(library::show_children))
                 .route("/NextUp", get(library::listing)))
             .route("/Genres", get(library::listing))
+            .route("/MusicGenres", get(library::listing))
             .route("/Years", get(library::listing))
             .route("/Studios", get(library::listing))
             .nest("/Persons", Router::new().route("/", get(library::listing)))

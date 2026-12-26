@@ -2,7 +2,7 @@
 use std::collections::BTreeSet;
 
 use jellyswarrm_catalog::{CatalogEndpoint, CatalogQuery, Pagination, SearchScope, SortPolicy};
-use jellyswarrm_media::MediaKind;
+use jellyswarrm_media::{MediaKind, Playback};
 
 use crate::protocol::url::{
     ensure_query_list_values, has_query_key, matches_case_insensitive, query_list, remove_query,
@@ -167,6 +167,11 @@ impl CatalogRequestPolicy {
             stabilize_random_sort(url);
         }
         let mut fields = self.sort.required_fields();
+        let resumes = |filter: &PlaybackFilter| matches!(filter, PlaybackFilter::Resumable);
+        if self.playback_filters.iter().any(resumes) {
+            // Shows come without the part that was played otherwise.
+            fields.push("RecursiveItemCount");
+        }
         if include_identity {
             fields.push(IDENTITY_FIELD);
         }
@@ -186,10 +191,9 @@ impl CatalogRequestPolicy {
                 PlaybackFilter::Played(played) => {
                     item.user_data.as_ref().is_some_and(|data| data.played) == *played
                 }
-                PlaybackFilter::Resumable => item
-                    .user_data
-                    .as_ref()
-                    .is_some_and(|data| data.playback_position_ticks > 0),
+                PlaybackFilter::Resumable => {
+                    item.user_data.as_ref().is_some_and(Playback::is_resumable)
+                }
             })
     }
 }
@@ -596,7 +600,7 @@ mod tests {
                 ("Limit".to_string(), "8".to_string()),
                 (
                     "Fields".to_string(),
-                    "PrimaryImageAspectRatio,Path,DateCreated".to_string(),
+                    "PrimaryImageAspectRatio,Path,DateCreated,SortName".to_string(),
                 ),
             ]
         );

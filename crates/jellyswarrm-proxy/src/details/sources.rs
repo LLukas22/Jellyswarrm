@@ -11,7 +11,7 @@ use serde_json::Value;
 use tracing::warn;
 
 use crate::{
-    details::cloned,
+    details::{cloned, shows::complete_folder},
     domain::ids::BackendItemId,
     error::ApplicationError,
     media::{
@@ -83,10 +83,13 @@ pub(crate) async fn merge_media_detail(
         preserve_media_parent_groups(state, [&mut item], scope.user_id(), home.as_slice()).await?;
     }
     if let Some(group) = group {
-        // Other copies of a show, season, album or artist add nothing to it.
         let kind = MediaKind::from_item_kind(&item.item_type);
         if !is_merged || kind.is_some_and(MediaKind::has_media_sources) {
             merge_versions(state, &detail, &group, is_merged, &mut item).await?;
+        } else {
+            let viewer = Some(detail.request.context.viewer_key());
+            let copies = media.get_media_version_members(group.id, viewer).await?;
+            complete_folder(state, detail.request, &copies, &mut item).await;
         }
         if is_merged {
             item.id = group.virtual_media_id.into_string();

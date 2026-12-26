@@ -324,7 +324,7 @@ impl MediaAlias {
 /// A numbered season belongs to its matched series regardless of its
 /// localized title or missing/inconsistent season-level provider metadata.
 /// Missing numbers must not be confused with season zero (specials).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Hash)]
 pub enum SeriesPosition {
     Season(i64),
     Episode { season: i64, start: i64, end: i64 },

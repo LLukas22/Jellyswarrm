@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use jellyswarrm_catalog::{ItemList, ItemNamePolicy, ResponseShape, SortKey, StoredListing};
-use jellyswarrm_index::RowMap;
+use jellyswarrm_index::{Copies, RowMap};
 
 use crate::{
     error::ApplicationError,
@@ -166,7 +166,7 @@ pub(super) fn finish(
     reader: &RowReader,
     start_id: Option<&str>,
     shape: ResponseShape,
-    rewrites: Vec<Vec<usize>>,
+    rewrites: Vec<Copies>,
 ) -> (StoredListing, Option<RowMap>) {
     let policy = &reader.policy;
     let total = policy.sort.arrange(&mut rows, start_id, policy.pagination);

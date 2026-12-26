@@ -1064,8 +1064,9 @@ async fn rows_with_backend_only_sorts_take_items_from_every_backend() {
         )
         .await;
     }
-    // SeriesSortName is ranked by the backends, not the proxy.
-    let response = get_catalog(&state.services, request(FAVORITES_ROW, &sessions))
+    // This is ranked by the backends, not the proxy.
+    let row = FAVORITES_ROW.replace("SeriesSortName", "SeriesDatePlayed");
+    let response = get_catalog(&state.services, request(&row, &sessions))
         .await
         .unwrap();
     let items = response["Items"].as_array().unwrap();
@@ -2161,9 +2162,25 @@ async fn merged_next_up_checks_a_known_series_outside_the_other_page() {
     };
     Mock::given(path("/Shows/NextUp"))
         .respond_with(page(vec![episode(3)]))
-        .expect(1)
+        .expect(2)
         .mount(&upstreams[0])
         .await;
+    let copy = |unplayed: i32| {
+        let data = jellyswarrm_media::UserData {
+            unplayed_item_count: Some(unplayed),
+            ..Default::default()
+        };
+        json!({"Id":"series","Type":"Series","Name":"Show","RecursiveItemCount":9,"UserData":data})
+    };
+    for unplayed in [2, 9] {
+        Mock::given(path("/Items"))
+            .and(query_param("Ids", "series"))
+            .respond_with(page(vec![copy(unplayed)]))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&upstreams[1])
+            .await;
+    }
     Mock::given(path("/Shows/NextUp"))
         .and(query_param("SeriesId", "series"))
         .and(query_param("Limit", "1"))
@@ -2175,19 +2192,24 @@ async fn merged_next_up_checks_a_known_series_outside_the_other_page() {
         .respond_with(page(vec![
             json!({"Id":"other","Name":"Other","Type":"Episode"}),
         ]))
-        .expect(1)
+        .expect(2)
         .mount(&upstreams[1])
         .await;
-    let row = get_catalog(
-        &state.services,
-        request(
-            "/Shows/NextUp?Limit=1&EnableTotalRecordCount=false",
-            &sessions,
-        ),
-    )
-    .await
-    .unwrap();
-    assert_eq!(row["Items"][0]["IndexNumber"], 8);
+    // The second time, the viewer has watched nothing of the other copy, and its
+    // first episode says nothing.
+    for next in [8, 3] {
+        let row = get_catalog(
+            &state.services,
+            request(
+                "/Shows/NextUp?Limit=1&EnableTotalRecordCount=false",
+                &sessions,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(row["Items"][0]["IndexNumber"], next);
+        state.catalog_snapshots.user_data_changed("viewer");
+    }
 }
 
 async fn all_requests(upstreams: &[wiremock::MockServer]) -> usize {

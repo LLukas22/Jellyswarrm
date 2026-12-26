@@ -173,6 +173,8 @@ impl MediaItem {
                 | OfficialRating
                 | PremiereDate
                 | DateCreated
+                | DateLastContentAdded
+                | SeriesSortName
                 | PlayCount
                 | DatePlayed
                 | ParentIndexNumber
@@ -184,6 +186,11 @@ impl MediaItem {
     /// A numeric field without one of its own here, such as `IndexNumber`.
     pub fn number(&self, name: &str) -> Option<i64> {
         self.extra.get(name)?.as_i64()
+    }
+
+    /// When something was last added to a folder.
+    pub fn last_media_added(&self) -> Option<&str> {
+        self.extra.get("DateLastMediaAdded")?.as_str()
     }
 
     pub fn cmp_by(&self, other: &Self, sort_by: ItemSortBy) -> std::cmp::Ordering {
@@ -231,8 +238,15 @@ impl MediaItem {
             CommunityRating => Rating(self.community_rating.unwrap_or(0.0)),
             CriticRating => Rating(self.critic_rating.unwrap_or(0.0)),
             OfficialRating => OptionalText(self.official_rating.as_deref().map(Into::into)),
-            PremiereDate => Date(self.premiere_date.as_deref().map(Into::into)),
+            // Jellyfin dates a title that only has a year to the start of it.
+            PremiereDate => Date(match (&self.premiere_date, self.production_year) {
+                (Some(date), _) => Some(date.into()),
+                (None, Some(year)) => Some(format!("{year:04}-01-01T00:00:00Z").into()),
+                (None, None) => None,
+            }),
             DateCreated => Date(self.date_created.as_deref().map(Into::into)),
+            DateLastContentAdded => Date(self.last_media_added().map(Into::into)),
+            SeriesSortName => Text(self.series_name.clone().unwrap_or_default()),
             PlayCount => Integer(Some(user_data.map_or(0, |data| i64::from(data.play_count)))),
             DatePlayed => Date(
                 user_data
@@ -433,6 +447,14 @@ macro_rules! user_data {
             }
         }
 
+        impl From<&PersonalData> for UserData {
+            fn from(data: &PersonalData) -> Self {
+                let mut user_data = Self::default();
+                user_data.put_personal(data);
+                user_data
+            }
+        }
+
         impl From<UserData> for PersonalData {
             fn from(data: UserData) -> Self {
                 Self { $($own: data.$own,)* $($play: data.$play,)* }
@@ -449,6 +471,17 @@ macro_rules! playback {
         impl Playback for $model {
             fn copy_playback(&mut self, other: &Self) {
                 $(self.$field.clone_from(&other.$field);)*
+            }
+
+            fn add_preferences(&mut self, other: &Self) {
+                self.is_favorite |= other.is_favorite;
+                self.likes = self.likes.or(other.likes);
+                self.rating = self.rating.or(other.rating);
+            }
+
+            fn is_resumable(&self) -> bool {
+                let partly = |played: f64| played > 0.0 && played < 100.0;
+                self.playback_position_ticks > 0 || self.played_percentage.is_some_and(partly)
             }
 
             fn rank(&self) -> PlaybackRank {
@@ -485,6 +518,11 @@ type PlaybackRank = (Option<chrono::DateTime<chrono::FixedOffset>>, bool);
 pub trait Playback {
     fn rank(&self) -> PlaybackRank;
     fn copy_playback(&mut self, other: &Self);
+    /// Add the favorite mark and rating of another copy.
+    fn add_preferences(&mut self, other: &Self);
+    /// Whether it was started but not finished. Of a show, that is what was
+    /// played of its episodes.
+    fn is_resumable(&self) -> bool;
 }
 
 pub type ImageTags = std::collections::HashMap<String, String>;
@@ -518,9 +556,9 @@ fn without_nulls<T>(map: HashMap<String, Option<T>>) -> HashMap<String, T> {
         .collect()
 }
 
-/// Preserve the preferred copy's non-playback preferences, but take playback
-/// fields together from the most recently played copy. In particular, a newer
-/// completion (zero position) must beat an older, partially watched version.
+/// A title is a favorite if any copy is. Take playback fields together from the
+/// most recently played copy. In particular, a newer completion (zero position)
+/// must beat an older, partially watched version.
 /// Older servers can omit LastPlayedDate; only then use evidence of playback
 /// as a fallback, keeping the preferred copy on ties. The returned index
 /// identifies the winner when the preferred copy is candidate zero.
@@ -536,6 +574,7 @@ pub fn merge_playback_user_data<'a, T: Playback + Clone + 'a>(
             *base = Some(candidate.clone());
             continue;
         };
+        current.add_preferences(candidate);
         if candidate.rank() > current.rank() {
             selected = index;
             current.copy_playback(candidate);

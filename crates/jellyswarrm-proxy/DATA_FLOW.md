@@ -30,11 +30,11 @@ flowchart TD
    artists, genres, studios and years. Playlists and channels are private: they are
    read for each active account, never shared and never saved to disk.
 3. **Keep a copy** in memory and on disk, with virtual IDs and without anything a user
-   watched.
+   watched. Only complete copies are saved to disk.
 
 After startup only one account per server reads, with a saved login if nobody is signed
-in. Other groups follow when one of their users starts browsing. Home rows alone do
-not count.
+in. If that login ends, another one takes over. Other groups follow when one of their
+users starts browsing. Home rows alone do not count.
 
 ## 2. Building listings
 
@@ -42,7 +42,8 @@ not count.
 
 1. Find the user's libraries, and which of them are merged.
 2. Take the items from the copies, or from the servers if the copies lack something.
-3. Find copies of the same title and show them as one.
+3. Find copies of the same title and show them as one. A show or season then counts the
+   episodes of all servers, each of them once.
 
 Another user gets the same listing if theirs would be identical. Common listings of
 users who browsed in the last ten minutes are rebuilt in the background after a change.
@@ -64,7 +65,7 @@ also answers its seasons, episodes, search, filters, counts, Latest and Next Up.
 |---|---|
 | A field or option the listings lack | Ask the servers and merge the results |
 | Item details | Always ask the owner, because Jellyfin returns more than a listing has |
-| Continue Watching or Next Up without current progress | Ask for the servers' own lists, only as much as needed |
+| Continue Watching or Next Up without current progress | Ask for the servers' own lists, only as much as needed. For Next Up, only shows that were started. |
 | Recommendations, playlist order, collections | Ask Jellyfin, which decides these |
 | Everything else | Pass it to the one server it belongs to |
 
@@ -83,7 +84,7 @@ Two rules keep this correct:
 | Start playback | One copy is chosen: the version the client names, else the one with the resume position, else the server of the previous episode. With `prefer_best_version` the user's last choice or the best version comes next. Otherwise the server with the highest priority plays. |
 | Stream | Goes to the server that was chosen. The client gets a redirect, or the bytes pass through the proxy, depending on the delivery mode. |
 | Report progress | Goes to the server that is playing. Jellyfin announces a new position only when playback ends, so an item that is already in Continue Watching takes it from the report. |
-| Mark as watched | Applies to every copy the user can access. For a single version, only to that one. |
+| Mark as watched, favorite or rate | Applies to every copy the user can access. For a single version, only to that one. |
 | Remote control, SyncPlay | Stay inside Jellyswarrm, which tells the other clients over their WebSocket. |
 
 ## 5. Staying current
@@ -95,10 +96,11 @@ nothing unless it hears of a change. Permissions are the exception.
 |---|---|
 | Items added, edited or removed | Ask for what was saved since the last look, and for the total. If the total is still off by the same amount a minute later, read the library again. |
 | Watched, favorite or rating | The announcement contains the new state. Nothing is asked. |
+| Libraries added, renamed or removed | Ask for the list of libraries again, and read the new ones. |
 | Permissions | Ask for them again and stop using the user's old listings. Jellyfin before 12.1 does not announce this, so the proxy checks regularly while the server is in use. |
 | People, artists, genres, studios, years | Never announced. Checked after a library changed, at most every 30 minutes. |
 | A change made through the proxy | That account's next read waits briefly for it. If it does not arrive, the read goes to the server. |
-| Connection lost | Check regularly while the server is in use, and once when it is back. |
+| Connection lost | Check regularly while the server is in use, and once when it is back, also which libraries there are. |
 | Restart | Load the shared copies from disk and ask only for changes. |
 
 A listing that was not rebuilt in the background is rebuilt at the next request. If that

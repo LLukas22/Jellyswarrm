@@ -10,8 +10,8 @@ use crate::{
 };
 use jellyswarrm_catalog::{CatalogItem, ItemPresentation};
 use jellyswarrm_media::{
-    merge_playback_user_data, BaseItemKind, MediaAlias, MediaItem, MediaKind, NamedEntry,
-    VirtualItemId,
+    compare_dates, merge_playback_user_data, BaseItemKind, MediaAlias, MediaItem, MediaKind,
+    NamedEntry, Playback, VirtualItemId,
 };
 
 #[derive(Debug, Clone)]
@@ -224,10 +224,19 @@ pub(crate) fn merge_media_group(
             &mut best.item.user_data,
             members.iter().map(|member| member.item.user_data.as_ref()),
         );
+    } else if let Some(data) = &mut best.item.user_data {
+        let others = members.iter().filter_map(|m| m.item.user_data.as_ref());
+        others.for_each(|other| data.add_preferences(other));
     }
 
     for copy in &members {
         merge_genres(&mut best.item, &copy.item);
+        let added = |item: &MediaItem| item.last_media_added().map(str::to_owned);
+        let (known, other) = (added(&best.item), added(&copy.item));
+        if compare_dates(other.as_deref(), known.as_deref()).is_gt() {
+            let name = "DateLastMediaAdded".to_owned();
+            best.item.extra.insert(name, other.into());
+        }
     }
 
     best.item.id = group_id.to_string();
@@ -269,7 +278,9 @@ fn merge_genres(item: &mut MediaItem, copy: &MediaItem) {
 }
 
 fn label_duplicate_group(group: Vec<TaggedMediaItem>) -> Vec<CatalogItem> {
-    if group.len() == 1 {
+    // The server's name does not tell its own items apart.
+    let first = group.first().map(|tagged| tagged.server.id);
+    if group.iter().all(|tagged| Some(tagged.server.id) == first) {
         return group.into_iter().map(|tagged| tagged.item.into()).collect();
     }
 
@@ -293,6 +304,10 @@ pub(crate) fn duplicate_key(item: &MediaItem) -> String {
 
     let name = normalized_name(item);
     let year = item.production_year.unwrap_or_default();
+    if let (BaseItemKind::Season, Some(series)) = (&item.item_type, &item.series_name) {
+        let (series, number) = (normalize_title(series), item.number("IndexNumber"));
+        return format!("content:season:{series}:{number:?}:{name}");
+    }
     format!("content:title:{name}:{year}:{:?}", item.item_type)
 }
 

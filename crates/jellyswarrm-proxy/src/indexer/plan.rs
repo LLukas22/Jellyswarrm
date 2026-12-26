@@ -160,7 +160,7 @@ async fn settings(
     let mut settings = HashMap::new();
     for account in accounts {
         match own_settings(state, server, account).await {
-            Ok(own) => settings.extend([own]),
+            Ok(own) => settings.extend(own),
             Err(_) if account.is_rejected() => {}
             Err(error) => return Err(error),
         }
@@ -168,17 +168,21 @@ async fn settings(
     Ok(settings)
 }
 
-async fn own_settings(
+/// `None` if the account can be locked out.
+pub(super) async fn own_settings(
     state: &Services,
     server: &Server,
     account: &Account,
-) -> Result<(String, Settings), ApplicationError> {
+) -> Result<Option<(String, Settings)>, ApplicationError> {
     let path = format!("Users/{}", account.id);
     let request = get(&account.session(), server, &path, &[]);
     let user = execute_json_request::<User>(&state.reqwest_client, request).await;
     let user = user.inspect_err(|error| account.note_failure(error))?;
+    if user.is_locked_out() {
+        return Ok(None);
+    }
     let hidden = ApplicationError::InvalidUpstreamPayload("an account without a policy");
-    user.settings().ok_or(hidden)
+    user.settings().ok_or(hidden).map(Some)
 }
 
 /// Whether `account` still gets the same from `key` as everybody else who uses
@@ -189,9 +193,11 @@ pub(super) async fn may_read(
     account: &Account,
     key: &CopyKey,
 ) -> Result<bool, ApplicationError> {
-    let (_, settings) = own_settings(state, server, account).await?;
-    let view = account.view();
-    Ok(view.is_some_and(|view| view.may_read(settings, key)))
+    let own = own_settings(state, server, account).await?;
+    let (Some((_, settings)), Some(view)) = (own, account.view()) else {
+        return Ok(false);
+    };
+    Ok(view.may_read(settings, key))
 }
 
 /// The first answer an account gets. Those with an ended session are passed over.

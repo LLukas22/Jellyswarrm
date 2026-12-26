@@ -10,13 +10,14 @@ use std::{
 use jellyswarrm_catalog::{
     CatalogEndpoint, CatalogItem, ItemList, ItemNamePolicy, ItemStore, PreparedItems, SortKey,
 };
+use jellyswarrm_index::{Contents, Copies, Counts};
 use jellyswarrm_media::{
     normalize_media_id, BaseItemKind, ItemId, MediaAlias, MediaItem, MediaKind, MediaObservation,
     NamedKind, PersonalData, SeriesPosition, UserData, VirtualItemId,
 };
 
 use crate::{
-    details::sources::navigation_links,
+    details::{shows::season_contents, sources::navigation_links},
     error::ApplicationError,
     index::{
         build::{finish, Built},
@@ -214,6 +215,8 @@ pub(super) struct Rows {
     pub(super) keys: Vec<SortKey>,
     /// The genres, studios, people and years among them.
     entries: Vec<(usize, ItemId)>,
+    /// What is in the shows and seasons among them, if the index knows.
+    pub(super) contents: HashMap<usize, Contents>,
     facts: Facts,
 }
 
@@ -223,6 +226,7 @@ impl Rows {
             list,
             keys: Vec::new(),
             entries: Vec::new(),
+            contents: HashMap::new(),
             facts: Facts::default(),
         }
     }
@@ -348,6 +352,18 @@ pub(super) async fn build(
         complete_playback_window(state, request, &reader, &mut sources, &mut report).await?;
     }
     observe_playback(state, request, endpoint, &mut sources).await;
+    if deduplicate && home.is_some() {
+        let seasons = sources.iter_mut().map(|source| async {
+            let FetchedSource { server, items, .. } = source;
+            let rows = items.facts.rows.iter().enumerate();
+            let seasons = rows.filter(|(_, row)| row.kind == Some(MediaKind::Season));
+            let seasons: Vec<_> = seasons.map(|(at, row)| (at, row.id.clone())).collect();
+            if !seasons.is_empty() && items.contents.is_empty() {
+                items.contents = season_contents(state, request, server, seasons).await;
+            }
+        });
+        futures_util::future::join_all(seasons).await;
+    }
 
     let viewer = request.context.viewer_key().to_owned();
     let mut stable = HashMap::new();
@@ -524,7 +540,7 @@ async fn match_shows(
 struct Merged {
     items: ItemList,
     order: Vec<(usize, SortKey)>,
-    rewrites: Vec<Vec<usize>>,
+    rewrites: Vec<Copies>,
 }
 
 impl Merged {
@@ -548,23 +564,33 @@ struct Merge<'a> {
     whole_feed: bool,
 }
 
-/// Labelled duplicates keep their own progress. A merged container follows
-/// its preferred copy, while a playable title uses every copy, preferred first.
+/// Labelled duplicates keep their own progress. A merged title uses that of every
+/// copy, preferred first. Without the `counts` of a merged show, its preferred
+/// copy has to tell.
 fn playback_copies(
     members: &[(usize, usize)],
     best: Option<usize>,
     index: usize,
     item: &MediaItem,
-) -> Vec<usize> {
-    let Some(best) = best else {
-        return vec![members[index].0];
+    counts: Option<Counts>,
+) -> Copies {
+    let only = |member: usize| Copies {
+        items: vec![members[member].0],
+        episodes: None,
     };
-    if !MediaKind::from_item_kind(&item.item_type).is_some_and(MediaKind::has_media_sources) {
-        return vec![members[best].0];
+    let Some(best) = best else {
+        return only(index);
+    };
+    let is_show = matches!(item.item_type, BaseItemKind::Series | BaseItemKind::Season);
+    if is_show && counts.is_none() {
+        return only(best);
     }
-    let mut copies: Vec<_> = members.iter().map(|(at, _)| *at).collect();
-    copies[..=best].rotate_right(1);
-    copies
+    let mut items: Vec<_> = members.iter().map(|(at, _)| *at).collect();
+    items[..=best].rotate_right(1);
+    Copies {
+        items,
+        episodes: counts.map(|counts| counts.episodes),
+    }
 }
 
 impl Merge<'_> {
@@ -578,16 +604,20 @@ impl Merge<'_> {
         let mut keys = Vec::new();
         let mut rows = Vec::new();
         let mut sources = Vec::new();
+        let mut contents = HashMap::new();
         let repeated = repeated_entries(&fetched);
         for (source, repeated) in fetched.into_iter().zip(repeated) {
             let Rows {
                 list,
                 keys: source_keys,
+                contents: source_contents,
                 mut facts,
                 ..
             } = source.items;
             let start = merged.items.len();
             merged.items.append(list);
+            let source_contents = source_contents.into_iter();
+            contents.extend(source_contents.map(|(position, held)| (start + position, held)));
             sources.push(
                 (start..merged.items.len())
                     .filter(|position| !repeated.contains(&(position - start)))
@@ -644,22 +674,29 @@ impl Merge<'_> {
                 })
             })?;
             let (shown, best) = loaded.collapse(self.stable, self.policy.search.is_some());
+            let counts = best.and_then(|_| {
+                let copies = group.members.iter().map(|(at, _)| contents.get(at));
+                Some(Counts::of(copies.collect::<Option<Vec<_>>>()?))
+            });
             for (index, mut item) in shown.into_iter().enumerate() {
                 self.relink(&mut item);
+                if let Some(counts) = counts {
+                    counts.apply(&mut item);
+                }
                 if self.whole_feed {
                     feed.push(item);
                     continue;
                 }
                 let copies = if self.reader.for_everybody {
-                    playback_copies(&group.members, best, index, &item)
+                    playback_copies(&group.members, best, index, &item, counts)
                 } else {
-                    Vec::new()
+                    Copies::default()
                 };
                 self.append(item, copies, merged)?;
             }
         }
         for item in keep_furthest_episode_per_series(feed) {
-            self.append(item, Vec::new(), merged)?;
+            self.append(item, Copies::default(), merged)?;
         }
         Ok(())
     }
@@ -688,7 +725,7 @@ impl Merge<'_> {
     fn append(
         &self,
         mut item: CatalogItem,
-        copies: Vec<usize>,
+        copies: Copies,
         merged: &mut Merged,
     ) -> Result<(), ApplicationError> {
         if !self.policy.matches_playback(&item) {

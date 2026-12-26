@@ -8,7 +8,7 @@ use serde::Deserialize;
 use tokio::time::timeout;
 use tokio_tungstenite::{
     connect_async,
-    tungstenite::{client::IntoClientRequest, Message},
+    tungstenite::{client::IntoClientRequest, Error, Message},
 };
 
 use crate::{auth::service::AuthorizationSession, servers::Server};
@@ -42,6 +42,9 @@ pub(super) struct LibraryChange {
     /// The folders, seasons or shows that `added` went into.
     #[serde(rename = "FoldersAddedTo")]
     pub(super) parents: Vec<String>,
+    /// The folders that `removed` was in.
+    #[serde(rename = "FoldersRemovedFrom")]
+    pub(super) emptied: Vec<String>,
     /// The libraries that items were added to or removed from.
     #[serde(rename = "CollectionFolders")]
     pub(super) libraries: Vec<String>,
@@ -82,26 +85,28 @@ impl Event {
     }
 }
 
-/// Report what the backend sends until the connection ends.
+/// Report what the backend sends until the connection ends. Returns whether it
+/// refused to open one, which can mean that the session has ended.
 pub(super) async fn listen(
     server: &Server,
     session: &AuthorizationSession,
     mut report: impl FnMut(Event),
-) {
+) -> bool {
     let base = server.url.as_str().trim_end_matches('/');
     let url = format!("{base}/socket").replacen("http", "ws", 1);
     let Ok(mut request) = url.into_client_request() else {
-        return;
+        return false;
     };
     let Some(auth) = super::authorization(session) else {
-        return;
+        return false;
     };
     request
         .headers_mut()
         .insert(http::header::AUTHORIZATION, auth);
-    let Ok(Ok((mut socket, _))) = timeout(Duration::from_secs(5), connect_async(request)).await
-    else {
-        return;
+    let mut socket = match timeout(Duration::from_secs(5), connect_async(request)).await {
+        Ok(Ok((socket, _))) => socket,
+        Ok(Err(Error::Http(answer))) => return answer.status().is_client_error(),
+        _ => return false,
     };
     report(Event::Connected);
     let mut heartbeat = tokio::time::interval(PING);
@@ -133,6 +138,7 @@ pub(super) async fn listen(
         }
     }
     report(Event::Disconnected);
+    false
 }
 
 const KEEP_ALIVE: &str = r#"{"MessageType":"KeepAlive"}"#;
@@ -171,13 +177,14 @@ mod tests {
         assert_eq!(
             event(
                 r#"{"MessageType":"LibraryChanged","Data":{"ItemsAdded":["new"],"ItemsUpdated":["show"],
-                "ItemsRemoved":["old"],"FoldersAddedTo":["season"],"CollectionFolders":["library"],"IsEmpty":false}}"#
+                "ItemsRemoved":["old"],"FoldersAddedTo":["season"],"FoldersRemovedFrom":["show"],"CollectionFolders":["library"],"IsEmpty":false}}"#
             ),
             Some(Event::Library(Some(LibraryChange {
                 added: ids(&["new"]),
                 updated: ids(&["show"]),
                 removed: ids(&["old"]),
                 parents: ids(&["season"]),
+                emptied: ids(&["show"]),
                 libraries: ids(&["library"]),
             })))
         );

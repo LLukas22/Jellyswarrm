@@ -7,7 +7,10 @@ use std::{
 use jellyswarrm_catalog::{CatalogError, StoredListing};
 use jellyswarrm_media::{merge_playback_user_data, ItemId, PersonalData, VirtualItemId};
 
-use crate::Answer;
+use crate::{
+    show::{show_progress, Episodes},
+    Answer,
+};
 
 /// Personal state keyed by the original item ID on one backend.
 pub type WatchedItems = HashMap<ItemId, Arc<PersonalData>>;
@@ -15,15 +18,24 @@ pub type WatchedItems = HashMap<ItemId, Arc<PersonalData>>;
 /// An item that no row shows.
 const NOT_SHOWN: u32 = u32::MAX;
 
+/// The items that a merged row shows.
+#[derive(Default)]
+pub struct Copies {
+    /// Those that decide its watched state, the best one first.
+    pub items: Vec<usize>,
+    /// For a show or season: how many episodes they have together. Its state is
+    /// that of these.
+    pub episodes: Option<u32>,
+}
+
 /// Where items from each source ended up after sorting and merging.
 pub struct RowMap {
     /// The row that shows an item, by the item's number across all sources.
     rows: Box<[u32]>,
     /// First input item for each visible row. Four bytes per shared row.
     origins: Box<[u32]>,
-    /// For rows with several copies: those that decide the watched state, the
-    /// best one first.
-    copies: HashMap<u32, Vec<usize>>,
+    /// Of the rows with several copies.
+    copies: HashMap<u32, Copies>,
 }
 
 /// A viewer's listing and the progress needed to route resume requests.
@@ -39,7 +51,7 @@ impl RowMap {
     pub fn new(
         total: usize,
         order: impl IntoIterator<Item = usize>,
-        mut rewrites: Vec<Vec<usize>>,
+        mut rewrites: Vec<Copies>,
     ) -> Self {
         let items = total - rewrites.len();
         let mut rows = vec![NOT_SHOWN; items].into_boxed_slice();
@@ -49,11 +61,11 @@ impl RowMap {
         for (row, item) in (0..).zip(order) {
             if item >= items {
                 let shown = std::mem::take(&mut rewrites[item - items]);
-                origins.push(shown.first().map_or(NOT_SHOWN, |&i| i as u32));
-                for item in &shown {
+                origins.push(shown.items.first().map_or(NOT_SHOWN, |&i| i as u32));
+                for item in &shown.items {
                     rows[*item] = row;
                 }
-                if shown.len() > 1 {
+                if shown.items.len() > 1 {
                     copies.insert(row, shown);
                 }
             } else {
@@ -88,7 +100,7 @@ impl RowMap {
             let copies = self
                 .copies
                 .get(&(row as u32))
-                .map_or(std::slice::from_ref(&first), Vec::as_slice);
+                .map_or(std::slice::from_ref(&first), |copies| &copies.items);
             for &number in copies {
                 let index = sources.partition_point(|(end, _)| *end <= number);
                 let (_, source) = *sources.get(index)?;
@@ -112,6 +124,7 @@ impl RowMap {
         let mut merged = HashSet::new();
         let mut touched = HashMap::new();
         let mut started = Vec::new();
+        let mut shows = HashMap::<u32, Show>::new();
         let mut first = 0;
         for (account, (source, watched, complete)) in sources.enumerate() {
             for (number, data) in source.touched(watched, complete) {
@@ -124,24 +137,70 @@ impl RowMap {
                 if row == NOT_SHOWN {
                     continue;
                 }
-                if self.copies.contains_key(&row) {
+                if let Some(copies) = self.copies.get(&row) {
                     merged.insert(row);
+                    if let (false, Some(_), Some(left)) =
+                        (complete, copies.episodes, data.unplayed_item_count)
+                    {
+                        let all = source.episodes_in(number - first);
+                        let played = all.saturating_sub(left.try_into().unwrap_or(all));
+                        let show = shows.entry(row).or_default();
+                        show.played_at_least = show.played_at_least.max(played);
+                    }
                     touched.insert(number, data);
                 } else {
                     rows.push((row as usize, data));
                 }
             }
+            for (number, place, data) in complete
+                .then(|| source.played_in(watched))
+                .into_iter()
+                .flatten()
+            {
+                let row = self.rows[first + number];
+                if self
+                    .copies
+                    .get(&row)
+                    .is_some_and(|copies| copies.episodes.is_some())
+                {
+                    shows
+                        .entry(row)
+                        .or_default()
+                        .episodes
+                        .add(place, Some(data));
+                }
+            }
             first += source.len();
         }
         for row in merged {
-            if let Some(data) = merge(&self.copies[&row], &touched) {
-                rows.push((row as usize, data));
+            let copies = &self.copies[&row];
+            let Some(mut data) = merge(&copies.items, &touched) else {
+                continue;
+            };
+            if let Some(all) = copies.episodes {
+                let played = shows.get(&row).map_or(0, Show::played);
+                show_progress(Arc::make_mut(&mut data), played.min(all), all);
             }
+            rows.push((row as usize, data));
         }
         Ok(Touched {
             listing: listing.for_viewer(rows),
             started,
         })
+    }
+}
+
+/// What a viewer watched of a show or season that several servers have.
+#[derive(Default)]
+struct Show {
+    episodes: Episodes,
+    /// Of a server that only told how many are left.
+    played_at_least: u32,
+}
+
+impl Show {
+    fn played(&self) -> u32 {
+        self.episodes.played().max(self.played_at_least)
     }
 }
 
@@ -184,10 +243,10 @@ mod tests {
         };
         assert!(Arc::ptr_eq(&merged(&[(5, &old)]), &old));
         assert!(Arc::ptr_eq(&merged(&[(2, &new)]), &new));
-        assert!(Arc::ptr_eq(&merged(&[(5, &new), (2, &old)]), &new));
-        // Favorites are those of the best copy.
+        // It is a favorite if any copy is.
         let both = merged(&[(5, &old), (2, &new)]);
         assert_eq!(both.last_played_date, new.last_played_date);
         assert!(both.is_favorite);
+        assert!(merged(&[(5, &new), (2, &old)]).is_favorite);
     }
 }

@@ -1761,16 +1761,13 @@ async fn latest_virtual_parent_reuses_browse_scope_and_member_routes() {
                 }
                 let mut values = fields[0].1.split(',').collect::<Vec<_>>();
                 values.sort_unstable();
-                let mut expected = vec![
+                let expected = [
                     "DateCreated",
                     "Path",
                     "PrimaryImageAspectRatio",
                     "ProviderIds",
+                    "SortName",
                 ];
-                if request.url.path().eq_ignore_ascii_case("/Items") {
-                    // A listing scan also asks for what it sorts by.
-                    expected.push("SortName");
-                }
                 if values != expected {
                     return ResponseTemplate::new(400);
                 }
@@ -1799,7 +1796,7 @@ async fn latest_virtual_parent_reuses_browse_scope_and_member_routes() {
     let mut ids = None;
     for endpoint in ["/Items", "/Users/viewer/Items/Latest", "/Items/Latest"] {
         let fields = if endpoint == "/Items" {
-            "Fields=PrimaryImageAspectRatio,Path,DateCreated"
+            "Fields=PrimaryImageAspectRatio,Path,DateCreated,SortName"
         } else {
             "fields=PrimaryImageAspectRatio&fields=Path"
         };
@@ -1886,7 +1883,7 @@ async fn latest_preserves_unknown_identity_and_disabled_behavior() {
         (false, "/UserItems/Resume", "listing"),
         (false, "/Shows/NextUp", "listing"),
         (true, "/Items", "listing"),
-        (true, "/Items/Suggestions", "listing"),
+        (true, "/Items/Suggestions", "row:"),
         (true, "/UserItems/Resume", "resume:"),
         (true, "/Shows/NextUp", "nextup:"),
     ] {

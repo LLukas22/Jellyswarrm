@@ -97,6 +97,10 @@ impl Backend {
             let parents = Some(&change.parents).filter(|parents| !parents.is_empty());
             named.extend(ids(parents.unwrap_or(&change.added)));
         }
+        let folders = [&change.updated, &change.parents, &change.emptied];
+        let mut folders = folders.into_iter().flatten().map(|id| ItemId::new(id));
+        let libraries_changed = folders.any(|id| view.is_root(id));
+        named.retain(|id| !view.is_root(*id));
         // A client may have removed it through the proxy, so that no copy
         // knows it any more. Only a removed library is news then.
         removed.retain(|id| view.is_library(*id) || self.copies_know(*id));
@@ -158,7 +162,7 @@ impl Backend {
             drop(pending);
             self.resync.notify_one();
         }
-        !unknown.is_empty()
+        libraries_changed || !unknown.is_empty()
     }
 
     /// Look again at everything `account` reads, or at everything.
@@ -219,6 +223,13 @@ impl Backend {
     /// The account changed something that its copies do not reflect yet.
     pub(super) fn is_behind(&self, account: &Account) -> bool {
         account.last_write() > self.reflected.load(Ordering::Acquire)
+    }
+
+    fn is_listening(&self, account: &str) -> bool {
+        let accounts = self.accounts.read().unwrap_or_else(PoisonError::into_inner);
+        accounts
+            .get(account)
+            .is_some_and(|account| account.is_connected())
     }
 
     /// Whether a copy lists the item, or lists something in it.
@@ -300,7 +311,7 @@ struct Track {
 struct Look {
     /// `None` if nothing changed.
     copy: Option<Arc<SourceCopy>>,
-    /// `copy` is what was on disk. Nothing changed since.
+    /// `copy` is what was on disk. Nothing was saved since.
     restored: bool,
     /// The copy so far held everything then.
     current: Option<ReconciliationGeneration>,
@@ -314,6 +325,12 @@ impl Track {
         self.save_due
             .get_or_insert_with(|| due.unwrap_or_else(Instant::now));
     }
+
+    /// After a restart, a saved copy counts as complete up to `until`. So one
+    /// that misses something waits until it has that.
+    fn saves_at(&self) -> Option<Instant> {
+        self.save_due.filter(|_| self.missing == 0)
+    }
 }
 
 impl Sync {
@@ -325,8 +342,11 @@ impl Sync {
             for Planned { key, reader, .. } in plan.iter() {
                 let track = self.tracks.entry(key.clone()).or_default();
                 if track.reader != reader.id {
-                    track.reader.clone_from(&reader.id);
-                    if track.read.is_none() || track.failures > 0 {
+                    let before = std::mem::replace(&mut track.reader, reader.id.clone());
+                    // Nobody took in what was announced after that one was gone.
+                    let missed = !matches!(key.source, Source::Directory(_))
+                        && !self.backend.is_listening(&before);
+                    if missed || track.read.is_none() || track.failures > 0 {
                         track.due = Some(Instant::now());
                     }
                 }
@@ -342,7 +362,7 @@ impl Sync {
             };
             let tracks = self.tracks.values();
             let due = tracks
-                .flat_map(|track| [track.due, track.save_due])
+                .flat_map(|track| [track.due, track.saves_at()])
                 .flatten();
             let due = due.chain(settled).chain(self.statistics_due).min();
             if due.is_some_and(|due| due <= Instant::now()) {
@@ -449,7 +469,7 @@ impl Sync {
                 server = %self.backend.server.name,
                 copies = restored.join(", "),
                 elapsed_ms = began.elapsed().as_millis(),
-                "Loaded the library index from disk. Nothing changed since"
+                "Loaded the library index from disk"
             );
         }
         if !changed.is_empty() {
@@ -869,7 +889,7 @@ impl Sync {
         let now = Instant::now();
         let mut copies = Vec::new();
         for (key, track) in &mut self.tracks {
-            if track.save_due.is_none_or(|due| due > now) {
+            if track.saves_at().is_none_or(|due| due > now) {
                 continue;
             }
             track.save_due = None;

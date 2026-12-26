@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use jellyswarrm_catalog::{ItemStore, Pagination};
 use jellyswarrm_media::{ItemId, MediaItem, PersonalData, UserData};
@@ -6,7 +6,8 @@ use serde_json::{json, Value};
 
 use crate::{
     access::{Settings, User, View},
-    BackendIds, Batch, LibraryCopy, Missing, PreparedPage, Question, RowMap, WatchedItems,
+    BackendIds, Batch, Copies, Counts, LibraryCopy, Missing, PreparedPage, Question, RowMap,
+    WatchedItems,
 };
 
 fn settings(policy: Value) -> Settings {
@@ -197,6 +198,107 @@ fn progress_counts_playable_episodes_across_pages_and_after_changes() {
 }
 
 #[test]
+fn a_merged_show_counts_each_episode_once_whichever_server_it_was_watched_on() {
+    let store = Arc::<ItemStore>::default();
+    let source = |prefix: &str, episodes: &[(i64, i64)]| {
+        let id = |name: String| format!("{prefix}-{name}");
+        let state = |unplayed: usize| UserData {
+            unplayed_item_count: unplayed.try_into().ok(),
+            ..UserData::default()
+        };
+        let mut items = vec![json!({
+            "Id": id("show".into()), "Type": "Series", "UserData": state(episodes.len())
+        })];
+        for season in episodes
+            .iter()
+            .map(|(season, _)| season)
+            .collect::<BTreeSet<_>>()
+        {
+            let in_season = episodes.iter().filter(|(other, _)| other == season).count();
+            items.push(json!({
+                "Id": id(format!("season{season}")), "Type": "Season", "IndexNumber": season,
+                "SeriesId": id("show".into()), "UserData": state(in_season)
+            }));
+        }
+        for (season, number) in episodes {
+            items.push(json!({
+                "Id": id(format!("{season}x{number}")), "Type": "Episode",
+                "ParentIndexNumber": season, "IndexNumber": number,
+                "SeriesId": id("show".into()), "SeasonId": id(format!("season{season}")),
+                "UserData": UserData::default()
+            }));
+        }
+        let mut batch = Batch::new(Arc::clone(&store));
+        append(&mut batch, &store, json!(items));
+        let library = Arc::new(LibraryCopy::new(batch, None));
+        let url = "https://server/Items?Recursive=true&IncludeItemTypes=Series\
+            &Fields=ChildCount,RecursiveItemCount";
+        let question = Question::parse(&url.parse().unwrap(), Some("films")).unwrap();
+        Arc::new(question)
+            .resolve(&view(), |_| Ok(Arc::clone(&library)))
+            .unwrap()
+            .select()
+    };
+    // Together they have five episodes of three seasons.
+    let a = source("a", &[(1, 1), (1, 2), (2, 1)]);
+    let b = source("b", &[(1, 2), (1, 3), (3, 1)]);
+    let contents = [a.contents(), b.contents()];
+    let counts = Counts::of(contents.iter().map(|contents| &contents[&0]));
+    let expected = Counts {
+        seasons: 3,
+        episodes: 5,
+        played: 0,
+    };
+    assert_eq!(counts, expected);
+    let mut show = a.items(&a.pages(1)[0]).unwrap().remove(0);
+    assert_eq!(show.child_count, Some(2));
+    counts.apply(&mut show);
+    assert_eq!(show.child_count, Some(3));
+    assert_eq!(show.number("RecursiveItemCount"), Some(5));
+    assert_eq!(
+        show.user_data.as_ref().unwrap().unplayed_item_count,
+        Some(5)
+    );
+
+    let listing = store.store_json(json!([show])).unwrap();
+    let copies = Copies {
+        items: vec![0, 1],
+        episodes: Some(counts.episodes),
+    };
+    let rows = RowMap::new(3, [2], vec![copies]);
+    let unplayed = |on_a: &WatchedItems, on_b: &WatchedItems, complete| {
+        let sources = [(&a, on_a, complete), (&b, on_b, complete)].into_iter();
+        let viewer = rows.for_viewer(&listing, sources).unwrap();
+        let page = viewer.listing.page(Pagination::unbounded());
+        page[0]["UserData"]["UnplayedItemCount"].clone()
+    };
+    let watched = |ids: &[&str]| -> WatchedItems {
+        let played = Arc::new(PersonalData {
+            played: true,
+            ..PersonalData::default()
+        });
+        let ids = ids.iter();
+        ids.map(|id| (ItemId::new(id), Arc::clone(&played)))
+            .collect()
+    };
+    let nothing = WatchedItems::new();
+    assert_eq!(unplayed(&nothing, &nothing, true), 5);
+    // All that one server has is not all there is.
+    let all_of_a = watched(&["a-1x1", "a-1x2", "a-2x1"]);
+    assert_eq!(unplayed(&all_of_a, &nothing, true), 2);
+    assert_eq!(unplayed(&all_of_a, &watched(&["b-1x2", "b-3x1"]), true), 1);
+    // Before the history is known, a server only tells how many are left.
+    let left = |id: &str, count| -> WatchedItems {
+        let data = PersonalData {
+            unplayed_item_count: Some(count),
+            ..PersonalData::default()
+        };
+        [(ItemId::new(id), Arc::new(data))].into()
+    };
+    assert_eq!(unplayed(&left("a-show", 0), &left("b-show", 3), false), 2);
+}
+
+#[test]
 fn a_changed_backend_parent_matters_even_if_the_public_link_is_unchanged() {
     let store = Arc::<ItemStore>::default();
     let batch = |series| {
@@ -228,7 +330,7 @@ fn invalid_saved_kind_is_rejected_before_selecting_rows() {
     let mut batch = Batch::new(Arc::clone(&store));
     append(&mut batch, &store, json!([{"Id":"a","Type":"Movie"}]));
     let copy = LibraryCopy::new(batch, None);
-    let rows = json!([{"id":1,"series":0,"season":0,"parent":0,"kind":0,"playable_episode":false,"state":"Item"}]);
+    let rows = json!([{"id":1,"series":0,"season":0,"parent":0,"kind":0,"place":0,"playable_episode":false,"state":"Item"}]);
     let bytes = copy
         .items()
         .save(&(reach, false, Vec::<String>::new(), rows), Vec::new())
@@ -264,7 +366,11 @@ fn reordered_rows_use_only_the_progress_of_their_contributing_copies() {
         ]))
         .unwrap();
     // Five source positions, followed by two rewrites. The second server is preferred.
-    let rows = RowMap::new(7, [6, 2, 5], vec![vec![3, 0], vec![4]]);
+    let copies = [vec![3, 0], vec![4]].map(|items| Copies {
+        items,
+        episodes: None,
+    });
+    let rows = RowMap::new(7, [6, 2, 5], copies.into());
     assert!(rows.page_ids(&[2], [&a, &b].into_iter()).is_none());
     let ids: Vec<_> = (1..=5).map(|id| format!("{id:032x}")).collect();
     let left = source(&[&ids[0], &ids[1], &ids[2]]);

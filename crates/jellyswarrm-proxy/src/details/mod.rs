@@ -1,5 +1,6 @@
 //! One item with everything the client may know about it: the owner's full
 //! document, plus the versions other backends have of it (`sources`).
+pub(crate) mod shows;
 pub(crate) mod sources;
 #[cfg(test)]
 mod tests;
