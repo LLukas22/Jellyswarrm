@@ -10,7 +10,7 @@
 //! from the same copies, with the same titles merged. Who may read it is checked
 //! before, as for any listing.
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
     time::{Duration, Instant},
 };
@@ -26,7 +26,7 @@ use crate::{
     index::{
         build::{self, Built},
         fetch::{read_answer, Fetched, FetchedSource, Requests, SharedSource},
-        merge::RowReader,
+        merge::{shows_as_matched, MatchedShows, RowReader},
         report::{CatalogReport, FetchOutcome, SourceOutcome},
         snapshots::{next_id, InFlight, SnapshotBody, SnapshotResponse},
     },
@@ -66,6 +66,8 @@ pub(super) struct Published {
     pub(super) inventory: PublishedInventory,
     /// The merged item of each listed copy that is part of one.
     pub(super) merged: HashMap<ItemId, ItemId>,
+    /// The shows that its seasons and episodes were identified by.
+    pub(super) shows: MatchedShows,
 }
 
 /// Wait this long for what a viewer did before showing what is known of it.
@@ -143,9 +145,10 @@ pub(super) async fn listing(
     let known = snapshots.shared.get(version);
     let known = known.filter(|known| known.built.elapsed() < snapshots.settings.max_age);
     if let Some(known) = known {
-        if known
-            .adopt(state, request, reader, &sources, generation)
-            .await?
+        if known.is_matched(state, reader).await?
+            && known
+                .adopt(state, request, reader, &sources, generation)
+                .await?
         {
             return Ok(Some(response(known)));
         }
@@ -270,6 +273,22 @@ impl SharedListing {
             rows,
             published,
         })
+    }
+
+    /// Whether its seasons and episodes would still be merged like this. It may
+    /// have been built before their shows were matched.
+    async fn is_matched(&self, state: &Services, reader: &RowReader) -> Result<bool, sqlx::Error> {
+        let (Some(published), Some(merging)) = (&self.published, &reader.merging) else {
+            return Ok(true);
+        };
+        let shows = published.shows.keys().map(|show| show.to_string().into());
+        let shows: HashSet<VirtualItemId> = shows.collect();
+        let scopes = merging.scopes();
+        let merged = &state.media_storage;
+        let merged = merged
+            .media_parent_groups(shows.clone(), None, &scopes)
+            .await?;
+        Ok(shows_as_matched(&shows, &merged) == published.shows)
     }
 
     /// Let the viewer of `request` have the items, as if they had built the

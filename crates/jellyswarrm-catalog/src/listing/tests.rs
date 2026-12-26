@@ -341,7 +341,15 @@ fn library(store: &Arc<ItemStore>) -> StoredListing {
         episode(3),
         json!({"Id": "show", "Type": "Series", "Name": "Show"}),
     ];
-    let request = request("SortBy=SortName");
+    listing_of(store, "", items)
+}
+
+fn listing_of(
+    store: &Arc<ItemStore>,
+    filter: &str,
+    items: impl IntoIterator<Item = Value>,
+) -> StoredListing {
+    let request = request(&format!("SortBy=SortName{filter}"));
     let mut list = ItemList::new(Arc::clone(store));
     let mut keys = Vec::new();
     for (position, mut item) in items.into_iter().enumerate() {
@@ -351,7 +359,8 @@ fn library(store: &Arc<ItemStore>) -> StoredListing {
         keys.push((position, request.scope.sort.indexed_key(&typed, None)));
         list.extend_values([item]).unwrap();
     }
-    list.finish(keys, 6, ResponseShape::Counted, Some(request.scope))
+    let total = keys.len();
+    list.finish(keys, total, ResponseShape::Counted, Some(request.scope))
 }
 
 /// `library` for a viewer who last played `played` on the given days of a
@@ -397,6 +406,34 @@ fn next_up(listing: &StoredListing) -> Vec<String> {
         resumable: true,
     });
     found_by(listing, request)
+}
+
+#[test]
+fn shows_are_ordered_by_their_last_played_episode() {
+    let store = Arc::new(ItemStore::default());
+    let shows = ["a", "b", "c", "d"];
+    let items = shows.into_iter().flat_map(|show| {
+        let episode = |number: u8| {
+            json!({"Id": format!("{show}{number}"), "Type": "Episode", "Name": "Part",
+                "SeriesId": show, "ParentIndexNumber": 1, "IndexNumber": number})
+        };
+        let show = json!({"Id": show, "Type": "Series", "Name": show});
+        [show, episode(1), episode(2)]
+    });
+    let library = listing_of(&store, "", items);
+    let played = [("b1", 2), ("b2", 5), ("c1", 7), ("a1", 1), ("d1", 9)];
+    // Somebody only opened the episode of the last show.
+    let viewer = viewer(&library, &played, &["d1"]);
+    let sort = "IncludeItemTypes=Series&SortBy=SeriesDatePlayed,SortName";
+    let last_first = format!("{sort}&SortOrder=Descending");
+    assert_eq!(found(&viewer, &last_first), ["c", "b", "a", "d"]);
+    assert_eq!(found(&viewer, sort), ["d", "a", "b", "c"]);
+
+    // A list of shows alone cannot tell.
+    let show = json!({"Id": "a", "Type": "Series", "Name": "a"});
+    let shows = listing_of(&store, "&IncludeItemTypes=Series", [show]);
+    let request = request(sort);
+    assert!(!request.accepts(&shows.index().unwrap(), &request.keys));
 }
 
 #[test]

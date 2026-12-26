@@ -38,6 +38,11 @@ pub(super) fn series_parent(item: &jellyswarrm_media::MediaItem) -> Option<&str>
 /// Lookups of copies that are in flight at the same time.
 const CONCURRENT_LOOKUPS: usize = 4;
 
+/// Groups from a broader inventory cannot widen a library-specific read.
+pub(super) fn is_narrowed(url: &url::Url) -> bool {
+    has_query_key(url, &["ParentId", "SeriesId"])
+}
+
 /// A completed copy disappears from Resume, and a show's furthest episode
 /// may fall outside another server's Next Up page. Check only known siblings
 /// of visible entries, then run the ordinary merge once.
@@ -55,9 +60,7 @@ pub(super) async fn complete_playback_window(
     } = request;
     let policy = &reader.policy;
     let url = request.url();
-    // A group from a broader inventory cannot widen a library-specific read.
-    let narrowed = has_query_key(url, &["ParentId", "SeriesId"]);
-    let Some(scope) = context.access_scope().filter(|_| !narrowed) else {
+    let Some(scope) = context.access_scope().filter(|_| !is_narrowed(url)) else {
         return Ok(());
     };
     let shows = policy.endpoint() == CatalogEndpoint::NextUp;

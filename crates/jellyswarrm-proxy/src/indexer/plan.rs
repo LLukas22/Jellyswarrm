@@ -19,8 +19,9 @@ use jellyswarrm_media::normalize_media_id;
 
 use super::{account::Account, get};
 use crate::{
-    error::ApplicationError, media::storage::ReconciliationGeneration, servers::Server,
-    services::Services, upstream::execute_json_request,
+    auth::service::AuthorizationSession, error::ApplicationError,
+    media::storage::ReconciliationGeneration, servers::Server, services::Services,
+    upstream::execute_json_request,
 };
 
 /// Every copy to keep.
@@ -66,8 +67,8 @@ impl Rules {
             if let Entry::Vacant(entry) = rules.libraries.entry(access) {
                 // Hidden libraries are only left out of the home screen.
                 let hidden = [("includeHidden", "true")];
-                let libraries = first(&members, |account| {
-                    let request = get(&account.session(), server, "UserViews", &hidden);
+                let libraries = first(&members, |session| {
+                    let request = get(session, server, "UserViews", &hidden);
                     execute_json_request(&state.reqwest_client, request)
                 });
                 entry.insert(access.libraries(libraries.await?));
@@ -141,8 +142,8 @@ async fn settings(
     server: &Server,
     accounts: &[Arc<Account>],
 ) -> Result<HashMap<String, Settings>, ApplicationError> {
-    let users = first(accounts, |account| {
-        let request = get(&account.session(), server, "Users", &[]);
+    let users = first(accounts, |session| {
+        let request = get(session, server, "Users", &[]);
         execute_json_request::<Vec<User>>(&state.reqwest_client, request)
     });
     match users.await {
@@ -175,9 +176,10 @@ pub(super) async fn own_settings(
     account: &Account,
 ) -> Result<Option<(String, Settings)>, ApplicationError> {
     let path = format!("Users/{}", account.id);
-    let request = get(&account.session(), server, &path, &[]);
+    let session = account.session();
+    let request = get(&session, server, &path, &[]);
     let user = execute_json_request::<User>(&state.reqwest_client, request).await;
-    let user = user.inspect_err(|error| account.note_failure(error))?;
+    let user = user.inspect_err(|error| account.note_failure(session, error))?;
     if user.is_locked_out() {
         return Ok(None);
     }
@@ -203,17 +205,18 @@ pub(super) async fn may_read(
 /// The first answer an account gets. Those with an ended session are passed over.
 async fn first<T, F>(
     accounts: &[Arc<Account>],
-    ask: impl Fn(&Account) -> F,
+    ask: impl Fn(&AuthorizationSession) -> F,
 ) -> Result<T, ApplicationError>
 where
     F: std::future::Future<Output = Result<T, ApplicationError>>,
 {
     let mut failure = ApplicationError::Unavailable;
     for account in accounts {
-        match ask(account).await {
+        let session = account.session();
+        match ask(&session).await {
             Ok(answer) => return Ok(answer),
             Err(error) => {
-                account.note_failure(&error);
+                account.note_failure(session, &error);
                 failure = error;
                 if !account.is_rejected() {
                     break;

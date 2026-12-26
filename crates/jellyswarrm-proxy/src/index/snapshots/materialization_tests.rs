@@ -13,6 +13,7 @@ fn wanted(cache: &CatalogSnapshots, key: &str, user_data_revision: u64) -> Wante
         key: key.into(),
         keys: None,
         user_data_revision,
+        matched: 0,
         current_user_data: false,
         windowed: false,
         freshness: cache.listing_freshness(),

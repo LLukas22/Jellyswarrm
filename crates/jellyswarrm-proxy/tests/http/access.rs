@@ -65,7 +65,7 @@ pub(super) async fn saved_listing(f: &Fixture) {
 }
 
 /// Take servers offline as a health check would and leave no recorded requests.
-async fn take_offline(f: &Fixture, offline: &[usize]) {
+pub(super) async fn take_offline(f: &Fixture, offline: &[usize]) {
     for (index, upstream) in f.upstreams.iter().enumerate() {
         if !offline.contains(&index) {
             Mock::given(path("/System/Info/Public"))

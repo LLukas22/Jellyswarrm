@@ -89,7 +89,7 @@ pub(crate) async fn merge_media_detail(
         } else {
             let viewer = Some(detail.request.context.viewer_key());
             let copies = media.get_media_version_members(group.id, viewer).await?;
-            complete_folder(state, detail.request, &copies, &mut item).await;
+            complete_folder(state, &detail.request.context, &copies, &mut item).await;
         }
         if is_merged {
             item.id = group.virtual_media_id.into_string();

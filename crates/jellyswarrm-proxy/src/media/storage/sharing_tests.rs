@@ -379,6 +379,113 @@ async fn episodes_follow_a_show_that_was_merged_into_another() {
     for id in [&first, &other] {
         assert_eq!(service.copies(id, Some("viewer")).await.unwrap().len(), 4);
     }
+    let places: Vec<String> = sqlx::query_scalar(
+        "SELECT provider_id FROM movie_version_aliases WHERE provider LIKE 'series-group:%'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let place = format!("{}:season:1:episode:1", ids[0].as_str());
+    assert_eq!(places, vec![place; 4]);
+    assert_no_foreign_key_violations(&pool).await;
+}
+
+#[tokio::test]
+async fn an_episode_is_identified_by_its_show_also_if_that_is_matched_later() {
+    let (pool, service) = migrated_service().await;
+    let mut episodes = Vec::new();
+    for name in ["one", "two"] {
+        let server = create_test_server_with_url(&pool, &format!("http://{name}:8096")).await;
+        let episode = service.virtual_media_id("episode", &server).await.unwrap();
+        episodes.push(MediaCatalogSnapshot {
+            indexed: None,
+            source_key: name.into(),
+            server_id: server.id,
+            complete: true,
+            observations: vec![MediaObservation {
+                virtual_media_id: episode.into(),
+                kind: MediaKind::Episode,
+                aliases: BTreeSet::new(),
+            }],
+        });
+    }
+    let before = indexed(&service, &episodes, 1).await;
+    // The library index did not change since.
+    let mut after = before.clone();
+    for episode in &mut after {
+        episode.observations[0].aliases = [MediaAlias {
+            provider: jellyswarrm_media::MediaProvider::SeriesGroup,
+            kind: MediaKind::Episode,
+            provider_id: "show:season:1:episode:1".into(),
+        }]
+        .into();
+    }
+    // Also not if a listing from before ends late.
+    for (listed, merged) in [(&before, 0), (&after, 2), (&before, 2)] {
+        let generation = service.begin_media_reconciliation().await.unwrap();
+        service
+            .reconcile_media_catalog(SCOPE, "viewer", generation, listed, true)
+            .await
+            .unwrap();
+        let ids = service.merged_ids(SCOPE, None, "viewer").await.unwrap();
+        assert_eq!(ids.len(), merged);
+    }
+    assert_no_foreign_key_violations(&pool).await;
+}
+
+#[tokio::test]
+async fn a_row_from_before_a_show_was_matched_does_not_keep_its_seasons_apart() {
+    let (pool, service) = migrated_service().await;
+    let mut library = Vec::new();
+    for name in ["one", "two"] {
+        let server = create_test_server_with_url(&pool, &format!("http://{name}:8096")).await;
+        let season = service.virtual_media_id("season", &server).await.unwrap();
+        library.push(MediaCatalogSnapshot {
+            indexed: None,
+            source_key: name.into(),
+            server_id: server.id,
+            complete: true,
+            observations: vec![MediaObservation {
+                virtual_media_id: season.into(),
+                kind: MediaKind::Season,
+                aliases: [MediaAlias {
+                    provider: jellyswarrm_media::MediaProvider::SeriesGroup,
+                    kind: MediaKind::Season,
+                    provider_id: "show:season:1".into(),
+                }]
+                .into(),
+            }],
+        });
+    }
+    let library = indexed(&service, &library, 1).await;
+    // Latest of the first server is newer than the index. It does not know the
+    // show, or only by what other libraries call it.
+    let mut unknown = library[..1].to_vec();
+    unknown[0].indexed = None;
+    unknown[0].complete = false;
+    let mut elsewhere = unknown.clone();
+    unknown[0].observations[0].aliases.clear();
+    elsewhere[0].observations[0].aliases = [MediaAlias {
+        provider: jellyswarrm_media::MediaProvider::SeriesGroup,
+        kind: MediaKind::Season,
+        provider_id: "elsewhere:season:1".into(),
+    }]
+    .into();
+    for (listed, merged) in [
+        (&unknown, 0),
+        (&elsewhere, 0),
+        (&library, 2),
+        (&elsewhere, 2),
+        (&unknown, 2),
+    ] {
+        let generation = service.begin_media_reconciliation().await.unwrap();
+        service
+            .reconcile_media_catalog(SCOPE, "viewer", generation, listed, false)
+            .await
+            .unwrap();
+        let ids = service.merged_ids(SCOPE, None, "viewer").await.unwrap();
+        assert_eq!(ids.len(), merged);
+    }
     assert_no_foreign_key_violations(&pool).await;
 }
 

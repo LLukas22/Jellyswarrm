@@ -6,7 +6,7 @@ use crate::{
     search::Title,
     SortPolicy,
 };
-use jellyswarrm_media::{BaseItemKind, ItemId, MediaItem};
+use jellyswarrm_media::{compare_dates, BaseItemKind, ItemId, MediaItem};
 use std::{
     collections::HashSet,
     sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
@@ -220,6 +220,16 @@ impl Rows {
         })
     }
 
+    /// When the last of the played episodes of the show at `row` was played.
+    fn last_played(&self, row: usize, personal: &Personal) -> Option<String> {
+        let episodes = self.children(row).iter();
+        let played = episodes.filter_map(|row| personal.get(*row as usize));
+        let dates = played.filter(|data| data.played);
+        let dates = dates.filter_map(|data| data.last_played_date.as_deref());
+        let last = dates.max_by(|one, other| compare_dates(Some(one), Some(other)));
+        last.map(str::to_owned)
+    }
+
     /// `rows` in the order of `sort`. `None` if an item cannot be read.
     pub(crate) fn sorted(
         &self,
@@ -227,6 +237,11 @@ impl Rows {
         personal: &Personal,
         rows: impl IntoIterator<Item = usize>,
     ) -> Option<Vec<usize>> {
+        let shows = match sort {
+            SortPolicy::ShowsPlayed(order) => Some(SortPolicy::by_date_played(*order)),
+            _ => None,
+        };
+        let sort = shows.as_ref().unwrap_or(sort);
         let mut rows = rows.into_iter();
         let mut keys = Vec::new();
         loop {
@@ -244,6 +259,10 @@ impl Rows {
                 let mut item: MediaItem = serde_json::from_slice(&item).ok()?;
                 if let (Some(data), Some(personal)) = (&mut item.user_data, personal.get(row)) {
                     data.put_personal(personal);
+                }
+                if shows.is_some() {
+                    let data = item.user_data.get_or_insert_default();
+                    data.last_played_date = self.last_played(row, personal);
                 }
                 keys.push((row, sort.key(&item)));
             }

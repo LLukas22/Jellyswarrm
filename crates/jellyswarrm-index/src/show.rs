@@ -1,6 +1,6 @@
 //! What a show or season holds if several servers have a copy of it. Each episode
 //! counts once, whichever servers have it.
-use std::{collections::HashMap, sync::Arc};
+use std::{borrow::Borrow, collections::HashMap, sync::Arc};
 
 use jellyswarrm_media::{
     BaseItemKind, MediaAlias, MediaItem, PersonalData, Playback, SeriesPosition,
@@ -8,15 +8,35 @@ use jellyswarrm_media::{
 
 use crate::digest;
 
-/// The same for all copies of an episode or season of one show.
-pub(crate) fn place(item: &MediaItem) -> u64 {
+/// The same for all copies of an episode or season of one show. One without a
+/// number is told apart as it is when copies are merged, by any of its provider
+/// IDs. The others of these come second.
+pub(crate) fn place(item: &MediaItem) -> (u64, Vec<u64>) {
     if let Some(position) = SeriesPosition::of(item) {
-        return digest(position);
+        return (digest(position), Vec::new());
     }
-    // Without a number it is told apart as it is when copies are merged.
-    match MediaAlias::from_item(item).first() {
-        Some(alias) => digest(alias),
-        None => digest(&item.id),
+    let mut aliases = MediaAlias::from_item(item).into_iter().map(digest);
+    let first = aliases.next().unwrap_or_else(|| digest(&item.id));
+    (first, aliases.collect())
+}
+
+/// Leads from the places that turned out to be the same as another one to that.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct SamePlaces(HashMap<u64, u64>);
+
+impl SamePlaces {
+    fn first(&self, mut place: u64) -> u64 {
+        while let Some(earlier) = self.0.get(&place) {
+            place = *earlier;
+        }
+        place
+    }
+
+    fn join(&mut self, one: u64, other: u64) {
+        let (one, other) = (self.first(one), self.first(other));
+        if one != other {
+            self.0.insert(other, one);
+        }
     }
 }
 
@@ -26,24 +46,32 @@ pub struct Contents {
     pub(crate) seasons: Vec<u64>,
     /// With what the viewer did, if it was read for one.
     pub(crate) episodes: Vec<(u64, Option<Arc<PersonalData>>)>,
+    /// Places of these with another provider ID that means the same.
+    pub(crate) aliases: Vec<(u64, u64)>,
 }
 
 /// What all servers together have of a show or season.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
     pub seasons: u32,
     pub episodes: u32,
     pub played: u32,
+    same: SamePlaces,
 }
 
 impl Counts {
-    pub fn of<'a>(copies: impl IntoIterator<Item = &'a Contents>) -> Self {
+    pub fn of<C: Borrow<Contents>>(copies: &[C]) -> Self {
+        let copies: Vec<_> = copies.iter().map(Borrow::borrow).collect();
+        let mut same = SamePlaces::default();
+        for (place, alias) in copies.iter().flat_map(|copy| &copy.aliases) {
+            same.join(*place, *alias);
+        }
         let mut seasons = Vec::<u64>::new();
         let mut episodes = Episodes::default();
-        for copy in copies {
+        for copy in &copies {
             seasons.extend(&copy.seasons);
             for (place, data) in &copy.episodes {
-                episodes.add(*place, data.as_ref());
+                episodes.add(same.first(*place), data.as_ref());
             }
         }
         seasons.sort_unstable();
@@ -52,7 +80,13 @@ impl Counts {
             seasons: seasons.len() as u32,
             episodes: episodes.0.len() as u32,
             played: episodes.played(),
+            same,
         }
+    }
+
+    /// The one place that all copies of the episode at `place` have in common.
+    pub(crate) fn place(&self, place: u64) -> u64 {
+        self.same.first(place)
     }
 
     /// Set the fields of `item` that say how much is in it.

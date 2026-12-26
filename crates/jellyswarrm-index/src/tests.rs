@@ -243,13 +243,8 @@ fn a_merged_show_counts_each_episode_once_whichever_server_it_was_watched_on() {
     let a = source("a", &[(1, 1), (1, 2), (2, 1)]);
     let b = source("b", &[(1, 2), (1, 3), (3, 1)]);
     let contents = [a.contents(), b.contents()];
-    let counts = Counts::of(contents.iter().map(|contents| &contents[&0]));
-    let expected = Counts {
-        seasons: 3,
-        episodes: 5,
-        played: 0,
-    };
-    assert_eq!(counts, expected);
+    let counts = Counts::of(&contents.each_ref().map(|contents| &contents[&0]));
+    assert_eq!((counts.seasons, counts.episodes, counts.played), (3, 5, 0));
     let mut show = a.items(&a.pages(1)[0]).unwrap().remove(0);
     assert_eq!(show.child_count, Some(2));
     counts.apply(&mut show);
@@ -263,7 +258,7 @@ fn a_merged_show_counts_each_episode_once_whichever_server_it_was_watched_on() {
     let listing = store.store_json(json!([show])).unwrap();
     let copies = Copies {
         items: vec![0, 1],
-        episodes: Some(counts.episodes),
+        counts: Some(counts),
     };
     let rows = RowMap::new(3, [2], vec![copies]);
     let unplayed = |on_a: &WatchedItems, on_b: &WatchedItems, complete| {
@@ -296,6 +291,51 @@ fn a_merged_show_counts_each_episode_once_whichever_server_it_was_watched_on() {
         [(ItemId::new(id), Arc::new(data))].into()
     };
     assert_eq!(unplayed(&left("a-show", 0), &left("b-show", 3), false), 2);
+}
+
+#[test]
+fn an_episode_without_a_number_counts_once_if_any_provider_id_is_shared() {
+    let store = Arc::<ItemStore>::default();
+    let source = |ids: &[Value]| {
+        let episodes = ids.iter().enumerate().map(|(n, ids)| {
+            json!({"Id": format!("{n}"), "Type": "Episode", "SeriesId": "show",
+                "ProviderIds": ids, "UserData": UserData::default()})
+        });
+        let unplayed = i32::try_from(ids.len()).unwrap();
+        let show = json!({"Id": "show", "Type": "Series",
+            "UserData": UserData {unplayed_item_count: Some(unplayed), ..UserData::default()}});
+        let items: Vec<_> = std::iter::once(show).chain(episodes).collect();
+        let mut batch = Batch::new(Arc::clone(&store));
+        append(&mut batch, &store, json!(items));
+        // The IDs have to survive a change and a restart as well.
+        let mut other = Batch::new(Arc::clone(&store));
+        append(&mut other, &store, json!([{"Id": "film", "Type": "Movie"}]));
+        let copy = LibraryCopy::new(batch, None)
+            .updated(&Default::default(), other)
+            .unwrap();
+        let now = chrono::Utc::now();
+        let reach = crate::Reach {
+            read: now,
+            until: now,
+        };
+        let bytes = copy.save(reach, Vec::new()).unwrap();
+        LibraryCopy::load(bytes.as_slice(), &store).unwrap().1
+    };
+    let copies = [
+        source(&[json!({"Imdb": "tt1", "Tvdb": "1"}), json!({"Imdb": "tt2"})]),
+        source(&[json!({"Tvdb": "1"}), json!({"Imdb": "tt3", "Tvdb": "3"})]),
+        source(&[json!({"Tmdb": "1", "Tvdb": "1"}), json!({"Tmdb": "2"})]),
+    ];
+    let played = Arc::new(PersonalData {
+        played: true,
+        ..PersonalData::default()
+    });
+    let contents = copies.map(|copy| {
+        let state = |_, id| (id == ItemId::new("0")).then(|| Arc::clone(&played));
+        copy.contents([(ItemId::new("show"), 0)], state)
+    });
+    let counts = Counts::of(&contents.each_ref().map(|contents| &contents[&0]));
+    assert_eq!((counts.episodes, counts.played), (4, 1));
 }
 
 #[test]
@@ -333,7 +373,10 @@ fn invalid_saved_kind_is_rejected_before_selecting_rows() {
     let rows = json!([{"id":1,"series":0,"season":0,"parent":0,"kind":0,"place":0,"playable_episode":false,"state":"Item"}]);
     let bytes = copy
         .items()
-        .save(&(reach, false, Vec::<String>::new(), rows), Vec::new())
+        .save(
+            &(reach, false, (Vec::<String>::new(), json!({})), rows),
+            Vec::new(),
+        )
         .unwrap();
     let error = LibraryCopy::load(bytes.as_slice(), &store).err().unwrap();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
@@ -368,7 +411,7 @@ fn reordered_rows_use_only_the_progress_of_their_contributing_copies() {
     // Five source positions, followed by two rewrites. The second server is preferred.
     let copies = [vec![3, 0], vec![4]].map(|items| Copies {
         items,
-        episodes: None,
+        counts: None,
     });
     let rows = RowMap::new(7, [6, 2, 5], copies.into());
     assert!(rows.page_ids(&[2], [&a, &b].into_iter()).is_none());

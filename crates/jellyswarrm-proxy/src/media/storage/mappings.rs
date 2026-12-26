@@ -274,6 +274,20 @@ impl MediaStorageService {
         Ok(self.load_item(id).await?.first().cloned())
     }
 
+    /// The backend items behind the IDs of several copies, in any order.
+    pub(crate) async fn items(
+        &self,
+        ids: impl Iterator<Item = &VirtualItemId>,
+    ) -> Result<Vec<MappedMember>, sqlx::Error> {
+        let ids: Vec<_> = ids.map(VirtualItemId::as_str).collect();
+        let items = sqlx::query_as::<_, MappedMember>(select_members!(
+            "FROM media_mappings m JOIN servers s ON s.id = m.server_id
+             WHERE m.virtual_media_id IN (SELECT value FROM json_each(?))"
+        ));
+        let items = items.bind(serde_json::json!(ids).to_string());
+        items.fetch_all(&self.pool).await
+    }
+
     /// Misses are cached too: a virtual ID is a fresh random token, never one a
     /// client sent before. A read that began before a registry commit may finish
     /// with its earlier snapshot; the commit then discards it.

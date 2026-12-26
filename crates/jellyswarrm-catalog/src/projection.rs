@@ -153,7 +153,8 @@ impl Projection {
                     resumable = value.to_ascii_lowercase().parse().ok()?;
                     continue;
                 }
-                "enablerewatching"
+                // Off is the default of both.
+                "enablerewatching" | "disablefirstepisode"
                     if projection == NextUp && value.eq_ignore_ascii_case("false") =>
                 {
                     continue

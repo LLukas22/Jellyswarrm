@@ -195,7 +195,10 @@ impl SearchRequest {
         let mut image_limit = None;
         let mut image_types = Vec::new();
         let mut missing = None;
-        if !matches!(sort, SortPolicy::Fields(_) | SortPolicy::Random) {
+        if !matches!(
+            sort,
+            SortPolicy::Fields(_) | SortPolicy::Random | SortPolicy::ShowsPlayed(_)
+        ) {
             return None;
         }
         let mut exclusions = Vec::new();
@@ -206,11 +209,9 @@ impl SearchRequest {
                 "api_key" | "apikey" | "enabletotalrecordcount" => continue,
                 "searchterm" if term.is_none() && !value.trim().is_empty() => {
                     let written = value.trim().to_lowercase();
-                    let clean = Some(clean_name(&written)).filter(|clean| !clean.is_empty());
-                    term = Some(Term {
-                        clean: clean.unwrap_or_else(|| written.clone()),
-                        written,
-                    });
+                    // Jellyfin finds everything if this leaves nothing.
+                    let clean = clean_name(&written);
+                    term = Some(Term { clean, written });
                     continue;
                 }
                 "recursive" if value.eq_ignore_ascii_case("true") && !recursive => {
@@ -302,6 +303,13 @@ impl SearchRequest {
                 }
                 "ismissing" if !directory && missing.is_none() => {
                     missing = Some(value.to_ascii_lowercase().parse().ok()?);
+                    continue;
+                }
+                // Only episodes that are missing are virtual.
+                "excludelocationtypes"
+                    if !directory && missing.is_none() && value.eq_ignore_ascii_case("virtual") =>
+                {
+                    missing = Some(false);
                     continue;
                 }
                 "excludepersontypes" if directory => {
@@ -432,7 +440,10 @@ impl SearchRequest {
             && !self.only_files
             && self.term.is_none()
             && !self.filters.active()
-            && self.scope.sort != SortPolicy::Random
+            && !matches!(
+                self.scope.sort,
+                SortPolicy::Random | SortPolicy::ShowsPlayed(_)
+            )
     }
 
     /// Whether an inventory with these `keys` can supply items by ID.
@@ -494,8 +505,14 @@ impl SearchRequest {
                 wanted.any(|wanted| wanted.eq_ignore_ascii_case(kind))
             })
         };
+        let holds_episodes = || {
+            let mut kinds = inventory.kinds.iter();
+            (inventory.kinds.is_empty() || kinds.any(|kind| kind == "episode"))
+                && !index.rows.has_unlinked("episode")
+        };
         coverage
             && !elsewhere
+            && (!matches!(self.scope.sort, SortPolicy::ShowsPlayed(_)) || holds_episodes())
             && self.accepts_projection(inventory)
             && (self.filters.genres.is_empty() || inventory.fields.iter().any(|f| f == "genres"))
             && (self.filters.tags.is_empty() || inventory.fields.iter().any(|f| f == "tags"))
@@ -512,8 +529,11 @@ impl SearchRequest {
 /// Marks within a word that people leave out when they search.
 const JOINING: [char; 6] = ['-', '\'', '’', '·', '‐', '‑'];
 
-/// A name without what searches ignore, like Jellyfin's `CleanName`: accents and
-/// punctuation.
+/// Words that searches ignore if there are others.
+const ARTICLES: [&str; 3] = ["the", "a", "an"];
+
+/// A name without what searches ignore, like Jellyfin's `CleanName`: accents,
+/// punctuation and articles.
 fn clean_name(name: &str) -> String {
     let base = name.nfd().filter(|c| !is_combining_mark(*c));
     let base = base.flat_map(|c| match c {
@@ -528,8 +548,27 @@ fn clean_name(name: &str) -> String {
         _ => [' ', '\0'],
     });
     let base: String = base.filter(|c| *c != '\0').collect();
-    base.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut words: Vec<_> = base.split_whitespace().collect();
+    if words.iter().any(|word| !ARTICLES.contains(word)) {
+        words.retain(|word| !ARTICLES.contains(word));
+    }
+    words.join(" ")
 }
+
+/// The fields of `/Items/Counts` besides `ItemCount`, which counts everything.
+pub const ITEM_COUNTS: [(&str, BaseItemKind); 11] = [
+    ("MovieCount", BaseItemKind::Movie),
+    ("SeriesCount", BaseItemKind::Series),
+    ("EpisodeCount", BaseItemKind::Episode),
+    ("ArtistCount", BaseItemKind::MusicArtist),
+    ("ProgramCount", BaseItemKind::LiveTvProgram),
+    ("TrailerCount", BaseItemKind::Trailer),
+    ("SongCount", BaseItemKind::Audio),
+    ("AlbumCount", BaseItemKind::MusicAlbum),
+    ("MusicVideoCount", BaseItemKind::MusicVideo),
+    ("BoxSetCount", BaseItemKind::BoxSet),
+    ("BookCount", BaseItemKind::Book),
+];
 
 /// What the index knows of an item. The same for every viewer, so it is kept
 /// once, with the item.
@@ -735,25 +774,22 @@ impl Index<'_> {
             return facets::options(positions.into_iter().map(|i| self.rows.title(i)));
         }
         if projection == Projection::Counts {
-            let mut counts = json!({"MovieCount":0,"SeriesCount":0,"EpisodeCount":0,"ArtistCount":0,"ProgramCount":0,"TrailerCount":0,"SongCount":0,"AlbumCount":0,"MusicVideoCount":0,"BoxSetCount":0,"BookCount":0,"ItemCount":total});
+            let mut counts = [0; ITEM_COUNTS.len()];
             for i in positions {
                 use BaseItemKind::*;
-                let field = match self.rows.title(i).kind {
-                    Movie => "MovieCount",
-                    Series => "SeriesCount",
-                    Episode => "EpisodeCount",
-                    MusicArtist => "ArtistCount",
-                    LiveTvProgram | Program | TvProgram => "ProgramCount",
-                    Trailer => "TrailerCount",
-                    Audio => "SongCount",
-                    MusicAlbum => "AlbumCount",
-                    MusicVideo => "MusicVideoCount",
-                    BoxSet => "BoxSetCount",
-                    Book => "BookCount",
-                    _ => continue,
+                let kind = match &self.rows.title(i).kind {
+                    Program | TvProgram => &LiveTvProgram,
+                    kind => kind,
                 };
-                counts[field] = json!(counts[field].as_u64()? + 1);
+                let field = ITEM_COUNTS.iter().position(|(_, counted)| counted == kind);
+                if let Some(field) = field {
+                    counts[field] += 1;
+                }
             }
+            let fields = ITEM_COUNTS.iter().map(|(field, _)| *field).zip(counts);
+            let fields = fields.chain([("ItemCount", total)]);
+            let counts = fields.map(|(field, count)| (field.to_owned(), count.into()));
+            let counts = serde_json::Value::Object(counts.collect());
             return Some(counts);
         }
         let (mut genres, mut tags, mut ratings, mut years) = (
@@ -962,7 +998,13 @@ mod tests {
             ),
             ("WALL·E", &["wall-e", "walle", "wall e"], &["valle"]),
             ("L.A. Confidential", &["l.a. conf", "l a conf"], &[]),
-            ("???", &["???", "?"], &["!"]),
+            (
+                "The Lord of the Rings",
+                &["lord of rings", "the lord of", "the", "the l"],
+                &["lord rings"],
+            ),
+            ("The A", &["the", "a"], &["an"]),
+            ("???", &["???", "?", "%26"], &["a"]),
         ] {
             let title = Title::new(&serde_json::from_value(item(name)).unwrap(), None);
             let finds = |term: &&str| {
@@ -1006,6 +1048,10 @@ mod tests {
         assert!(!request("", 1).accepts(movies, &KEYS));
         assert!(!request("IncludeItemTypes=Movie&Fields=Overview", 1).accepts(movies, &KEYS));
         assert!(!request("IncludeItemTypes=Movie&Genres=Drama", 1).accepts(movies, &KEYS));
+        // The favorites of the web client leave out missing episodes like this.
+        let present = request("IncludeItemTypes=Movie&ExcludeLocationTypes=Virtual", 1);
+        assert_eq!(present.scope.missing, Some(false));
+        assert!(present.accepts(movies, &KEYS));
     }
 
     #[test]

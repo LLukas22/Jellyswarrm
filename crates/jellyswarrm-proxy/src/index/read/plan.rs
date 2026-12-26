@@ -308,6 +308,15 @@ impl<'a> Planner<'a> {
         }
     }
 
+    /// Neither the libraries nor directories change when titles are matched.
+    fn matched(&self, query: &CatalogQuery) -> u64 {
+        if query.endpoint().is_library_root() || query.is_search_directory() {
+            0
+        } else {
+            self.revisions.matched
+        }
+    }
+
     /// Plan the listing that answers `query`, for a build under `policy`.
     fn listing(&self, query: CatalogQuery, policy: &CatalogRequestPolicy) -> ListingPlan {
         let scope = self.sources.scope();
@@ -318,6 +327,7 @@ impl<'a> Planner<'a> {
         let follows = self.follows(&query, policy, patchable);
         let page = query.pagination;
         let user_data_revision = self.user_data_revision(&query);
+        let matched = self.matched(&query);
         let query = self.normalize(query);
         let mut index = self.index_query(&query, policy.sort.clone(), scope, user_data_revision);
         let plan = |index, snapshot, reuse, page| ListingPlan {
@@ -366,6 +376,7 @@ impl<'a> Planner<'a> {
             key,
             keys: index.search.as_ref().map(|search| search.keys),
             user_data_revision,
+            matched,
             current_user_data,
             windowed,
             freshness: if feed {
@@ -382,7 +393,9 @@ impl<'a> Planner<'a> {
                 // Shared listings go through the index, where a row only
                 // uses history already in memory.
                 .filter(|snapshot| {
-                    !snapshot.is_shared() && snapshot.is_current(user_data_revision)
+                    !snapshot.is_shared()
+                        && snapshot.matched == matched
+                        && snapshot.is_current(user_data_revision)
                 });
             if reuse.is_some() {
                 return plan(index, Some(wanted), reuse, page);
@@ -494,6 +507,7 @@ impl<'a> Planner<'a> {
                 &format!("{}?{params}", query.path()),
             );
             hash.update(self.revisions.inventory.to_le_bytes());
+            hash.update(self.matched(query).to_le_bytes());
             if self.sources.skipped > 0 {
                 hash.update(format!("outage|{}|", self.outage));
             }

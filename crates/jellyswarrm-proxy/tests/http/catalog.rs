@@ -15,7 +15,6 @@ pub(super) enum Shape {
     Theme,
     Filters,
     Lyrics,
-    Counts,
     Playlist,
     PlaylistUser,
     Recommendations,
@@ -86,7 +85,6 @@ contracts! {
     recording_defaults_follow_program_owner: "/LiveTv/Timers/Defaults?ProgramId={item}", Detail;
     series_timers: "/LiveTv/SeriesTimers?SortBy=SortName", List;
     series_timer: "/LiveTv/SeriesTimers/{item}", Detail;
-    item_counts: "/Items/Counts?UserId={user}", Counts;
 }
 
 async fn read_contract(route: &str, shape: Shape) {
@@ -111,7 +109,6 @@ async fn read_contract(route: &str, shape: Shape) {
         Shape::Lyrics => {
             json!({"Metadata":{"Artist":"Artist","Title":"Title"},"Lyrics":[{"Text":"First line","Start":123}]})
         }
-        Shape::Counts => json!({"MovieCount":12,"EpisodeCount":24}),
         Shape::Playlist => {
             json!({"OpenAccess":false,"Shares":[{"UserId":format!("backend-user-{owner}"),"CanEdit":true}],"ItemIds":[original]})
         }
@@ -160,7 +157,7 @@ async fn read_contract(route: &str, shape: Shape) {
             assert_eq!(result["Items"][0]["EndTicks"], 200);
         }
         Shape::Theme => assert_eq!(result["ThemeSongsResult"]["Items"][0]["Id"], f.items[owner]),
-        Shape::Filters | Shape::Lyrics | Shape::Counts => assert_eq!(result, upstream_body),
+        Shape::Filters | Shape::Lyrics => assert_eq!(result, upstream_body),
         Shape::Playlist => {
             assert_eq!(result["Shares"][0]["UserId"], f.user.id.as_str());
             assert_eq!(result["ItemIds"][0], f.items[owner]);

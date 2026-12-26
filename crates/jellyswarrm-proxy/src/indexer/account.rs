@@ -166,8 +166,9 @@ pub(super) struct Account {
     /// The number of its latest change to the library, see [`super::sync`].
     write: AtomicU64,
     connected: watch::Sender<bool>,
-    /// The backend refused the session. Another login may bring a new one.
-    rejected: AtomicBool,
+    /// Tokens of sessions that the backend refused, with those before this one:
+    /// another login may still be good, but these never are again.
+    refused: Mutex<HashSet<String>>,
     watched: Mutex<WatchedState>,
     /// Held while the watched state is loaded.
     loading: tokio::sync::Mutex<()>,
@@ -263,7 +264,7 @@ impl Account {
             revisions: Default::default(),
             write: AtomicU64::default(),
             connected: watch::channel(false).0,
-            rejected: AtomicBool::default(),
+            refused: Mutex::default(),
             watched: Mutex::default(),
             loading: tokio::sync::Mutex::default(),
             expecting: watch::Sender::default(),
@@ -278,21 +279,30 @@ impl Account {
     /// Use `session` from now on.
     pub(super) fn sign_in(&self, session: AuthorizationSession) {
         *self.session.write().unwrap_or_else(PoisonError::into_inner) = session;
-        self.rejected.store(false, Ordering::Release);
         lock(&self.watched).failed = None;
     }
 
     pub(super) fn is_rejected(&self) -> bool {
-        self.rejected.load(Ordering::Acquire)
+        self.refuses(&self.session())
     }
 
-    /// Note a failed request, which can mean that the session has ended.
-    pub(super) fn note_failure(&self, error: &ApplicationError) {
+    /// Whether the backend refused `session` before.
+    pub(super) fn refuses(&self, session: &AuthorizationSession) -> bool {
+        lock(&self.refused).contains(&session.jellyfin_token)
+    }
+
+    /// How many sessions the backend refused.
+    pub(super) fn refusals(&self) -> usize {
+        lock(&self.refused).len()
+    }
+
+    /// Note a request that failed as `session`, which can mean that this ended.
+    pub(super) fn note_failure(&self, session: AuthorizationSession, error: &ApplicationError) {
         if matches!(
             error,
             ApplicationError::UpstreamStatus(StatusCode::UNAUTHORIZED)
         ) {
-            self.rejected.store(true, Ordering::Release);
+            lock(&self.refused).insert(session.jellyfin_token);
         }
     }
 
@@ -613,6 +623,7 @@ impl Account {
             missing
         };
         let at = Instant::now();
+        let session = self.session();
         let items = match &missing {
             Some(ids) if ids.len() <= IDS_PER_BATCH => self.load_ids(state, server, ids).await,
             Some(ids) => {
@@ -628,7 +639,7 @@ impl Account {
         .inspect_err(|error| {
             tracing::debug!(server = %server.name, "Could not load watched state: {error}");
             lock(&self.watched).failed = Some(Instant::now());
-            self.note_failure(error);
+            self.note_failure(session, error);
         })?;
         let mut watched = lock(&self.watched);
         let mut loaded = if let Some(ids) = missing {

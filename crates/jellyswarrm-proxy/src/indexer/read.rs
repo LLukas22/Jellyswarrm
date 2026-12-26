@@ -11,7 +11,7 @@ use jellyswarrm_index::{
 };
 use jellyswarrm_media::{normalize_media_id, ItemId, PersonalData};
 
-use super::{blocking, copy::SourceCopy, shape, CopyState, Followed, Indexer, Watched};
+use super::{blocking, copy::SourceCopy, shape, CopyState, Followed, Indexer};
 use crate::{
     auth::service::AuthorizationSession,
     error::ApplicationError,
@@ -111,7 +111,9 @@ impl Followed {
     /// `None` if the copies do not hold `item`, which is the backend's ID.
     pub(crate) async fn held(&self, state: &Services, item: &str) -> Option<Held> {
         let item = ItemId::new(item);
-        let (copy, watched) = self.copy_with(state, item).await?;
+        let mut copies = self.copies()?.into_iter();
+        let copy = copies.find(|copy| copy.data.lists(item))?;
+        let watched = self.watched(state).await.ok()?;
         let held = blocking(move || {
             let state = |_, id| watched.items.get(&id).cloned();
             Held {
@@ -122,33 +124,34 @@ impl Followed {
         held.await.ok()
     }
 
-    /// What the account has of the `seasons` of one show, by the number that
-    /// each has there.
+    /// What the account has of the `shows` and seasons, by the number that each
+    /// has there.
     pub(crate) async fn contents(
         &self,
         state: &Services,
-        seasons: Vec<(ItemId, usize)>,
+        shows: Vec<(ItemId, usize)>,
     ) -> Option<HashMap<usize, Contents>> {
-        let (copy, watched) = self.copy_with(state, seasons.first()?.0).await?;
-        let state = move |_, id| watched.items.get(&id).cloned();
-        blocking(move || copy.data.contents(seasons, state))
-            .await
-            .ok()
+        let copies = self.copies()?;
+        let watched = self.watched(state).await.ok()?;
+        let contents = blocking(move || {
+            let state = |_, id| watched.items.get(&id).cloned();
+            let copies = copies.iter();
+            copies
+                .flat_map(|copy| copy.data.contents(shows.iter().copied(), state))
+                .collect()
+        });
+        contents.await.ok()
     }
 
-    async fn copy_with(
-        &self,
-        state: &Services,
-        item: ItemId,
-    ) -> Option<(Arc<SourceCopy>, Arc<Watched>)> {
+    /// The copies of the account's libraries that hold all it did itself.
+    fn copies(&self) -> Option<Vec<Arc<SourceCopy>>> {
         let write = self.account.last_write();
         if !self.account.is_planned() || self.backend.is_behind(&self.account) {
             return None;
         }
         let view = self.account.view()?;
-        let mut copies = view.all()?.filter_map(|key| self.backend.copy(key));
-        let copy = copies.find(|copy| !copy.lacks(write) && copy.data.lists(item))?;
-        Some((copy, self.watched(state).await.ok()?))
+        let copies = view.all()?.filter_map(|key| self.backend.copy(key));
+        Some(copies.filter(|copy| !copy.lacks(write)).collect())
     }
 
     async fn find(self, question: Arc<Question>) -> Option<Found> {

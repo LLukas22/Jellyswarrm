@@ -138,6 +138,7 @@ pub enum ItemSortBy {
     Random,
     Revenue,
     Runtime,
+    SeriesDatePlayed,
     SeriesSortName,
     SortName,
     Studio,

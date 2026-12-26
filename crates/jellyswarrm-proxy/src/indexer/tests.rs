@@ -22,7 +22,7 @@ use axum::{
 use serde_json::{json, Value};
 use tokio::{sync::mpsc, task::JoinSet};
 
-use super::{socket::Event, Followed};
+use super::{socket::Event, Followed, TICK};
 use crate::{
     auth::service::{AuthorizationSession, LocalUser},
     config::{AppConfig, CatalogCacheSettings},
@@ -155,6 +155,16 @@ impl Jellyfin {
                 return page(open.map(|(_, view)| view).collect(), query);
             }
             "/Items/Latest" => return Json(json!([])).into_response(),
+            _ if path.ends_with("/Similar") => {
+                let items = self.items.iter().map(|item| item.json.clone());
+                let shows = items.filter(|item| item["Type"] == "Series");
+                let shows = shows.map(|mut show| {
+                    show["UserData"] = self.state(account, show["Id"].as_str().unwrap());
+                    show["UserData"]["UnplayedItemCount"] = 1.into();
+                    show
+                });
+                return page(shows.collect(), query);
+            }
             _ if path.ends_with("/Seasons") => {
                 let show = path.split('/').nth(2).unwrap();
                 let items = self.items.iter().map(|item| &item.json);
@@ -482,6 +492,16 @@ impl World {
         let dir = self.dir.path().to_owned();
         self.proxy.spawn(super::run(services.clone(), dir));
         self.proxy.spawn(index::prepare::run(services.clone()));
+    }
+
+    /// Sign `viewer` in on another device as well, with `token`.
+    async fn also_signs_in(&self, viewer: &str, token: &str) {
+        // Fixtures would replace the login of the user.
+        let keep = "UPDATE client_logins SET token_hash = randomblob(32) WHERE user_id = ?";
+        let Viewer { user, server, .. } = &self.viewers[viewer];
+        let keep = sqlx::query(keep).bind(&user.id).execute(&self.pool);
+        keep.await.unwrap();
+        Viewer::sign_in(&self.state, user.clone(), server, token).await;
     }
 
     /// Stop the proxy, let something happen, and start it again.
@@ -848,9 +868,9 @@ async fn a_deleted_library_leaves_no_items_behind() {
     }
 }
 
-#[tokio::test]
-async fn a_merged_show_and_its_seasons_count_the_episodes_of_all_servers() {
-    // Both have the season, but only one episode of it is on both.
+/// Alice has an account on two servers. Both have the season of a show, but only
+/// one episode of it is on both.
+async fn show_on_two_servers() -> World {
     let show = |jellyfin: &mut Jellyfin, episodes: std::ops::Range<u128>| {
         jellyfin.items.clear();
         let count = json!(episodes.end - episodes.start);
@@ -889,6 +909,11 @@ async fn a_merged_show_and_its_seasons_count_the_episodes_of_all_servers() {
         .unwrap();
     let viewer = Viewer::sign_in(&world.state, user, &server, "alice").await;
     world.also.push((viewer.session, server));
+    world
+}
+
+/// Wait until the index knows both servers of [`show_on_two_servers`].
+async fn both_indexed(world: &World) {
     world.indexed().await;
     let (session, server) = &world.also[0];
     eventually("the other index", || {
@@ -896,6 +921,65 @@ async fn a_merged_show_and_its_seasons_count_the_episodes_of_all_servers() {
         account.is_some_and(|account| account.has_items() && account.hears_changes())
     })
     .await;
+}
+
+#[tokio::test]
+async fn seasons_that_were_listed_before_their_show_was_matched_are_merged() {
+    let world = show_on_two_servers().await;
+    let seasons = "Items?Recursive=true&IncludeItemTypes=Season";
+    // Nothing that is known of the seasons themselves says that they are the same.
+    assert_eq!(names(&world.get("alice", seasons).await).len(), 2);
+    both_indexed(&world).await;
+    let end = Instant::now() + Duration::from_secs(10);
+    while names(&world.get("alice", seasons).await).len() != 1 {
+        assert!(Instant::now() < end, "the seasons are still apart");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn next_up_of_several_servers_is_the_first_episode_after_the_last_played() {
+    // The first server has episodes 1 to 3, the other one 3 and 4.
+    let world = show_on_two_servers().await;
+    let played = json!({"Key": "22", "ItemId": id(22), "PlaybackPositionTicks": 0, "PlayCount": 1,
+        "IsFavorite": false, "Played": true, "LastPlayedDate": "2026-01-01T00:00:00Z"});
+    world
+        .jellyfin()
+        .watched
+        .insert(("alice".into(), id(22)), played);
+    both_indexed(&world).await;
+    world
+        .get("alice", "Items?Recursive=true&IncludeItemTypes=Episode")
+        .await;
+    world.settled().await;
+    for options in [
+        "",
+        "&DisableFirstEpisode=false",
+        "&Fields=MediaSources,Path",
+    ] {
+        world.take_requests();
+        let next = world
+            .get("alice", &format!("Shows/NextUp?Limit=5{options}"))
+            .await;
+        assert_eq!(names(&next), ["Show 3"], "{options}");
+        assert_eq!(next["TotalRecordCount"], 1);
+        let requests = world.take_requests();
+        assert!(
+            !requests.iter().any(|r| r.contains("NextUp")),
+            "{requests:#?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_merged_show_and_its_seasons_count_the_episodes_of_all_servers() {
+    let world = show_on_two_servers().await;
+    // Only the copy of the first server.
+    let mut favorite = world.jellyfin().state("alice", &id(20));
+    favorite["IsFavorite"] = true.into();
+    let favorite = (("alice".into(), id(20)), favorite);
+    world.jellyfin().watched.extend([favorite]);
+    both_indexed(&world).await;
 
     let counts = |page: &Value| {
         let items = page["Items"].as_array().unwrap();
@@ -921,6 +1005,15 @@ async fn a_merged_show_and_its_seasons_count_the_episodes_of_all_servers() {
     );
     assert_eq!((children, episodes, unplayed), (4, 4, 4));
     let listed = [
+        // The index has no people, so the servers are asked.
+        (
+            "Recursive=true&IncludeItemTypes=Series&Fields=People".into(),
+            1,
+        ),
+        (
+            "Recursive=true&IncludeItemTypes=Season&Fields=People".into(),
+            4,
+        ),
         (format!("Ids={show}"), 1),
         (format!("Ids={season}"), 4),
         (format!("ParentId={show}&IncludeItemTypes=Season"), 4),
@@ -929,6 +1022,15 @@ async fn a_merged_show_and_its_seasons_count_the_episodes_of_all_servers() {
         let path = format!("Items?{filter}&{fields}");
         let (_, found, episodes, unplayed) = counts(&world.get("alice", &path).await);
         assert_eq!((found, episodes, unplayed), (children, 4, 4));
+    }
+    // Lists that one server fills lead to the merged show, too.
+    let row = "Filters=IsFavorite&Limit=9&EnableTotalRecordCount=false&Fields=People";
+    let favorites = format!("Items?Recursive=true&IncludeItemTypes=Series&{row}&{fields}");
+    let favorites = world.get("alice", &favorites).await;
+    let similar = world.request("alice", &format!("Items/{show}/Similar?{fields}"));
+    let similar = crate::details::get_item_list(&world.state, similar).await;
+    for list in [favorites, similar.unwrap()] {
+        assert_eq!(counts(&list), (show.clone(), 1, 4, 4));
     }
 }
 
@@ -1554,9 +1656,12 @@ async fn whoever_reads_the_libraries_can_lose_their_session() {
 async fn another_login_of_an_account_takes_over_from_one_that_ended() {
     let world = world(&[("alice", everything())]).await;
     world.indexed().await;
-    let Viewer { user, server, .. } = &world.viewers["alice"];
-    Viewer::sign_in(&world.state, user.clone(), server, "alice#2").await;
+    world.also_signs_in("alice", "alice#2").await;
     world.settled().await;
+    assert_eq!(
+        world.account("alice").unwrap().session().jellyfin_token,
+        "alice"
+    );
     {
         let mut jellyfin = world.jellyfin();
         jellyfin.ended.push("alice".into());
@@ -1571,6 +1676,44 @@ async fn another_login_of_an_account_takes_over_from_one_that_ended() {
     let films = ["Film", "Hidden film", "Show", "Zoo"];
     world.sees("alice", &films).await;
     assert_eq!(world.jellyfin().sockets.len(), 1);
+}
+
+#[tokio::test]
+async fn logins_that_ended_are_each_tried_once() {
+    let world = world(&[("alice", everything()), ("bob", everything())]).await;
+    world.indexed().await;
+    for login in ["alice#2", "alice#3"] {
+        world.also_signs_in("alice", login).await;
+    }
+    world.settled().await;
+    let end = |logins: &[&str]| {
+        let mut jellyfin = world.jellyfin();
+        jellyfin
+            .ended
+            .extend(logins.iter().map(|&login| login.into()));
+        let ended = |name: &String| name == "alice";
+        jellyfin.sockets.retain(|(name, _)| !ended(name));
+    };
+    // The one in use and the latest, which is tried first.
+    end(&["alice", "alice#3"]);
+    eventually("the login in between", || {
+        let account = world.account("alice").unwrap();
+        account.session().jellyfin_token == "alice#2"
+            && account.has_items()
+            && account.hears_changes()
+    })
+    .await;
+    end(&["alice#2"]);
+    eventually("the end of access", || {
+        !world.account("alice").unwrap().has_items()
+    })
+    .await;
+    // Another account still shows the index. Nobody asks as alice any more.
+    world.settled().await;
+    world.take_requests();
+    tokio::time::sleep(TICK * 5).await;
+    assert_eq!(world.take_requests(), Vec::<String>::new());
+    assert!(world.account("bob").unwrap().has_items());
 }
 
 #[tokio::test]

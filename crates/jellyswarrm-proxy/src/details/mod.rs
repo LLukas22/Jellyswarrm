@@ -5,11 +5,16 @@ pub(crate) mod sources;
 #[cfg(test)]
 mod tests;
 use anyhow::anyhow;
+use futures_util::future::try_join_all;
 use http::StatusCode;
+use jellyswarrm_media::{MediaItem, VirtualItemId};
 use serde_json::Value;
 
 use crate::{
-    details::sources::{merge_media_detail, normalize_detail_member, DetailMergeContext},
+    details::{
+        shows::complete_folder,
+        sources::{merge_media_detail, normalize_detail_member, DetailMergeContext},
+    },
     error::ApplicationError,
     libraries::service::{ResolvedVirtualLibrary, VirtualLibraryResolution},
     media::storage::{Copies, MappedMember},
@@ -101,6 +106,54 @@ pub(crate) async fn get_item_detail(
         sessions.cache_media_response(token, &response).await;
     }
     Ok(response)
+}
+
+/// A list that the owner of an item has for it, such as similar items. They lead
+/// to what the other listings show for them, not to the copies of the owner.
+pub(crate) async fn get_item_list(
+    state: &Services,
+    input: ClientRequest,
+) -> Result<Value, ApplicationError> {
+    let context = input.context.clone();
+    let mut list = get_item_detail(state, input, false).await?;
+    let Some(scope) = context.access_scope() else {
+        return Ok(list);
+    };
+    let Some(items) = list.get_mut("Items").and_then(Value::as_array_mut) else {
+        return Ok(list);
+    };
+    if !state.deduplicate_media_enabled().await {
+        return Ok(list);
+    }
+    let id = |item: &Value| Some(VirtualItemId::from(item.get("Id")?.as_str()?).normalized());
+    let media = &state.media_storage;
+    let viewer = Some(scope.user_id());
+    let ids = items.iter().filter_map(id).collect();
+    let merged = media.media_parent_groups(ids, viewer, &[]).await?;
+    let merged = items.iter_mut().filter_map(|item| {
+        let merged = merged.get(&id(item)?)?;
+        Some((item, merged))
+    });
+    let shown = merged.map(|(item, merged)| async {
+        let copies = media.copies(merged, viewer).await?;
+        let mut shown: MediaItem =
+            serde_json::from_value(item.take()).map_err(ApplicationError::Serialization)?;
+        complete_folder(state, &context, &copies, &mut shown).await;
+        shown.id = merged.as_str().to_owned();
+        if let Some(data) = &mut shown.user_data {
+            data.item_id = Some(shown.id.clone());
+        }
+        *item = serde_json::to_value(shown).map_err(ApplicationError::Serialization)?;
+        Ok::<_, ApplicationError>(())
+    });
+    try_join_all(shown).await?;
+    if let Some(token) = context.token() {
+        state
+            .client_sessions
+            .cache_media_response(token, &list)
+            .await;
+    }
+    Ok(list)
 }
 
 fn cloned(request: &reqwest::Request) -> Result<reqwest::Request, ApplicationError> {

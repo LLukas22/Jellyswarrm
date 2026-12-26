@@ -71,10 +71,15 @@ pub struct LibraryCopy {
     episodes: HashMap<ItemId, u32>,
     /// The number of seasons in each show that have episodes.
     seasons: HashMap<ItemId, u32>,
+    aliases: Aliases,
     /// This server lists a collection in place of its movies unless told
     /// otherwise, which the copy does not.
     pub(super) groups_collections: bool,
 }
+
+/// What else [`place`] is known by, for the few episodes without a number that
+/// have several provider IDs.
+type Aliases = HashMap<u64, HashSet<u64>>;
 
 #[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(super) struct Kind {
@@ -130,6 +135,7 @@ pub struct Batch {
     items: ItemList,
     rows: Vec<Row>,
     kinds: Vec<Kind>,
+    aliases: Aliases,
     /// Compare Jellyfin's counts with the reader's unplayed episodes once
     /// all pages have arrived. Neither belongs in the shared copy.
     reported: Vec<(usize, i32)>,
@@ -140,6 +146,7 @@ pub struct Batch {
 struct Facts {
     kind: Kind,
     place: u64,
+    aliases: Vec<u64>,
     playable_episode: bool,
     /// What the reading account has watched.
     played: bool,
@@ -167,6 +174,7 @@ impl Batch {
             items: ItemList::new(store),
             rows: Vec::new(),
             kinds: Vec::new(),
+            aliases: Aliases::new(),
             reported: Vec::new(),
             unplayed: HashMap::new(),
         }
@@ -189,6 +197,12 @@ impl Batch {
                 playable_episode: facts.playable_episode,
                 state: State::Item,
             };
+            if !facts.aliases.is_empty() {
+                self.aliases
+                    .entry(row.place)
+                    .or_default()
+                    .extend(facts.aliases);
+            }
             if !facts.played {
                 row.count_episode(&mut self.unplayed);
             }
@@ -201,7 +215,10 @@ impl Batch {
 
     /// A delta only sees some episodes. Keep the decision from the full
     /// scan for existing shows. Only derive counts that agree with Jellyfin.
-    fn finish(mut self, previous: Option<&LibraryCopy>) -> (ItemList, Vec<Row>, Vec<Kind>) {
+    fn finish(
+        mut self,
+        previous: Option<&LibraryCopy>,
+    ) -> (ItemList, Vec<Row>, Vec<Kind>, Aliases) {
         for (position, count) in self.reported {
             let row = &mut self.rows[position];
             let known = previous.and_then(|copy| {
@@ -233,7 +250,7 @@ impl Batch {
             }
             self.kinds = kinds;
         }
-        (self.items, self.rows, self.kinds)
+        (self.items, self.rows, self.kinds, self.aliases)
     }
 }
 
@@ -242,11 +259,13 @@ impl Facts {
     fn take(item: &mut MediaItem) -> Self {
         let text = |name: &str| item.extra.get(name).and_then(|value| value.as_str());
         let name = item.item_type.as_str().to_owned();
+        let (place, aliases) = match name.as_str() {
+            "Episode" | "Season" => place(item),
+            _ => (0, Vec::new()),
+        };
         let facts = Self {
-            place: match name.as_str() {
-                "Episode" | "Season" => place(item),
-                _ => 0,
-            },
+            place,
+            aliases,
             playable_episode: name == "Episode" && text("LocationType") != Some("Virtual"),
             kind: Kind {
                 media: text("MediaType").map(str::to_owned),
@@ -269,13 +288,13 @@ impl LibraryCopy {
     /// A different count with Jellyfin's default grouping means the copy
     /// can only answer requests that explicitly disable collection grouping.
     pub fn new(batch: Batch, grouped_count: Option<usize>) -> Self {
-        let (items, rows, kinds) = batch.finish(None);
-        let mut copy = Self::from_rows(items, rows, kinds);
+        let (items, rows, kinds, aliases) = batch.finish(None);
+        let mut copy = Self::from_rows(items, rows, kinds, aliases);
         copy.groups_collections = grouped_count.is_some_and(|count| count != copy.len());
         copy
     }
 
-    fn from_rows(items: ItemList, rows: Vec<Row>, kinds: Vec<Kind>) -> Self {
+    fn from_rows(items: ItemList, rows: Vec<Row>, kinds: Vec<Kind>, aliases: Aliases) -> Self {
         assert_eq!(items.len(), rows.len(), "every item has a row");
         let positions: HashMap<_, _> = (0..).zip(&rows).map(|(i, row)| (row.id, i)).collect();
         let mut episodes = HashMap::new();
@@ -294,6 +313,7 @@ impl LibraryCopy {
         Self {
             episodes,
             seasons,
+            aliases,
             items,
             rows: rows.into_boxed_slice(),
             kinds,
@@ -305,14 +325,15 @@ impl LibraryCopy {
 
     /// Write the copy to `file` and return that.
     pub fn save<W: io::Write>(&self, reach: Reach, file: W) -> io::Result<W> {
-        let about = (reach, self.groups_collections, &self.kinds, &self.rows);
+        let kinds = (&self.kinds, &self.aliases);
+        let about = (reach, self.groups_collections, kinds, &self.rows);
         self.items.save(&about, file)
     }
 
     /// Read a copy that was [saved](Self::save).
     pub fn load(file: impl io::BufRead, store: &Arc<ItemStore>) -> io::Result<(Reach, Self)> {
-        let ((reach, groups_collections, kinds, rows), items) =
-            SavedItems::open::<(_, _, Vec<Kind>, Vec<Row>)>(file)?;
+        let ((reach, groups_collections, (kinds, aliases), rows), items) =
+            SavedItems::open::<(_, _, (Vec<Kind>, Aliases), Vec<Row>)>(file)?;
         if rows.iter().any(|row| row.kind >= kinds.len()) {
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -322,7 +343,7 @@ impl LibraryCopy {
         }
         let copy = Self {
             groups_collections,
-            ..Self::from_rows(items, rows, kinds)
+            ..Self::from_rows(items, rows, kinds, aliases)
         };
         Ok((reach, copy))
     }
@@ -353,7 +374,7 @@ impl LibraryCopy {
         if gone.is_empty() && changed.rows.is_empty() {
             return None;
         }
-        let (changes, added, kinds) = changed.finish(Some(self));
+        let (changes, added, kinds, mut aliases) = changed.finish(Some(self));
         let unchanged = |(position, row): (usize, &Row)| {
             self.positions.get(&row.id).is_some_and(|&old| {
                 self.rows[old as usize] == *row
@@ -371,7 +392,11 @@ impl LibraryCopy {
         let mut rows = Vec::with_capacity(items.len());
         rows.extend(self.rows.iter().filter(|row| keep(row)).copied());
         rows.extend(added);
-        let mut next = Self::from_rows(items, rows, kinds);
+        // Those that no row has any more do no harm.
+        for (place, others) in &self.aliases {
+            aliases.entry(*place).or_default().extend(others);
+        }
+        let mut next = Self::from_rows(items, rows, kinds, aliases);
         next.groups_collections = self.groups_collections;
         Some(next)
     }
@@ -559,6 +584,9 @@ impl LibraryCopy {
                 {
                     let contents = contents.get_mut(number).expect("all wanted are there");
                     contents.episodes.push((row.place, state(position, row.id)));
+                    let aliases = self.aliases.get(&row.place).into_iter().flatten();
+                    let aliases = aliases.map(|alias| (row.place, *alias));
+                    contents.aliases.extend(aliases);
                 }
             } else if self.episodes.contains_key(&row.id) {
                 if let Some(number) = wanted.get(&row.series) {

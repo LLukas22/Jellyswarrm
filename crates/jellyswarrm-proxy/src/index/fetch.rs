@@ -228,7 +228,8 @@ pub(super) async fn read_answer(
     store: Arc<ItemStore>,
     reader: &RowReader,
 ) -> Result<Rows, ApplicationError> {
-    let merges = reader.merging.as_ref().is_some_and(|m| m.deduplicate);
+    // Listings for one viewer are counted by what is merged.
+    let merges = reader.merging.as_ref().is_some_and(|m| m.deduplicate) && reader.for_everybody;
     let reader = Arc::new(reader.clone());
     let mut rows = Rows::new(ItemList::new(Arc::clone(&store)));
     let source = Arc::clone(&answer);

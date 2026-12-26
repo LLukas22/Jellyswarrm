@@ -120,7 +120,8 @@ struct Member {
     group_id: Option<i64>,
     aliases: BTreeSet<MediaAlias>,
     kind: Option<String>,
-    generation: i64,
+    /// `None` if it is new.
+    generation: Option<i64>,
     /// Whether anybody sees it.
     active: bool,
     /// Its stored aliases are different ones.
@@ -139,6 +140,16 @@ struct GroupPlan {
     aliases: Vec<(i64, MediaAlias)>,
     /// By their members.
     new_groups: Vec<Vec<i64>>,
+}
+
+/// The generation of seasons and episodes in rows such as Latest. These may not
+/// know yet how the library matches the shows, so a list of all of it is better.
+const WITHOUT_SHOWS: i64 = 0;
+
+/// What says that an item is a certain season or episode of a merged show.
+fn series_place(aliases: &BTreeSet<MediaAlias>) -> Option<&MediaAlias> {
+    let mut aliases = aliases.iter();
+    aliases.find(|alias| alias.provider == MediaProvider::SeriesGroup)
 }
 
 /// An item as one viewer sees it, for tests.
@@ -502,9 +513,13 @@ impl MediaStorageService {
             });
             // An incomplete list leaves no trace of when it was stored.
             let trusted = is_published && !snapshot.complete;
+            let mut current = source.id != 0 && (trusted || source.covers(&kinds, seen_at));
+            if current && !is_published {
+                current = !Self::matches_later(&mut reader, scope_id, snapshot).await?;
+            }
             sources.push(SourceWrites {
                 snapshot,
-                current: source.id != 0 && (trusted || source.covers(&kinds, seen_at)),
+                current,
                 source,
                 replaces: replaces.into_iter().map(|read| read.id).collect(),
                 supplement,
@@ -541,6 +556,39 @@ impl MediaStorageService {
             unread,
             changes,
         })
+    }
+
+    /// Whether `snapshot` identifies a season or episode by a show that was not
+    /// matched yet when the same item was stored.
+    async fn matches_later(
+        reader: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        scope_id: Option<i64>,
+        snapshot: &MediaCatalogSnapshot,
+    ) -> Result<bool, sqlx::Error> {
+        let places = snapshot.observations.iter().filter_map(|item| {
+            let place = series_place(&item.aliases)?;
+            let id = item.virtual_media_id.normalized().into_string();
+            Some((id, place.provider_id.as_str().into()))
+        });
+        let places: serde_json::Map<_, serde_json::Value> = places.collect();
+        if places.is_empty() {
+            return Ok(false);
+        }
+        sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM json_each(?2) AS item
+                JOIN media_mappings mapping ON mapping.virtual_media_id = item.key
+                JOIN movie_version_members member
+                    ON member.scope_id = ?1 AND member.media_mapping_id = mapping.id
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM movie_version_aliases alias
+                    WHERE alias.scope_id = ?1 AND alias.media_mapping_id = mapping.id
+                      AND alias.provider_id = item.value))",
+        )
+        .bind(scope_id)
+        .bind(serde_json::Value::Object(places).to_string())
+        .fetch_one(&mut **reader)
+        .await
     }
 
     /// The sources `read` and the one for `audience`, as far as they exist.
@@ -603,7 +651,10 @@ impl MediaStorageService {
             let seen_at = writes.generation;
             let observations = writes.snapshot.observations.iter();
             let news = observations
-                .filter(|item| writes.source.covered(item.kind.as_str()) < seen_at)
+                .filter(|item| {
+                    writes.source.covered(item.kind.as_str()) < seen_at
+                        || series_place(&item.aliases).is_some()
+                })
                 .collect::<Vec<_>>();
             let mapping_ids = Self::mapping_ids_on_server(
                 &mut reader,
@@ -619,9 +670,16 @@ impl MediaStorageService {
                 };
                 writes.sighted.insert(mapping_id);
                 stored.entry(mapping_id).or_default().active = true;
+                let kind = observation.kind;
+                let is_child = matches!(kind, MediaKind::Season | MediaKind::Episode);
+                let seen_at = if is_child && !writes.snapshot.complete {
+                    WITHOUT_SHOWS
+                } else {
+                    seen_at
+                };
                 let (_, seen, aliases) = observed
                     .entry(mapping_id)
-                    .or_insert_with(|| (observation.kind, seen_at, BTreeSet::new()));
+                    .or_insert_with(|| (kind, seen_at, BTreeSet::new()));
                 *seen = seen_at.max(*seen);
                 aliases.extend(observation.aliases.iter().cloned());
             }
@@ -630,7 +688,16 @@ impl MediaStorageService {
         let mut changes = Changes::default();
         for (id, (kind, seen_at, incoming)) in observed {
             let old = stored.get_mut(&id).expect("resolved mapping");
-            if old.generation >= seen_at {
+            // Its show can be matched after the index listed the item.
+            let matched = old.generation == Some(seen_at) && {
+                let place = series_place(&incoming);
+                let known = series_place(&old.aliases);
+                match place {
+                    Some(_) => place != known,
+                    None => seen_at == WITHOUT_SHOWS && known.is_none(),
+                }
+            };
+            if old.generation >= Some(seen_at) && !matched {
                 continue;
             }
             if old.kind.as_deref() == Some(kind.as_str()) && old.aliases == incoming {
@@ -646,7 +713,7 @@ impl MediaStorageService {
         }
         changes.members.sort_unstable_by_key(|(id, ..)| *id);
         for (id, member) in stored.iter().filter(|(_, member)| member.outdated) {
-            if member.generation > 0 {
+            if member.generation.is_some() {
                 changes.replace_aliases.push(*id);
             }
             let aliases = member.aliases.iter();
@@ -1070,7 +1137,7 @@ impl MediaStorageService {
                 Member {
                     group_id,
                     kind,
-                    generation,
+                    generation: Some(generation),
                     active,
                     ..Member::default()
                 },

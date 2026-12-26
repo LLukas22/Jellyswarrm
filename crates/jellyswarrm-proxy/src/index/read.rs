@@ -12,7 +12,12 @@ mod page;
 mod plan;
 #[cfg(test)]
 mod tests;
-use jellyswarrm_catalog::{CatalogEndpoint, CatalogQuery, Projection, ResponseShape};
+use jellyswarrm_catalog::{
+    CatalogEndpoint, CatalogQuery, Projection, ResponseShape, ITEM_COUNTS, MAX_BOUNDED_ROW_LIMIT,
+};
+use jellyswarrm_index::FIELDS;
+use jellyswarrm_media::normalize_media_id;
+use reqwest::Method;
 use serde_json::Value;
 
 use crate::{
@@ -22,10 +27,11 @@ use crate::{
         build, episode_queue, filters, item_lookup,
         postprocessing::FederatedItems,
         request_policy::CatalogRequestPolicy,
+        snapshots::FEED_WAIT,
         sources::{merged_item, resolve_plan, CatalogPlan, Sources},
         CatalogResponse,
     },
-    protocol::url::{contains_id, has_query_key},
+    protocol::url::{contains_id, has_query_key, matches_case_insensitive, rewrite_query},
     request::{route::IndexRead, ClientRequest},
     services::Services,
 };
@@ -66,7 +72,8 @@ pub(crate) async fn try_index(
     })
 }
 
-/// `/Items/Counts`: totals of the covered inventory, else one backend's own.
+/// `/Items/Counts`: how many items of each kind the viewer has. Copies of a
+/// title count once.
 pub(crate) async fn get_item_counts(
     state: &Services,
     request: ClientRequest,
@@ -75,7 +82,70 @@ pub(crate) async fn get_item_counts(
     if let Some(counts) = try_index(state, &request, &counts).await? {
         return Ok(counts);
     }
+    if let Some(counts) = count_items(state, &request).await? {
+        return Ok(counts);
+    }
     get_item_detail(state, request, false).await
+}
+
+/// Count what the listings show. `None` if the request has to reach a backend
+/// as it is.
+async fn count_items(
+    state: &Services,
+    request: &ClientRequest,
+) -> Result<Option<Value>, ApplicationError> {
+    let Some(viewer) = request.context.access_scope().map(|scope| scope.user_id()) else {
+        return Ok(None);
+    };
+    let query = request.catalog_query();
+    let criteria = Projection::Counts.criteria(&query, None);
+    let Some(criteria) = criteria.filter(|_| request.can_reuse_read()) else {
+        return Ok(None);
+    };
+    let (users, filters): (Vec<_>, Vec<_>) = criteria
+        .parameters
+        .into_iter()
+        .partition(|(key, _)| key.eq_ignore_ascii_case("UserId"));
+    let viewer = normalize_media_id(viewer);
+    if users
+        .iter()
+        .any(|(_, user)| normalize_media_id(user) != viewer)
+    {
+        return Ok(None);
+    }
+    let total = async |parameters: &[(&str, &str)]| {
+        let mut url = request.http.url().clone();
+        if let Ok(mut path) = url.path_segments_mut() {
+            path.pop_if_empty().pop();
+        }
+        url.query_pairs_mut().clear().extend_pairs(parameters);
+        let mut http = reqwest::Request::new(Method::GET, url);
+        *http.headers_mut() = request.http.headers().clone();
+        let request = ClientRequest::new(http, request.context.clone());
+        let query = request.catalog_query();
+        let listing = get_listing(state, request, query, true).await?;
+        listing.into_json()?["TotalRecordCount"]
+            .as_u64()
+            .ok_or(ApplicationError::InvalidUpstreamPayload("no total"))
+    };
+
+    if state.catalog_snapshots.caching_enabled() {
+        // This listing of everything can count them all.
+        total(&[("Recursive", "true"), ("Fields", FIELDS), ("Limit", "1")]).await?;
+        if let Some(counts) = read_projection(state, request, &query, Projection::Counts).await {
+            return Ok(Some(counts));
+        }
+    }
+    let filters = filters.iter().map(|(key, value)| (&**key, &**value));
+    let mut parameters: Vec<_> = filters.chain([("Limit", "0")]).collect();
+    let mut counts = serde_json::Map::new();
+    counts.insert("ItemCount".into(), total(&parameters).await?.into());
+    for (field, kind) in &ITEM_COUNTS {
+        parameters.push(("IncludeItemTypes", kind.as_str()));
+        counts.insert((*field).into(), total(&parameters).await?.into());
+        parameters.pop();
+    }
+    Ok(Some(counts.into()))
 }
 
 /// `/Items/Filters` and `/Items/Filters2`: the options of the covered
@@ -118,7 +188,68 @@ async fn read_derived(
         CatalogEndpoint::ShowEpisodes => Projection::Episodes,
         _ => return None,
     };
-    read_projection(state, request, query, projection).await
+    match read_projection(state, request, query, projection).await {
+        None if projection == Projection::NextUp => next_up_details(state, request, query).await,
+        answer => answer,
+    }
+}
+
+/// Next Up for a client that wants fields which the index does not have. It still
+/// tells which episodes are next, and the servers are only asked for these.
+async fn next_up_details(
+    state: &Services,
+    request: &ClientRequest,
+    query: &CatalogQuery,
+) -> Option<Value> {
+    let is_fields = |(key, _): &&(String, String)| key.eq_ignore_ascii_case("Fields");
+    let (fields, others): (Vec<_>, Vec<_>) = query.parameters().iter().partition(is_fields);
+    if fields.is_empty() {
+        return None;
+    }
+    let others = others.into_iter().cloned().collect();
+    let next = CatalogQuery::new(query.path().to_owned(), others, query.pagination);
+    let mut answer = read_projection(state, request, &next, Projection::NextUp).await?;
+    let ids = answer["Items"].as_array()?.iter();
+    let ids: Vec<_> = ids.filter_map(|item| item["Id"].as_str()).collect();
+    if ids.is_empty() {
+        return Some(answer);
+    }
+    // Longer addresses do not reach every server.
+    if ids.len() > MAX_BOUNDED_ROW_LIMIT {
+        return None;
+    }
+
+    let mut http = request.http.try_clone()?;
+    let url = http.url_mut();
+    url.path_segments_mut()
+        .ok()?
+        .pop_if_empty()
+        .pop()
+        .pop()
+        .push("Items");
+    let kept = [
+        "UserId",
+        "Fields",
+        "EnableImages",
+        "EnableImageTypes",
+        "ImageTypeLimit",
+        "EnableUserData",
+    ];
+    rewrite_query(url, |key, value| {
+        matches_case_insensitive(key, &kept).then_some(value)
+    });
+    url.query_pairs_mut().append_pair("Ids", &ids.join(","));
+    let lookup = ClientRequest::new(http, request.context.clone());
+    let query = lookup.catalog_query();
+    let items = item_lookup::RequestedItems::resolve(state, &lookup, &query).await;
+    let items = items.ok()??.fetch(state, lookup, &query, FEED_WAIT);
+    let found = items.await.ok()?["Items"].take();
+    // Otherwise a server did not answer that has the only copy.
+    if found.as_array()?.len() != ids.len() {
+        return None;
+    }
+    answer["Items"] = found;
+    Some(answer)
 }
 
 /// Series detail and single-channel guides identify one upstream item.

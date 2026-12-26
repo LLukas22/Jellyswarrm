@@ -79,7 +79,7 @@ struct Follow {
     /// When the backend was last asked what each account may see.
     asked: Option<Instant>,
     /// State of the logins when `accounts` was last updated, and how many of
-    /// the accounts were rejected.
+    /// them were refused.
     known: Option<(Stamp, usize)>,
     /// A login of our own, while no client has one. Password logins end with
     /// their guard.
@@ -266,16 +266,17 @@ impl Follow {
     /// Take in who is signed in.
     async fn update_accounts(&mut self) -> Result<(), sqlx::Error> {
         let known = self.backend.accounts();
-        let rejected = known.iter().filter(|account| account.is_rejected());
-        let known = (epochs::stamp(&[&epochs::AUTH]), rejected.count());
+        let refusals = known.iter().map(|account| account.refusals()).sum();
+        let known = (epochs::stamp(&[&epochs::AUTH]), refusals);
         if self.known == Some(known) {
             return Ok(());
         }
-        let rejected = self.known.is_some_and(|(_, before)| known.1 > before);
+        let refused = self.known.is_some_and(|(_, before)| known.1 > before);
         let server = &self.backend.server;
         let auth = &self.state.user_authorization;
         let mut sessions = auth.sessions_on(server.id).await?;
-        if sessions.is_empty() && self.backend.copies().is_empty() {
+        // Signing in again would not help if that was refused.
+        if sessions.is_empty() && !refused && self.backend.copies().is_empty() {
             // Read the libraries once, so that the first login finds an index.
             if let Some((session, login)) = self.borrow_login().await? {
                 self.borrowed = Some(login);
@@ -299,16 +300,14 @@ impl Follow {
         if self.borrowed.is_none() || !logins.is_empty() {
             accounts.retain(|id, _| logins.contains_key(id));
         }
-        let mut changed = rejected || accounts.len() != before;
+        let mut changed = refused || accounts.len() != before;
         for (id, mut logins) in logins {
             match accounts.get(&id) {
                 Some(account) => {
-                    let ended = account.session().jellyfin_token;
-                    if account.is_rejected() {
-                        logins.retain(|(session, _)| session.jellyfin_token != ended);
-                    }
+                    logins.retain(|(session, _)| !account.refuses(session));
+                    let used = account.session().jellyfin_token;
                     let current =
-                        |(session, _): &(AuthorizationSession, _)| session.jellyfin_token == ended;
+                        |(session, _): &(AuthorizationSession, _)| session.jellyfin_token == used;
                     if logins.iter().any(current) {
                         continue;
                     }

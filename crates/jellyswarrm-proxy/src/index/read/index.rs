@@ -88,6 +88,11 @@ pub(in crate::index) async fn read_projection(
     if matches!(projection, Latest | Resume | NextUp) {
         index.home_window(query);
     }
+    if projection == NextUp && sources.targets.len() > 1 {
+        // Wait for the history if it is not in memory. No server can tell what is
+        // next in a show that others have more of.
+        index.mode = ReadMode::Browse;
+    }
     let mut result = index
         .project(
             state,

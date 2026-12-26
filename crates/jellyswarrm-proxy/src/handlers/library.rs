@@ -11,7 +11,7 @@ use hyper::StatusCode;
 use serde_json::Value;
 
 use crate::{
-    details::get_item_detail,
+    details::{get_item_detail, get_item_list},
     error::ApplicationError,
     index::{self, CatalogResponse},
     request::{CatalogRequest, ClientRequest},
@@ -63,7 +63,7 @@ pub(crate) async fn item_or_counts(
 
 /// Lists that belong to one item: similar items, trailers, special features.
 pub(crate) async fn item_list(State(state): Media, request: ClientRequest) -> JsonResult {
-    get_item_detail(&state, request, false).await.map(Json)
+    get_item_list(&state, request).await.map(Json)
 }
 
 /// Treat the legacy guide DTO and modern query form as the same catalog policy,

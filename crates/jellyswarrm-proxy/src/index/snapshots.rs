@@ -150,6 +150,8 @@ pub(super) struct ViewerRevisions {
     heard: [u64; 3],
     resume_scan: u64,
     pub(super) inventory: u64,
+    /// See [`Wanted::matched`].
+    pub(super) matched: u64,
     pub(super) user_data: u64,
     /// The part of `user_data` that concerns favorites and ratings.
     pub(super) ratings: u64,
@@ -168,6 +170,8 @@ pub(crate) struct Snapshot {
     pub(super) report: CatalogReport,
     /// The viewer's user-data revision when the build started.
     pub(super) user_data_revision: u64,
+    /// See [`Wanted::matched`].
+    pub(super) matched: u64,
     /// When a hit should start a rebuild. Pushed back by each attempt, so a
     /// failing rebuild is retried once per freshness period, not per request.
     refresh_at: Mutex<Instant>,
@@ -189,6 +193,9 @@ pub(super) struct Wanted {
     pub(super) key: String,
     pub(super) keys: Option<ScopeKeys>,
     pub(super) user_data_revision: u64,
+    /// How often titles were matched for the viewer. An earlier listing can show
+    /// their copies side by side, so it is built again before serving.
+    pub(super) matched: u64,
     /// The key leaves out the user-data revision, but this page cannot be
     /// refreshed item by item: a snapshot older than the viewer's latest
     /// user-data change is rebuilt before serving.
@@ -249,7 +256,8 @@ impl Wanted {
     /// receives a build that predates the change.
     pub(super) fn build_key(&self) -> String {
         let prepares = if self.prepares { "prepare|" } else { "" };
-        format!("{prepares}{}@{}", self.key, self.user_data_revision)
+        let (user_data, matched) = (self.user_data_revision, self.matched);
+        format!("{prepares}{}@{user_data}@{matched}", self.key)
     }
 }
 
@@ -334,6 +342,7 @@ impl Snapshot {
             viewed: None,
             report,
             user_data_revision,
+            matched: 0,
             refresh_at: Mutex::new(Instant::now() + fresh_for),
             follows: None,
             claimed: AtomicU64::default(),
@@ -402,7 +411,9 @@ impl Snapshot {
     fn is_replaced_by(&self, other: &Self) -> bool {
         match (&self.viewed, &other.viewed) {
             (Some(this), Some(other)) => this.shared.is_replaced_by(&other.shared),
-            _ => self.user_data_revision < other.user_data_revision,
+            _ => {
+                (self.matched, self.user_data_revision) < (other.matched, other.user_data_revision)
+            }
         }
     }
 
@@ -908,6 +919,7 @@ impl CatalogSnapshots {
         let revision = wanted.user_data_revision;
         let hit = self
             .cached(&wanted.key)
+            .filter(|snapshot| snapshot.matched == wanted.matched)
             .filter(|snapshot| !wanted.current_user_data || snapshot.reflects(revision));
         if let Some(snapshot) = hit {
             let outdated = wanted.prepares && snapshot.is_due();
@@ -1015,6 +1027,7 @@ impl CatalogSnapshots {
         let known = |follows: &Follows| follows.announced || report.is_only_indexed();
         let snapshot = Snapshot {
             keys: wanted.keys,
+            matched: wanted.matched,
             viewed,
             follows: wanted.follows.filter(known),
             ..Snapshot::new(listing, report, revision, freshness.fresh_for)
@@ -1094,6 +1107,11 @@ impl CatalogSnapshots {
             revisions.user_data += 1;
             revisions.ratings += 1;
         });
+    }
+
+    /// Copies were matched that listings from before can show side by side.
+    pub(super) fn rematched(&self, viewer: &str) {
+        self.viewer(viewer, |revisions| revisions.matched += 1);
     }
 
     /// Only the viewer's watched, favorite or progress state changed. Listings

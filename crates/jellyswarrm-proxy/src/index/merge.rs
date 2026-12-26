@@ -17,14 +17,14 @@ use jellyswarrm_media::{
 };
 
 use crate::{
-    details::{shows::season_contents, sources::navigation_links},
+    details::{shows::count_shows, sources::navigation_links},
     error::ApplicationError,
     index::{
         build::{finish, Built},
         fetch::{Fetched, FetchedSource},
         media_reconciliation::{
-            complete_playback_window, inventory_update, keep_furthest_episode_per_series,
-            series_parent, source_key,
+            complete_playback_window, inventory_update, is_narrowed,
+            keep_furthest_episode_per_series, series_parent, source_key,
         },
         postprocessing::interleave_sources,
         request_policy::CatalogRequestPolicy,
@@ -141,6 +141,12 @@ struct Facts {
 }
 
 impl Merging {
+    /// Where to look for merged items, the best first.
+    pub(super) fn scopes(&self) -> Vec<&str> {
+        let home = self.home.as_deref().into_iter();
+        home.chain([self.scope.as_str()]).collect()
+    }
+
     fn aliases(&self, facts: &mut Facts, position: usize, item: &MediaItem) -> Box<[MediaAlias]> {
         if !self.deduplicate {
             return Box::default();
@@ -333,14 +339,13 @@ pub(super) async fn build(
     generation: ReconciliationGeneration,
 ) -> Result<Built, ApplicationError> {
     let storage = &state.media_storage;
+    let scopes = merging.scopes();
     let Merging {
         scope,
         home,
         deduplicate,
         series_group,
-    } = merging;
-    let mut scopes: Vec<&str> = home.as_deref().into_iter().collect();
-    scopes.push(&scope);
+    } = merging.clone();
     let policy = Arc::clone(&reader.policy);
     let endpoint = policy.endpoint();
     let Fetched {
@@ -352,24 +357,15 @@ pub(super) async fn build(
         complete_playback_window(state, request, &reader, &mut sources, &mut report).await?;
     }
     observe_playback(state, request, endpoint, &mut sources).await;
-    if deduplicate && home.is_some() {
-        let seasons = sources.iter_mut().map(|source| async {
-            let FetchedSource { server, items, .. } = source;
-            let rows = items.facts.rows.iter().enumerate();
-            let seasons = rows.filter(|(_, row)| row.kind == Some(MediaKind::Season));
-            let seasons: Vec<_> = seasons.map(|(at, row)| (at, row.id.clone())).collect();
-            if !seasons.is_empty() && items.contents.is_empty() {
-                items.contents = season_contents(state, request, server, seasons).await;
-            }
-        });
-        futures_util::future::join_all(seasons).await;
-    }
 
     let viewer = request.context.viewer_key().to_owned();
     let mut stable = HashMap::new();
+    let mut counts = HashMap::new();
     let mut published = None;
+    let mut shows = HashMap::new();
     if deduplicate {
-        sources = match_shows(state, sources, &scope, &scopes, generation, &viewer).await?;
+        (sources, shows) =
+            match_shows(state, sources, &scope, &scopes, generation, &viewer).await?;
         let authoritative = !policy.inventory_types.is_empty();
         let observations = sources
             .iter()
@@ -381,6 +377,12 @@ pub(super) async fn build(
             .apply_inventory_update(&scope, &viewer, generation, update)
             .await?;
         stable = storage.merged_ids(&scope, home.as_deref(), &viewer).await?;
+        if !reader.for_everybody {
+            if policy.is_upstream_window() && !is_narrowed(request.http.url()) {
+                merge_like_elsewhere(state, &viewer, &sources, &mut stable).await?;
+            }
+            counts = merged_counts(state, request, &sources, &stable).await?;
+        }
     }
     let published = published.map(|inventory| {
         let rows = sources.iter().flat_map(|source| &source.items.facts.rows);
@@ -391,6 +393,7 @@ pub(super) async fn build(
         Published {
             inventory,
             merged: merged.collect(),
+            shows,
         }
     });
     // The update can publish new shows and seasons, so resolve links after it.
@@ -419,6 +422,7 @@ pub(super) async fn build(
             reader: &reader,
             policy: &policy,
             stable: &stable,
+            counts: &counts,
             parents: &parents,
             series_group: series_group.as_deref(),
             whole_feed: deduplicate && endpoint == CatalogEndpoint::NextUp,
@@ -439,6 +443,58 @@ pub(super) async fn build(
         })
     })
     .await?
+}
+
+/// A short row can list the copy of one server alone. Add what the other
+/// listings of the viewer merge it with to `stable`.
+async fn merge_like_elsewhere(
+    state: &Services,
+    viewer: &str,
+    sources: &[FetchedSource<Rows>],
+    stable: &mut HashMap<VirtualItemId, VirtualItemId>,
+) -> Result<(), ApplicationError> {
+    let storage = &state.media_storage;
+    let rows = sources.iter().flat_map(|source| &source.items.facts.rows);
+    let alone = rows.filter(|row| row.kind.is_some() && !stable.contains_key(&row.id));
+    let alone = alone.map(|row| row.id.clone()).collect();
+    let merged = storage
+        .media_parent_groups(alone, Some(viewer), &[])
+        .await?;
+    for item in merged.into_values().collect::<HashSet<_>>() {
+        for copy in storage.copies(&item, Some(viewer)).await?.iter() {
+            let copy = copy.mapping.virtual_media_id.clone();
+            stable.entry(copy).or_insert_with(|| item.clone());
+        }
+    }
+    Ok(())
+}
+
+/// What there is of the merged shows and seasons that `sources` list, on all
+/// servers: a backend only counts what it has itself, and a feed or filter can
+/// list the copy of one server alone.
+async fn merged_counts(
+    state: &Services,
+    request: &ClientRequest,
+    sources: &[FetchedSource<Rows>],
+    stable: &HashMap<VirtualItemId, VirtualItemId>,
+) -> Result<HashMap<VirtualItemId, Counts>, ApplicationError> {
+    let rows = sources.iter().flat_map(|source| &source.items.facts.rows);
+    let shows = rows.filter(|row| matches!(row.kind, Some(MediaKind::Series | MediaKind::Season)));
+    let listed: HashSet<_> = shows.filter_map(|row| stable.get(&row.id)).collect();
+    if listed.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let copies = stable.iter().filter(|(_, show)| listed.contains(show));
+    let copies = state
+        .media_storage
+        .items(copies.map(|(copy, _)| copy))
+        .await?;
+    let copies = copies.into_iter();
+    let copies = copies.filter_map(|copy| {
+        let show = stable.get(&copy.mapping.virtual_media_id)?;
+        Some((show.clone(), copy))
+    });
+    Ok(count_shows(state, &request.context, &copies.collect::<Vec<_>>()).await)
 }
 
 /// Jellyfin owns progress. Rebuild routing after a restart or playback outside
@@ -479,7 +535,8 @@ async fn observe_playback(
 /// A cold recursive listing can hold both a show and its episodes. Publish
 /// provider-matched shows first, then identify seasons and episodes by the
 /// merged show, rather than needing another request to establish it. The
-/// extra pass never prunes an inventory.
+/// extra pass never prunes an inventory. Also returns the merged show of
+/// each one that has seasons or episodes in the listing.
 async fn match_shows(
     state: &Services,
     mut sources: Vec<FetchedSource<Rows>>,
@@ -487,13 +544,13 @@ async fn match_shows(
     scopes: &[&str],
     generation: ReconciliationGeneration,
     viewer: &str,
-) -> Result<Vec<FetchedSource<Rows>>, ApplicationError> {
+) -> Result<(Vec<FetchedSource<Rows>>, MatchedShows), ApplicationError> {
     let series = sources
         .iter()
         .flat_map(|source| source.items.facts.series.keys().cloned())
         .collect::<HashSet<_>>();
     if series.is_empty() {
-        return Ok(sources);
+        return Ok((sources, MatchedShows::new()));
     }
     let shows = sources
         .iter()
@@ -514,9 +571,10 @@ async fn match_shows(
     // single copy of it.
     let parents = state
         .media_storage
-        .media_parent_groups(series, None, scopes)
+        .media_parent_groups(series.clone(), None, scopes)
         .await?;
-    blocking(move || {
+    let shows = shows_as_matched(&series, &parents);
+    let sources = blocking(move || {
         for source in &mut sources {
             let facts = &mut source.items.facts;
             for (id, children) in std::mem::take(&mut facts.series) {
@@ -533,7 +591,22 @@ async fn match_shows(
         }
         sources
     })
-    .await
+    .await?;
+    Ok((sources, shows))
+}
+
+/// The merged show of each of `series`, or [`ItemId::NONE`].
+pub(super) type MatchedShows = HashMap<ItemId, ItemId>;
+
+pub(super) fn shows_as_matched(
+    series: &HashSet<VirtualItemId>,
+    merged: &HashMap<VirtualItemId, VirtualItemId>,
+) -> MatchedShows {
+    let shows = series.iter().map(|show| {
+        let merged = merged.get(show).map(VirtualItemId::as_str);
+        (ItemId::new(show.as_str()), ItemId::of(merged))
+    });
+    shows.collect()
 }
 
 /// Rows that were collected so far.
@@ -558,6 +631,8 @@ struct Merge<'a> {
     policy: &'a CatalogRequestPolicy,
     /// The merged item of each copy that is part of one.
     stable: &'a HashMap<VirtualItemId, VirtualItemId>,
+    /// What there is of merged shows and seasons, if this is not for everybody.
+    counts: &'a HashMap<VirtualItemId, Counts>,
     parents: &'a HashMap<VirtualItemId, VirtualItemId>,
     series_group: Option<&'a str>,
     /// Rows are compared with each other after merging.
@@ -576,7 +651,7 @@ fn playback_copies(
 ) -> Copies {
     let only = |member: usize| Copies {
         items: vec![members[member].0],
-        episodes: None,
+        counts: None,
     };
     let Some(best) = best else {
         return only(index);
@@ -587,10 +662,7 @@ fn playback_copies(
     }
     let mut items: Vec<_> = members.iter().map(|(at, _)| *at).collect();
     items[..=best].rotate_right(1);
-    Copies {
-        items,
-        episodes: counts.map(|counts| counts.episodes),
-    }
+    Copies { items, counts }
 }
 
 impl Merge<'_> {
@@ -675,12 +747,15 @@ impl Merge<'_> {
             })?;
             let (shown, best) = loaded.collapse(self.stable, self.policy.search.is_some());
             let counts = best.and_then(|_| {
+                if let Some(counts) = self.counts.get(&shown[0].id.as_str().into()) {
+                    return Some(counts.clone());
+                }
                 let copies = group.members.iter().map(|(at, _)| contents.get(at));
-                Some(Counts::of(copies.collect::<Option<Vec<_>>>()?))
+                Some(Counts::of(&copies.collect::<Option<Vec<_>>>()?))
             });
             for (index, mut item) in shown.into_iter().enumerate() {
                 self.relink(&mut item);
-                if let Some(counts) = counts {
+                if let Some(counts) = &counts {
                     counts.apply(&mut item);
                 }
                 if self.whole_feed {
@@ -688,7 +763,7 @@ impl Merge<'_> {
                     continue;
                 }
                 let copies = if self.reader.for_everybody {
-                    playback_copies(&group.members, best, index, &item, counts)
+                    playback_copies(&group.members, best, index, &item, counts.clone())
                 } else {
                     Copies::default()
                 };

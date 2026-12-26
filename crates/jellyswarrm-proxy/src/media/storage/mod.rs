@@ -13,7 +13,7 @@ use crate::domain::security::generate_token;
 use crate::persistence::epochs::EpochCache;
 use crate::servers::storage::Server;
 use jellyswarrm_media::{
-    MediaAlias, MediaKind, MediaObservation, NamedEntry, ServerId, VirtualItemId,
+    MediaAlias, MediaKind, MediaObservation, MediaProvider, NamedEntry, ServerId, VirtualItemId,
 };
 use moka::future::Cache;
 

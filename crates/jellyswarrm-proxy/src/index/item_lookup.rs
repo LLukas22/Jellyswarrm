@@ -302,7 +302,7 @@ impl RequestedItems {
                 let mut item = merge_media_group(members, &entry.id).0;
                 let kind = MediaKind::from_item_kind(&item.item_type);
                 if !kind.is_some_and(MediaKind::has_media_sources) {
-                    complete_folder(state, &request, &entry.copies, &mut item).await;
+                    complete_folder(state, &request.context, &entry.copies, &mut item).await;
                 }
                 items.push(item.into());
             } else {

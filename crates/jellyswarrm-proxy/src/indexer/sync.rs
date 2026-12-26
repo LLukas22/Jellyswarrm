@@ -420,16 +420,17 @@ impl Sync {
             let this = &*self;
             let removed = &pending.removed;
             let looks = due.into_iter().map(|planned: Planned| async move {
+                let session = planned.reader.session();
                 let look = this.look(&planned.key, &planned.reader, removed).await;
                 let look = match look {
                     Ok(look) => this.confirm(&planned, look).await,
                     failed => failed,
                 };
-                (planned, look)
+                (planned, session, look)
             });
             let looks = futures_util::stream::iter(looks).buffer_unordered(CONCURRENT_COPIES);
             let mut looks = std::pin::pin!(looks);
-            while let Some((planned, look)) = looks.next().await {
+            while let Some((planned, session, look)) = looks.next().await {
                 let track = match look {
                     Ok(mut look) => {
                         requests += look.requests;
@@ -452,6 +453,7 @@ impl Sync {
                         look.track
                     }
                     Err(error) => {
+                        planned.reader.note_failure(session, &error);
                         let write = pending
                             .copies
                             .contains(&planned.key)
@@ -803,7 +805,6 @@ impl Sync {
         write: Option<u64>,
     ) -> Track {
         let Planned { key, name, reader } = planned;
-        reader.note_failure(error);
         if reader.is_rejected() {
             self.backend.replan.notify_one();
         }

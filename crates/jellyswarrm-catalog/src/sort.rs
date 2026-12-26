@@ -17,6 +17,9 @@ pub enum SortPolicy {
     Random,
     /// Only the backends know this ranking. Keep the order they returned.
     PreserveUpstream,
+    /// When the viewer last played an episode of each show. Only an index that has
+    /// the episodes can tell. Without one it is [`Self::PreserveUpstream`].
+    ShowsPlayed(SortOrder),
     SeasonOrder,
     EpisodeOrder,
     Fields(Vec<SortCriterion>),
@@ -52,6 +55,10 @@ impl SortPolicy {
         let mut orders = query_list::<SortOrder>(query, "SortOrder");
         if fields.first() == Some(&ItemSortBy::Random) {
             return Self::Random;
+        }
+        if fields.first() == Some(&ItemSortBy::SeriesDatePlayed) {
+            // Whatever comes second, Jellyfin orders the other shows by name.
+            return Self::ShowsPlayed(orders.first().copied().unwrap_or_default());
         }
         if fields.iter().any(|field| !MediaItem::supports_sort(*field)) {
             // Do not turn unsupported/backend-only rankings into name or UUID
@@ -109,7 +116,7 @@ impl SortPolicy {
                 use rand::seq::SliceRandom;
                 items.shuffle(&mut rand::rng());
             }
-            Self::PreserveUpstream => {}
+            Self::PreserveUpstream | Self::ShowsPlayed(_) => {}
             _ => items.sort_by(compare),
         }
     }
@@ -133,7 +140,7 @@ impl SortPolicy {
             Self::Fields(criteria) => criteria,
             Self::SeasonOrder => SEASON,
             Self::EpisodeOrder => EPISODE,
-            Self::Random | Self::PreserveUpstream => &[],
+            Self::Random | Self::PreserveUpstream | Self::ShowsPlayed(_) => &[],
         }
     }
 
@@ -193,9 +200,18 @@ impl SortPolicy {
             [SortCriterion {field: ItemSortBy::DatePlayed, order: SortOrder::Descending}]))
     }
 
+    /// The order of items whose own date is the one that counts.
+    pub(crate) fn by_date_played(order: SortOrder) -> Self {
+        let field = ItemSortBy::DatePlayed;
+        Self::Fields(vec![SortCriterion { field, order }])
+    }
+
     /// Whether the order depends on what the viewer played.
     pub fn is_personal(&self) -> bool {
         use ItemSortBy::{DatePlayed, PlayCount};
+        if matches!(self, Self::ShowsPlayed(_)) {
+            return true;
+        }
         let fields = self.criteria().iter().map(|criterion| criterion.field);
         fields
             .into_iter()
@@ -236,7 +252,7 @@ impl SortPolicy {
 
     /// Optional item fields the listing needs to be sorted by this policy.
     pub fn required_fields(&self) -> Vec<&'static str> {
-        if matches!(self, Self::Random) {
+        if matches!(self, Self::Random | Self::ShowsPlayed(_)) {
             return vec!["SortName"];
         }
         let Self::Fields(criteria) = self else {

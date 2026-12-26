@@ -19,6 +19,7 @@ use crate::{
     index::{get_catalog, read::get_listing, snapshots::SHARED_TOKEN, CatalogResponse},
     indexer::{wait, Followed, Topic},
     libraries::service::VirtualLibraryAccessScope,
+    persistence::epochs::MEDIA_VERSIONS,
     protocol::caller::JellyfinAuthorization,
     request::{caller::RequestContext, ClientRequest},
     servers::Server,
@@ -31,10 +32,12 @@ const SETTLE: Duration = wait(2);
 /// changes wait until they come back, and are taken in by what they open.
 pub(super) const READY_FOR: Duration = Duration::from_secs(10 * 60);
 
+/// Finds out which copies are the same title.
+const EVERYTHING: &str = "Items?Recursive=true";
 /// What clients search and browse in all libraries. Directories need their
 /// own requests, because credits do not tell who may see a person.
 const GLOBAL: &[&str] = &[
-    "Items?Recursive=true",
+    EVERYTHING,
     "Items?Recursive=true&MediaTypes=Video&ExcludeItemTypes=Movie,Episode,TvChannel",
     "Persons?ExcludePersonTypes=Artist,AlbumArtist",
     "Artists?",
@@ -154,12 +157,13 @@ impl Viewer<'_> {
     async fn prepare(&self) {
         // One result is enough: a counted query indexes all of them.
         let options = format!("userId={}&Fields={FIELDS}&Limit=1", self.user.id);
+        let matched = MEDIA_VERSIONS.current();
+        self.prepare_global(EVERYTHING, &options).await;
+        if MEDIA_VERSIONS.current() != matched {
+            self.state.catalog_snapshots.rematched(&self.user.id);
+        }
         for path in GLOBAL {
-            let request = self.request(&format!("{path}&{options}"));
-            let query = request.catalog_query();
-            let media = path.starts_with("Items?");
-            let listing = get_listing(self.state, request, query, media).await;
-            self.log(path, listing);
+            self.prepare_global(path, &options).await;
         }
         let views = self.request(&format!("UserViews?userId={}", self.user.id));
         let views = get_catalog(self.state, views).await;
@@ -177,6 +181,14 @@ impl Viewer<'_> {
             let listing = get_catalog(self.state, self.request(&path)).await;
             self.log("Items?ParentId", listing);
         }
+    }
+
+    async fn prepare_global(&self, path: &str, options: &str) {
+        let request = self.request(&format!("{path}&{options}"));
+        let query = request.catalog_query();
+        let media = path.starts_with("Items?");
+        let listing = get_listing(self.state, request, query, media).await;
+        self.log(path, listing);
     }
 
     /// Like one of the viewer's clients would send it. Its listings are the

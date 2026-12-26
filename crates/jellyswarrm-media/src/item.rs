@@ -140,8 +140,8 @@ pub struct MediaItem {
     pub trickplay: Option<std::collections::HashMap<String, serde_json::Value>>,
     pub production_year: Option<i32>,
     pub run_time_ticks: Option<i64>,
-    pub community_rating: Option<f32>,
-    pub critic_rating: Option<f32>,
+    pub community_rating: Option<f64>,
+    pub critic_rating: Option<f64>,
     pub official_rating: Option<String>,
     pub premiere_date: Option<String>,
 
@@ -261,7 +261,7 @@ impl MediaItem {
 #[derive(Debug)]
 pub enum MediaSortValue<'a> {
     Integer(Option<i64>),
-    Rating(f32),
+    Rating(f64),
     Text(String),
     OptionalText(Option<std::borrow::Cow<'a, str>>),
     Date(Option<std::borrow::Cow<'a, str>>),

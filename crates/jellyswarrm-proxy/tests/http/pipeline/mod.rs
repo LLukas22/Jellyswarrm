@@ -520,7 +520,7 @@ async fn offline_root_and_search_are_cached_and_all_offline_returns_unavailable(
 }
 
 #[tokio::test]
-async fn counts_ask_the_backend_while_a_server_is_unavailable() {
+async fn counts_agree_with_the_listings_while_a_server_is_unavailable() {
     let f = Fixture::new().await;
     {
         let mut config = f.state.config.write().await;
@@ -538,16 +538,18 @@ async fn counts_ask_the_backend_while_a_server_is_unavailable() {
         })))
         .mount(&f.upstreams[0])
         .await;
+    // It would also count the copies that the listings hide.
     Mock::given(path("/Items/Counts"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"MovieCount": 7})))
-        .expect(2)
+        .expect(0)
         .mount(&f.upstreams[0])
         .await;
     healthy(&f).await;
     let listing = catalog(&f, "/Items?Recursive=true").await;
     assert_eq!(listing["TotalRecordCount"], 1);
-    for _ in 0..2 {
-        assert_eq!(catalog(&f, "/Items/Counts").await["MovieCount"], 7);
+    let own = format!("/Items/Counts?UserId={}", f.user.id);
+    for path in ["/Items/Counts", &own] {
+        assert_eq!(catalog(&f, path).await["MovieCount"], 1);
     }
     f.upstreams[0].verify().await;
 }

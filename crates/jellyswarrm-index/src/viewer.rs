@@ -8,7 +8,7 @@ use jellyswarrm_catalog::{CatalogError, StoredListing};
 use jellyswarrm_media::{merge_playback_user_data, ItemId, PersonalData, VirtualItemId};
 
 use crate::{
-    show::{show_progress, Episodes},
+    show::{show_progress, Counts, Episodes},
     Answer,
 };
 
@@ -23,9 +23,9 @@ const NOT_SHOWN: u32 = u32::MAX;
 pub struct Copies {
     /// Those that decide its watched state, the best one first.
     pub items: Vec<usize>,
-    /// For a show or season: how many episodes they have together. Its state is
-    /// that of these.
-    pub episodes: Option<u32>,
+    /// For a show or season: what they have together. Its state is that of its
+    /// episodes.
+    pub counts: Option<Counts>,
 }
 
 /// Where items from each source ended up after sorting and merging.
@@ -140,7 +140,7 @@ impl RowMap {
                 if let Some(copies) = self.copies.get(&row) {
                     merged.insert(row);
                     if let (false, Some(_), Some(left)) =
-                        (complete, copies.episodes, data.unplayed_item_count)
+                        (complete, &copies.counts, data.unplayed_item_count)
                     {
                         let all = source.episodes_in(number - first);
                         let played = all.saturating_sub(left.try_into().unwrap_or(all));
@@ -158,16 +158,10 @@ impl RowMap {
                 .flatten()
             {
                 let row = self.rows[first + number];
-                if self
-                    .copies
-                    .get(&row)
-                    .is_some_and(|copies| copies.episodes.is_some())
-                {
-                    shows
-                        .entry(row)
-                        .or_default()
-                        .episodes
-                        .add(place, Some(data));
+                let copies = self.copies.get(&row);
+                if let Some(counts) = copies.and_then(|copies| copies.counts.as_ref()) {
+                    let show = shows.entry(row).or_default();
+                    show.episodes.add(counts.place(place), Some(data));
                 }
             }
             first += source.len();
@@ -177,7 +171,7 @@ impl RowMap {
             let Some(mut data) = merge(&copies.items, &touched) else {
                 continue;
             };
-            if let Some(all) = copies.episodes {
+            if let Some(Counts { episodes: all, .. }) = copies.counts {
                 let played = shows.get(&row).map_or(0, Show::played);
                 show_progress(Arc::make_mut(&mut data), played.min(all), all);
             }
