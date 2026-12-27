@@ -196,7 +196,8 @@ mod tests {
             .add_server("media", &backend.uri(), 1, MediaStreamingMode::Proxy)
             .await
             .unwrap();
-        let password = AdminLogins::key(&credentials.password())
+        let session_key = [7u8; 64];
+        let password = AdminLogins::key(&session_key)
             .encrypt(&"secret".into())
             .unwrap();
         storage
@@ -204,7 +205,12 @@ mod tests {
             .await
             .unwrap();
         let admin_password = credentials.password();
-        let admins = AdminLogins::new(storage, &admin_password, reqwest::Client::new());
+        let admins = AdminLogins::new(
+            storage,
+            &session_key,
+            &admin_password,
+            reqwest::Client::new(),
+        );
         for name in ["admin", "existing"] {
             Mock::given(path("/Users/AuthenticateByName"))
                 .and(body_partial_json(json!({"Username":name})))

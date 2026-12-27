@@ -29,13 +29,50 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 }
 
 async fn serve(paths: Paths) -> Result<(), Box<dyn Error>> {
-    let config = crate::config::load_config(&paths)?;
+    let mut config = crate::config::load_config(&paths)?;
     info!("Loaded configuration: {config:?}");
     if config.catalog_cache_size_mb < MIN_CATALOG_CACHE_MB {
         warn!("catalog_cache_size_mb is raised to {MIN_CATALOG_CACHE_MB}. The library index is always on");
     }
-    let startup = config.startup_config();
     let pool = crate::persistence::database::connect(&paths).await?;
+    let server_storage = ServerStorageService::new(pool.clone());
+    // Upgrade legacy SHA-256-keyed server_admins BEFORE hashing any plaintext
+    // admin password in jellyswarrm.toml to Argon2id.
+    let upgraded_admins = server_storage
+        .upgrade_legacy_server_admins(&config.session_key, &config.password)
+        .await?;
+    if upgraded_admins > 0 {
+        info!("Migrated {upgraded_admins} server admin credential(s) to session_key AES-256-GCM encryption");
+    }
+    let legacy_users = UserAuthorizationService::from_config(pool.clone(), &config).await?;
+    let upgraded_mappings = legacy_users
+        .upgrade_legacy_admin_mappings(&config.password)
+        .await?;
+    if upgraded_mappings > 0 {
+        info!("Migrated {upgraded_mappings} legacy user mapping(s) to session_key AES-256-GCM encryption");
+    }
+    drop(legacy_users);
+    if !config.password.as_str().is_empty()
+        && !crate::auth::credentials::is_argon2_hash(config.password.as_str())
+    {
+        let hashed =
+            crate::auth::credentials::hash_argon2_password_async(config.password.clone()).await?;
+        config.password = crate::domain::security::Password::from(hashed);
+        if std::env::var_os("JELLYSWARRM_PASSWORD").is_none() {
+            match crate::config::save_config(&paths, &config) {
+                Ok(()) => info!("Upgraded administrator password in configuration to Argon2id hash"),
+                Err(error) => warn!(
+                    "Could not persist Argon2id admin password hash to configuration file ({error}); continuing with hashed credentials in memory"
+                ),
+            }
+        }
+    }
+    #[cfg(unix)]
+    if paths.config.exists() {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&paths.config, std::fs::Permissions::from_mode(0o600));
+    }
+    let startup = config.startup_config();
     let users = UserAuthorizationService::from_config(pool.clone(), &config).await?;
     let snapshots = CatalogSnapshots::new(startup.catalog_cache);
     let config = Arc::new(RwLock::new(config));

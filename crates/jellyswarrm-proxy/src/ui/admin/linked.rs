@@ -207,12 +207,18 @@ mod tests {
         let upstream = MockServer::start().await;
         let services = MediaFixture::in_memory().await.services;
         let admin_password = "admin-key".into();
+        let session_key = [7u8; 64];
         let servers = &services.server_storage;
         let users = &services.user_authorization;
         let administration = StatisticsAdministration::new(
             services.clone(),
             LibraryViews::new(services.clone()),
-            AdminLogins::new(servers.clone(), &admin_password, reqwest::Client::new()),
+            AdminLogins::new(
+                servers.clone(),
+                &session_key,
+                &admin_password,
+                reqwest::Client::new(),
+            ),
             std::time::Duration::from_secs(5),
         );
         let id = servers
@@ -269,7 +275,7 @@ mod tests {
         assert_eq!(logouts.count(), 3);
 
         // A saved account that lost its administrator role falls back as well.
-        let password = AdminLogins::key(&admin_password)
+        let password = AdminLogins::key(&session_key)
             .encrypt(&"guest".into())
             .unwrap();
         servers

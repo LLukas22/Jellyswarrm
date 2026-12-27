@@ -246,6 +246,29 @@ impl UserAuthorizationService {
         }
     }
 
+    /// Upgrade legacy `server_mappings` rows encrypted with the old plaintext
+    /// admin password before `jellyswarrm.toml` is hashed to Argon2id.
+    pub(crate) async fn upgrade_legacy_admin_mappings(
+        &self,
+        legacy_admin_password: &Password,
+    ) -> Result<usize, sqlx::Error> {
+        if crate::auth::credentials::is_argon2_hash(legacy_admin_password.as_str()) {
+            return Ok(0);
+        }
+        let legacy: Vec<ServerMapping> =
+            sqlx::query_as("SELECT * FROM server_mappings WHERE credential_format = 'legacy'")
+                .fetch_all(&self.pool)
+                .await?;
+        let mut upgraded = 0usize;
+        for mapping in legacy {
+            let after = self.upgraded(mapping, Some(legacy_admin_password)).await?;
+            if after.credential_format == CredentialFormat::SessionV1 {
+                upgraded += 1;
+            }
+        }
+        Ok(upgraded)
+    }
+
     pub(crate) async fn list_server_mappings(
         &self,
         user_id: &str,

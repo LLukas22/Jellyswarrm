@@ -7,8 +7,9 @@ use jellyfin_api::{error::Error as BackendError, models::User, ClientInfo, Jelly
 use jellyswarrm_media::ServerId;
 
 use crate::{
+    auth::service::CredentialFormat,
     domain::security::{EncryptionError, EncryptionKey, HashedPassword, Password},
-    servers::{Server, ServerStorageService},
+    servers::{storage::ServerAdmin, Server, ServerStorageService},
 };
 
 /// A client for a server that is not signed in, known there as `device_id`.
@@ -95,26 +96,61 @@ pub(crate) enum AdminLoginError {
 #[derive(Clone)]
 pub(crate) struct AdminLogins {
     pub(super) servers: Arc<ServerStorageService>,
-    key: EncryptionKey,
+    admin_key: EncryptionKey,
+    legacy_hash_key: EncryptionKey,
+    legacy_raw_key: EncryptionKey,
     pub(super) transport: reqwest::Client,
 }
 
 impl AdminLogins {
     pub(crate) fn new(
         servers: Arc<ServerStorageService>,
+        session_key: &[u8],
         admin_password: &Password,
         transport: reqwest::Client,
     ) -> Self {
+        let admin_key = Self::key_from_session(session_key)
+            .expect("persistent session_key must be at least 32 bytes");
         Self {
             servers,
-            key: Self::key(admin_password),
+            admin_key,
+            legacy_hash_key: EncryptionKey::from_password(
+                HashedPassword::from(admin_password).as_str(),
+            ),
+            legacy_raw_key: EncryptionKey::from_password(admin_password.as_str()),
             transport,
         }
     }
 
-    /// Encrypts the saved accounts.
-    pub(crate) fn key(admin_password: &Password) -> EncryptionKey {
-        EncryptionKey::from_password(HashedPassword::from(admin_password).as_str())
+    /// Purpose-separated key encrypting saved backend admin accounts.
+    pub(crate) fn key_from_session(session_key: &[u8]) -> Result<EncryptionKey, EncryptionError> {
+        EncryptionKey::for_server_admins(session_key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn key(session_key: &[u8]) -> EncryptionKey {
+        Self::key_from_session(session_key).expect("valid test session key")
+    }
+
+    pub(crate) async fn decrypt_server_admin(
+        &self,
+        admin: &ServerAdmin,
+    ) -> Result<Password, EncryptionError> {
+        if admin.credential_format == CredentialFormat::SessionV1 {
+            return self.admin_key.decrypt(&admin.password);
+        }
+        let plaintext = self
+            .legacy_hash_key
+            .decrypt(&admin.password)
+            .or_else(|_| self.legacy_raw_key.decrypt(&admin.password))
+            .or_else(|_| self.admin_key.decrypt(&admin.password))?;
+        if let Ok(reencrypted) = self.admin_key.encrypt(&plaintext) {
+            let _ = self
+                .servers
+                .upgrade_server_admin_credential(admin, &reencrypted)
+                .await;
+        }
+        Ok(plaintext)
     }
 
     pub(crate) async fn open(
@@ -127,7 +163,7 @@ impl AdminLogins {
             .get_server_admin(server.id)
             .await?
             .ok_or(AdminLoginError::NotConfigured)?;
-        let password = self.key.decrypt(&admin.password)?;
+        let password = self.decrypt_server_admin(&admin).await?;
         Ok(
             TemporaryLogin::open(&self.transport, server, purpose, &admin.username, &password)
                 .await?,
@@ -152,7 +188,7 @@ impl AdminLogins {
         if !is_administrator {
             return Err(SaveAdminError::NotAdministrator);
         }
-        let encrypted = self.key.encrypt(password)?;
+        let encrypted = self.admin_key.encrypt(password)?;
         let servers = &self.servers;
         servers
             .add_server_admin(server_id, username, &encrypted)
@@ -197,7 +233,13 @@ mod tests {
             .await
             .unwrap();
         let master = "master-password".into();
-        let operation = AdminLogins::new(registry.clone(), &master, reqwest::Client::new());
+        let session_key = [17u8; 64];
+        let operation = AdminLogins::new(
+            registry.clone(),
+            &session_key,
+            &master,
+            reqwest::Client::new(),
+        );
         Mock::given(method("POST")).and(path("/Users/AuthenticateByName"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "AccessToken":"temporary-admin-token", "User":{"Id":"admin", "Name":"Admin", "Policy":{"IsAdministrator":true}}
@@ -215,7 +257,9 @@ mod tests {
         let saved = registry.get_server_admin(id).await.unwrap().unwrap();
         assert_eq!(saved.username, "admin");
         assert_eq!(
-            AdminLogins::key(&master).decrypt(&saved.password).unwrap(),
+            AdminLogins::key(&session_key)
+                .decrypt(&saved.password)
+                .unwrap(),
             Password::from("saved-password")
         );
         upstream.verify().await;
@@ -278,7 +322,12 @@ mod tests {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         MIGRATOR.run(&pool).await.unwrap();
         let registry = Arc::new(ServerStorageService::new(pool));
-        let operation = AdminLogins::new(registry, &"master".into(), reqwest::Client::new());
+        let operation = AdminLogins::new(
+            registry,
+            &[17u8; 64],
+            &"master".into(),
+            reqwest::Client::new(),
+        );
         assert!(matches!(
             operation
                 .save(ServerId::new(999), "admin", &"password".into())

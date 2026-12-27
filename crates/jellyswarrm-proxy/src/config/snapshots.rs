@@ -4,13 +4,15 @@ use super::{
     AppConfig, DebugUser, PreconfiguredServer, SessionKey, UrlSegment, CATALOG_CACHE_FRESH_SECS,
     CATALOG_CACHE_MAX_AGE_SECS, MIN_CATALOG_CACHE_MB,
 };
-use crate::domain::security::Password;
+use crate::auth::credentials::{is_argon2_hash, LocalCredential};
+use crate::domain::security::{HashedPassword, Password};
 
 /// Immutable, scoped administrator credentials, without configuration mutation.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct AdminCredentials {
     username: String,
     password: Password,
+    local_credential: LocalCredential,
 }
 impl AdminCredentials {
     pub(crate) fn username(&self) -> &str {
@@ -18,6 +20,15 @@ impl AdminCredentials {
     }
     pub(crate) fn password(&self) -> Password {
         self.password.clone()
+    }
+    pub(crate) fn local_credential(&self) -> LocalCredential {
+        self.local_credential.clone()
+    }
+    pub(crate) async fn verify_password(&self, candidate: &Password) -> bool {
+        self.local_credential
+            .verify_async(candidate)
+            .await
+            .unwrap_or(false)
     }
 }
 
@@ -124,6 +135,20 @@ impl SettingsView {
 }
 
 impl AppConfig {
+    pub(crate) fn admin_credentials(&self) -> AdminCredentials {
+        let local_credential = if is_argon2_hash(self.password.as_str()) {
+            LocalCredential::Argon2(HashedPassword::from_hashed(
+                self.password.as_str().to_string(),
+            ))
+        } else {
+            LocalCredential::Password(HashedPassword::from(&self.password))
+        };
+        AdminCredentials {
+            username: self.username.clone(),
+            password: self.password.clone(),
+            local_credential,
+        }
+    }
     pub(crate) fn startup_config(&self) -> StartupConfig {
         StartupConfig {
             host: self.host.clone(),
@@ -134,10 +159,7 @@ impl AppConfig {
             session_key: self.session_key.clone(),
             server_background_check_interval_secs: self.server_background_check_interval_secs,
             catalog_cache: self.into(),
-            credentials: AdminCredentials {
-                username: self.username.clone(),
-                password: self.password.clone(),
-            },
+            credentials: self.admin_credentials(),
             login_idle_expiry_days: self.login_idle_expiry_days,
             preserve_upstream_device_ids: self.preserve_upstream_device_ids,
             preconfigured_servers: self.preconfigured_servers.clone(),
@@ -186,5 +208,29 @@ mod tests {
         assert_eq!(after.server_name, "new identity");
         assert_ne!(before.deduplicate_media, after.deduplicate_media);
         assert_eq!(before.url_prefix, after.url_prefix);
+    }
+
+    #[tokio::test]
+    async fn admin_credentials_verify_both_argon2id_and_plaintext() {
+        let plain_cfg = AppConfig::default();
+        let plain_creds = plain_cfg.admin_credentials();
+        assert!(
+            plain_creds
+                .verify_password(&Password::from("jellyswarrm"))
+                .await
+        );
+        assert!(!plain_creds.verify_password(&Password::from("wrong")).await);
+
+        let hashed = crate::auth::credentials::hash_argon2_password_async(Password::from("s3cr3t"))
+            .await
+            .unwrap();
+        let argon_cfg = AppConfig {
+            password: Password::from(hashed),
+            ..AppConfig::default()
+        };
+        let argon_creds = argon_cfg.admin_credentials();
+        assert!(argon_creds.verify_password(&Password::from("s3cr3t")).await);
+        assert!(!argon_creds.verify_password(&Password::from("wrong")).await);
+        assert!(!argon_creds.verify_password(&Password::from("")).await);
     }
 }

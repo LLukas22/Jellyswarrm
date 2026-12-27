@@ -551,10 +551,16 @@ mod tests {
             .await
             .unwrap();
         let password = Password::from("admin-key");
+        let session_key = [7u8; 64];
         let operation = LibraryAdministration::new(
             services.clone(),
             LibraryViews::new(services.clone()),
-            AdminLogins::new(registry.clone(), &password, reqwest::Client::new()),
+            AdminLogins::new(
+                registry.clone(),
+                &session_key,
+                &password,
+                reqwest::Client::new(),
+            ),
         );
         assert!(operation.discover(true).await.is_empty());
         assert_eq!(
@@ -565,7 +571,7 @@ mod tests {
             .add_server_admin(
                 id,
                 "admin",
-                &AdminLogins::key(&password)
+                &AdminLogins::key(&session_key)
                     .encrypt(&"password".into())
                     .unwrap(),
             )
