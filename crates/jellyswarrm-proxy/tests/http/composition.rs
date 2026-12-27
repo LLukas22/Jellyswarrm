@@ -887,7 +887,7 @@ async fn check_live_mapping(connected: bool) {
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "User":{"Id":"remote","Name":"new-alice","ServerId":"new","Policy":{"IsAdministrator":false,"SyncPlayAccess":"None"}},
             "AccessToken":"added-token","ServerId":"new","SessionInfo":{"UserId":"remote","UserName":"new-alice","ServerId":"new"}
-        }))).expect(1).mount(added).await;
+        })).set_delay(std::time::Duration::from_millis(100))).expect(1).mount(added).await;
     Mock::given(path("/UserViews"))
         .and(header_regex("authorization", "added-token"))
         .respond_with(views(2))
@@ -899,6 +899,20 @@ async fn check_live_mapping(connected: bool) {
         .add_server_mapping(&f.user.id, &server, "new-alice", &"saved-password".into())
         .await
         .unwrap();
+    // Home asks for its rows at the same time as for the libraries.
+    for (index, upstream) in f.upstreams.iter().enumerate() {
+        let film =
+            json!([{"Id":format!("film-{index}"),"Name":format!("Film {index}"),"Type":"Movie"}]);
+        Mock::given(path("/Items/Latest"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(film))
+            .mount(upstream)
+            .await;
+    }
+    let latest = async |f: &Fixture| {
+        let path = "/Items/Latest?Limit=10";
+        let row = f.request(reqwest::Method::GET, path, &f.user, "tv").send();
+        row.await.unwrap().json::<Value>().await.unwrap()
+    };
     if let Some(mut socket) = socket {
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
             loop {
@@ -921,7 +935,8 @@ async fn check_live_mapping(connected: bool) {
         .await
         .expect("idle login did not connect the new server");
     }
-    let (a, b) = tokio::join!(read(&f), read(&f));
+    let (row, a, b) = tokio::join!(latest(&f), read(&f), read(&f));
+    assert_eq!(row.as_array().unwrap().len(), 3, "{row}");
     for page in [a, b] {
         assert_eq!(page["TotalRecordCount"], 3, "{page}");
         assert!(

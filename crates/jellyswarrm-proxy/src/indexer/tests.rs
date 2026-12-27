@@ -2227,6 +2227,31 @@ async fn a_new_library_shows_up_once_it_was_read() {
 }
 
 #[tokio::test]
+async fn clients_look_again_once_a_new_server_was_read() {
+    let hold = |jellyfin: &mut Jellyfin| jellyfin.held = Some(SHOWS);
+    let settings = CatalogCacheSettings::default();
+    let world = world_with(&[("alice", everything())], settings, hold).await;
+    let auth = &world.state.user_authorization;
+    let mut changes = auth.library_changes.subscribe();
+    eventually("the server", || world.account("alice").is_some()).await;
+    world.settled().await;
+    let Viewer {
+        user,
+        session,
+        server,
+    } = &world.viewers["alice"];
+    assert!(!world.state.indexer.admits(session, server).await);
+    assert!(changes.try_recv().is_err());
+
+    world.jellyfin().held = None;
+    let told = tokio::time::timeout(Duration::from_secs(10), changes.recv());
+    assert_eq!(told.await.unwrap().unwrap(), (user.id.to_string(), None));
+    assert!(world.state.indexer.admits(session, server).await);
+    world.settled().await;
+    assert!(changes.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn a_server_that_answers_no_login_is_not_tried_with_all_of_them() {
     let accounts = ["new", "new too", "new kid"].map(|name| (name, everything()));
     let fail = |jellyfin: &mut Jellyfin| jellyfin.fail_logins = true;

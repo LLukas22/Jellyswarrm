@@ -272,13 +272,13 @@ impl MappingAuthenticator {
     }
 
     /// Sign a login in on mapped servers it has no session on. The caller waits
-    /// for the first one, and briefly for the rest if it reads `library_request`s.
+    /// for the first one, and briefly for the rest if it is a `listing_request`.
     pub(crate) async fn ensure_sessions(
         &self,
         user: &LocalUser,
         login_id: i64,
         servers: &ServerStorageService,
-        library_request: bool,
+        listing_request: bool,
     ) -> Result<(), sqlx::Error> {
         let bindings = self
             .authorization
@@ -302,13 +302,13 @@ impl MappingAuthenticator {
             }
         }
 
-        // Give a library refresh one shared budget to include fast new servers.
+        // Give a listing one shared budget to include fast new servers.
         // Existing playback never waits for another server to sign in.
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
         for mapping_id in missing {
             // Serialize password attempts across logins for this mapping.
             let lock = self.mapping_lock(mapping_id).await;
-            let guard = if usable && !library_request {
+            let guard = if usable && !listing_request {
                 let Ok(guard) = lock.clone().try_lock_owned() else {
                     continue;
                 };
@@ -338,7 +338,7 @@ impl MappingAuthenticator {
             });
             if !usable {
                 task.await.map_err(|_| sqlx::Error::WorkerCrashed)??;
-            } else if library_request {
+            } else if listing_request {
                 // Dropping a timed-out handle detaches the login so it can finish.
                 let _ = tokio::time::timeout_at(deadline, task).await;
             }

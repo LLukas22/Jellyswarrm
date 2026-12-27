@@ -66,12 +66,14 @@ pub(super) async fn run(state: Services, backend: Arc<Backend>) {
         refused: HashSet::new(),
         next_views: Vec::new(),
         connections: HashMap::new(),
+        is_reading: false,
         report,
     };
     let mut progress = follow.backend.progress.subscribe();
     loop {
         follow.update().await;
         follow.show_new_libraries();
+        follow.tell_clients();
         follow.renew_logins().await;
         tokio::select! {
             Some((account, event)) = events.recv() => follow.hear(&account, event),
@@ -109,6 +111,8 @@ struct Follow {
     /// What accounts see as soon as it is read, and when that was planned.
     next_views: Vec<(Arc<Account>, Arc<View>, ReconciliationGeneration)>,
     connections: HashMap<String, Connection>,
+    /// Whether something was being read for the first time at the last look.
+    is_reading: bool,
     report: mpsc::UnboundedSender<(Arc<Account>, Event)>,
 }
 
@@ -562,6 +566,20 @@ impl Follow {
         }
         self.drop_unused_copies();
         self.tell();
+    }
+
+    /// Clients that looked before everything was read did not see it. Let those of
+    /// the linked users look again.
+    fn tell_clients(&mut self) {
+        let is_reading = !self.backend.has_read_all();
+        if !std::mem::replace(&mut self.is_reading, is_reading) || is_reading {
+            return;
+        }
+        let users: HashSet<_> = self.links.iter().map(|link| &link.user_id).collect();
+        for user in users {
+            let changes = &self.state.user_authorization.library_changes;
+            let _ = changes.send((user.to_string(), None));
+        }
     }
 
     /// Keep what is planned, and what somebody still sees.

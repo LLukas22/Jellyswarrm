@@ -108,7 +108,7 @@ impl CatalogEndpoint {
     /// An item listing with no parent and no filters lists the viewer's root,
     /// i.e. their libraries (jellyfin-kodi reads its library list this way and
     /// unions it with Views).
-    pub fn lists_viewer_root(url: &url::Url) -> bool {
+    fn lists_viewer_root(url: &url::Url) -> bool {
         Self::from_path(url.path()) == Self::Items
             && has_only_presentation_parameters(url)
             && (is_user_scoped(url.path())

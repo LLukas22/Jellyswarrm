@@ -234,10 +234,10 @@ async fn backend_sessions(
     // The usual path uses only the existing cached session and mapping reads.
     if sessions.len() < mapped.len() {
         let is_player = matches!(credential, CallerCredential::Login(_));
-        let library_request = is_player && reads_library_root(url);
+        let listing_request = is_player && reads_listing(url);
         state
             .mapping_authenticator
-            .ensure_sessions(user, login_id, &state.server_storage, library_request)
+            .ensure_sessions(user, login_id, &state.server_storage, listing_request)
             .await?;
         sessions = users.sessions(&user.id, Some(login_id)).await?;
     }
@@ -260,9 +260,10 @@ async fn backend_sessions(
     Ok((healthy, scope))
 }
 
-/// Clients open with these, so they also retry a mapped server's failed login.
-fn reads_library_root(url: &url::Url) -> bool {
-    CatalogEndpoint::from_url(url).is_library_root() || CatalogEndpoint::lists_viewer_root(url)
+/// A home page asks for its rows and libraries at once. None of them may miss a
+/// server that was just linked, as clients do not ask again.
+fn reads_listing(url: &url::Url) -> bool {
+    CatalogEndpoint::from_url(url) != CatalogEndpoint::Other
 }
 
 /// Separate a request from its unread body. Restores the full original URI

@@ -40,6 +40,11 @@ without a usable login is read once one of its users signs in.
 The management pages and health checks already work. An offline server does not hold up
 the start. A server that comes back or is added later, or an account that is linked
 later, shows up once all of its libraries were read. Nobody sees half a library.
+Connected clients of the linked users are then told to look again.
+
+When an account is linked, the user's devices are signed in there with their next
+request. Listings wait up to a second for that, so that no row of a home page lacks the
+new server. Playback does not wait.
 
 The index cannot be turned off, so it has to stay small: an item that is the same in
 several copies and listings is held once.

@@ -73,7 +73,7 @@ The Docker image sets `MIMALLOC_PURGE_DELAY=0` to return unused memory to the op
 
 Upgrading to per-login credentials signs players out once. Existing named API keys keep their values and authenticate each mapped backend on first use. For Jellyfin device allowlists, approve the integration device `jellyswarrm-key-<key id>` for password mappings. A Quick Connect mapping uses its own durable credential. Placeholder player device IDs always receive fresh upstream IDs. When a real ID is preserved, Jellyfin may retire the previous upstream token even if the proxy cannot finish saving its replacement.
 
-After registering a server, link it to each user who should have access. Signed-in players can use the new mapping without signing in again. The bundled web client refreshes Home when it receives the change over WebSocket. Other clients can request their library list again. The server must be healthy before Jellyswarrm connects.
+After registering a server, link it to each user who should have access. Signed-in players can use the new mapping without signing in again. The new server shows up once its libraries were read. The bundled web client then refreshes Home, if it is connected over WebSocket. Other clients can request their library list again. The server must be healthy before Jellyswarrm connects.
 
 If Jellyfin rejects a saved password, automatic sign-in for that mapping pauses across players, keys and restarts. Update the mapping credentials to resume. Temporary sign-in failures have a ten-minute retry delay per login. Editing the mapping clears that delay.
 
