@@ -6,8 +6,8 @@ use jellyfin_api::{ClientInfo, JellyfinClient};
 use crate::{
     auth::{
         service::{
-            AuthChange, AuthorizationSession, CredentialFormat, LocalUser, MappingAuth,
-            ServerMapping, SessionBinding, UserAuthorizationService,
+            AuthChange, AuthorizationSession, CredentialFormat, LocalCredential, LocalUser,
+            MappingAuth, ServerMapping, SessionBinding, UserAuthorizationService,
         },
         temporary_login::{backend_client, TemporaryLogin},
     },
@@ -89,6 +89,23 @@ pub(crate) struct BackendLogin {
     pub(crate) login: MappingLogin,
 }
 
+/// A backend account during a password change.
+struct ChangingAccount {
+    server: Server,
+    client: JellyfinClient,
+    /// Dropping it queues the logout, which is retried while the server is down.
+    _guard: Option<UncommittedLogin>,
+    step: ChangeStep,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChangeStep {
+    SignedIn,
+    /// Until the backend answers, it can have either password.
+    Requested,
+    Changed,
+}
+
 /// Signs in with saved backend mappings. Built once at startup; clones share
 /// the same services.
 #[derive(Clone)]
@@ -135,6 +152,135 @@ impl MappingAuthenticator {
             }
         }
         Ok(())
+    }
+
+    /// Change the password on every backend that shares the login password, then
+    /// locally. If a step fails, the backends get their previous password back.
+    /// Callers must first verify the local password; false means that it was
+    /// changed in the meantime.
+    pub(crate) async fn change_password(
+        &self,
+        user: &LocalUser,
+        servers: &ServerStorageService,
+        current: &Password,
+        new: &Password,
+    ) -> Result<bool, MappingAuthenticationError> {
+        self.prepare_password_change(&user.id, servers, current)
+            .await?;
+        let users = &self.authorization;
+        let mut own = users.list_server_mappings(&user.id).await?;
+        own.retain(|own| users.uses_password(user, own, own.auth.username(), current));
+        // Other users can have linked the same backend accounts.
+        let mut mappings = Vec::new();
+        for own in &own {
+            let shared = users.mappings_with_password(own.server_id, own.auth.username(), current);
+            mappings.extend(shared.await?);
+        }
+        // Automatic logins wait instead of trying the replaced password. The
+        // order keeps two changes from waiting for each other.
+        mappings.sort_unstable_by_key(|mapping| mapping.id);
+        let mut locks = Vec::with_capacity(mappings.len());
+        for mapping in &mappings {
+            locks.push(self.mapping_lock(mapping.id).await.lock_owned().await);
+        }
+
+        let mut accounts = Vec::with_capacity(own.len());
+        let result = async {
+            // Sign in everywhere before changing anything, so an unavailable
+            // server stops the change early.
+            for own in &own {
+                let server = servers.get_server_by_id(own.server_id).await?;
+                let server = server.ok_or(MappingAuthenticationError::MissingServer)?;
+                let account = self.start_password_change(server, own.auth.username(), current);
+                accounts.push(account.await?);
+            }
+            for account in &mut accounts {
+                account.step = ChangeStep::Requested;
+                let changed = account
+                    .client
+                    .change_password(current.as_str(), new.as_str());
+                changed.await?;
+                account.step = ChangeStep::Changed;
+            }
+            let credential = LocalCredential::from_password(new).await?;
+            let changed = users.replace_credential(user, current, new, &credential, &mappings);
+            Ok(changed.await?)
+        }
+        .await;
+        if !matches!(result, Ok(true)) {
+            for account in &accounts {
+                self.undo_password_change(account, &mappings, current, new)
+                    .await;
+            }
+        }
+        result
+    }
+
+    async fn start_password_change(
+        &self,
+        server: Server,
+        username: &str,
+        password: &Password,
+    ) -> Result<ChangingAccount, MappingAuthenticationError> {
+        let info = ClientInfo {
+            device_id: format!("jellyswarrm-password-{}", uuid::Uuid::new_v4()),
+            ..crate::config::CLIENT_INFO.clone()
+        };
+        let (url, transport) = (server.url.as_str(), self.transport.clone());
+        let client = JellyfinClient::new_with_client(url, info.clone(), transport)?;
+        let login = self.authenticate_password(&server, username, password, info);
+        let login = login.await?;
+        client.with_token(login.response.access_token).await;
+        Ok(ChangingAccount {
+            server,
+            client,
+            _guard: login.guard,
+            step: ChangeStep::SignedIn,
+        })
+    }
+
+    /// Give a backend account its previous password back. Where that fails, the
+    /// mappings get the new one, so that they keep working.
+    async fn undo_password_change(
+        &self,
+        account: &ChangingAccount,
+        mappings: &[ServerMapping],
+        current: &Password,
+        new: &Password,
+    ) {
+        use jellyfin_api::error::Error::Forbidden;
+        if account.step == ChangeStep::SignedIn {
+            return;
+        }
+        let client = &account.client;
+        let restored = client.change_password(new.as_str(), current.as_str()).await;
+        let password = match &restored {
+            Ok(()) => current,
+            Err(_) if account.step == ChangeStep::Changed => new,
+            // The new password is wrong: the backend never accepted it.
+            Err(Forbidden) => return,
+            Err(_) => current,
+        };
+        if let Err(error) = &restored {
+            tracing::error!(
+                error = error as &dyn std::error::Error,
+                server = %account.server.name,
+                changed = account.step == ChangeStep::Changed,
+                "Could not restore the previous password"
+            );
+        }
+        let mut mappings = mappings.to_vec();
+        mappings.retain(|mapping| mapping.server_id == account.server.id);
+        let saved = self
+            .authorization
+            .save_backend_password(&mappings, password);
+        if let Err(error) = saved.await {
+            tracing::error!(
+                error = &error as &dyn std::error::Error,
+                server = %account.server.name,
+                "Could not save the password that the server has now"
+            );
+        }
     }
 
     /// Sign in with a name and password.

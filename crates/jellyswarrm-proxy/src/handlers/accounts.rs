@@ -23,12 +23,13 @@ use crate::{
         service::{LocalCredential, LocalUser, ServerMapping},
         UserAuthorizationService,
     },
-    domain::security::Password,
+    domain::{security::Password, user_id::UserId},
     error::ApplicationError,
     protocol::{
         authorization::Authorization,
         models::{
-            AuthenticateRequest, AuthenticateResponse, PublicUser, SyncPlayUserAccessType, User,
+            AuthenticateRequest, AuthenticateResponse, ChangePasswordRequest, PublicUser,
+            SyncPlayUserAccessType, User,
         },
     },
     request::{caller::AuthorizedTarget, ClientRequest, LoginUser},
@@ -108,6 +109,51 @@ async fn caller_profile(
 fn normalize_user_path(request: &mut reqwest::Request, user_id: &str) {
     request.url_mut().set_path(&format!("/Users/{user_id}"));
     request.url_mut().set_query(None);
+}
+
+#[derive(Deserialize)]
+pub(crate) struct PasswordOwner {
+    #[serde(rename = "userId", alias = "UserId")]
+    user_id: Option<UserId>,
+}
+
+/// `POST /Users/Password`, for the caller on their backends and locally. Clients
+/// name the user in the query, older ones in the path.
+pub(crate) async fn change_password(
+    State(state): State<Services>,
+    LoginUser(user): LoginUser,
+    path: Option<Path<UserId>>,
+    Query(query): Query<PasswordOwner>,
+    Json(payload): Json<ChangePasswordRequest>,
+) -> Result<StatusCode, ApplicationError> {
+    let owner = path.map(|Path(id)| id).or(query.user_id);
+    let [current, new] = [payload.current_pw, payload.new_pw]
+        .map(|password| password.unwrap_or_else(|| Password::from("")));
+    // A reset would drop the password without checking the current one.
+    if owner.is_some_and(|id| id != user.id)
+        || payload.reset_password
+        || !user.local_credential.verify_async(&current).await?
+    {
+        return Err(ApplicationError::AccessDenied);
+    }
+    // Detached: a client that disconnects must not leave the change half done.
+    let change = tokio::spawn(async move {
+        let servers = &state.server_storage;
+        let authenticator = &state.mapping_authenticator;
+        authenticator
+            .change_password(&user, servers, &current, &new)
+            .await
+    });
+    match change.await.map_err(ApplicationError::internal)? {
+        Ok(true) => Ok(StatusCode::NO_CONTENT),
+        Ok(false) => Err(ApplicationError::AccessDenied),
+        Err(MappingAuthenticationError::Storage(error)) => Err(error.into()),
+        Err(error) => {
+            let error = &error as &dyn std::error::Error;
+            warn!(error, "A mapped server did not change the password");
+            Err(ApplicationError::Unavailable)
+        }
+    }
 }
 
 /// Once one server accepted a login, how long it still waits for the others.

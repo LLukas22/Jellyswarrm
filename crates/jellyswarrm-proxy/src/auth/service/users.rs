@@ -301,18 +301,21 @@ impl UserAuthorizationService {
             return Ok(false);
         }
         let credential = LocalCredential::from_password(new_password).await?;
-        self.replace_credential(&user, old_password, &credential)
+        self.replace_credential(&user, old_password, new_password, &credential, &[])
             .await
     }
 
     /// Unless another writer replaced the credential of `user` meanwhile.
-    pub(super) async fn replace_credential(
+    /// The backend accounts of `mappings` already have the new password.
+    pub(crate) async fn replace_credential(
         &self,
         user: &LocalUser,
         old_password: &Password,
+        new_password: &Password,
         credential: &LocalCredential,
+        mappings: &[ServerMapping],
     ) -> Result<bool, sqlx::Error> {
-        let _changed = super::AuthChange;
+        let changed = super::AuthChange;
         let mut transaction = self.pool.begin().await?;
         let updated = sqlx::query(
             "UPDATE users
@@ -331,13 +334,13 @@ impl UserAuthorizationService {
             return Ok(false);
         }
         // Old mappings may be readable only with the password that goes away.
-        let mappings: Vec<ServerMapping> = sqlx::query_as(
+        let legacy: Vec<ServerMapping> = sqlx::query_as(
             "SELECT * FROM server_mappings WHERE user_id = ? AND credential_format = 'legacy'",
         )
         .bind(&user.id)
         .fetch_all(&mut *transaction)
         .await?;
-        for mapping in mappings {
+        for mapping in legacy {
             let saved = self.decrypt_mapping(user, &mapping, Some(old_password))?;
             if !saved.certain {
                 return Err(sqlx::Error::Protocol(format!(
@@ -348,7 +351,13 @@ impl UserAuthorizationService {
             self.upgrade_mapping(&mut *transaction, &mapping, &saved.secret)
                 .await?;
         }
+        self.replace_backend_password(&mut transaction, mappings, new_password)
+            .await?;
         transaction.commit().await?;
+        drop(changed);
+        if !mappings.is_empty() {
+            self.announce_ended_sessions(mappings);
+        }
         Ok(true)
     }
 
