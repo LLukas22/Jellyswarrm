@@ -306,8 +306,7 @@ async fn owner_plan(
         return Ok(CatalogPlan::SingleServer);
     };
     let library = mapping.original_media_id.as_str();
-    if !state.catalog_snapshots.caching_enabled()
-        || !scope.allows(mapping.server_id)
+    if !scope.allows(mapping.server_id)
         || !(query.endpoint() == CatalogEndpoint::Items || query.is_search_directory())
         || !state
             .virtual_library_service

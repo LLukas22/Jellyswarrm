@@ -1,9 +1,5 @@
 //! Answer a listing from the copies instead of asking its backend.
-use std::{
-    collections::HashMap,
-    sync::{atomic::Ordering, Arc},
-    time::Duration,
-};
+use std::{collections::HashMap, sync::Arc};
 
 use jellyswarrm_index::{
     access::{CopyKey, Source},
@@ -20,10 +16,6 @@ use crate::{
     servers::Server,
     services::Services,
 };
-
-/// How long a read waits for a copy that is on its way. After that it asks
-/// the backend itself, rather than make a client wait for a whole library.
-const PATIENCE: Duration = Duration::from_secs(30);
 
 /// A listing that the copies hold completely, for one account.
 pub(crate) struct Found {
@@ -70,7 +62,8 @@ impl Found {
 
 impl Indexer {
     /// The listing `url` from `server` for `session`, if the copies hold all of
-    /// it. `library` is the backend's ID of the parent.
+    /// it. Waits for a library that is being read, after a change of the access.
+    /// `library` is the backend's ID of the parent.
     pub(crate) async fn find(
         &self,
         state: &Services,
@@ -86,16 +79,12 @@ impl Indexer {
         if users.any(|user| !own.contains(&normalize_media_id(&user))) {
             return None;
         }
-        let backend = self.backend(server)?;
         let question = Question::parse(url, library)?;
-        if backend.shape != shape(state, server).await {
+        let followed = self.account(session, server, true)?;
+        if followed.backend.shape != shape(state, server).await {
             return None;
         }
-        let account = backend.account(session);
-        let followed = Followed { backend, account };
-        tokio::time::timeout(PATIENCE, followed.find(Arc::new(question)))
-            .await
-            .ok()?
+        followed.find(Arc::new(question)).await
     }
 }
 
@@ -163,7 +152,7 @@ impl Followed {
         let mut progress = self.backend.progress.subscribe();
         loop {
             progress.borrow_and_update();
-            if self.backend.retired.load(Ordering::Acquire) {
+            if self.is_gone() {
                 return None;
             }
             if self.account.is_planned() && !self.backend.is_behind(&self.account) {

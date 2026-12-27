@@ -37,6 +37,7 @@ use crate::{
     libraries::service::VirtualLibraryAccessScope,
     protocol::url::{has_query_key, remove_query},
     request::{body::BodyClaims, caller::*, route::Route},
+    response::starting,
     servers::Server,
     services::Services,
 };
@@ -65,6 +66,20 @@ pub(crate) async fn analyze(
     }
     request.extensions_mut().insert(incoming);
     next.run(request).await
+}
+
+/// Nobody gets half an answer: clients wait until all servers that are online
+/// were read, as they do while Jellyfin starts. The management pages do not.
+pub(crate) async fn await_index(
+    State(state): State<Services>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if state.indexer.is_ready() {
+        next.run(request).await
+    } else {
+        starting()
+    }
 }
 
 impl Incoming {
@@ -198,7 +213,8 @@ impl ClientRequest {
 }
 
 /// The caller's healthy backend sessions and full mapped access scope. Mapped
-/// servers stay in scope while offline or awaiting a key's first login.
+/// servers stay in scope while offline, awaiting a key's first login, or being
+/// read for the first time.
 async fn backend_sessions(
     state: &Services,
     user: &LocalUser,
@@ -226,10 +242,19 @@ async fn backend_sessions(
         sessions = users.sessions(&user.id, Some(login_id)).await?;
     }
     let mut healthy = Vec::with_capacity(sessions.len());
+    let mut unread = false;
     for (session, server) in sessions {
-        if state.server_storage.is_online(server.id).await {
-            healthy.push((session, server));
+        if !state.server_storage.is_online(server.id).await {
+            continue;
         }
+        if state.indexer.admits(&session, &server).await {
+            healthy.push((session, server));
+        } else {
+            unread = true;
+        }
+    }
+    if unread && healthy.is_empty() {
+        return Err(ApplicationError::Unavailable);
     }
     let scope = VirtualLibraryAccessScope::new(&user.id, mapped.iter().map(|server| server.id));
     Ok((healthy, scope))

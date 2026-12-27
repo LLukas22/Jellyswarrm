@@ -209,13 +209,16 @@ async fn map_other(f: &Fixture, server: usize) {
 // --- Index hit versus miss --------------------------------------------------
 
 #[tokio::test]
-async fn counts_use_covered_inventory_and_otherwise_ask_one_backend_once() {
+async fn counts_use_covered_inventory_and_otherwise_ask_every_backend_once() {
     let f = movies().await;
-    mount(&f, 0, "/Items/Counts", document(json!({"MovieCount": 7}))).await;
-    let ask = ["0 GET /Items/Counts"];
+    for (server, count) in [(0, 7), (1, 5)] {
+        let counts = document(json!({"MovieCount": count}));
+        mount(&f, server, "/Items/Counts", counts).await;
+    }
+    let ask = ["0 GET /Items/Counts", "1 GET /Items/Counts"];
     // No inventory yet. The fallback does not build one.
     for _ in 0..2 {
-        assert_eq!(miss(&f, "/Items/Counts", &ask).await["MovieCount"], 7);
+        assert_eq!(miss(&f, "/Items/Counts", &ask).await["MovieCount"], 12);
     }
     index(&f, INVENTORY).await;
     for route in ["/Items/Counts", "/Items/Counts?IsFavorite=true"] {
@@ -227,11 +230,11 @@ async fn counts_use_covered_inventory_and_otherwise_ask_one_backend_once() {
     );
     // The index does not implement this option, whatever it means.
     assert_eq!(
-        miss(&f, "/Items/Counts?Future=1", &ask).await["MovieCount"],
+        miss(&f, "/Items/Counts?Future=1", &ask[..1]).await["MovieCount"],
         7
     );
     f.state.catalog_snapshots.invalidate_viewer(&f.user.id);
-    assert_eq!(miss(&f, "/Items/Counts", &ask).await["MovieCount"], 7);
+    assert_eq!(miss(&f, "/Items/Counts", &ask).await["MovieCount"], 12);
 }
 
 /// The item route receives spellings that the route table does not list. Its
@@ -721,7 +724,8 @@ async fn alias_contract(prefix: Option<&str>) {
     assert_eq!(hit(&f, &groups[3][0]).await["ItemId"], *id);
     assert_eq!(hit(&f, &groups[5][0]).await["Items"][0]["Id"], *id);
 
-    // The same spellings also miss alike: one request to one backend.
+    // The same spellings also miss alike: one request to one backend. Only
+    // counts are those of all.
     Mock::given(wiremock::matchers::any())
         .respond_with(document(json!({"MovieCount": 7})))
         .with_priority(9)
@@ -731,7 +735,8 @@ async fn alias_contract(prefix: Option<&str>) {
     for alias in groups[..5].iter().flatten() {
         let (reply, requests) = send(&f, get(&f, alias)).await;
         assert_eq!(reply.json()["MovieCount"], 7, "{alias}");
-        assert_eq!(requests.len(), 1, "{alias}: {requests:?}");
+        let asked = if groups[0].contains(alias) { 2 } else { 1 };
+        assert_eq!(requests.len(), asked, "{alias}: {requests:?}");
         assert!(requests[0].starts_with("0 GET /"), "{alias}: {requests:?}");
         f.state.catalog_snapshots.invalidate_viewer(&f.user.id);
     }
@@ -916,7 +921,8 @@ async fn other_methods_on_locally_readable_paths_reach_the_backend_unchanged() {
     hit(&f, "/Items/Counts").await;
     send(&f, f.request(Method::POST, "/Items/Counts", &f.user, "tv")).await;
     mount(&f, 0, "/Items/Counts", document(json!({"MovieCount": 7}))).await;
-    miss(&f, "/Items/Counts", &["0 GET /Items/Counts"]).await;
+    let ask = ["0 GET /Items/Counts", "1 GET /Items/Counts"];
+    miss(&f, "/Items/Counts", &ask).await;
 }
 
 #[tokio::test]

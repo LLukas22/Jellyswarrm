@@ -2,7 +2,7 @@
 //! request may read. AppConfig remains the persisted/backwards-compatible file envelope.
 use super::{
     AppConfig, DebugUser, PreconfiguredServer, SessionKey, UrlSegment, CATALOG_CACHE_FRESH_SECS,
-    CATALOG_CACHE_MAX_AGE_SECS,
+    CATALOG_CACHE_MAX_AGE_SECS, MIN_CATALOG_CACHE_MB,
 };
 use crate::domain::security::Password;
 
@@ -38,8 +38,8 @@ pub(crate) struct StartupConfig {
     preserve_upstream_device_ids: bool,
 }
 
-/// Catalog snapshot cache limits. The cache is built once at startup, so
-/// changes take effect after a restart.
+/// Limits of the listings built from the library index, which is always there.
+/// The cache is built once at startup, so changes take effect after a restart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CatalogCacheSettings {
     pub(crate) max_bytes: u64,
@@ -72,8 +72,9 @@ impl From<&AppConfig> for CatalogCacheSettings {
             config.catalog_cache_max_age_secs,
             CATALOG_CACHE_MAX_AGE_SECS,
         );
+        let size = config.catalog_cache_size_mb.max(MIN_CATALOG_CACHE_MB);
         Self {
-            max_bytes: config.catalog_cache_size_mb.saturating_mul(1024 * 1024),
+            max_bytes: size.saturating_mul(1024 * 1024),
             disk_bytes: config.catalog_cache_disk_mb.saturating_mul(1024 * 1024),
             fresh_for,
             max_age: max_age.max(fresh_for),

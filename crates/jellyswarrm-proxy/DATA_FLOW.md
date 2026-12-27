@@ -32,9 +32,17 @@ flowchart TD
 3. **Keep a copy** in memory and on disk, with virtual IDs and without anything a user
    watched. Only complete copies are saved to disk.
 
-After startup only one account per server reads, with a saved login if nobody is signed
-in. If that login ends, another one takes over. Other groups follow when one of their
-users starts browsing. Home rows alone do not count.
+**This happens at startup, before anybody signs in.** Every group is read with the saved
+login of one of its linked accounts. If that login ends, another one takes over. A group
+without a usable login is read once one of its users signs in.
+
+**Until the servers that are online were read, clients get "503 Service Unavailable".**
+The management pages and health checks already work. An offline server does not hold up
+the start. A server that comes back or is added later, or an account that is linked
+later, shows up once all of its libraries were read. Nobody sees half a library.
+
+The index cannot be turned off, so it has to stay small: an item that is the same in
+several copies and listings is held once.
 
 ## 2. Building listings
 
@@ -45,19 +53,24 @@ users starts browsing. Home rows alone do not count.
 3. Find copies of the same title and show them as one. A show or season then counts the
    episodes of all servers, each of them once.
 
-Another user gets the same listing if theirs would be identical. Common listings of
-users who browsed in the last ten minutes are rebuilt in the background after a change.
+Another user gets the same listing if theirs would be identical. Nothing is built ahead
+of time. A home row, filter, count or search first builds the complete listing that can
+answer it, so the next ones find it.
 
 **What a user watched** is loaded only for the items on the page. Filters and sorting
 that depend on it, such as "unplayed", load the full history first, because a part of
 it could give wrong results. Latest does too for users who hide what they have played,
-which is Jellyfin's default. Next Up of several servers does as well: each only
-knows what is next among the episodes it has. If a client wants fields that the
+which is Jellyfin's default. Home rows do not wait for that: until the history is there,
+the servers are asked for the row, while the history is loaded in the background for the
+next request. Only Next Up of several servers waits, because each server only knows what
+is next among the episodes it has. If a client wants fields that the
 copies lack, they still decide which episodes are next, and the servers are only
 asked for these.
 
-If copies that were listed apart turn out to be one title, listings from before
-are built again.
+Seasons and episodes are matched by their show. So the first listing that can contain
+them waits for the listing of everything, which finds out what is the same title. This
+is remembered in the database. If copies that were listed apart turn out to be one
+title, listings from before are built again.
 
 ## 3. Answering a read
 
@@ -70,9 +83,10 @@ also answers its seasons, episodes, search, filters, counts, Latest and Next Up.
 | Not answered from listings | Instead |
 |---|---|
 | A field or option the listings lack | Ask the servers and merge the results |
+| Latest of all libraries at once | Ask the servers, because only Jellyfin knows how it groups them. Jellyfin Web asks per library. |
 | Item details | Always ask the owner, because Jellyfin returns more than a listing has |
 | Continue Watching or Next Up without current progress | Ask for the servers' own lists, only as much as needed. For Next Up, only shows that were started. |
-| Item counts before the copies are read, or with the cache turned off | Ask one server for its own, instead of reading every library |
+| Item counts while a server fails that the index needs | Add up what the servers count themselves |
 | Recommendations, playlist order, collections | Ask Jellyfin, which decides these |
 | Everything else | Pass it to the one server it belongs to |
 
@@ -81,8 +95,9 @@ Two rules keep this correct:
 - **Only a complete, unfiltered listing proves that a server lacks something.** A home
   row, search, filter or genre says nothing about the rest, so it must not remove
   anything from what is stored.
-- **Slow servers do not block a page for long.** It then shows the previous data, or
-  what the other servers returned.
+- **The answer does not depend on how fast a server is.** A page waits for every server it
+  needs, until the usual request timeout. If there is a complete page from before, it is
+  shown while a slow refresh goes on.
 
 ## 4. Playing and saving
 
@@ -110,12 +125,23 @@ nothing unless it hears of a change. Permissions are the exception.
 | Connection lost | Check regularly while the server is in use, and once when it is back, also which libraries there are. |
 | Restart | Load the shared copies from disk and ask only for changes. |
 
-A listing that was not rebuilt in the background is rebuilt at the next request. If that
-takes more than a second, or needs the servers, the previous one is served meanwhile. A
-listing that lacks a failed server is always rebuilt first once it is due.
+After a change, the next request rebuilds the listing. If there is a previous one, nobody
+waits long for that:
 
-The times and cache sizes are [settings](../../docs/config.md). With
-`catalog_cache_size_mb` at `0` there is no index, and all browsing goes to the servers.
+| Rebuilt from | The previous one is served after |
+|---|---|
+| The library index | 1 second |
+| The servers, because it is old | No wait |
+| The servers, because it lacks one of them, or what the user watched since | 5 seconds |
+
+The time counts from the start of the rebuild, so later requests do not wait again. The
+rebuild goes on in the background, and requests get the new listing once it is done. If it
+fails, a later request tries again. The only exception: while nobody can tell whether the
+user's permissions changed, no previous listing is served.
+
+Outdated listings that nobody asked for in ten minutes are dropped.
+
+The times and cache sizes are [settings](../../docs/config.md).
 
 ## Finding out what happened
 

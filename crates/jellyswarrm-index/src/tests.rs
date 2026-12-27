@@ -42,9 +42,24 @@ fn shared_access_keeps_private_sources_separate_and_rejects_unknown_permissions(
     assert!(first.has_same_access(&second));
     assert!(!first.uses(second.own()));
     assert!(libraries.for_account("third", restricted).is_none());
-    let (films, _) = libraries.shared().next().unwrap();
-    assert!(first.may_read(allowed, &films));
-    assert!(!first.may_read(restricted, &films));
+}
+
+#[test]
+fn a_view_extends_another_only_with_the_same_access() {
+    let view = |policy: Value, ids: &[&str]| {
+        let settings = settings(policy);
+        let folders = ids.iter();
+        let folders = folders.map(|id| json!({"Id": id, "Type": "CollectionFolder"}));
+        let folders = serde_json::from_value(folders.collect()).unwrap();
+        let libraries = settings.access.libraries(folders);
+        libraries.for_account("viewer", settings).unwrap()
+    };
+    let films = view(json!({}), &["films"]);
+    let both = view(json!({}), &["films", "shows"]);
+    assert!(both.extends(&films));
+    assert!(!films.extends(&both));
+    let restricted = view(json!({"FutureRestriction": true}), &["films", "shows"]);
+    assert!(!restricted.extends(&films));
 }
 
 #[test]

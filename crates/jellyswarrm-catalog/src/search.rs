@@ -36,9 +36,6 @@ pub struct SearchScope {
     pub separate_copies: bool,
     has_parent: bool,
     complete_links: bool,
-    /// A typed listing that includes every leaf kind of its libraries, so it
-    /// also covers their untyped Latest feed.
-    pub library_feed: bool,
     kinds: Vec<String>,
     fields: Vec<String>,
     image_limit: Option<usize>,
@@ -134,8 +131,8 @@ impl Filters {
 /// A read that an [`Index`] may answer. [`Self::new`] interprets the client
 /// query, the public fields narrow it further.
 pub struct SearchRequest {
-    /// Identifies a home row, whose positions the caller may remember.
-    pub home_key: Option<[u8; 32]>,
+    /// A row of the home screen.
+    pub is_home: bool,
     /// Follow relationships between items instead of listing all of them.
     pub selection: Option<Selection>,
     /// The search term has to be the whole name.
@@ -176,6 +173,7 @@ impl SearchRequest {
     /// `None` when the query uses an endpoint, option or order that the index
     /// does not implement. `fingerprint` turns the parameters that select
     /// items into [`ScopeKeys::items`]. It has to add the viewer and sources.
+    /// They are a query themselves, for all that this one can find.
     pub fn new(
         query: &CatalogQuery,
         viewer: &str,
@@ -343,8 +341,13 @@ impl SearchRequest {
             params.append_pair(&key, value);
         }
         exclusions.sort();
-        for exclusion in &exclusions {
-            params.append_pair("exclude", exclusion);
+        if !exclusions.is_empty() {
+            let excluded = if directory {
+                "excludepersontypes"
+            } else {
+                "excludeitemtypes"
+            };
+            params.append_pair(excluded, &exclusions.join(","));
         }
         if !directory && !recursive {
             return None;
@@ -355,7 +358,6 @@ impl SearchRequest {
             scope: SearchScope {
                 separate_copies: false,
                 has_parent: query.parent_id().is_some(),
-                library_feed: false,
                 complete_links: exclusions.is_empty(),
                 kinds,
                 fields,
@@ -364,7 +366,7 @@ impl SearchRequest {
                 missing,
                 sort,
             },
-            home_key: None,
+            is_home: false,
             selection: None,
             exact_name: false,
             upcoming_since: None,

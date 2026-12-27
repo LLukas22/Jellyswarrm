@@ -1,8 +1,5 @@
 //! Persist and revoke per-login backend credentials.
-use std::{
-    collections::HashMap,
-    time::{Duration, Instant},
-};
+use std::collections::HashMap;
 
 use super::*;
 use crate::{
@@ -72,6 +69,19 @@ impl UserAuthorizationService {
         .fetch_one(&self.pool)
         .await
     }
+    /// Put the logout of a token in use off for another hour.
+    pub(crate) async fn postpone_retirement(&self, id: i64) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE pending_upstream_logouts
+             SET created_at=unixepoch(), next_attempt=unixepoch()+3600
+             WHERE id=? AND attempts=0",
+        )
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     pub(crate) async fn release_retirement(&self, id: i64) -> Result<(), sqlx::Error> {
         let released = sqlx::query(
             "UPDATE pending_upstream_logouts SET next_attempt=0 WHERE id=? AND attempts=0",
@@ -350,17 +360,16 @@ impl UserAuthorizationService {
             .find(|(_, server)| server.id == server_id))
     }
 
-    /// Everybody's logins on one server and when each was last used, the most
-    /// recent first.
+    /// Everybody's logins on one server, the most recently used first.
     pub(crate) async fn sessions_on(
         &self,
         server_id: ServerId,
-    ) -> Result<Vec<(AuthorizationSession, Option<Instant>)>, sqlx::Error> {
+    ) -> Result<Vec<AuthorizationSession>, sqlx::Error> {
         let rows = sqlx::query(
             "SELECT
                  auth.user_id AS auth_user_id, auth.upstream_device_id, auth.jellyfin_token,
                  auth.original_user_id,
-                 l.client, l.device, l.device_id, l.version, unixepoch() - l.last_used_at AS idle
+                 l.client, l.device, l.device_id, l.version
              FROM login_sessions auth JOIN client_logins l ON l.id = auth.login_id
              JOIN server_mappings m ON m.id = auth.mapping_id
              WHERE m.server_id = ? AND (auth.expires_at IS NULL OR auth.expires_at > ?)
@@ -370,16 +379,7 @@ impl UserAuthorizationService {
         .bind(chrono::Utc::now())
         .fetch_all(&self.pool)
         .await?;
-        rows.iter()
-            .map(|row| {
-                let idle: i64 = row.try_get("idle")?;
-                let idle = Duration::from_secs(idle.max(0).unsigned_abs());
-                Ok((
-                    self.session_from_row(row)?,
-                    Instant::now().checked_sub(idle),
-                ))
-            })
-            .collect()
+        rows.iter().map(|row| self.session_from_row(row)).collect()
     }
 
     fn session_from_row(

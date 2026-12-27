@@ -1,15 +1,12 @@
 //! What a merged show, season or album is to the viewer. No single copy can tell:
 //! each server only counts the episodes it has itself.
-use std::{collections::HashMap, hash::Hash, time::Duration};
+use std::collections::HashMap;
 
 use futures_util::future::join_all;
 use jellyswarrm_index::{Contents, Counts};
-use jellyswarrm_media::{ItemId, MediaItem, Playback, UserData};
+use jellyswarrm_media::{ItemId, MediaItem, Playback, UserData, VirtualItemId};
 
 use crate::{media::storage::MappedMember, request::caller::RequestContext, services::Services};
-
-/// Wait this long for the index before showing what the preferred copy says.
-const WITHIN: Duration = Duration::from_secs(2);
 
 /// Complete `item`, which is one of `copies`, with what the index knows of all.
 pub(crate) async fn complete_folder(
@@ -28,9 +25,7 @@ pub(crate) async fn complete_folder(
         let id = copy.mapping.original_media_id.as_str();
         account.held(state, id).await
     });
-    let Ok(held) = tokio::time::timeout(WITHIN, join_all(held)).await else {
-        return;
-    };
+    let held = join_all(held).await;
     let states = held.iter().flatten().filter_map(|held| held.state.as_ref());
     if let Some(data) = &mut item.user_data {
         for state in states {
@@ -44,13 +39,13 @@ pub(crate) async fn complete_folder(
 }
 
 /// What the servers that the caller can reach have together of merged shows and
-/// seasons, by the key that all `copies` of one have. Left out are those that the
+/// seasons, by the ID that all `copies` of one have. Left out are those that the
 /// index does not know completely.
-pub(crate) async fn count_shows<K: Clone + Eq + Hash>(
+pub(crate) async fn count_shows(
     state: &Services,
     context: &RequestContext,
-    copies: &[(K, MappedMember)],
-) -> HashMap<K, Counts> {
+    copies: &[(VirtualItemId, MappedMember)],
+) -> HashMap<VirtualItemId, Counts> {
     let mut servers = HashMap::<_, (_, Vec<_>)>::new();
     for (number, (_, copy)) in copies.iter().enumerate() {
         let server = servers.entry(copy.server.id);
@@ -68,10 +63,8 @@ pub(crate) async fn count_shows<K: Clone + Eq + Hash>(
         };
         Some((numbers, contents.unwrap_or_default()))
     });
-    let Ok(servers) = tokio::time::timeout(WITHIN, join_all(servers)).await else {
-        return HashMap::new();
-    };
-    let mut held = HashMap::<K, Option<Vec<Contents>>>::new();
+    let servers = join_all(servers).await;
+    let mut held = HashMap::<VirtualItemId, Option<Vec<Contents>>>::new();
     for (numbers, mut contents) in servers.into_iter().flatten() {
         for number in numbers {
             let show = held.entry(copies[number].0.clone());

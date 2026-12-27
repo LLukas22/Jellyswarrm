@@ -11,12 +11,12 @@ mod build;
 mod episode_queue;
 mod fetch;
 mod filters;
+pub(crate) mod inventory;
 mod item_lookup;
 mod library_root;
 mod media_reconciliation;
 mod merge;
 mod postprocessing;
-pub(crate) mod prepare;
 pub(crate) mod read;
 #[cfg(test)]
 mod reliability_tests;
@@ -109,6 +109,17 @@ pub(crate) mod as_json {
             home: None,
         };
         get_merged(state, preprocessed, targets, skipped, combine).await
+    }
+
+    /// Like a listing that searches use, whatever the settings for browsing are.
+    pub(crate) async fn get_search_inventory(state: &Services, request: ClientRequest) {
+        let query = request.catalog_query();
+        let plan = sources::resolve_plan(state, &request, &query, true).await;
+        let Ok(sources::CatalogPlan::Listing(sources)) = plan else {
+            panic!("no listing");
+        };
+        let listing = read::serve_listing(state, request, query, sources).await;
+        listing.unwrap();
     }
 
     async fn get_merged(

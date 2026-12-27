@@ -12,6 +12,7 @@ use crate::{
         temporary_login::{backend_client, TemporaryLogin},
     },
     domain::security::{EncryptedPassword, EncryptionError, Password},
+    error::ApplicationError,
     protocol::{
         authorization::Authorization,
         caller::Device,
@@ -53,6 +54,15 @@ pub(crate) struct MappingLogin {
 pub(crate) struct UncommittedLogin {
     authorization: Arc<UserAuthorizationService>,
     pub(crate) retirement_id: i64,
+}
+impl UncommittedLogin {
+    /// Keep a login that belongs to no client signed in. Without this it ends
+    /// after an hour, also if the proxy is killed.
+    pub(crate) async fn stay_signed_in(&self) -> Result<(), sqlx::Error> {
+        self.authorization
+            .postpone_retirement(self.retirement_id)
+            .await
+    }
 }
 impl Drop for UncommittedLogin {
     fn drop(&mut self) {
@@ -381,11 +391,11 @@ impl MappingAuthenticator {
             device = users.upstream_login_device(&device);
         }
         let info = device.client_info();
-        let Some(login) = self
-            .automatic_login(user, &server, &mapping, info, login_id)
-            .await?
-        else {
-            return Ok(());
+        let login = self.automatic_login(user, &server, &mapping, info, login_id);
+        let login = match login.await {
+            Ok(Some(login)) => login,
+            Err(MappingAuthenticationError::Storage(error)) => return Err(error),
+            Ok(None) | Err(_) => return Ok(()),
         };
         let backend = BackendLogin {
             server,
@@ -398,6 +408,7 @@ impl MappingAuthenticator {
         Ok(())
     }
 
+    /// `None` if the backend refused the saved login, or it failed before.
     async fn automatic_login(
         &self,
         user: &LocalUser,
@@ -405,7 +416,7 @@ impl MappingAuthenticator {
         mapping: &ServerMapping,
         info: ClientInfo,
         login_id: i64,
-    ) -> Result<Option<MappingLogin>, sqlx::Error> {
+    ) -> Result<Option<MappingLogin>, MappingAuthenticationError> {
         let mapping_id = mapping.id;
         let attempt = (login_id, mapping_id, mapping.updated_at);
         if self.failed_bindings.contains_key(&attempt) {
@@ -416,7 +427,7 @@ impl MappingAuthenticator {
             .await
         {
             Ok(login) => Ok(Some(login)),
-            Err(MappingAuthenticationError::Storage(error)) => Err(error),
+            Err(error @ MappingAuthenticationError::Storage(_)) => Err(error),
             Err(MappingAuthenticationError::Backend(
                 jellyfin_api::error::Error::AuthenticationFailed(_),
             )) => {
@@ -438,21 +449,22 @@ impl MappingAuthenticator {
                 }
                 Ok(None)
             }
-            Err(_) => {
+            Err(error) => {
                 self.failed_bindings.insert(attempt, ()).await;
-                Ok(None)
+                Err(error)
             }
         }
     }
 
     /// The catalog owns its temporary Jellyfin login. Never mint a proxy login
     /// or share the device ID (and therefore logout) of an interactive player.
+    /// An error means that others would not get in now either.
     pub(crate) async fn index_login(
         &self,
         user: &LocalUser,
         server: &Server,
         mapping: &ServerMapping,
-    ) -> Result<Option<(AuthorizationSession, Option<UncommittedLogin>)>, sqlx::Error> {
+    ) -> Result<Option<(AuthorizationSession, Option<UncommittedLogin>)>, ApplicationError> {
         let lock = self.mapping_lock(mapping.id).await;
         let _guard = lock.lock().await;
         let current = sqlx::query_as::<_, ServerMapping>(
@@ -470,11 +482,16 @@ impl MappingAuthenticator {
             },
             ..crate::config::CLIENT_INFO.clone()
         };
-        let Some(login) = self
-            .automatic_login(user, server, mapping, info.clone(), 0)
-            .await?
-        else {
-            return Ok(None);
+        let login = self.automatic_login(user, server, mapping, info.clone(), 0);
+        let login = match login.await {
+            Ok(Some(login)) => login,
+            Err(MappingAuthenticationError::Storage(error)) => return Err(error.into()),
+            Err(MappingAuthenticationError::Backend(jellyfin_api::error::Error::Network(
+                error,
+            ))) => {
+                return Err(ApplicationError::transport(error));
+            }
+            Ok(None) | Err(_) => return Ok(None),
         };
         let session = AuthorizationSession {
             user_id: user.id.clone(),

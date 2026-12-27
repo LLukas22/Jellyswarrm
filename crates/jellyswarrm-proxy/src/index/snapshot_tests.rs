@@ -40,6 +40,7 @@ async fn a_mutation_fences_inflight_builds_without_invalidating_another_viewer()
             serde_json::json!({"Items": [{"Id": name}], "TotalRecordCount": 1, "StartIndex": 0})
                 .into(),
         report: crate::index::report::CatalogReport::new(Vec::new(), 0),
+        matches: None,
     };
     let _ = other
         .serve(&state, async move { Ok(value("other")) })

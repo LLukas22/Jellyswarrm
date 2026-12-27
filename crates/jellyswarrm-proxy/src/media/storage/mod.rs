@@ -1,7 +1,10 @@
 //! Own persisted media storage, its caches, and narrow mapping/version/inventory exports.
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 
@@ -56,6 +59,8 @@ pub(crate) struct MediaStorageService {
     source_routes: EpochCache<(i64, String), Option<MediaMapping>>,
     episode_series: EpochCache<(String, String), Option<String>>,
     detail_routes: EpochCache<(String, String), Option<(MediaVersionGroup, MediaMapping)>>,
+    /// How often items that were stored apart turned out to be one title.
+    matches: Arc<AtomicU64>,
 }
 
 #[derive(Debug, Default)]
@@ -101,7 +106,13 @@ impl MediaStorageService {
             source_routes: EpochCache::new(VERSION_DOMAINS, 50_000, IDLE),
             episode_series: EpochCache::new(VERSION_DOMAINS, 50_000, IDLE),
             detail_routes: EpochCache::new(VERSION_DOMAINS, 50_000, IDLE),
+            matches: Arc::default(),
         }
+    }
+
+    /// Changes when listings from before can show copies of one title side by side.
+    pub(crate) fn matches(&self) -> u64 {
+        self.matches.load(Ordering::Acquire)
     }
 
     /// Call after a committed write to version, alias, sighting or route rows.

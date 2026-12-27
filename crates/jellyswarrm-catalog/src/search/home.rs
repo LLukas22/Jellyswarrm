@@ -63,7 +63,7 @@ impl Index<'_> {
         request: &SearchRequest,
         page: Pagination,
     ) -> Option<(Vec<usize>, usize)> {
-        if request.home_key.is_none()
+        if !request.is_home
             || !request.excluded_kinds.is_empty()
             || request.upcoming_since.is_some()
             || request.exact_name

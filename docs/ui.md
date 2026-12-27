@@ -76,7 +76,7 @@ Counts and titles come from the local index, so they need no scan. Whenever Jell
 
 The index does not hold file sizes or video formats. Choose **Scan hosts** to read them. They are stored only for these pages. Media added since the last scan counts as a file without a size until the next one. If a scan fails, the previous one stays visible. A page that does not arrive in time is asked for again in smaller parts. A library that changes while it is read is still counted, each item once, and the host shows **Library changed during scan**; scan again for exact figures.
 
-A scan signs in with the host’s saved admin account, or else with the accounts your users linked to that host. Without an admin account, libraries hidden from all linked users are missing from the figures, and the host shows **Scanned via linked users**. An admin scan adds those libraries too. A host with an admin account but no linked user is filled in by the scan alone, as is every host when the catalog cache is turned off.
+A scan signs in with the host’s saved admin account, or else with the accounts your users linked to that host. Without an admin account, libraries hidden from all linked users are missing from the figures, and the host shows **Scanned via linked users**. An admin scan adds those libraries too. A host with an admin account but no linked user is filled in by the scan alone.
 
 While a scan runs, Overview shows a progress bar for each host with the library being read. The scan continues if you leave the page, and each host’s results are saved as soon as it finishes. Up to three hosts are scanned at a time.
 

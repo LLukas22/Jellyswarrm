@@ -16,7 +16,7 @@ use crate::{
     index::{
         read::page,
         request_policy::CatalogRequestPolicy,
-        snapshots::{Follows, Snapshot, ViewerRevisions, Wanted, SHARED_TOKEN},
+        snapshots::{Follows, ViewerRevisions, Wanted, SHARED_TOKEN},
         sources::{CatalogFetchTarget, Sources},
     },
     indexer::{Followed, Topic},
@@ -32,10 +32,11 @@ const MAX_REFRESHED_PAGE: usize = 300;
 /// The same limit for searches, which come with larger pages.
 const MAX_REFRESHED_SEARCH_PAGE: usize = 800;
 
-/// Only regular browsing starts library scans. It also loads personal history, as
-/// does Next Up of several servers.
+/// Only regular browsing loads personal history, as does Next Up of several
+/// servers.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ReadMode {
+    /// For [`crate::index::inventory`].
     Prepare,
     Home,
     Browse,
@@ -47,6 +48,8 @@ pub(in crate::index) struct IndexQuery {
     pub(super) search: Option<SearchRequest>,
     pub(super) token: Option<String>,
     pub(super) user_data_revision: u64,
+    /// See [`Wanted::matches`].
+    pub(super) matches: u64,
     /// Looks up the user data that a served page lacks or, if `refresh`, all of
     /// it. `None` for listings that depend on it.
     pub(super) lookup: Option<ClientRequest>,
@@ -56,23 +59,19 @@ pub(in crate::index) struct IndexQuery {
     /// The client did not decline user data.
     pub(super) wants_user_data: bool,
     pub(super) mode: ReadMode,
+    /// The listing that has everything the query can select, to be built if no
+    /// other one covers it. See [`crate::index::inventory`].
+    pub(super) inventory: Option<String>,
+    /// The accounts of the sources, unless the indexer lacks one.
+    pub(super) accounts: Option<Arc<[Followed]>>,
 }
 
 impl IndexQuery {
-    /// Hash the original feed before projection loses options like GroupItems
-    /// and NextUpDateCutoff. The identity excludes tokens and includes paging.
-    pub(super) fn home_window(&mut self, query: &CatalogQuery) {
+    pub(super) fn is_home_row(&mut self) {
         if let Some(search) = &mut self.search {
-            if search
-                .page
-                .limit
-                .is_some_and(|n| n <= MAX_BOUNDED_ROW_LIMIT)
-                && search.scope.sort != SortPolicy::Random
-            {
-                // Latest of the same view can come with or without what was played.
-                let identity = (query.metadata_identity(), search.uses_user_data());
-                search.home_key = Some(Sha256::digest(format!("{identity:?}")).into());
-            }
+            let limit = search.page.limit;
+            search.is_home = limit.is_some_and(|n| n <= MAX_BOUNDED_ROW_LIMIT)
+                && search.scope.sort != SortPolicy::Random;
         }
     }
 }
@@ -83,8 +82,6 @@ pub(in crate::index) struct ListingPlan {
     pub(super) index: IndexQuery,
     /// `None` when the listing is built for this request alone.
     pub(super) snapshot: Option<Wanted>,
-    /// A bounded row may use the inventory already built for later pages.
-    pub(super) reuse: Option<Arc<Snapshot>>,
     /// The requested page. A windowed snapshot already contains just this page.
     pub(super) page: Pagination,
     pub(super) viewer: String,
@@ -106,14 +103,8 @@ impl ListingPlan {
             .await
             .listing(query, &policy);
         if let Some(wanted) = plan.snapshot.as_ref() {
-            if !wanted.windowed && plan.reuse.is_none() {
+            if !wanted.windowed {
                 policy.materialize();
-            }
-            if wanted.windowed
-                && wanted.current_user_data
-                && state.catalog_snapshots.cached(&wanted.key).is_none()
-            {
-                policy.cold_feed = Some(wanted.build_key());
             }
         }
         policy.only_indexed = plan.index.mode == ReadMode::Prepare;
@@ -140,11 +131,9 @@ impl ListingPlan {
 
     /// Whether the build produces a full snapshot rather than a bounded row.
     pub(super) fn is_materialized(&self) -> bool {
-        self.reuse.is_none()
-            && self
-                .snapshot
-                .as_ref()
-                .is_some_and(|wanted| !wanted.freshness.bounded)
+        self.snapshot
+            .as_ref()
+            .is_some_and(|wanted| !wanted.freshness.bounded)
     }
 }
 
@@ -160,6 +149,7 @@ pub(in crate::index) struct Planner<'a> {
     /// The accounts of the sources, unless the indexer lacks one.
     accounts: Option<Arc<[Followed]>>,
     revisions: ViewerRevisions,
+    matches: u64,
     outage: u64,
     /// The viewer has a server that this request cannot use.
     missing_server: bool,
@@ -198,7 +188,7 @@ impl<'a> Planner<'a> {
         };
         let account = |target: &CatalogFetchTarget| {
             let indexer = &state.indexer;
-            indexer.account(&target.session, &target.server, mode == ReadMode::Browse)
+            indexer.account(&target.session, &target.server, true)
         };
         let accounts: Vec<_> = targets.iter().map(account).collect();
         let revisions = snapshots.observe(&viewer, accounts.iter().flatten());
@@ -254,6 +244,7 @@ impl<'a> Planner<'a> {
             viewer,
             accounts,
             revisions,
+            matches: state.media_storage.matches(),
             outage,
             missing_server,
             deduplicate,
@@ -277,14 +268,18 @@ impl<'a> Planner<'a> {
         scope: &str,
         user_data_revision: u64,
     ) -> IndexQuery {
+        let mut inventory = None;
         IndexQuery {
-            search: self.search(query, sort, scope),
+            search: self.search(query, sort, scope, &mut inventory),
             token: self.token.clone(),
             user_data_revision,
+            matches: self.matches,
             lookup: None,
             refresh: false,
             wants_user_data: !query.has_value("EnableUserData", "false"),
             mode: self.mode,
+            inventory,
+            accounts: self.accounts.clone(),
         }
     }
 
@@ -309,15 +304,6 @@ impl<'a> Planner<'a> {
         }
     }
 
-    /// Neither the libraries nor directories change when titles are matched.
-    fn matched(&self, query: &CatalogQuery) -> u64 {
-        if query.endpoint().is_library_root() || query.is_search_directory() {
-            0
-        } else {
-            self.revisions.matched
-        }
-    }
-
     /// Plan the listing that answers `query`, for a build under `policy`.
     fn listing(&self, query: CatalogQuery, policy: &CatalogRequestPolicy) -> ListingPlan {
         let scope = self.sources.scope();
@@ -325,16 +311,14 @@ impl<'a> Planner<'a> {
         let endpoint = query.endpoint();
         tracing::debug!(?endpoint, scope, "Planning catalog materialization");
         let patchable = endpoint == CatalogEndpoint::Items && !depends_on_user_data(&query);
-        let follows = self.follows(&query, policy, patchable);
+        let follows = self.follows(&query);
         let page = query.pagination;
         let user_data_revision = self.user_data_revision(&query);
-        let matched = self.matched(&query);
         let query = self.normalize(query);
         let mut index = self.index_query(&query, policy.sort.clone(), scope, user_data_revision);
-        let plan = |index, snapshot, reuse, page| ListingPlan {
+        let plan = |index, snapshot| ListingPlan {
             index,
             snapshot,
-            reuse,
             page,
             viewer: self.viewer.clone(),
             servers: self
@@ -345,12 +329,14 @@ impl<'a> Planner<'a> {
                 .collect(),
         };
         let feed = endpoint.is_feed() || endpoint.is_library_root();
-        let windowed = feed && policy.is_upstream_window();
+        // A row is never evidence for a full inventory, so it is kept apart like
+        // the window of a feed.
         let row = !feed && policy.is_bounded_row();
+        let windowed = row || (feed && policy.is_upstream_window());
         // A random row can sample a complete index, but must never reuse
         // a rendered window. Unsupported tie-breakers still sample upstream.
         if row && query.has_value("SortBy", "Random") {
-            return plan(index, None, None, page);
+            return plan(index, None);
         }
         let limit = if query.has("SearchTerm") {
             MAX_REFRESHED_SEARCH_PAGE
@@ -373,45 +359,23 @@ impl<'a> Planner<'a> {
             hash.update(format!("outage|{}", self.outage));
         }
         let key = hex::encode(hash.finalize());
-        let mut wanted = Wanted {
+        let wanted = Wanted {
             key,
             keys: index.search.as_ref().map(|search| search.keys),
             user_data_revision,
-            matched,
+            matches: self.matches,
             current_user_data,
             windowed,
-            freshness: if feed {
+            freshness: if feed || row {
                 snapshots.feed_freshness()
             } else {
                 snapshots.listing_freshness()
             },
             follows,
-            prepares: self.mode == ReadMode::Prepare,
+            only_indexed: self.mode == ReadMode::Prepare,
+            current: false,
         };
-        if row {
-            let reuse = snapshots
-                .cached(&wanted.key)
-                // Shared listings go through the index, where a row only
-                // uses history already in memory.
-                .filter(|snapshot| {
-                    !snapshot.is_shared()
-                        && snapshot.matched == matched
-                        && snapshot.is_current(user_data_revision)
-                });
-            if reuse.is_some() {
-                return plan(index, Some(wanted), reuse, page);
-            }
-            // A row is never evidence for a full inventory. Keep it separate
-            // by range and watch state, even for an otherwise patchable query.
-            wanted.key = format!(
-                "row:{}:{:?}:{}",
-                wanted.key, page.limit, self.revisions.user_data
-            );
-            wanted.current_user_data = false;
-            wanted.windowed = true;
-            wanted.freshness = snapshots.feed_freshness();
-        }
-        plan(index, Some(wanted), None, page)
+        plan(index, Some(wanted))
     }
 
     /// What the listing is, whatever its revision.
@@ -445,29 +409,19 @@ impl<'a> Planner<'a> {
     }
 
     /// What makes the listing out of date.
-    fn follows(
-        &self,
-        query: &CatalogQuery,
-        policy: &CatalogRequestPolicy,
-        patchable: bool,
-    ) -> Option<Follows> {
+    fn follows(&self, query: &CatalogQuery) -> Option<Follows> {
         if self.request.http.method() != reqwest::Method::GET {
             return None;
         }
-        let endpoint = query.endpoint();
-        let announced = query.follows_library_events();
-        let (topic, announced) = if endpoint.is_library_root() {
-            (Topic::Libraries, true)
+        let topic = if query.endpoint().is_library_root() {
+            Topic::Libraries
         } else if query.is_search_directory() && query.parent_id().is_none() {
-            (Topic::Directories, announced)
+            Topic::Directories
         } else {
-            let known = patchable && !policy.inventory_types.is_empty()
-                || endpoint == CatalogEndpoint::Latest
-                || policy.is_bounded_row();
-            (Topic::Items, announced || known)
+            Topic::Items
         };
         let accounts = self.accounts.as_ref().filter(|on| !on.is_empty())?;
-        Some(Follows::new(Arc::clone(accounts), topic, announced))
+        Some(Follows::new(Arc::clone(accounts), topic))
     }
 
     /// Routes and parameters that mean the same to this viewer share listings.
@@ -480,14 +434,20 @@ impl<'a> Planner<'a> {
     }
 
     /// What an index has to cover to answer `query`.
-    fn search(&self, query: &CatalogQuery, sort: SortPolicy, scope: &str) -> Option<SearchRequest> {
+    /// Such an index is that of `inventory`.
+    fn search(
+        &self,
+        query: &CatalogQuery,
+        sort: SortPolicy,
+        scope: &str,
+        inventory: &mut Option<String>,
+    ) -> Option<SearchRequest> {
         let request = &self.request.http;
         if request.method() != reqwest::Method::GET
             || request
                 .body()
                 .is_some_and(|body| body.as_bytes() != Some(&[]))
             || self.sources.targets.is_empty()
-            || !self.state.catalog_snapshots.caching_enabled()
         {
             return None;
         }
@@ -500,15 +460,9 @@ impl<'a> Planner<'a> {
             } else {
                 scope
             };
-            hash_request_identity(
-                &mut hash,
-                self.request,
-                scope,
-                self.token.is_some(),
-                &format!("{}?{params}", query.path()),
-            );
+            let listed = inventory.insert(format!("{}?{params}", query.path()));
+            hash_request_identity(&mut hash, self.request, scope, self.token.is_some(), listed);
             hash.update(self.revisions.inventory.to_le_bytes());
-            hash.update(self.matched(query).to_le_bytes());
             if self.sources.skipped > 0 {
                 hash.update(format!("outage|{}|", self.outage));
             }
@@ -520,12 +474,6 @@ impl<'a> Planner<'a> {
         {
             search.keys.ids = Some(self.item_ids_key(query));
         }
-        search.scope.library_feed = self.mode == ReadMode::Prepare
-            && self
-                .sources
-                .targets
-                .iter()
-                .all(|target| target.parent.is_some());
         search.scope.separate_copies =
             self.deduplicate && scope == "listing" && query.endpoint() == CatalogEndpoint::Items;
         Some(search)

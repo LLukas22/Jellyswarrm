@@ -12,10 +12,7 @@ use serde_json::{Map, Value};
 use std::{
     collections::HashMap,
     hash::{DefaultHasher, Hash, Hasher},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+    sync::Arc,
 };
 
 /// Items converted or interned per lock acquisition, so a large listing
@@ -42,8 +39,7 @@ pub struct ItemList {
     entries: Vec<Entry>,
     /// What the viewer did with some of the items, in their order.
     personal: Vec<(u32, Arc<PersonalData>)>,
-    /// Whether the cache currently charges these records.
-    cached: AtomicBool,
+    pinned: bool,
 }
 
 impl ItemList {
@@ -52,7 +48,7 @@ impl ItemList {
             store,
             entries: Vec::new(),
             personal: Vec::new(),
-            cached: AtomicBool::new(false),
+            pinned: false,
         }
     }
 
@@ -126,13 +122,13 @@ impl ItemList {
                     personal: None,
                 })
             });
-            let batch = batch.collect::<Result<_, serde_json::Error>>()?;
+            let batch = batch.collect::<Result<Vec<_>, serde_json::Error>>()?;
             self.intern_batch(batch);
         }
         Ok(())
     }
 
-    pub(crate) fn intern_batch(&mut self, batch: Vec<PendingEntry>) {
+    pub(crate) fn intern_batch(&mut self, batch: impl IntoIterator<Item = PendingEntry>) {
         let store = Arc::clone(&self.store);
         let mut records = store.write();
         let mut acquire = |(value, hash)| {
@@ -157,18 +153,9 @@ impl ItemList {
 
     /// Add items prepared by [`ItemStore::prepare`] on the same store.
     pub fn extend_prepared(&mut self, items: PreparedItems) {
-        // A normal scan page fits in a single lock acquisition.
-        if items.0.len() <= CHUNK {
-            self.intern_batch(items.0);
-            return;
-        }
         let mut items = items.0.into_iter();
-        loop {
-            let batch = items.by_ref().take(CHUNK).collect::<Vec<_>>();
-            if batch.is_empty() {
-                return;
-            }
-            self.intern_batch(batch);
+        while items.len() > 0 {
+            self.intern_batch(items.by_ref().take(CHUNK));
         }
     }
 
@@ -296,43 +283,39 @@ impl ItemList {
         std::mem::size_of::<Self>() + self.entries.capacity() * std::mem::size_of::<Entry>()
     }
 
-    /// Bytes of every record in the list, as if unshared.
-    pub(crate) fn record_bytes(&self) -> usize {
+    /// Bytes of the records that are not [pinned](Self::pin), as if no other
+    /// list shared them.
+    pub(crate) fn unpinned_bytes(&self) -> usize {
         let sizes = self.entries.chunks(CHUNK).map(|chunk| {
             let records = self.store.read();
             let handles = chunk.iter().flat_map(|entry| entry.records());
-            handles.map(|handle| records.size(handle)).sum::<usize>()
+            handles
+                .map(|handle| records.unpinned_bytes(handle))
+                .sum::<usize>()
         });
         sizes.sum()
     }
 
-    /// Bytes `lists` of one store take together. Records they share count once.
-    pub fn joint_bytes(lists: &[&Self]) -> usize {
-        let Some(first) = lists.first() else {
-            return 0;
-        };
-        let entries = lists.iter().flat_map(|list| &list.entries);
-        let handles = entries.flat_map(|entry| entry.records());
-        let records = first.store.read().distinct_bytes(handles);
-        records + lists.iter().map(|list| list.own_bytes()).sum::<usize>()
+    /// Charge the records to the cache, until [`Self::unmark_cached`].
+    pub(crate) fn mark_cached(&self) {
+        self.update(Records::retain_cached);
     }
 
-    /// Charge the records to the cache. Idempotent.
-    pub fn mark_cached(&self) {
-        if !self.cached.swap(true, Ordering::AcqRel) {
-            self.update_cached(Records::retain_cached);
+    /// Readers may keep the list alive; its records then count only as store
+    /// bytes.
+    pub(crate) fn unmark_cached(&self) {
+        self.update(Records::release_cached);
+    }
+
+    /// The list stays in memory for as long as it exists. Cached listings are
+    /// not charged for what they share with it.
+    pub fn pin(&mut self) {
+        if !std::mem::replace(&mut self.pinned, true) {
+            self.update(Records::pin);
         }
     }
 
-    /// Stop charging the records to the cache. Idempotent. Readers may keep the
-    /// list alive; its records then count only as store bytes.
-    pub fn unmark_cached(&self) {
-        if self.cached.swap(false, Ordering::AcqRel) {
-            self.update_cached(Records::release_cached);
-        }
-    }
-
-    fn update_cached(&self, update: fn(&mut Records, Handle)) {
+    fn update(&self, update: fn(&mut Records, Handle)) {
         for chunk in self.entries.chunks(CHUNK) {
             let mut records = self.store.write();
             let handles = chunk.iter().flat_map(|entry| entry.records());
@@ -343,8 +326,10 @@ impl ItemList {
 
 impl Drop for ItemList {
     fn drop(&mut self) {
-        self.unmark_cached();
-        self.update_cached(Records::release);
+        if self.pinned {
+            self.update(Records::unpin);
+        }
+        self.update(Records::release);
     }
 }
 
@@ -392,17 +377,25 @@ mod tests {
     #[test]
     fn a_list_with_changed_rows_shares_the_others() {
         let store = Arc::new(ItemStore::default());
-        let old = list(&store, &[("a", false), ("b", false), ("c", false)]);
+        let mut old = list(&store, &[("a", false), ("b", false), ("c", false)]);
         let changed = list(&store, &[("c", false), ("b", true), ("d", false)]);
         assert!(old.same_row(2, &changed, 0));
         assert!(!old.same_row(1, &changed, 1));
 
         let mut new = old.retained(|row| row == 0);
         new.append(changed);
-        let joint = ItemList::joint_bytes(&[&old, &new]);
-        let own = old.own_bytes() + new.own_bytes();
-        assert_eq!(joint, own + store.stats().bytes);
+        // Records are charged to the cache unless another list pins them.
+        let cached = || store.stats().cached_bytes;
+        new.mark_cached();
+        let alone = cached();
+        assert_eq!(alone, new.unpinned_bytes());
+        old.pin();
+        assert!(0 < cached() && cached() < alone);
+        assert_eq!(cached(), new.unpinned_bytes());
         drop(old);
+        assert_eq!(cached(), alone);
+        new.unmark_cached();
+        assert_eq!(cached(), 0);
         let items = new.media_items(0..new.len()).map(Result::unwrap);
         let ids: Vec<_> = items.map(|item| item.id).collect();
         assert_eq!(ids, ["a", "c", "b", "d"]);

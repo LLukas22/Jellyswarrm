@@ -26,8 +26,6 @@ pub(crate) struct CatalogRequestPolicy {
     bounded_row: bool,
     /// Each backend's first `StartIndex + Limit` items, in one request.
     window: bool,
-    /// Identifies a home feed that has no earlier result to fall back on.
-    pub(super) cold_feed: Option<String>,
 }
 
 enum PlaybackFilter {
@@ -87,13 +85,20 @@ impl CatalogRequestPolicy {
             playback_filters,
             bounded_row,
             window,
-            cold_feed: None,
         }
     }
 
     /// Build the complete listing once. The snapshot retains the requested page.
     pub(super) fn materialize(&mut self) {
         self.pagination = Pagination::unbounded();
+    }
+
+    /// Seasons and episodes are identified by their show.
+    pub(super) fn may_list_episodes(&self) -> bool {
+        let kinds = &self.inventory_types;
+        kinds.is_empty()
+            || kinds.contains(&MediaKind::Season)
+            || kinds.contains(&MediaKind::Episode)
     }
 
     pub(super) fn is_bounded_row(&self) -> bool {

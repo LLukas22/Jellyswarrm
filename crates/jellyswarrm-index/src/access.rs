@@ -100,6 +100,11 @@ impl View {
             .then(|| self.libraries.keys().chain([&self.own]))
     }
 
+    /// The copies that everybody with the same access uses.
+    pub fn shared(&self) -> impl Iterator<Item = CopyKey> + '_ {
+        self.libraries.shared().map(|(key, _)| key)
+    }
+
     /// Whether Latest leaves out what the account has played.
     pub fn hides_played(&self) -> bool {
         self.hides_played
@@ -140,17 +145,20 @@ impl View {
         self.access() == other.access() && self.libraries.keys().eq(other.libraries.keys())
     }
 
+    /// Whether this only adds libraries to `other`. With other permissions,
+    /// something can be gone as well.
+    pub fn extends(&self, other: &Self) -> bool {
+        let mut known = other.libraries.keys();
+        self.access() == other.access()
+            && known.all(|key| self.libraries.keys().any(|own| own == key))
+    }
+
     pub fn uses(&self, key: &CopyKey) -> bool {
         match key.source {
             Source::Library(_) => self.libraries.keys().any(|library| library == key),
             Source::Directory(_) => key.audience == self.access(),
             Source::Own => *key == self.own,
         }
-    }
-
-    /// Confirm the reader still has the permissions used to plan this copy.
-    pub fn may_read(&self, settings: Settings, key: &CopyKey) -> bool {
-        self.access() == digest(settings.access) && self.uses(key)
     }
 }
 
@@ -326,11 +334,22 @@ impl Access {
 #[serde(rename_all = "PascalCase")]
 pub struct User {
     id: String,
+    #[serde(default)]
+    name: String,
     policy: Option<Map<String, Value>>,
     configuration: Option<Map<String, Value>>,
 }
 
 impl User {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// What it signs in with, in any casing.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     /// Whether the backend refuses everything the account asks for, always or
     /// at some times of the day.
     pub fn is_locked_out(&self) -> bool {

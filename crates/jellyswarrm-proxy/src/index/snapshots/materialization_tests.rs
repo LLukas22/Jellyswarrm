@@ -6,6 +6,7 @@ use crate::{
         snapshots::*,
     },
     indexer::scan::PartialReason,
+    media::storage::{Access, Indexed},
 };
 
 fn wanted(cache: &CatalogSnapshots, key: &str, user_data_revision: u64) -> Wanted {
@@ -13,17 +14,17 @@ fn wanted(cache: &CatalogSnapshots, key: &str, user_data_revision: u64) -> Wante
         key: key.into(),
         keys: None,
         user_data_revision,
-        matched: 0,
+        matches: 0,
         current_user_data: false,
         windowed: false,
         freshness: cache.listing_freshness(),
         follows: None,
-        prepares: false,
+        only_indexed: false,
+        current: false,
     }
 }
 
 impl CatalogSnapshots {
-    /// Get or build a listing, and start the refresh it claims at once.
     async fn materialize(
         self: &Arc<Self>,
         key: &str,
@@ -33,8 +34,7 @@ impl CatalogSnapshots {
             + 'static,
     ) -> Result<Arc<Snapshot>, ApplicationError> {
         let wanted = wanted(self, key, user_data_revision);
-        let (snapshot, _refresh) = self.get_or_build(&wanted, build).await?;
-        Ok(snapshot)
+        self.get_or_build(&wanted, build).await
     }
 }
 
@@ -78,6 +78,7 @@ fn reported(outcome: FetchOutcome, unavailable: usize) -> SnapshotResponse {
             }],
             unavailable,
         ),
+        matches: None,
     }
 }
 
@@ -93,7 +94,7 @@ async fn degraded_outcomes_survive_materialization_but_are_not_cached() {
             .await
             .unwrap();
         assert_eq!(response.report.outcomes()[0].outcome, outcome);
-        assert!(cache.cached_for_test("query").is_none());
+        assert!(cache.cached("query").is_none());
     }
     cache
         .materialize("query", 0, async { Ok(result(FetchOutcome::Complete)) })
@@ -187,6 +188,57 @@ async fn stale_snapshots_are_served_while_one_rebuild_runs() {
 }
 
 #[tokio::test]
+async fn a_slow_rebuild_goes_on_and_only_its_first_reader_waits() {
+    let state = crate::test_support::MediaFixture::in_memory().await;
+    let as_of = state.media_storage.begin_media_reconciliation().await;
+    let indexed = FetchOutcome::Indexed(Indexed {
+        as_of: as_of.unwrap(),
+        access: Access {
+            audience: 0,
+            since: None,
+        },
+    });
+    let kinds = [
+        (indexed, 0, REBUILT_WITHIN),
+        (FetchOutcome::Complete, 1, FEED_WAIT),
+    ];
+    let checks = kinds.map(|(outcome, unavailable, patience)| async move {
+        let cache = Arc::new(CatalogSnapshots::default());
+        let old = cache.materialize(
+            "query",
+            0,
+            async move { Ok(reported(outcome, unavailable)) },
+        );
+        let old = old.await.unwrap();
+        cache.age();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let began = Instant::now();
+        for _ in 0..2 {
+            let release = release.clone();
+            let rebuild = async move {
+                release.notified().await;
+                Ok(reported(outcome, unavailable))
+            };
+            let served = cache.materialize("query", 0, rebuild).await.unwrap();
+            assert!(Arc::ptr_eq(&old, &served));
+        }
+        let waited = began.elapsed();
+        assert!(
+            waited >= patience && waited < patience * 3 / 2,
+            "{waited:?}"
+        );
+        release.notify_one();
+        cache.settle().await;
+        let new = cache
+            .materialize("query", 0, async { panic!("the rebuild is reused") })
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(&old, &new));
+    });
+    futures_util::future::join_all(checks).await;
+}
+
+#[tokio::test]
 async fn degraded_rebuilds_keep_the_stale_complete_snapshot() {
     let cache = Arc::new(CatalogSnapshots::default());
     cache
@@ -201,7 +253,7 @@ async fn degraded_rebuilds_keep_the_stale_complete_snapshot() {
         .await
         .unwrap();
     cache.settle().await;
-    let kept = cache.cached_for_test("query").unwrap();
+    let kept = cache.cached("query").unwrap();
     assert_eq!(kept.report.outcomes()[0].outcome, FetchOutcome::Complete);
     // A backend that keeps failing must not cost a full scan per request:
     // the next attempt waits another freshness period.
@@ -232,7 +284,7 @@ async fn a_panicking_build_does_not_poison_its_query() {
 }
 
 #[tokio::test]
-async fn a_zero_sized_cache_still_coalesces_but_keeps_nothing() {
+async fn a_cache_without_room_still_coalesces_but_keeps_nothing() {
     let cache = Arc::new(CatalogSnapshots::new(CatalogCacheSettings {
         max_bytes: 0,
         ..CatalogCacheSettings::default()
@@ -241,7 +293,7 @@ async fn a_zero_sized_cache_still_coalesces_but_keeps_nothing() {
         .materialize("query", 0, async { Ok(result(FetchOutcome::Complete)) })
         .await
         .unwrap();
-    assert!(cache.cached_for_test("query").is_none());
+    assert!(cache.cached("query").is_none());
 }
 
 fn listing(ids: impl Iterator<Item = usize>) -> SnapshotResponse {
@@ -258,40 +310,6 @@ async fn build(cache: &Arc<CatalogSnapshots>, key: &str, response: SnapshotRespo
         .materialize(key, 0, async move { Ok(response) })
         .await
         .unwrap();
-}
-
-#[tokio::test]
-async fn rendered_pages_are_charged_replaced_and_released_with_their_listing() {
-    let cache = Arc::new(CatalogSnapshots::default());
-    build(&cache, "movies", listing(0..10)).await;
-    let snapshot = cache.cached("movies").unwrap();
-    let initial = cache.retained_bytes();
-    let render = |limit| {
-        let range = Pagination {
-            start_index: 0,
-            limit: Some(limit),
-        };
-        let id = PageId {
-            snapshot: snapshot.id,
-            start: 0,
-            limit: range.limit,
-        };
-        ServedPage::new(id, snapshot.listing.raw_page(range), None)
-    };
-    for page in [render(2), render(5)] {
-        cache.remember_page("movies", snapshot.id, &page);
-        assert_eq!(cache.retained_bytes(), initial + page.json.len());
-    }
-    cache.invalidate_all();
-    build(&cache, "movies", listing(0..10)).await;
-    cache.remember_page("movies", snapshot.id, &render(3));
-    assert_eq!(
-        cache.cache().page_bytes,
-        0,
-        "late render of the old listing"
-    );
-    cache.invalidate_all();
-    assert_eq!(cache.retained_bytes(), 0);
 }
 
 #[tokio::test]
@@ -312,16 +330,16 @@ async fn shared_items_are_charged_once_and_least_recently_used_listings_go_first
     let cache = budget(7);
     build(&cache, "by-name", listing(0..100)).await;
     build(&cache, "reversed", listing((0..100).rev())).await;
-    assert!(cache.cached_for_test("by-name").is_some());
-    assert!(cache.cached_for_test("reversed").is_some());
+    assert!(cache.cached("by-name").is_some());
+    assert!(cache.cached("reversed").is_some());
     assert_eq!(cache.store_stats().records, 100);
     assert!(cache.retained_bytes() < one * 5 / 4);
     // Evicting "reversed" frees only its entry list, so eviction goes on
     // until the shared records are released too.
     build(&cache, "other", listing(100..200)).await;
-    assert!(cache.cached_for_test("reversed").is_none());
-    assert!(cache.cached_for_test("by-name").is_none());
-    assert!(cache.cached_for_test("other").is_some());
+    assert!(cache.cached("reversed").is_none());
+    assert!(cache.cached("by-name").is_none());
+    assert!(cache.cached("other").is_some());
     assert_eq!(cache.store_stats().records, 100);
     assert!(cache.retained_bytes() <= one * 7 / 4);
 
@@ -329,11 +347,11 @@ async fn shared_items_are_charged_once_and_least_recently_used_listings_go_first
     let cache = budget(10);
     build(&cache, "a", listing(0..100)).await;
     build(&cache, "b", listing(100..200)).await;
-    assert!(cache.cached_for_test("a").is_some());
+    assert!(cache.cached("a").is_some());
     build(&cache, "c", listing(200..300)).await;
-    assert!(cache.cached_for_test("b").is_none());
-    assert!(cache.cached_for_test("a").is_some());
-    assert!(cache.cached_for_test("c").is_some());
+    assert!(cache.cached("b").is_none());
+    assert!(cache.cached("a").is_some());
+    assert!(cache.cached("c").is_some());
 
     // A listing larger than the whole budget is served but flushes nothing.
     // Leave enough rows to exceed it even after dictionary compression.
@@ -343,16 +361,17 @@ async fn shared_items_are_charged_once_and_least_recently_used_listings_go_first
         .unwrap();
     assert_eq!(oversized.listing.len(), 1_000);
     assert!(oversized.listing.standalone_bytes() > one * 10 / 4);
-    assert!(cache.cached_for_test("oversized").is_none());
-    assert!(cache.cached_for_test("a").is_some());
-    assert!(cache.cached_for_test("c").is_some());
+    assert!(cache.cached("oversized").is_none());
+    assert!(cache.is_oversized("oversized"));
+    assert!(cache.cached("a").is_some());
+    assert!(cache.cached("c").is_some());
     // Records held by an uncached reader or a scan in progress are not
     // charged, so admitting a small listing evicts nothing.
     assert!(cache.store_stats().bytes > (one * 10 / 4));
     build(&cache, "d", listing(1_300..1_310)).await;
-    assert!(cache.cached_for_test("a").is_some());
-    assert!(cache.cached_for_test("c").is_some());
-    assert!(cache.cached_for_test("d").is_some());
+    assert!(cache.cached("a").is_some());
+    assert!(cache.cached("c").is_some());
+    assert!(cache.cached("d").is_some());
     drop(oversized);
     assert_eq!(cache.store_stats().records, 210);
 
@@ -363,48 +382,12 @@ async fn shared_items_are_charged_once_and_least_recently_used_listings_go_first
         .await
         .unwrap();
     cache.settle().await;
-    assert!(cache.cached_for_test("d").is_none());
+    assert!(cache.cached("d").is_none());
     assert_eq!(cache.store_stats().records, 200);
 
     cache.invalidate_all();
     assert_eq!(cache.store_stats(), Default::default());
     assert_eq!(cache.retained_bytes(), 0);
-}
-
-#[tokio::test]
-async fn a_prepared_listing_never_displaces_one_in_use() {
-    let probe = Arc::new(CatalogSnapshots::default());
-    build(&probe, "probe", listing(0..100)).await;
-    let cache = Arc::new(CatalogSnapshots::new(CatalogCacheSettings {
-        max_bytes: (probe.retained_bytes() * 5 / 2) as u64,
-        ..CatalogCacheSettings::default()
-    }));
-    let prepare = |key: &str, ids| {
-        let SnapshotBody::Json(items) = listing(ids).response else {
-            unreachable!("test listings are JSON")
-        };
-        let snapshot = Arc::new(Snapshot::new(
-            cache.store.store_json(items).unwrap(),
-            result(FetchOutcome::Complete).report,
-            0,
-            HOUR,
-        ));
-        cache.admit(key.into(), snapshot, HOUR, true);
-        cache.was_crowded()
-    };
-    const HOUR: Duration = Duration::from_secs(3600);
-    build(&cache, "a", listing(0..100)).await;
-    assert!(!prepare("b", 100..200), "there is room for two");
-    assert!(prepare("c", 200..300));
-    assert!(cache.cached_for_test("a").is_some());
-    assert!(cache.cached_for_test("b").is_some());
-    assert!(cache.cached_for_test("c").is_none());
-    // Its own older version makes room, and so does what nobody uses.
-    assert!(!prepare("b", 200..300));
-    let unused = Instant::now().checked_sub(READY_FOR).unwrap();
-    cache.cache().entries.get_mut("a").unwrap().last_used = unused;
-    assert!(!prepare("c", 300..400));
-    assert!(cache.cached_for_test("a").is_none());
 }
 
 #[tokio::test]
@@ -438,7 +421,7 @@ async fn an_older_build_never_replaces_a_listing_with_newer_user_data() {
     release.notify_one();
     older.await.unwrap().unwrap();
     cache.settle().await;
-    let kept = cache.cached_for_test("query").unwrap();
+    let kept = cache.cached("query").unwrap();
     assert_eq!((kept.user_data_revision, kept.listing.len()), (1, 2));
 }
 
@@ -452,7 +435,7 @@ async fn expired_listings_release_their_items() {
     build(&cache, "query", listing(0..10)).await;
     assert_eq!(cache.store_stats().records, 10);
     tokio::time::sleep(Duration::from_millis(30)).await;
-    assert!(cache.cached_for_test("query").is_none());
+    assert!(cache.cached("query").is_none());
     assert_eq!(cache.store_stats(), Default::default());
 }
 
@@ -460,7 +443,7 @@ async fn expired_listings_release_their_items() {
 async fn a_reader_keeps_an_evicted_listing_readable() {
     let cache = Arc::new(CatalogSnapshots::default());
     build(&cache, "query", listing(0..10)).await;
-    let reader = cache.cached_for_test("query").unwrap();
+    let reader = cache.cached("query").unwrap();
     cache.invalidate_all();
     assert_eq!(cache.store_stats().records, 10);
     assert_eq!(
@@ -484,5 +467,5 @@ async fn abandoned_builds_still_complete_and_are_cached() {
     .await;
     assert!(abandoned.is_err(), "the client gave up first");
     cache.settle().await;
-    assert!(cache.cached_for_test("query").is_some());
+    assert!(cache.cached("query").is_some());
 }

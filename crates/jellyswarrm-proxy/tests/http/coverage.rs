@@ -61,6 +61,11 @@ const WORKFLOWS: &[(&str, &str, &str)] = &[
         "live_actions_follow_owner_and_close_only_releases_on_success",
     ),
     (
+        "GET",
+        "/Items/Counts",
+        "counts_use_covered_inventory_and_otherwise_ask_every_backend_once",
+    ),
+    (
         "DELETE",
         "/Videos/ActiveEncodings",
         "stop_transcoding_uses_play_session_backend",
@@ -200,6 +205,7 @@ fn every_discovered_route_has_a_contract_or_explicit_scope_decision() {
 fn workflow_references_point_to_executable_tests() {
     let workflows = [
         include_str!("kodi.rs"),
+        include_str!("workflows.rs"),
         include_str!("pipeline/mod.rs"),
         include_str!("pipeline/regressions/streaming_routing.rs"),
         include_str!("pipeline/regressions/web_client/mod.rs"),

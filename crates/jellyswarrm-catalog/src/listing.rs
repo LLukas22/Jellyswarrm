@@ -91,7 +91,7 @@ impl StoredListing {
         size_of::<Self>() + self.personal.bytes()
     }
 
-    /// Bytes the listing would take on its own.
+    /// Bytes the listing takes if no other one is cached.
     pub fn standalone_bytes(&self) -> usize {
         self.own_bytes() + self.shared.rows.total_bytes()
     }
@@ -118,10 +118,9 @@ impl StoredListing {
         self.render(0..self.len(), pagination)
     }
 
-    pub fn by_ids(&self, ids: &[String]) -> Option<RawPage> {
-        let index = self.index()?;
-        let rows = ids.iter().filter_map(|id| index.position(id));
-        Some(self.render(rows, Pagination::unbounded()))
+    /// The items at `positions`, in that order.
+    pub fn raw_items(&self, positions: Vec<usize>) -> RawPage {
+        self.render(positions, Pagination::unbounded())
     }
 
     /// The rows of the requested page in the requested order, and how many rows

@@ -1,7 +1,6 @@
 //! Federated handler regressions for incomplete results and backend failure handling.
 use std::sync::{Arc, Mutex};
 
-use read::get_listing;
 use serde_json::json;
 use sources::CatalogFetchTarget;
 use wiremock::{
@@ -1720,6 +1719,47 @@ async fn incomplete_progress_refresh_is_retried_on_the_next_page_view() {
 }
 
 #[tokio::test]
+async fn a_slow_progress_refresh_goes_on_for_the_next_page_view() {
+    use std::time::{Duration, Instant};
+    let (state, _, sessions, upstreams) = setup().await;
+    let played = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    for (server, upstream) in upstreams.iter().enumerate() {
+        mount_watchable(upstream, server, played.clone()).await;
+    }
+    let listing = || {
+        get_catalog(
+            &state.services,
+            request("/Items?Recursive=true&Limit=10", &sessions),
+        )
+    };
+    assert_eq!(watched(&listing().await.unwrap()), vec![false; 4]);
+    played.store(true, std::sync::atomic::Ordering::SeqCst);
+    state.catalog_snapshots.user_data_changed("viewer");
+    let movies = ["server-0-movie-0", "server-0-movie-1"]
+        .map(|id| json!({"Id": id, "Type": "Movie", "Name": id, "UserData": {"Played": true, "Key": id, "ItemId": id, "PlaybackPositionTicks": 0, "PlayCount": 0, "IsFavorite": false}}));
+    let answer = json!({"Items": movies, "TotalRecordCount": 2, "StartIndex": 0});
+    Mock::given(path("/Items"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(answer)
+                .set_delay(Duration::from_secs(7)),
+        )
+        .with_priority(1)
+        .mount(&upstreams[0])
+        .await;
+    let began = Instant::now();
+    assert_eq!(watched(&listing().await.unwrap()), vec![false; 4]);
+    assert_eq!(watched(&listing().await.unwrap()), vec![false; 4]);
+    assert!(began.elapsed() < Duration::from_millis(6500), "waited once");
+    tokio::time::sleep(Duration::from_secs(8).saturating_sub(began.elapsed())).await;
+    assert_eq!(watched(&listing().await.unwrap()), vec![true; 4]);
+    for upstream in &upstreams {
+        let requests = upstream.received_requests().await.unwrap();
+        assert_eq!(user_data_lookups(&requests), 1);
+    }
+}
+
+#[tokio::test]
 async fn refreshed_user_data_is_remembered_until_the_next_change() {
     let (state, _, sessions, upstreams) = setup().await;
     let played = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2011,45 +2051,29 @@ async fn slow_feed_refresh_finishes_after_the_reader_gets_the_previous_page() {
     assert_eq!(all_requests(&upstreams).await, 4);
 }
 
-/// With nothing cached, the row shows the backends that answered. Slow
-/// requests go on, and the next read uses their answers.
 #[tokio::test]
-async fn a_cold_feed_uses_a_late_answer_on_the_next_read() {
+async fn a_cold_feed_waits_for_every_server() {
     use std::time::Duration;
-    // Backends that are all slow must not take turns in the row.
-    for delays in [[0, 7], [6, 7]] {
-        let (state, _, sessions, upstreams) = setup().await;
-        state.config.write().await.deduplicate_media = false;
-        state.config.write().await.include_server_name_in_media = false;
-        for (index, upstream) in upstreams.iter().enumerate() {
-            Mock::given(path("/Shows/NextUp"))
-                .respond_with(
-                    ResponseTemplate::new(200)
-                        .set_body_json(json!({
-                            "Items": [{"Id": index.to_string(), "Name": index.to_string(), "Type": "Episode"}],
-                            "TotalRecordCount": 1, "StartIndex": 0
-                        }))
-                        .set_delay(Duration::from_secs(delays[index])),
-                )
-                .mount(upstream)
-                .await;
-        }
-        let read = || {
-            get_catalog(
-                &state.services,
-                request(
-                    "/Shows/NextUp?Limit=2&EnableTotalRecordCount=false",
-                    &sessions,
-                ),
-            )
-        };
-        assert_eq!(names(&read().await.unwrap()), ["0"]);
-        // The second read completes the row and the third finds it cached.
-        for _ in 0..2 {
-            assert_eq!(names(&read().await.unwrap()), ["0", "1"]);
-        }
-        assert_eq!(all_requests(&upstreams).await, 2);
+    let (state, _, sessions, upstreams) = setup().await;
+    state.config.write().await.deduplicate_media = false;
+    state.config.write().await.include_server_name_in_media = false;
+    for (index, upstream) in upstreams.iter().enumerate() {
+        let name = index.to_string();
+        let answer = ResponseTemplate::new(200).set_body_json(json!({
+            "Items": [{"Id": name, "Name": name, "Type": "Episode"}],
+            "TotalRecordCount": 1, "StartIndex": 0
+        }));
+        Mock::given(path("/Shows/NextUp"))
+            .respond_with(answer.set_delay(Duration::from_secs(6 * index as u64)))
+            .mount(upstream)
+            .await;
     }
+    for _ in 0..2 {
+        let next_up = "/Shows/NextUp?Limit=2&EnableTotalRecordCount=false";
+        let row = get_catalog(&state.services, request(next_up, &sessions)).await;
+        assert_eq!(names(&row.unwrap()), ["0", "1"]);
+    }
+    assert_eq!(all_requests(&upstreams).await, 2);
 }
 
 #[tokio::test]
@@ -2075,10 +2099,7 @@ async fn merged_resume_checks_a_known_copy_finished_elsewhere() {
             .await;
     }
     let inventory = request("/Items?Recursive=true&Limit=1", &sessions);
-    let query = inventory.catalog_query();
-    get_listing(&state.services, inventory, query, true)
-        .await
-        .unwrap();
+    as_json::get_search_inventory(&state.services, inventory).await;
     state.catalog_snapshots.user_data_changed("viewer");
     Mock::given(path("/UserItems/Resume"))
         .respond_with(page(vec![movie(false, 2)]))
@@ -2151,10 +2172,7 @@ async fn merged_next_up_checks_a_known_series_outside_the_other_page() {
             .await;
     }
     let inventory = request("/Items?Recursive=true&Limit=1", &sessions);
-    let query = inventory.catalog_query();
-    get_listing(&state.services, inventory, query, true)
-        .await
-        .unwrap();
+    as_json::get_search_inventory(&state.services, inventory).await;
     state.catalog_snapshots.user_data_changed("viewer");
     let episode = |n: u8| {
         json!({"Id":format!("episode-{n}"),"Type":"Episode","Name":format!("Episode {n}"),

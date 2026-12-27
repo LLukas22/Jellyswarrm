@@ -121,17 +121,14 @@ pub struct Page {
 }
 
 impl Answer {
-    pub fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         self.parts.iter().map(|part| part.rows.len()).sum()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.parts.iter().all(|part| part.rows.is_empty())
     }
 
     /// An empty answer or one without personal fields needs no account load.
     pub fn needs_user_data(&self) -> bool {
-        !self.question.fields.without_user_data && !self.is_empty()
+        !self.question.fields.without_user_data
+            && self.parts.iter().any(|part| !part.rows.is_empty())
     }
 
     /// Apply one account's progress to this answer for a direct read.

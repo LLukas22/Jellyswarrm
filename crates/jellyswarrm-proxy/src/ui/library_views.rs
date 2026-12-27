@@ -112,16 +112,14 @@ pub(crate) struct LibraryViews {
 
 impl LibraryViews {
     pub(crate) fn new(services: Services) -> Self {
-        let cached = services.catalog_snapshots.caching_enabled();
-        let capacity = if cached { 256 } else { 0 };
         Self {
             services,
             inventory: Cache::builder()
-                .max_capacity(capacity)
+                .max_capacity(256)
                 .time_to_live(WINDOW)
                 .build(),
             pages: Cache::builder()
-                .max_capacity(2 * capacity)
+                .max_capacity(512)
                 .time_to_live(WINDOW)
                 .build(),
         }
@@ -148,10 +146,6 @@ impl LibraryViews {
             .map_err(|_| ViewError::Storage)?
             .ok_or(ViewError::Access)?;
         Ok((self.key(server, &mapping), mapping))
-    }
-
-    pub(crate) fn caching_enabled(&self) -> bool {
-        self.services.catalog_snapshots.caching_enabled()
     }
 
     pub(crate) fn revision(&self, server: ServerId) -> u64 {

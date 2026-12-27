@@ -22,7 +22,7 @@ use axum::{
 use serde_json::{json, Value};
 use tokio::{sync::mpsc, task::JoinSet};
 
-use super::{socket::Event, Followed, TICK};
+use super::{socket::Event, CopyState, Followed, TICK};
 use crate::{
     auth::service::{AuthorizationSession, LocalUser},
     config::{AppConfig, CatalogCacheSettings},
@@ -38,6 +38,7 @@ use crate::{
     services::Services,
     test_support::{memory_pool, MediaFixture},
 };
+use jellyswarrm_index::access::Source;
 
 const MOVIES: u128 = 1;
 const SHOWS: u128 = 2;
@@ -70,8 +71,12 @@ struct Jellyfin {
     ended: Vec<String>,
     fail_delta: bool,
     fail_users: bool,
+    /// Drop the connection of whoever signs in.
+    fail_logins: bool,
     /// Never tell what an account watched.
     hang_watched: bool,
+    /// Do not tell what is in this library yet.
+    held: Option<u128>,
     /// Whether everybody wants Latest without what they played.
     hides_played: bool,
 }
@@ -282,6 +287,11 @@ async fn authenticate(State(jellyfin): State<Shared>, Json(login): Json<Value>) 
     let name = login["Username"].as_str().unwrap();
     let mut jellyfin = jellyfin.lock().unwrap();
     jellyfin.requests.push(format!("{name} signs in"));
+    if jellyfin.fail_logins {
+        let lost = std::io::Error::other("the connection is lost");
+        let body = futures_util::stream::once(async { Err::<String, _>(lost) });
+        return axum::body::Body::from_stream(body).into_response();
+    }
     let policy = json!({"IsAdministrator": false, "SyncPlayAccess": "None"});
     let user = json!({"Id": name, "Name": name, "ServerId": "test", "Policy": policy});
     let session = json!({"Id": "session", "UserId": name, "UserName": name, "ServerId": "test"});
@@ -291,6 +301,11 @@ async fn authenticate(State(jellyfin): State<Shared>, Json(login): Json<Value>) 
 }
 
 async fn answer(State(jellyfin): State<Shared>, request: Request) -> Response {
+    let url = request.uri().to_string();
+    let is_held = |library| url.contains(&format!("ParentId={}", id(library)));
+    while jellyfin.lock().unwrap().held.is_some_and(is_held) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let answer = answer_now(&mut jellyfin.lock().unwrap(), &request);
     // The request itself cannot be kept while this waits.
     drop(request);
@@ -381,9 +396,9 @@ struct World {
     _backend: JoinSet<()>,
 }
 
-/// `accounts` with their policies, each used by one viewer of the same name,
-/// but not lately if it is `idle`, and not yet if it is `new`. There are two
-/// films, one of them with the tag `secret`, and a show.
+/// `accounts` with their policies. A viewer of the same name is signed in to each,
+/// unless it is `new` in any way. There are two films, one of them with the tag
+/// `secret`, and a show.
 async fn world(accounts: &[(&'static str, Value)]) -> World {
     let settings = CatalogCacheSettings::default();
     world_with(accounts, settings, |_| {}).await
@@ -431,16 +446,10 @@ async fn world_with(
         let user = auth.fixture_user(name, &password).await.unwrap();
         let mapping = auth.add_server_mapping(&user.id, &server, name, &password);
         mapping.await.unwrap();
-        if *name == "new" {
+        if name.starts_with("new") {
             continue;
         }
         let viewer = Viewer::sign_in(&state, user, &server, name).await;
-        if *name == "idle" {
-            let used = "UPDATE client_logins SET last_used_at = last_used_at - 7200 WHERE id IN
-                (SELECT login_id FROM login_sessions WHERE user_id = ?)";
-            let used = sqlx::query(used).bind(&viewer.user.id).execute(&pool);
-            assert_eq!(used.await.unwrap().rows_affected(), 1);
-        }
         viewers.insert(*name, viewer);
     }
     let mut world = World {
@@ -489,9 +498,10 @@ impl World {
     async fn run(&mut self) {
         let services = &self.state.services;
         services.server_storage.check_servers_health().await;
+        services.indexer.start();
         let dir = self.dir.path().to_owned();
         self.proxy.spawn(super::run(services.clone(), dir));
-        self.proxy.spawn(index::prepare::run(services.clone()));
+        self.proxy.spawn(index::inventory::run(services.clone()));
     }
 
     /// Sign `viewer` in on another device as well, with `token`.
@@ -924,17 +934,12 @@ async fn both_indexed(world: &World) {
 }
 
 #[tokio::test]
-async fn seasons_that_were_listed_before_their_show_was_matched_are_merged() {
+async fn seasons_are_merged_even_if_nobody_listed_their_shows() {
     let world = show_on_two_servers().await;
-    let seasons = "Items?Recursive=true&IncludeItemTypes=Season";
-    // Nothing that is known of the seasons themselves says that they are the same.
-    assert_eq!(names(&world.get("alice", seasons).await).len(), 2);
     both_indexed(&world).await;
-    let end = Instant::now() + Duration::from_secs(10);
-    while names(&world.get("alice", seasons).await).len() != 1 {
-        assert!(Instant::now() < end, "the seasons are still apart");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    // Nothing that is known of the seasons themselves says that they are the same.
+    let seasons = "Items?Recursive=true&IncludeItemTypes=Season";
+    assert_eq!(names(&world.get("alice", seasons).await).len(), 1);
 }
 
 #[tokio::test]
@@ -1395,8 +1400,18 @@ async fn viewers_with_the_same_access_share_each_listing_but_not_what_they_did()
         listings.retain(|count| *count == viewers);
         listings.len()
     };
-    // Six directories and two libraries are shared. Private listings differ.
-    eventually("the listings", || (count(2), count(1)) == (8, 14)).await;
+    for viewer in ["alice", "bob", "kid"] {
+        for library in world.get(viewer, "UserViews").await["Items"]
+            .as_array()
+            .unwrap()
+        {
+            let library = library["Id"].as_str().unwrap();
+            let listing = format!("Items?ParentId={library}&Recursive=true&Limit=1");
+            world.get(viewer, &listing).await;
+        }
+    }
+    // Alice and Bob share both libraries. The kid sees less of them.
+    assert_eq!((count(2), count(1)), (2, 2));
 
     let films = "Items?Recursive=true&IncludeItemTypes=Movie&SortBy=SortName&Limit=20";
     let playlists = "Items?Recursive=true&IncludeItemTypes=Playlist&SortBy=SortName";
@@ -1426,8 +1441,9 @@ async fn viewers_with_the_same_access_share_each_listing_but_not_what_they_did()
     world.sees("kid", &["Film", "Show", "Zoo"]).await;
     let films = world.get("bob", films).await;
     assert_eq!(films["Items"][0]["UserData"]["Played"], true);
-    // Alice, who was not here since, is ready for it, too.
-    eventually("the listings", || count(2) == 8).await;
+    world
+        .sees("alice", &["Film", "Hidden film", "Show", "Zoo"])
+        .await;
     // What they did did not have to be loaded again.
     let requests = world.take_requests();
     assert!(!requests.iter().any(|request| request.contains("Filters=")));
@@ -1730,7 +1746,7 @@ async fn logins_that_ended_are_each_tried_once() {
 }
 
 #[tokio::test]
-async fn clients_of_an_active_viewer_find_everything_prepared() {
+async fn a_library_is_browsed_without_asking_the_backend() {
     let accounts = [("alice", everything())];
     let folder = |jellyfin: &mut Jellyfin| {
         jellyfin.save(MOVIES, 100 + MOVIES, "Folder", "Folder", json!({}));
@@ -1743,18 +1759,11 @@ async fn clients_of_an_active_viewer_find_everything_prepared() {
     let views = world.get("alice", "UserViews").await;
     assert_eq!(names(&views), ["Movies", "Shows"]);
     let library = |n: usize| views["Items"][n]["Id"].as_str().unwrap().to_owned();
-    // Nobody asked for these listings yet.
-    eventually("the listings", || {
-        let rows = world.state.catalog_snapshots.cached_rows();
-        // All, the films with their folder, and the show with its episodes.
-        rows.contains(&6) && rows.iter().filter(|rows| **rows == 3).count() == 2
-    })
-    .await;
     world.settled().await;
     let is_watched = |request: &String| request.contains("Filters=");
-    let prepared = world.take_requests();
-    assert!(!prepared.iter().any(is_watched), "{prepared:#?}");
-    // Only what alice did is loaded now that she looks.
+    let before = world.take_requests();
+    assert!(!before.iter().any(is_watched), "{before:#?}");
+    // Only what alice did is loaded when she looks.
     let show = names(
         &world
             .get("alice", "Items?Recursive=true&SearchTerm=show")
@@ -1817,7 +1826,7 @@ async fn a_hundred_saved_logins_only_load_personal_data_for_actual_readers() {
         .map(|n| (&*format!("user{n}").leak(), everything()))
         .collect();
     // Exercise the expensive fallback where each account must ask for its
-    // own policy. All saved logins were just used before the proxy restarted.
+    // own policy.
     let world = world_with(&accounts, CatalogCacheSettings::default(), |server| {
         server.lists_accounts = false;
     })
@@ -1831,12 +1840,12 @@ async fn a_hundred_saved_logins_only_load_personal_data_for_actual_readers() {
     let readers = scans(&startup, MOVIES);
     assert_eq!(readers.len(), 1);
     let reader = readers[0];
-    assert!(
-        startup
-            .iter()
-            .all(|request| request.starts_with(&format!("{reader} "))),
-        "{startup:#?}"
-    );
+    let others = startup.iter().filter(|request| {
+        let (account, path) = request.split_once(' ').unwrap();
+        account != reader && !path.starts_with(&format!("/Users/{account}?"))
+    });
+    assert_eq!(others.collect::<Vec<_>>(), Vec::<&String>::new());
+    assert!(startup.len() < 2 * accounts.len(), "{startup:#?}");
     assert!(!startup.iter().any(|r| r.contains("Filters=")
         || r.contains("IncludeItemTypes=Playlist")
         || r.contains("/Latest")));
@@ -1967,48 +1976,52 @@ async fn a_hundred_saved_logins_only_load_personal_data_for_actual_readers() {
 }
 
 #[tokio::test]
-async fn home_rows_do_not_start_history_or_library_scans() {
-    let world = world(&[("alice", everything()), ("idle", blocked())]).await;
+async fn home_rows_ask_the_backend_until_the_history_is_loaded_behind_them() {
+    let world = world(&[("alice", everything()), ("idle", everything())]).await;
     eventually("the shared scan", || {
         world.state.indexer.copies().len() == COPIES
     })
     .await;
+    // Only its playlists are read once it is in use.
+    world.account("idle");
+    eventually("the playlists", || {
+        world.state.indexer.copies().len() == COPIES + 1
+    })
+    .await;
     world.settled().await;
-    world.take_requests();
+    let requests = world.take_requests();
+    assert_eq!(scans(&requests, MOVIES).len(), 1, "{requests:#?}");
 
-    // A home screen alone must not start a second, restricted library scan.
-    // Even an already prepared catalog should not need a full history load.
     for viewer in ["idle", "alice"] {
-        if viewer == "alice" {
-            world.get(viewer, "UserViews").await;
-            eventually("prepared catalog", || {
-                world.state.catalog_snapshots.cached_rows().contains(&5)
-            })
-            .await;
-            world.settled().await;
-            world.take_requests();
-        }
+        let views = world.get(viewer, "UserViews").await;
+        let library = views["Items"][1]["Id"].as_str().unwrap();
+        let latest = format!("Items/Latest?ParentId={library}&Limit=2");
         let rows = [
-            "Items/Latest?Limit=2",
+            latest.as_str(),
             "UserItems/Resume?Limit=2",
             "Shows/NextUp?Limit=2&EnableTotalRecordCount=false",
             "Items?Recursive=true&Filters=IsResumable&Limit=2&EnableTotalRecordCount=false",
         ];
-        for path in rows {
-            let first = world.get(viewer, path).await;
-            assert_eq!(first, world.get(viewer, path).await);
-        }
+        world.get(viewer, rows[0]).await;
+        let is_live = |request: &String| request.contains("/Items/Latest?");
+        let is_history =
+            |request: &&String| request.contains(" /Items?") && request.contains("&Filters=");
+        eventually("the history", || {
+            world.jellyfin().requests.iter().filter(is_history).count() == 6
+        })
+        .await;
+        // The load has to take in the last answer as well.
+        let account = world.account(viewer).unwrap();
+        account.watched(&world.state).await.unwrap();
         world.settled().await;
         let requests = world.take_requests();
-        assert_eq!(requests.len(), rows.len(), "{requests:#?}");
-        for (request, path) in requests.iter().zip(rows) {
-            assert!(
-                request.starts_with(&format!("{viewer} /{}?", path.split_once('?').unwrap().0)),
-                "{request}"
-            );
-            assert!(request.contains("Limit=2"), "{request}");
+        assert_eq!(requests.iter().filter(is_history).count(), 6);
+        assert_eq!(requests.iter().filter(|r| is_live(r)).count(), 1);
+        assert!(scans(&requests, MOVIES).is_empty(), "{requests:#?}");
+        for path in rows {
+            world.get(viewer, path).await;
         }
-        assert!(requests.last().unwrap().contains("Filters=IsResumable"));
+        assert_eq!(world.take_requests(), Vec::<String>::new());
     }
 }
 
@@ -2058,6 +2071,170 @@ async fn metadata_reads_wait_to_load_history_until_a_personal_filter_needs_it() 
         6,
         "{requests:#?}"
     );
+}
+
+#[tokio::test]
+async fn every_access_is_read_once_before_anybody_signs_in() {
+    let accounts = [
+        ("new", everything()),
+        ("new too", everything()),
+        ("new kid", blocked()),
+        ("new guest", only_movies()),
+    ];
+    let world = world(&accounts).await;
+    let indexer = &world.state.indexer;
+    eventually("the index", || indexer.is_ready()).await;
+    world.settled().await;
+    let requests = world.take_requests();
+    // A guest gets the same films as those who see everything.
+    assert_eq!(scans(&requests, MOVIES).len(), 2, "{requests:#?}");
+    assert_eq!(scans(&requests, SHOWS).len(), 2, "{requests:#?}");
+    let logins = requests.iter().filter(|r| r.ends_with(" signs in"));
+    assert_eq!(logins.count(), 3, "{requests:#?}");
+}
+
+#[tokio::test]
+async fn nobody_is_served_before_the_servers_that_are_online_were_read() {
+    let hold = |jellyfin: &mut Jellyfin| jellyfin.held = Some(SHOWS);
+    let settings = CatalogCacheSettings::default();
+    let mut world = world_with(&[("alice", everything())], settings, hold).await;
+    let gone = world.state.add_server("Gone", "http://127.0.0.1:9", 50);
+    let gone = gone.await;
+    world.state.server_storage.check_servers_health().await;
+    eventually("the films", || !world.state.indexer.copies().is_empty()).await;
+    world.settled().await;
+    let indexer = Arc::clone(&world.state.indexer);
+    assert!(!indexer.is_ready());
+    world.jellyfin().held = None;
+    eventually("the index", || indexer.is_ready()).await;
+
+    // A server that is added later is left out until it was read.
+    assert!(!world.state.server_storage.is_online(gone.id).await);
+    let Viewer {
+        user,
+        session,
+        server,
+    } = &world.viewers["alice"];
+    assert!(indexer.admits(session, server).await);
+    let other = Jellyfin {
+        lists_accounts: true,
+        version: "12.4.0",
+        accounts: HashMap::from([("alice".to_owned(), everything())]),
+        held: Some(MOVIES),
+        ..Jellyfin::default()
+    };
+    let other = Arc::new(Mutex::new(other));
+    let url = serve(&other, &mut world._backend).await;
+    let added = world.state.add_server("Other", &url, 50).await;
+    let auth = &world.state.user_authorization;
+    let password = "pw".into();
+    let mapping = auth.add_server_mapping(&user.id, &added, "alice", &password);
+    mapping.await.unwrap();
+    let new = Viewer::sign_in(&world.state, user.clone(), &added, "alice").await;
+    world.state.server_storage.check_servers_health().await;
+    let asked = || other.lock().unwrap().requests.len();
+    eventually("the other server", || asked() > 0).await;
+    let end = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < end {
+        assert!(!indexer.admits(&new.session, &added).await);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(indexer.is_ready());
+    other.lock().unwrap().held = None;
+    let end = Instant::now() + Duration::from_secs(10);
+    while !indexer.admits(&new.session, &added).await {
+        assert!(Instant::now() < end, "the other server is still left out");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn an_index_that_broke_down_does_not_hold_up_the_start() {
+    let hold = |jellyfin: &mut Jellyfin| jellyfin.held = Some(SHOWS);
+    let settings = CatalogCacheSettings::default();
+    let world = world_with(&[("alice", everything())], settings, hold).await;
+    eventually("the server", || world.account("alice").is_some()).await;
+    let backend = world.account("alice").unwrap().backend;
+    assert!(!world.state.indexer.is_ready());
+    backend.retire();
+    eventually("the end of the start", || world.state.indexer.is_ready()).await;
+    world.jellyfin().held = None;
+    // The server answers itself.
+    let Viewer {
+        session, server, ..
+    } = &world.viewers["alice"];
+    assert!(world.state.indexer.admits(session, server).await);
+    assert_eq!(world.films_and_shows("alice").await, ALL);
+}
+
+#[tokio::test]
+async fn nobody_waits_for_an_account_that_is_gone() {
+    let world = world(&[("alice", everything())]).await;
+    world.indexed().await;
+    let Followed { backend, account } = world.account("alice").unwrap();
+    account.await_plan();
+    let leaves = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        backend.accounts.write().unwrap().remove("alice");
+        backend.progress.send_replace(());
+    };
+    let reads = tokio::time::timeout(Duration::from_secs(10), world.films_and_shows("alice"));
+    let (films, ()) = tokio::join!(reads, leaves);
+    assert_eq!(films.unwrap(), ALL);
+}
+
+#[tokio::test]
+async fn a_library_that_is_planned_again_is_read_again() {
+    let world = world(&[("alice", everything())]).await;
+    world.indexed().await;
+    world.take_requests();
+    let backend = world.account("alice").unwrap().backend;
+    let copies = || backend.copies.write().unwrap();
+    for (key, copy) in copies().iter_mut() {
+        if matches!(key.source, Source::Library(_)) {
+            *copy = CopyState::Reading;
+        }
+    }
+    let read = || copies().values().all(|copy| copy.ready().is_some());
+    eventually("the libraries", read).await;
+    assert_eq!(scans(&world.take_requests(), MOVIES).len(), 1);
+}
+
+#[tokio::test]
+async fn a_new_library_shows_up_once_it_was_read() {
+    let hide = |jellyfin: &mut Jellyfin| jellyfin.deleted = vec![SHOWS];
+    let settings = CatalogCacheSettings::default();
+    let world = world_with(&[("alice", everything())], settings, hide).await;
+    world.sees("alice", &["Film", "Hidden film"]).await;
+    world.indexed().await;
+    {
+        let mut jellyfin = world.jellyfin();
+        jellyfin.deleted.clear();
+        jellyfin.held = Some(SHOWS);
+        jellyfin
+            .announce_library(&json!({"ItemsAdded": [id(SHOWS)], "FoldersAddedTo": [id(ROOT)]}));
+    }
+    world.settled().await;
+    world.take_requests();
+    assert_eq!(
+        world.films_and_shows("alice").await,
+        ["Film", "Hidden film"]
+    );
+    assert!(item_requests(&world.take_requests()).is_empty());
+    world.jellyfin().held = None;
+    world.sees("alice", ALL).await;
+    assert_eq!(scans(&world.take_requests(), SHOWS).len(), 1);
+}
+
+#[tokio::test]
+async fn a_server_that_answers_no_login_is_not_tried_with_all_of_them() {
+    let accounts = ["new", "new too", "new kid"].map(|name| (name, everything()));
+    let fail = |jellyfin: &mut Jellyfin| jellyfin.fail_logins = true;
+    let world = world_with(&accounts, CatalogCacheSettings::default(), fail).await;
+    eventually("the end of the start", || world.state.indexer.is_ready()).await;
+    let requests = world.take_requests();
+    let logins = requests.iter().filter(|r| r.ends_with(" signs in"));
+    assert_eq!(logins.count(), 1, "{requests:#?}");
 }
 
 #[tokio::test]
@@ -2126,7 +2303,7 @@ async fn after_a_restart_only_changes_are_read() {
         assert_eq!(asked.count(), 2, "{requests:#?}");
     }
 
-    // The new film is in the file, and what is gone is not served for long.
+    // The new film is in the file, and what is gone is never served.
     world.saved(COPIES).await;
     world
         .restart(async |world| {
@@ -2135,9 +2312,9 @@ async fn after_a_restart_only_changes_are_read() {
             jellyfin.save(MOVIES, 13, "Movie", "Newer film", json!({}));
         })
         .await;
-    world.indexed().await;
+    eventually("the index", || world.state.indexer.is_ready()).await;
     let left = ["Hidden film", "New film", "Newer film", "Show"];
-    world.sees("bob", &left).await;
+    assert_eq!(world.films_and_shows("bob").await, left);
     world.settled().await;
     assert_eq!(scans(&world.take_requests(), MOVIES).len(), 1);
 
@@ -2241,29 +2418,18 @@ async fn accounts_behind_a_hidden_list_are_asked_one_by_one() {
 }
 
 #[tokio::test]
-async fn libraries_that_do_not_fit_are_read_once_and_then_by_whoever_asks() {
+async fn libraries_are_held_even_if_no_listing_of_them_is_kept() {
     let accounts = [("alice", everything())];
     let settings = CatalogCacheSettings {
-        max_bytes: 1000,
+        max_bytes: 1,
         ..CatalogCacheSettings::default()
     };
     let world = world_with(&accounts, settings, |_| {}).await;
-    eventually("a scan", || {
-        world.account("alice");
-        !scans(&world.jellyfin().requests, MOVIES).is_empty()
-    })
-    .await;
-    world.settled().await;
+    world.indexed().await;
     world.take_requests();
-    assert!(!world.account("alice").unwrap().has_items());
-    let changed = json!({"ItemsUpdated": [id(10)]});
-    world.jellyfin().announce_library(&changed);
-    world.settled().await;
-    let requests = world.take_requests();
-    let library = |request: &String| request.contains("ParentId=");
-    assert!(!requests.iter().any(library), "{requests:#?}");
     assert_eq!(world.films_and_shows("alice").await, ALL);
-    assert!(!item_requests(&world.take_requests()).is_empty());
+    assert!(item_requests(&world.take_requests()).is_empty());
+    assert!(world.state.catalog_snapshots.cached_rows().is_empty());
 }
 
 #[tokio::test]
@@ -2501,16 +2667,16 @@ async fn accounts_can_be_ranked_while_clients_use_them() {
             backend.account(&session)
         })
         .collect();
-    assert_eq!(backend.participants().len(), 1);
+    assert_eq!(backend.participants().len(), accounts.len());
     for account in &accounts {
-        account.touch(&viewer.user.id);
+        account.touch();
     }
     let ranked = AtomicBool::new(false);
     std::thread::scope(|scope| {
         scope.spawn(|| {
             let mut accounts = accounts.iter().cycle().step_by(17);
             while !ranked.load(Ordering::Relaxed) {
-                accounts.next().unwrap().touch(&viewer.user.id);
+                accounts.next().unwrap().touch();
             }
         });
         let ranks = (0..500).map(|_| backend.participants().len());
@@ -2660,6 +2826,37 @@ async fn a_reader_that_may_see_more_does_not_show_it_to_others() {
 }
 
 #[tokio::test]
+async fn an_idle_reader_that_may_open_more_does_not_open_it_for_others() {
+    // Nobody but the account itself tells what it may see.
+    let hide = |jellyfin: &mut Jellyfin| jellyfin.lists_accounts = false;
+    let accounts = [
+        ("alice", only_movies()),
+        ("bob", only_movies()),
+        ("carol", everything()),
+    ];
+    let world = world_with(&accounts, CatalogCacheSettings::default(), hide).await;
+    world.indexed().await;
+    let backend = world.account("carol").unwrap().backend;
+    let plan = backend.plan();
+    let mut readers = plan.iter().map(|planned| planned.reader.id.as_str());
+    let reader = readers.find(|reader| *reader != "carol").unwrap();
+    let other = if reader == "alice" { "bob" } else { "alice" };
+    backend.accounts.read().unwrap()[reader].go_idle();
+    {
+        let mut jellyfin = world.jellyfin();
+        jellyfin.accounts.insert(reader.into(), everything());
+        jellyfin.requests.clear();
+        let news = json!({"ItemsAdded": [id(SHOWS)], "FoldersAddedTo": [id(ROOT)]});
+        jellyfin.announce_library(&news);
+    }
+    let listed = |request: &String| request.contains("UserViews");
+    eventually("a plan", || world.jellyfin().requests.iter().any(listed)).await;
+    world.settled().await;
+    assert_eq!(world.films_and_shows(other).await, &ALL[..2]);
+    world.sees(reader, ALL).await;
+}
+
+#[tokio::test]
 async fn permissions_count_only_once_confirmed_after_a_lost_connection() {
     let world = world(&[("alice", everything()), ("bob", everything())]).await;
     world.indexed().await;
@@ -2733,11 +2930,6 @@ async fn benchmark_viewer_hydration() {
     )
     .await;
     world.indexed().await;
-    eventually("prepared movies", || {
-        world.state.catalog_snapshots.cached_rows().contains(&2005)
-    })
-    .await;
-    world.settled().await;
     world.take_requests();
 
     let read = async |offset: usize| {

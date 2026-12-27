@@ -216,8 +216,8 @@ fn finishing_sorts_rows_and_index_together_and_releases_the_rest() {
         assert_eq!(index.is_some(), search);
         if let Some(index) = index {
             assert_eq!(index.position("merged-away"), None);
-            let ids = ["c", "a"].map(String::from);
-            assert_ids(listing.by_ids(&ids).unwrap(), &["c", "a"]);
+            let rows = ["c", "a"].map(|id| index.position(id).unwrap());
+            assert_ids(listing.raw_items(rows.into()), &["c", "a"]);
         }
     }
 }
@@ -246,7 +246,7 @@ fn labelled_rows_are_indexed_by_their_original_names() {
             {"Id": "a", "Type": "Movie", "Name": "First [Server]"}
         ], "TotalRecordCount": 2, "StartIndex": 0})
     );
-    assert_ids(listing.by_ids(&["a".into()]).unwrap(), &["a"]);
+    assert_eq!(listing.index().unwrap().position("a"), Some(1));
     let query = CatalogQuery::from_url(
         &"http://localhost/Items?Recursive=true&SortBy=Name&SearchTerm=first"
             .parse()
@@ -399,7 +399,7 @@ fn found_by(listing: &StoredListing, request: SearchRequest) -> Vec<String> {
 
 fn next_up(listing: &StoredListing) -> Vec<String> {
     let mut request = request("SortBy=SortName&Limit=9");
-    request.home_key = Some([0; 32]);
+    request.is_home = true;
     request.selection = Some(crate::Selection::NextUp {
         series: None,
         cutoff: None,

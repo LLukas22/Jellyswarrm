@@ -20,10 +20,13 @@ impl Handle {
 }
 
 struct Slot {
+    #[cfg(debug_assertions)]
     generation: u32,
     references: u32,
     /// References held by listings that are in the cache.
     cached: u32,
+    /// References held by lists that stay in memory anyway.
+    pinned: u32,
     /// Content hash.
     hash: u64,
     /// Next slot with the same hash.
@@ -32,6 +35,13 @@ struct Slot {
     value: Option<Encoded>,
     /// What indexes hold of the item, once one lists it.
     title: Option<Arc<Title>>,
+}
+
+impl Slot {
+    /// Whether it is only kept for cached listings.
+    fn is_charged(&self) -> bool {
+        self.cached > 0 && self.pinned == 0
+    }
 }
 
 /// Accounted per record in addition to its value: the slot and its share of
@@ -46,8 +56,8 @@ pub(crate) struct Records {
     index: HashMap<u64, NonZeroU32>,
     pub(super) bytes: usize,
     pub(super) records: usize,
-    /// Bytes of the records referenced by at least one cached listing, and of
-    /// the rows that cached listings share.
+    /// Bytes of the records that are only kept for cached listings, and of the
+    /// rows that these share.
     pub(crate) cached_bytes: usize,
 }
 
@@ -153,9 +163,11 @@ impl Records {
             Some(position) => position as usize,
             None => {
                 self.slots.push(Slot {
+                    #[cfg(debug_assertions)]
                     generation: 0,
                     references: 0,
                     cached: 0,
+                    pinned: 0,
                     hash: 0,
                     next: None,
                     bytes: 0,
@@ -213,7 +225,7 @@ impl Records {
         let bytes = title.bytes();
         slot.bytes += bytes;
         self.bytes += bytes;
-        if slot.cached > 0 {
+        if slot.is_charged() {
             self.cached_bytes += bytes;
         }
         (Arc::clone(slot.title.insert(Arc::new(title))), 0)
@@ -232,13 +244,17 @@ impl Records {
             return;
         }
         debug_assert_eq!(slot.cached, 0, "cached record released");
+        debug_assert_eq!(slot.pinned, 0, "pinned record released");
         let (hash, next) = (slot.hash, slot.next.take());
         self.bytes -= slot.bytes;
         self.records -= 1;
         slot.value = None;
         slot.title = None;
         slot.bytes = 0;
-        slot.generation = slot.generation.wrapping_add(1);
+        #[cfg(debug_assertions)]
+        {
+            slot.generation = slot.generation.wrapping_add(1);
+        }
         self.unlink(hash, handle.index, next);
         self.free.push(position as u32);
         // Let a store that shrank a lot return its slab to the allocator.
@@ -249,38 +265,49 @@ impl Records {
         }
     }
 
-    /// Bytes accounted to a record.
-    pub(crate) fn size(&self, handle: Handle) -> usize {
-        self.slots[handle.slot()].bytes
-    }
-
-    /// Bytes of the records behind `handles`, each counted once.
-    pub(crate) fn distinct_bytes(&self, handles: impl Iterator<Item = Handle>) -> usize {
-        let mut counted = vec![false; self.slots.len()];
-        handles
-            .filter(|handle| !std::mem::replace(&mut counted[handle.slot()], true))
-            .map(|handle| self.size(handle))
-            .sum()
-    }
-
-    /// Count a cached listing's reference. A record shared by several cached
-    /// listings is charged once.
-    pub(crate) fn retain_cached(&mut self, handle: Handle) {
-        let slot = &mut self.slots[handle.slot()];
-        slot.cached += 1;
-        if slot.cached == 1 {
-            self.cached_bytes += slot.bytes;
+    /// Bytes a record takes on behalf of cached listings.
+    pub(crate) fn unpinned_bytes(&self, handle: Handle) -> usize {
+        let slot = &self.slots[handle.slot()];
+        if slot.pinned > 0 {
+            0
+        } else {
+            slot.bytes
         }
     }
 
+    /// Count a cached listing's reference. A record shared by several cached
+    /// listings is charged once, and one that is pinned not at all.
+    pub(crate) fn retain_cached(&mut self, handle: Handle) {
+        self.recount(handle, |slot| slot.cached += 1);
+    }
+
     pub(crate) fn release_cached(&mut self, handle: Handle) {
+        self.recount(handle, |slot| {
+            let left = slot.cached.checked_sub(1);
+            slot.cached = left.expect("cached record released more often than retained");
+        });
+    }
+
+    /// The record stays in memory whatever is cached.
+    pub(crate) fn pin(&mut self, handle: Handle) {
+        self.recount(handle, |slot| slot.pinned += 1);
+    }
+
+    pub(crate) fn unpin(&mut self, handle: Handle) {
+        self.recount(handle, |slot| {
+            let left = slot.pinned.checked_sub(1);
+            slot.pinned = left.expect("record unpinned more often than pinned");
+        });
+    }
+
+    fn recount(&mut self, handle: Handle, change: impl FnOnce(&mut Slot)) {
         let slot = &mut self.slots[handle.slot()];
-        slot.cached = slot
-            .cached
-            .checked_sub(1)
-            .expect("cached record released more often than retained");
-        if slot.cached == 0 {
-            self.cached_bytes -= slot.bytes;
+        let before = slot.is_charged();
+        change(slot);
+        match (before, slot.is_charged()) {
+            (false, true) => self.cached_bytes += slot.bytes,
+            (true, false) => self.cached_bytes -= slot.bytes,
+            _ => {}
         }
     }
 }

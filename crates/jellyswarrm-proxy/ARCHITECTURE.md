@@ -35,7 +35,7 @@ the IDs both ways and passes the rest through.
 | `handlers/` | One module per topic, such as browsing, playback, accounts or sessions. |
 | `response.rs` | Turns results and errors into HTTP responses. |
 | **Browsing** | |
-| `indexer/` | Reads the backends' libraries in the background and keeps one copy of each. |
+| `indexer/` | Reads the backends' libraries at startup, keeps one copy of each and follows changes. |
 | `index/` | Builds listings from those copies, merges the backends and answers reads. |
 | `details/` | One item's full document from its owner, with the versions on other backends. |
 | **Services** | |
@@ -74,7 +74,9 @@ the ones listed after it:
 - **Each service owns the state and rules of one concept.** None imports `handlers/`
   or `ui/`.
 - **Only `indexer/` reads libraries ahead of time.** Other background work is small, such
-  as health checks and refreshing a listing that was just used.
+  as health checks and finishing a listing that somebody asked for.
+- **Clients are answered once the libraries are read** (`request::await_index`). So nothing
+  behind it needs a way to deal with an index that is only half there.
 - **Handlers read listings through the functions in `index/mod.rs`.**
 - **After a database write, bump its counter in `persistence/epochs.rs`**, once the
   transaction has committed. Otherwise services keep serving what they have cached.

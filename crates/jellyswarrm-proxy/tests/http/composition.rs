@@ -145,6 +145,18 @@ async fn production_composition_mounts_root_probes_and_prefixed_feature_routes()
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.text().await.unwrap(), body);
     }
+    // Until the libraries are read, only the proxy's own pages answer.
+    f.state.indexer.start();
+    let info = client.get(format!("{}/System/Info/Public", f.url));
+    let starting = info.try_clone().unwrap().send().await.unwrap();
+    assert_eq!(starting.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(starting.headers()["retry-after"], "5");
+    for own in [format!("{root}/ready"), format!("{}/ui/login", f.url)] {
+        let own = client.get(own).send().await.unwrap();
+        assert_eq!(own.status(), StatusCode::OK, "{}", own.url());
+    }
+    f.state.indexer.open();
+    assert_eq!(info.send().await.unwrap().status(), StatusCode::OK);
     // This route was absent from the old hand-built HTTP fixture.
     let enabled = client
         .get(format!("{}/QuickConnect/Enabled", f.url))

@@ -91,8 +91,9 @@ fn content_hash(bytes: &[u8]) -> u64 {
 pub struct StoreStats {
     pub records: usize,
     pub bytes: usize,
-    /// Bytes of the records that cached listings reference. Records held only
-    /// by running scans or by readers of evicted listings are not included.
+    /// Bytes of the records that are only kept for cached listings. Those held
+    /// by pinned lists, running scans or readers of evicted listings are not
+    /// included.
     pub cached_bytes: usize,
 }
 

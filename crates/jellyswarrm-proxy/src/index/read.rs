@@ -12,11 +12,14 @@ mod page;
 mod plan;
 #[cfg(test)]
 mod tests;
+use std::sync::Arc;
+
+use futures_util::future::join_all;
 use jellyswarrm_catalog::{
     CatalogEndpoint, CatalogQuery, Projection, ResponseShape, MAX_BOUNDED_ROW_LIMIT,
 };
 use jellyswarrm_index::FIELDS;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::{
     details::get_item_detail,
@@ -24,19 +27,18 @@ use crate::{
     index::{
         build, episode_queue, filters, item_lookup,
         postprocessing::FederatedItems,
-        prepare,
         request_policy::CatalogRequestPolicy,
-        snapshots::FEED_WAIT,
+        snapshots::{Snapshot, FEED_WAIT},
         sources::{merged_item, resolve_plan, CatalogPlan, Sources},
         CatalogResponse,
     },
     protocol::url::{contains_id, has_query_key, matches_case_insensitive, rewrite_query},
     request::{route::IndexRead, ClientRequest},
     services::Services,
+    upstream::execute_json_request,
 };
 
-pub(super) use index::read_projection;
-pub(super) use index::LOOKUP;
+pub(super) use index::{listing_path, read_projection, LOOKUP};
 pub(super) use plan::ListingPlan;
 pub(super) use plan::Planner;
 
@@ -50,10 +52,7 @@ pub(crate) async fn try_index(
     let Some(scope) = request.context.access_scope() else {
         return Ok(None);
     };
-    if !request.can_reuse_read()
-        || !state.catalog_snapshots.caching_enabled()
-        || request.context.sessions().is_empty()
-    {
+    if !request.can_reuse_read() || request.context.sessions().is_empty() {
         return Ok(None);
     }
     request.validate_access(state, request.http.url()).await?;
@@ -77,18 +76,50 @@ pub(crate) async fn get_item_counts(
     state: &Services,
     request: ClientRequest,
 ) -> Result<Value, ApplicationError> {
-    let counts = IndexRead::Projection(Projection::Counts);
-    // What is prepared in the background can outdate a listing while it is built.
-    for _ in 0..3 {
-        if let Some(counts) = try_index(state, &request, &counts).await? {
-            return Ok(counts);
-        }
-        if !prepare::everything(state, &request).await {
-            break;
+    let counts = Projection::Counts;
+    if let Some(counts) = try_index(state, &request, &IndexRead::Projection(counts)).await? {
+        return Ok(counts);
+    }
+    let query = request.catalog_query();
+    if !request.can_reuse_read() || counts.criteria(&query, None).is_none() {
+        // Jellyfin has no other options. One server can tell what they mean.
+        return get_item_detail(state, request, false).await;
+    }
+    count_on_servers(state, &request).await
+}
+
+/// What the caller's servers count together, with every copy of a title.
+async fn count_on_servers(
+    state: &Services,
+    request: &ClientRequest,
+) -> Result<Value, ApplicationError> {
+    let servers = request.context.some_sessions()?.iter();
+    let counts = servers.map(|(_, server)| async move {
+        let target = request.context.target(server.id)?;
+        let request = state.translation.to_backend(&target, &request.http).await?;
+        let counts = execute_json_request::<Map<String, Value>>(&state.reqwest_client, request);
+        counts.await
+    });
+    let mut total = Map::new();
+    let mut failures = Vec::new();
+    let answers = join_all(counts).await;
+    let all = answers.len();
+    for counts in answers {
+        match counts {
+            Ok(counts) => {
+                for (kind, count) in counts {
+                    let sum = total.get(&kind).and_then(Value::as_u64).unwrap_or_default();
+                    let count = count.as_u64().unwrap_or_default();
+                    total.insert(kind, (sum + count).into());
+                }
+            }
+            Err(error) => failures.push(error),
         }
     }
-    // One server can tell its own counts. Never read whole libraries for this.
-    get_item_detail(state, request, false).await
+    if failures.len() == all {
+        return Err(ApplicationError::SourcesFailed(failures));
+    }
+    Ok(Value::Object(total))
 }
 
 /// `/Items/Filters` and `/Items/Filters2`: the options of the covered
@@ -336,16 +367,36 @@ pub(crate) async fn get_catalog(
                 .map(Into::into);
         }
     }
-    get_listing(state, preprocessed, query, false).await
+    get_listing(state, preprocessed, query).await
+}
+
+/// The listing for [`super::inventory`].
+pub(super) async fn get_inventory(
+    state: &Services,
+    request: ClientRequest,
+    separate_copies: bool,
+    current: bool,
+) -> Result<Arc<Snapshot>, ApplicationError> {
+    let query = request.catalog_query();
+    let plan = resolve_plan(state, &request, &query, !separate_copies).await?;
+    let CatalogPlan::Listing(sources) = plan else {
+        return Err(ApplicationError::NotIndexed);
+    };
+    let (plan, policy) = ListingPlan::prepare(state, &request, query, &sources).await;
+    let request = plan.build_request(request);
+    let build_state = state.clone();
+    plan.snapshot(state, current, async move {
+        build::listing(&build_state, request, sources, policy).await
+    })
+    .await
 }
 
 pub(super) async fn get_listing(
     state: &Services,
     preprocessed: ClientRequest,
     query: CatalogQuery,
-    search_inventory: bool,
 ) -> Result<CatalogResponse, ApplicationError> {
-    let plan = resolve_plan(state, &preprocessed, &query, search_inventory).await?;
+    let plan = resolve_plan(state, &preprocessed, &query, false).await?;
     let one_item = match &plan {
         CatalogPlan::Empty => false,
         CatalogPlan::SingleServer => true,
@@ -381,7 +432,10 @@ pub(super) async fn serve_listing(
     query: CatalogQuery,
     sources: Sources,
 ) -> Result<CatalogResponse, ApplicationError> {
-    let (plan, policy) = ListingPlan::prepare(state, &request, query, &sources).await;
+    let (mut plan, policy) = ListingPlan::prepare(state, &request, query, &sources).await;
+    if let Some(page) = plan.index.page(state, &request).await {
+        return page.deliver(state, plan.index.token.as_deref()).await;
+    }
     let request = plan.build_request(request);
     let build_state = state.clone();
     plan.serve(state, async move {

@@ -253,6 +253,17 @@ impl UserAuthorizationService {
         self.list_upgraded_mappings(user_id, None).await
     }
 
+    /// Everybody's mappings to one server.
+    pub(crate) async fn mappings_on(
+        &self,
+        server_id: ServerId,
+    ) -> Result<Vec<ServerMapping>, sqlx::Error> {
+        sqlx::query_as("SELECT * FROM server_mappings WHERE server_id = ? ORDER BY id")
+            .bind(server_id.as_i64())
+            .fetch_all(&self.pool)
+            .await
+    }
+
     /// With the user's `verified` password, more old credentials can be read.
     pub(crate) async fn list_upgraded_mappings(
         &self,

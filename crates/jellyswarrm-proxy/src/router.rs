@@ -1,8 +1,9 @@
 //! Every endpoint of the proxy. A request passes, in this order:
 //!
 //! 1. [`request::analyze`]: who sent it, and what its path means;
-//! 2. the route table below, which names the handler;
-//! 3. the handler in `handlers/`, whose arguments collect what it needs;
+//! 2. [`request::await_index`]: nothing is answered before the index is read;
+//! 3. the handler in `handlers/` that the route table below names, whose
+//!    arguments collect what it needs;
 //! 4. `response.rs`, which turns the result into an HTTP response.
 //!
 //! Paths without a handler go to `handlers/forward.rs`, which passes them to a
@@ -47,6 +48,10 @@ pub(crate) fn build_router(
 ) -> Router {
     let (prefix, ui_route) = (startup.url_prefix.as_deref(), &startup.ui_route);
     let app = routes()
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            request::await_index,
+        ))
         .with_state(state.clone())
         .nest(&format!("/{ui_route}"), management)
         .layer(

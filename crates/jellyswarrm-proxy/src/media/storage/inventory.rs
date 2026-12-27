@@ -411,7 +411,7 @@ impl MediaStorageService {
                 .as_ref()
                 .is_some_and(|changes| changes.groups.joins)
             {
-                crate::persistence::epochs::MATCHES.bump();
+                self.matches.fetch_add(1, Ordering::AcqRel);
             }
             debug!(
                 scope_id,
@@ -587,7 +587,8 @@ impl MediaStorageService {
         sqlx::query_scalar(
             "SELECT EXISTS (
                 SELECT 1 FROM json_each(?2) AS item
-                JOIN media_mappings mapping ON mapping.virtual_media_id = item.key
+                -- Else SQLite reads all items for each member.
+                CROSS JOIN media_mappings mapping ON mapping.virtual_media_id = item.key
                 JOIN movie_version_members member
                     ON member.scope_id = ?1 AND member.media_mapping_id = mapping.id
                 WHERE member.aliases_generation = ?3 AND NOT EXISTS (
@@ -1193,7 +1194,7 @@ impl MediaStorageService {
         let renamed = sqlx::query_as(
             "SELECT old.virtual_media_id, current.virtual_media_id
              FROM json_each(?) AS series
-             JOIN movie_version_group_ids old ON old.virtual_media_id = series.value
+             CROSS JOIN movie_version_group_ids old ON old.virtual_media_id = series.value
              JOIN movie_version_group_ids current ON current.group_id = old.group_id
              WHERE old.canonical = 0 AND current.canonical = 1",
         );

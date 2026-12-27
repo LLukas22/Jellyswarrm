@@ -27,12 +27,14 @@ impl ApplicationRuntime {
             sessions::operations::maintenance_loop(&state, login_expiry_days).await;
         });
         let state = services.clone();
+        // Before the first request can arrive.
+        state.indexer.start();
         tasks.spawn(async move {
             state.server_storage.check_servers_health().await;
             tokio::join!(
                 state.server_storage.health_check_loop(health_interval),
                 crate::indexer::run(state.clone(), index_dir),
-                crate::index::prepare::run(state.clone()),
+                crate::index::inventory::run(state.clone()),
             );
         });
         tasks.spawn(async move {

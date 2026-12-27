@@ -1,6 +1,6 @@
 //! Get the items of a listing from its sources: from the indexer's copies
 //! ([`crate::indexer`]) if they hold them, else from the backends.
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc};
 
 use futures_util::StreamExt;
 use jellyswarrm_catalog::{
@@ -22,7 +22,6 @@ use crate::{
         request_policy::{
             normalize_upstream_pagination, replace_aggregate_parent_id, CatalogRequestPolicy,
         },
-        snapshots::FEED_WAIT,
         sources::{is_library_folder, library_metadata, CatalogFetchTarget, Combine, Sources},
     },
     indexer::{
@@ -65,8 +64,6 @@ pub(super) struct Requests {
     /// Of every source, whether it is asked or not.
     outcomes: Vec<SourceOutcome>,
     skipped: usize,
-    /// How long to wait for the others once one source has answered.
-    patience: Option<Duration>,
 }
 
 /// One source's part of a listing, owned by its fetch task.
@@ -77,31 +74,19 @@ struct SourceRequest {
     request: reqwest::Request,
     target: CatalogFetchTarget,
     /// Set if the source's first items are enough. Otherwise all are scanned.
-    window: Option<Window>,
+    window: Option<Pagination>,
     /// The listing in the indexer's copies, if they hold it.
     found: Option<Arc<Found>>,
 }
 
-/// The first items of a source, in one request.
-struct Window {
-    page: Pagination,
-    /// Where a cold feed keeps this source's answer.
-    keep_as: Option<String>,
-}
-
 impl SourceRequest {
     async fn window(&mut self) -> Result<Option<ItemsResponseVariants>, ApplicationError> {
-        let Some(Window { page, keep_as }) = self.window.take() else {
+        let Some(page) = self.window.take() else {
             return Ok(None);
         };
         normalize_upstream_pagination(self.request.url_mut(), page);
         let response = fetch_page(&self.state, &self.request, &self.target);
-        let Some(key) = keep_as else {
-            return response.await.map(Some);
-        };
-        let answers = &self.state.catalog_snapshots.feed_sources;
-        let answer = answers.try_get_with(key, response).await;
-        answer.map(Some).map_err(ApplicationError::Shared)
+        response.await.map(Some)
     }
 
     /// Look for the listing in the indexer's copies.
@@ -376,13 +361,7 @@ pub(super) async fn address(
             state: state.clone(),
             request,
             target,
-            window: policy.is_upstream_window().then(|| Window {
-                page: policy.pagination,
-                keep_as: policy
-                    .cold_feed
-                    .as_ref()
-                    .map(|feed| format!("{feed}|{index}")),
-            }),
+            window: policy.is_upstream_window().then_some(policy.pagination),
             found: None,
         });
     }
@@ -390,7 +369,6 @@ pub(super) async fn address(
         sources: requests,
         outcomes,
         skipped,
-        patience: policy.cold_feed.is_some().then_some(FEED_WAIT),
     })
 }
 
@@ -408,7 +386,6 @@ where
         sources,
         mut outcomes,
         skipped,
-        patience,
     } = requests;
     let mut tasks = JoinSet::new();
     for source in sources {
@@ -436,7 +413,7 @@ where
             report: CatalogReport::new(outcomes, skipped),
         });
     }
-    let sources = collect_sources(tasks, skipped, &mut outcomes, patience).await?;
+    let sources = collect_sources(tasks, skipped, &mut outcomes).await?;
     let counted = |source: &FetchedSource<T>| source.shape == ResponseShape::Counted;
     Ok(Fetched {
         shape: ResponseShape::counted_if(sources.iter().any(counted)),
@@ -445,31 +422,14 @@ where
     })
 }
 
-/// After `patience`, sources that have not answered count as failed if another
-/// one has. Their requests go on.
 async fn collect_sources<T: Send + 'static>(
     mut join_set: JoinSet<(usize, Result<FetchedSource<T>, ApplicationError>)>,
     mut failures: usize,
     outcomes: &mut [SourceOutcome],
-    patience: Option<Duration>,
 ) -> Result<Vec<FetchedSource<T>>, ApplicationError> {
     let mut fetched = Vec::new();
     let mut causes = Vec::new();
-    let deadline = tokio::time::sleep(patience.unwrap_or_default());
-    tokio::pin!(deadline);
-    loop {
-        let result = tokio::select! {
-            biased;
-            result = join_set.join_next() => match result {
-                Some(result) => result,
-                None => break,
-            },
-            () = &mut deadline, if patience.is_some() && !fetched.is_empty() => {
-                failures += join_set.len();
-                join_set.detach_all();
-                break;
-            }
-        };
+    while let Some(result) = join_set.join_next().await {
         match result {
             Ok((index, Ok(source))) => {
                 outcomes[index].outcome = source.outcome;
@@ -885,9 +845,7 @@ mod tests {
                 outcome: FetchOutcome::Partial(PartialReason::Failed),
             })
             .collect::<Vec<_>>();
-        let visible = collect_sources(tasks, 0, &mut outcomes, None)
-            .await
-            .unwrap();
+        let visible = collect_sources(tasks, 0, &mut outcomes).await.unwrap();
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].items, "complete");
         assert_eq!(outcomes[0].outcome, FetchOutcome::Complete);

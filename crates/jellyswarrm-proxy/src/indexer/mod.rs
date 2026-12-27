@@ -10,6 +10,10 @@
 //! `jellyswarrm-index` owns the access rules, library data and query coverage.
 //! This module supplies live accounts and keeps the copies current.
 //!
+//! Everything is read when the proxy starts, with the logins of the linked
+//! accounts. Until that is done no client gets an answer ([`Indexer::is_ready`]),
+//! and a server that joins later shows up once it is read ([`Indexer::admits`]).
+//!
 //! Each backend has two tasks:
 //! - [`follow`] knows the accounts and what each may see ([`plan`]). It picks
 //!   one account to read each library for everyone with the same access, and
@@ -20,8 +24,8 @@
 //!
 //! [`crate::index`] builds its listings from the copies through
 //! [`Indexer::find`]. What the viewer has watched is added when somebody looks at
-//! them ([`Followed::watched`]). Without a copy it asks the backend itself, so
-//! nothing here has to work for a client to get an answer.
+//! them ([`Followed::watched`]). If a library cannot be read, it asks the
+//! backend itself.
 mod account;
 mod copy;
 mod disk;
@@ -46,7 +50,10 @@ use std::{
 
 use http::header::{self, HeaderValue};
 use jellyswarrm_catalog::ItemStore;
-use jellyswarrm_index::{access::CopyKey, digest};
+use jellyswarrm_index::{
+    access::{CopyKey, Source, View},
+    digest,
+};
 use jellyswarrm_media::{ItemId, ServerId};
 use tokio::{
     sync::{watch, Notify, Semaphore},
@@ -57,9 +64,8 @@ pub(crate) use account::{Topic, Watched};
 pub(crate) use read::Found;
 
 use crate::{
-    auth::service::AuthorizationSession, config::CatalogCacheSettings, domain::user_id::UserId,
-    error::ApplicationError, persistence::epochs, protocol::url::join_server_url, servers::Server,
-    services::Services,
+    auth::service::AuthorizationSession, config::CatalogCacheSettings, error::ApplicationError,
+    persistence::epochs, protocol::url::join_server_url, servers::Server, services::Services,
 };
 use account::Account;
 use copy::SourceCopy;
@@ -88,10 +94,12 @@ pub(crate) struct Indexer {
     backends: RwLock<HashMap<ServerId, Arc<Backend>>>,
     /// Pages in flight against each backend, across all scans.
     scan_permits: Mutex<HashMap<ServerId, Arc<Semaphore>>>,
-    /// Held while a copy is weighed against all others and takes its place.
-    admission: tokio::sync::Mutex<()>,
     /// Ticks when an account's items or watched state changed.
     changed: watch::Sender<()>,
+    /// Whether the proxy keeps an index at all. Not so in tests of the rest.
+    started: AtomicBool,
+    /// Whether everything that was online at the start was read, or could not be.
+    ready: AtomicBool,
 }
 
 /// What the indexer knows about one backend.
@@ -104,6 +112,8 @@ struct Backend {
     /// By the backend's ID.
     accounts: RwLock<HashMap<String, Arc<Account>>>,
     plan: RwLock<Arc<Plan>>,
+    /// Whether there is a first plan, or no way to get one.
+    attempted: AtomicBool,
     copies: RwLock<HashMap<CopyKey, CopyState>>,
     pending: Mutex<Pending>,
     /// Wakes [`follow`]: an account needs a plan.
@@ -113,6 +123,9 @@ struct Backend {
     /// The last client write that the copies reflect, except for those that
     /// say otherwise.
     reflected: AtomicU64,
+    /// The last library that was asked for did not come. Nobody waits for the
+    /// others then.
+    unreachable: AtomicBool,
     /// Ticks when a read that waits should look again.
     progress: watch::Sender<()>,
     /// When all copies were last compared with the backend.
@@ -128,8 +141,6 @@ enum CopyState {
     Ready(Arc<SourceCopy>),
     /// Not available for now.
     Failed,
-    /// It does not fit into the cache.
-    TooLarge,
 }
 
 impl CopyState {
@@ -167,7 +178,7 @@ impl Followed {
             let mut readers = plan.iter().map(|planned| &planned.reader);
             account.is_connected() && readers.all(|reader| reader.is_connected())
         };
-        !backend.retired.load(Ordering::Acquire)
+        !backend.is_retired()
             && account.is_planned()
             && account.view().is_some()
             && (recently || connected())
@@ -186,15 +197,21 @@ impl Followed {
         let accounts = self.backend.accounts.read();
         let accounts = accounts.unwrap_or_else(PoisonError::into_inner);
         let known = accounts.get(&self.account.id);
-        self.backend.retired.load(Ordering::Acquire)
-            || known.is_none_or(|known| !Arc::ptr_eq(known, &self.account))
+        self.backend.is_retired() || known.is_none_or(|known| !Arc::ptr_eq(known, &self.account))
     }
 
-    pub(crate) fn cached_watched(&self) -> Option<Arc<Watched>> {
+    /// What the account has watched, if that is at hand. Otherwise it is loaded
+    /// in the background, so that later requests find it.
+    pub(crate) fn watched_or_load(&self, state: &Services) -> Option<Arc<Watched>> {
         if self.is_gone() {
             return None;
         }
-        self.account.cached_watched(self.backend.fresh_for)
+        let known = self.account.cached_watched(self.backend.fresh_for);
+        if known.is_none() && !self.account.is_loading() {
+            let (followed, state) = (self.clone(), state.clone());
+            tokio::spawn(async move { followed.watched(&state).await.is_ok() });
+        }
+        known
     }
 
     /// What the account has watched. It is loaded when somebody asks, and then
@@ -228,6 +245,7 @@ impl Followed {
     }
 
     /// Whether all of the account's items are at hand, with every change it made.
+    #[cfg(test)]
     pub(crate) fn has_items(&self) -> bool {
         let view = self.account.view().filter(|_| self.account.is_planned());
         view.is_some_and(|view| {
@@ -247,8 +265,93 @@ impl Indexer {
             settings,
             backends: RwLock::default(),
             scan_permits: Mutex::default(),
-            admission: tokio::sync::Mutex::default(),
             changed: watch::channel(()).0,
+            started: AtomicBool::default(),
+            ready: AtomicBool::new(true),
+        }
+    }
+
+    /// Refuse clients from now on, until [`Self::open`].
+    pub(crate) fn start(&self) {
+        self.started.store(true, Ordering::Release);
+        self.ready.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn open(&self) {
+        self.ready.store(true, Ordering::Release);
+    }
+
+    /// Whether clients get answers.
+    pub(crate) fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+
+    /// Wait until everything that is online was read, or could not be.
+    pub(crate) async fn read_all(&self, state: &Services) {
+        let mut changes = self.changes();
+        loop {
+            changes.borrow_and_update();
+            if self.has_read_all(state).await {
+                return;
+            }
+            let _ = tokio::time::timeout(TICK, changes.changed()).await;
+        }
+    }
+
+    async fn has_read_all(&self, state: &Services) -> bool {
+        let Ok(servers) = state.server_storage.list_servers().await else {
+            return false;
+        };
+        for server in servers {
+            if state.server_storage.is_online(server.id).await {
+                let backend = self.known(&server);
+                if !backend.is_some_and(|backend| backend.is_retired() || backend.has_read_all()) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Whether the account behind `session` can use `server`: not before all of
+    /// its libraries were read once. Waits until it is known what these are.
+    pub(crate) async fn admits(&self, session: &AuthorizationSession, server: &Server) -> bool {
+        if !self.started.load(Ordering::Acquire) {
+            return true;
+        }
+        let Some(backend) = self.known(server) else {
+            return false;
+        };
+        let mut progress = backend.progress.subscribe();
+        loop {
+            progress.borrow_and_update();
+            if backend.is_retired() {
+                // It broke down. Reads go to the backend meanwhile.
+                return true;
+            }
+            // Another one, if everybody signed out in between.
+            let account = backend.account(session);
+            if account.is_admitted() {
+                return true;
+            }
+            if !backend.attempted.load(Ordering::Acquire) {
+                return false;
+            }
+            if account.is_planned() {
+                let Some(view) = account.view() else {
+                    // Nobody can tell what it may see, so nothing is read.
+                    return true;
+                };
+                let read = !backend.is_reading(&view);
+                if read {
+                    account.admit();
+                }
+                return read;
+            }
+            backend.replan.notify_one();
+            if progress.changed().await.is_err() {
+                return false;
+            }
         }
     }
 
@@ -264,7 +367,12 @@ impl Indexer {
         self.changed.subscribe()
     }
 
+    /// `None` also while it is broken.
     fn backend(&self, server: &Server) -> Option<Arc<Backend>> {
+        self.known(server).filter(|backend| !backend.is_retired())
+    }
+
+    fn known(&self, server: &Server) -> Option<Arc<Backend>> {
         let backends = self.backends.read().unwrap_or_else(PoisonError::into_inner);
         let backend = backends.get(&server.id);
         backend
@@ -273,6 +381,7 @@ impl Indexer {
     }
 
     /// Every library and directory that is held, of all backends.
+    #[cfg(test)]
     fn copies(&self) -> Vec<Arc<SourceCopy>> {
         let backends = self.backends.read().unwrap_or_else(PoisonError::into_inner);
         let mut held = Vec::new();
@@ -280,18 +389,6 @@ impl Indexer {
             held.extend(backend.copies().values().filter_map(CopyState::ready));
         }
         held
-    }
-
-    /// Only actual catalog readers can trigger background preparation.
-    pub(crate) fn recent_viewers(&self, within: Duration) -> HashMap<UserId, Instant> {
-        let backends = self.backends.read().unwrap_or_else(PoisonError::into_inner);
-        let mut viewers = HashMap::new();
-        for backend in backends.values() {
-            for account in backend.accounts() {
-                account.recent_viewers(within, &mut viewers);
-            }
-        }
-        viewers
     }
 
     /// The backend account behind `session`. `None` if the indexer does not
@@ -304,7 +401,7 @@ impl Indexer {
     ) -> Option<Followed> {
         let backend = self.backend(server)?;
         let account = backend.account(session);
-        if in_use && account.touch(&session.user_id) {
+        if in_use && account.touch() {
             // Its access may have changed while nobody listened.
             account.await_plan();
             backend.replan.notify_one();
@@ -393,11 +490,13 @@ impl Backend {
             fresh_for,
             accounts: RwLock::default(),
             plan: RwLock::default(),
+            attempted: AtomicBool::default(),
             copies: RwLock::default(),
             pending: Mutex::default(),
             replan: Notify::new(),
             resync: Notify::new(),
             reflected: AtomicU64::default(),
+            unreachable: AtomicBool::default(),
             progress: watch::channel(()).0,
             checked: Mutex::default(),
             retired: AtomicBool::default(),
@@ -408,6 +507,10 @@ impl Backend {
     fn retire(&self) {
         self.retired.store(true, Ordering::Release);
         self.progress.send_replace(());
+    }
+
+    fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
     }
 
     fn account(&self, session: &AuthorizationSession) -> Arc<Account> {
@@ -422,7 +525,7 @@ impl Backend {
             .write()
             .unwrap_or_else(PoisonError::into_inner);
         let account = accounts.entry(id.clone());
-        Arc::clone(account.or_insert_with(|| Arc::new(Account::new(session.clone(), None))))
+        Arc::clone(account.or_insert_with(|| Arc::new(Account::new(session.clone()))))
     }
 
     /// Every account, in no particular order.
@@ -448,34 +551,47 @@ impl Backend {
     fn copy(&self, key: &CopyKey) -> Option<Arc<SourceCopy>> {
         self.copies().get(key)?.ready()
     }
+
+    /// Whether something that everybody with this view shares is being read for
+    /// the first time.
+    fn is_reading(&self, view: &View) -> bool {
+        let copies = self.copies();
+        let mut shared = view.shared();
+        shared.any(|key| matches!(copies.get(&key), Some(CopyState::Reading)))
+    }
+
+    /// Whether every library was read, or could not be.
+    fn has_read_all(&self) -> bool {
+        let copies = self.copies();
+        let mut copies = copies.iter().filter(|(key, _)| key.source != Source::Own);
+        self.attempted.load(Ordering::Acquire)
+            && (self.unreachable.load(Ordering::Acquire)
+                || !copies.any(|(_, state)| matches!(state, CopyState::Reading)))
+    }
 }
 
 /// Follow every server until the proxy stops. The copies are kept in `dir`.
 pub(crate) async fn run(state: Services, dir: PathBuf) {
-    if state.indexer.settings.max_bytes == 0 {
-        return;
-    }
     let disk = open_disk(&state, dir).await;
     let mut followed: HashMap<ServerId, (Arc<Backend>, JoinSet<()>)> = HashMap::new();
     let mut known = None;
-    let mut broken = HashMap::new();
+    // Since when. They stay in `followed` until they start over.
+    let mut broken: HashMap<ServerId, Instant> = HashMap::new();
     loop {
         // The tasks never end by themselves. What a broken one knew is lost, so
         // start over. Until then, clients read from the backend.
-        let ended = |_: &_, (_, tasks): &mut (_, JoinSet<()>)| tasks.try_join_next().is_some();
-        for (id, (backend, _)) in followed.extract_if(ended) {
-            tracing::error!(server = %backend.server.name, "The library index broke down. Starting it again soon");
-            backend.retire();
-            let indexer = &state.indexer;
-            let mut backends = indexer
-                .backends
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
-            backends.remove(&id);
-            broken.insert(id, Instant::now());
+        for (id, (backend, tasks)) in &mut followed {
+            if tasks.try_join_next().is_some() {
+                tracing::error!(server = %backend.server.name, "The library index broke down. Starting it again soon");
+                tasks.abort_all();
+                tasks.detach_all();
+                backend.retire();
+                state.indexer.changed.send_replace(());
+                broken.insert(*id, Instant::now());
+            }
         }
-        let restarts = broken.extract_if(|_, since: &mut Instant| since.elapsed() >= RESTART_AFTER);
-        if restarts.count() > 0 {
+        for (id, _) in broken.extract_if(|_, since| since.elapsed() >= RESTART_AFTER) {
+            followed.remove(&id);
             known = None;
         }
         let settings = settings_digest(&state).await;
@@ -493,6 +609,7 @@ pub(crate) async fn run(state: Services, dir: PathBuf) {
                     let same = servers.iter().any(same);
                     if !same {
                         backend.retire();
+                        broken.remove(id);
                     }
                     same
                 });
@@ -501,9 +618,6 @@ pub(crate) async fn run(state: Services, dir: PathBuf) {
                     let _ = blocking(move || disk.retain_servers(&servers)).await;
                 }
                 for server in servers {
-                    if broken.contains_key(&server.id) {
-                        continue;
-                    }
                     followed.entry(server.id).or_insert_with(|| {
                         let fresh_for = state.indexer.settings.fresh_for;
                         let backend = Backend::new(server.clone(), shape(&server), fresh_for);

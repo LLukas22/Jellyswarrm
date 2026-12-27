@@ -7,6 +7,11 @@ Jellyswarrm exposes two unauthenticated monitoring endpoints:
   have completed and the database is accessible. Database errors or a check taking
   longer than two seconds return `503 Service Unavailable` with `not ready`.
 
+Both already answer while Jellyswarrm reads the libraries of its servers after a start.
+Until that is done, Jellyfin clients get `503 Service Unavailable` with `Retry-After`,
+while the management pages work. This can take a minute or two the first time. Later
+starts load the libraries from disk and only ask for changes.
+
 These endpoints always live at the root, even when `url_prefix` is configured, and
 do not depend on the availability or configuration of upstream Jellyfin servers.
 

@@ -5,12 +5,11 @@
 //! themselves. A client that gives up does not cancel the build, and concurrent
 //! requests share one. A snapshot stays fresh until the indexer hears of a
 //! change ([`Follows`]), or for [`CatalogCacheSettings::fresh_for`] if it would
-//! not. After that it is still served, up to [`CatalogCacheSettings::max_age`],
-//! while a rebuild runs in the background, so a large library is read behind
-//! the client rather than while it waits. Only a rebuild from the library index
-//! is worth a short wait ([`REBUILT_WITHIN`]). A rebuild that fails or comes back
-//! partial keeps the old snapshot, and the next attempt waits another freshness
-//! period.
+//! not. Then the next request starts a rebuild. The client waits a moment for one
+//! from the library index ([`REBUILT_WITHIN`]), and is served the old snapshot
+//! otherwise, up to [`CatalogCacheSettings::max_age`]. A rebuild that fails or
+//! comes back partial keeps the old one, and the next attempt waits another
+//! freshness period.
 //! During an outage, callers share fresh results but wait for due refreshes.
 //! A failed refresh never extends the lifetime of a degraded listing.
 //!
@@ -29,8 +28,8 @@
 //! the one of everybody with the same access, plus what the viewer watched
 //! ([`Viewed`]).
 //!
-//! Bounded home rows and library roots are cached briefly per window. Resume
-//! and Next Up share the merged scan across windows and refresh behind each view.
+//! Home rows that the servers answer are cached briefly per window, and so are
+//! library roots.
 //! Nothing here outlives a restart. The library index does
 //! ([`crate::indexer`]), and listings are built from that.
 //!
@@ -53,7 +52,7 @@ mod materialization_tests;
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
         Arc, Mutex, MutexGuard,
     },
     time::{Duration, Instant},
@@ -62,19 +61,18 @@ use std::{
 use futures_util::future::{BoxFuture, FutureExt, Shared};
 use hyper::body::Bytes;
 use jellyswarrm_catalog::{
-    CatalogQuery, ItemStore, Pagination, RawPage, ScopeKeys, SearchRequest, StoredListing,
+    CatalogQuery, ItemStore, Pagination, ScopeKeys, SearchRequest, StoredListing,
 };
 use jellyswarrm_media::{NamedKind, ServerId};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    client_sessions::PageId,
     config::CatalogCacheSettings,
     error::ApplicationError,
     index::{
-        prepare::READY_FOR,
+        inventory::Basis,
         report::CatalogReport,
-        shared::{SharedListing, SharedListings, View, Viewed},
+        shared::{SharedListings, View, Viewed},
     },
     indexer::{Followed, Indexer, Topic},
     protocol::url::{matches_case_insensitive, query_list},
@@ -84,7 +82,6 @@ use crate::{
 /// A source document's cache key, and the playback revisions it reflects.
 pub(crate) type DocumentIdentity = ([u8; 32], (u64, u64));
 
-type HomeWindow = (Vec<usize>, usize);
 type BuildOutcome = Result<Arc<Snapshot>, Arc<ApplicationError>>;
 
 #[derive(Clone)]
@@ -98,35 +95,33 @@ struct SourceDocument {
 /// Bounded, token/viewer/target-scoped materialized query results. Builds in
 /// which a requested source failed are returned to their waiters but never cached.
 pub(crate) struct CatalogSnapshots {
-    // At most 100 positions per query. Never hold item payloads, credentials
-    // or a reference to the source listing after it is evicted.
-    pub(super) home_rows: moka::sync::Cache<(u64, [u8; 32]), Option<HomeWindow>>,
     metadata: moka::sync::Cache<[u8; 32], SourceDocument>,
     pub(crate) settings: CatalogCacheSettings,
     /// Shared with the indexer, so that items are not kept twice.
     pub(crate) store: Arc<ItemStore>,
     cache: Mutex<ListingCache>,
-    /// A prepared listing did not find room.
-    crowded: AtomicBool,
     builds: InFlight<BuildOutcome>,
+    /// What viewers did with the items of a page, on its way to the snapshot.
+    pub(super) lookups: InFlight<()>,
     /// What snapshots of several viewers show.
     pub(super) shared: SharedListings,
     revisions: Mutex<HashMap<String, ViewerRevisions>>,
-    /// Answers to cold feeds by source. A read that gave up on a slow source
-    /// leaves its request running, and the next read uses all the answers.
-    /// They expire before the complete feed built from them.
-    pub(super) feed_sources: moka::future::Cache<String, jellyswarrm_media::ItemsResponseVariants>,
+    /// See [`Self::matched`].
+    matched: Mutex<HashMap<String, Basis>>,
 }
 
-/// Wait this long for a rebuild from the library index before serving the
-/// listing from before the change.
+/// How long after a viewer's last request to keep what they did at hand, and
+/// listings that a change made outdated.
+const READY_FOR: Duration = Duration::from_secs(10 * 60);
+/// Serve the listing from before a change if the library index does not have the
+/// new one within this time. The rebuild goes on for the next request.
 const REBUILT_WITHIN: Duration = Duration::from_secs(1);
+/// The same for listings that need the servers, and show something wrong or
+/// lack a server until then.
+pub(super) const FEED_WAIT: Duration = Duration::from_secs(5);
 /// Playback writes and backend events invalidate feeds immediately. Poll
 /// only as a fallback for changes we did not observe.
 const FEED_FRESH_FOR: Duration = Duration::from_secs(30);
-/// Wait for current playback before falling back to an earlier window, or to
-/// the sources that answered if there is none.
-pub(super) const FEED_WAIT: Duration = Duration::from_secs(5);
 /// Maximum age while a feed refresh runs.
 const FEED_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 
@@ -150,16 +145,12 @@ pub(super) struct ViewerRevisions {
     heard: [u64; 3],
     resume_scan: u64,
     pub(super) inventory: u64,
-    /// See [`Wanted::matched`].
-    pub(super) matched: u64,
     pub(super) user_data: u64,
     /// The part of `user_data` that concerns favorites and ratings.
     pub(super) ratings: u64,
 }
 
 pub(crate) struct Snapshot {
-    /// Unique per built listing, for remembering served pages.
-    pub(super) id: u64,
     /// Without what its viewer did if it is `viewed`. See [`Self::view`].
     pub(super) listing: StoredListing,
     /// What the listing answers, if it has an index.
@@ -170,12 +161,12 @@ pub(crate) struct Snapshot {
     pub(super) report: CatalogReport,
     /// The viewer's user-data revision when the build started.
     pub(super) user_data_revision: u64,
-    /// See [`Wanted::matched`].
-    pub(super) matched: u64,
+    /// See [`SnapshotResponse::matches`].
+    matches: Option<u64>,
     /// When a hit should start a rebuild. Pushed back by each attempt, so a
     /// failing rebuild is retried once per freshness period, not per request.
     refresh_at: Mutex<Instant>,
-    /// `None` if only its age can tell that the listing is out of date.
+    /// What makes the listing out of date before it is too old.
     follows: Option<Follows>,
     /// The latest change that a rebuild was started for.
     claimed: AtomicU64,
@@ -193,9 +184,9 @@ pub(super) struct Wanted {
     pub(super) key: String,
     pub(super) keys: Option<ScopeKeys>,
     pub(super) user_data_revision: u64,
-    /// How often titles were matched for the viewer. An earlier listing can show
-    /// their copies side by side, so it is built again before serving.
-    pub(super) matched: u64,
+    /// How often titles were matched. An earlier listing can show their copies
+    /// side by side, so it is built again before serving.
+    pub(super) matches: u64,
     /// The key leaves out the user-data revision, but this page cannot be
     /// refreshed item by item: a snapshot older than the viewer's latest
     /// user-data change is rebuilt before serving.
@@ -205,10 +196,11 @@ pub(super) struct Wanted {
     pub(super) freshness: Freshness,
     /// What makes the listing out of date.
     pub(super) follows: Option<Follows>,
-    /// Asked for by [`super::prepare`]: wait for the rebuild of an outdated
-    /// listing, and do not displace what others use. It is only built from the
-    /// library index, so clients do not join it.
-    pub(super) prepares: bool,
+    /// It is only built from the library index. If that lacks something, there
+    /// is no listing, so requests that can ask the backends do not join.
+    pub(super) only_indexed: bool,
+    /// Never one from before a change, however long the rebuild takes.
+    pub(super) current: bool,
 }
 
 /// The accounts a listing is built from, and what about them it depends on.
@@ -216,19 +208,15 @@ pub(super) struct Wanted {
 pub(super) struct Follows {
     accounts: Arc<[Followed]>,
     topic: Topic,
-    /// Whether the backends announce everything that can change the listing.
-    /// If not, only one from the library index can be followed.
-    announced: bool,
     /// The last change before the build started.
     seen: u64,
 }
 
 impl Follows {
-    pub(super) fn new(accounts: Arc<[Followed]>, topic: Topic, announced: bool) -> Self {
+    pub(super) fn new(accounts: Arc<[Followed]>, topic: Topic) -> Self {
         let mut follows = Self {
             accounts,
             topic,
-            announced,
             seen: 0,
         };
         follows.seen = follows.latest();
@@ -255,18 +243,21 @@ impl Wanted {
     /// user-data revision, so a caller that needs current user data never
     /// receives a build that predates the change.
     pub(super) fn build_key(&self) -> String {
-        let prepares = if self.prepares { "prepare|" } else { "" };
-        let (user_data, matched) = (self.user_data_revision, self.matched);
-        format!("{prepares}{}@{user_data}@{matched}", self.key)
+        let indexed = if self.only_indexed { "indexed|" } else { "" };
+        let (user_data, matches) = (self.user_data_revision, self.matches);
+        format!("{indexed}{}@{user_data}@{matches}", self.key)
     }
 }
 
 pub(super) type SharedWork<T> = Shared<BoxFuture<'static, T>>;
 
+/// Work and when it started.
+type Running<T> = (SharedWork<T>, Instant);
+
 /// Work that everyone who asks for its key while it runs shares. It runs to
 /// completion even if they all go away.
 pub(super) struct InFlight<T> {
-    running: Arc<Mutex<HashMap<String, SharedWork<T>>>>,
+    running: Arc<Mutex<HashMap<String, Running<T>>>>,
     /// The result of work that panicked.
     panicked: fn(tokio::task::JoinError) -> T,
 }
@@ -279,12 +270,13 @@ impl<T: Clone + Send + Sync + 'static> InFlight<T> {
         }
     }
 
-    /// Join the work running for `key`, or start `work`.
+    /// Join the work running for `key`, or start `work`. Also returns when it
+    /// started, so that readers who only wait for so long do not each wait anew.
     pub(super) fn join(
         &self,
         key: String,
         work: impl std::future::Future<Output = T> + Send + 'static,
-    ) -> SharedWork<T> {
+    ) -> Running<T> {
         let mut running = self.running.lock().expect("running work poisoned");
         if let Some(work) = running.get(&key) {
             return work.clone();
@@ -301,7 +293,7 @@ impl<T: Clone + Send + Sync + 'static> InFlight<T> {
         });
         let panicked = self.panicked;
         let work = async move { task.await.unwrap_or_else(panicked) };
-        let work = work.boxed().shared();
+        let work = (work.boxed().shared(), Instant::now());
         running.insert(key, work.clone());
         work
     }
@@ -310,7 +302,7 @@ impl<T: Clone + Send + Sync + 'static> InFlight<T> {
 /// Unregisters work when its task ends, even by panicking, so a failure is
 /// never handed to later requests.
 struct Slot<T> {
-    running: Arc<Mutex<HashMap<String, SharedWork<T>>>>,
+    running: Arc<Mutex<HashMap<String, Running<T>>>>,
     key: String,
 }
 
@@ -323,48 +315,21 @@ impl<T> Drop for Slot<T> {
     }
 }
 
-pub(super) fn next_id() -> u64 {
-    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-    NEXT_ID.fetch_add(1, Ordering::Relaxed)
-}
-
 impl Snapshot {
-    fn new(
-        listing: StoredListing,
-        report: CatalogReport,
-        user_data_revision: u64,
-        fresh_for: Duration,
-    ) -> Self {
-        Self {
-            id: next_id(),
-            listing,
-            keys: None,
-            viewed: None,
-            report,
-            user_data_revision,
-            matched: 0,
-            refresh_at: Mutex::new(Instant::now() + fresh_for),
-            follows: None,
-            claimed: AtomicU64::default(),
-            fresh_for,
-            user_data: Mutex::default(),
-        }
-    }
-
     pub(super) fn is_shared(&self) -> bool {
         self.viewed.is_some()
     }
 
-    /// Without a wait budget, use only history already in memory.
+    /// See [`Viewed::view`].
     pub(super) async fn view(
         &self,
         state: &Services,
         revision: u64,
-        within: Option<Duration>,
+        waits: bool,
         positions: Option<&[usize]>,
     ) -> View {
         let view = match &self.viewed {
-            Some(viewed) => viewed.view(state, revision, within, positions).await,
+            Some(viewed) => viewed.view(state, revision, waits, positions).await,
             None => None,
         };
         view.unwrap_or_else(|| self.built())
@@ -373,7 +338,6 @@ impl Snapshot {
     /// The listing as it was built.
     pub(super) fn built(&self) -> View {
         View {
-            id: self.id,
             listing: self.listing.clone(),
             reflects: self.viewed.is_none().then_some(self.user_data_revision),
         }
@@ -384,8 +348,21 @@ impl Snapshot {
         self.viewed.is_some() || self.user_data_revision >= user_data_revision
     }
 
-    pub(super) fn is_current(&self, user_data_revision: u64) -> bool {
-        self.reflects(user_data_revision) && !self.is_due()
+    /// Whether its index covers `search`.
+    pub(super) fn answers(&self, search: &SearchRequest, by_id: bool) -> bool {
+        let (Some(index), Some(keys)) = (self.listing.index(), &self.keys) else {
+            return false;
+        };
+        if by_id {
+            search.accepts_ids(&index, keys)
+        } else {
+            search.accepts(&index, keys)
+        }
+    }
+
+    /// Whether it merges the copies that were found until `matches`.
+    pub(super) fn is_matched(&self, matches: u64) -> bool {
+        self.matches.is_none_or(|shown| shown >= matches)
     }
 
     /// Rows without `UserData` have one that only the backend knows.
@@ -395,9 +372,18 @@ impl Snapshot {
 
     /// A rebuild could bring something new.
     fn is_due(&self) -> bool {
-        self.has_changed()
-            || (*self.refresh_at() <= Instant::now()
-                && !self.follows.as_ref().is_some_and(Follows::hears_changes))
+        self.has_changed() || (*self.refresh_at() <= Instant::now() && !self.hears_changes())
+    }
+
+    /// Nothing can change the listing without being announced. A backend
+    /// announces its libraries and items, but not all that its own answer to a
+    /// query can depend on.
+    fn hears_changes(&self) -> bool {
+        let announced = |follows: &Follows| {
+            self.report.is_only_indexed() || matches!(follows.topic, Topic::Libraries)
+        };
+        let follows = self.follows.as_ref().filter(|follows| announced(follows));
+        follows.is_some_and(Follows::hears_changes)
     }
 
     /// The backends reported a change since the build started, or nobody can
@@ -412,17 +398,13 @@ impl Snapshot {
         match (&self.viewed, &other.viewed) {
             (Some(this), Some(other)) => this.shared.is_replaced_by(&other.shared),
             _ => {
-                (self.matched, self.user_data_revision) < (other.matched, other.user_data_revision)
+                (self.matches, self.user_data_revision) < (other.matches, other.user_data_revision)
             }
         }
     }
 
     fn refresh_at(&self) -> MutexGuard<'_, Instant> {
         self.refresh_at.lock().expect("snapshot refresh poisoned")
-    }
-
-    fn postpone_refresh(&self) {
-        *self.refresh_at() = Instant::now() + self.fresh_for;
     }
 
     /// Whether this hit should rebuild the snapshot. Claiming pushes the next
@@ -466,12 +448,11 @@ fn release(snapshots: impl IntoIterator<Item = Arc<Snapshot>>) {
 struct ListingCache {
     entries: HashMap<String, CachedListing>,
     listing_bytes: usize,
-    page_bytes: usize,
+    /// Listings that are larger than the whole budget.
+    oversized: HashSet<String>,
 }
 
 struct CachedListing {
-    /// Last rendered range, before restoring any caller's credential.
-    page: Option<ServedPage>,
     snapshot: Arc<Snapshot>,
     inserted: Instant,
     max_age: Duration,
@@ -483,19 +464,15 @@ impl ListingCache {
     fn remove(&mut self, key: &str) -> Option<Arc<Snapshot>> {
         let removed = self.entries.remove(key)?;
         self.listing_bytes -= removed.bytes;
-        if let Some(page) = removed.page {
-            self.page_bytes -= page.json.len();
-        }
         Some(removed.snapshot)
     }
 
-    fn least_recently_used(&self, except: &str) -> Option<(String, Instant)> {
+    fn least_recently_used(&self, except: &str) -> Option<String> {
         self.entries
             .iter()
             .filter(|(key, _)| key.as_str() != except)
-            .map(|(key, entry)| (key, entry.last_used))
-            .min_by_key(|(_, last_used)| *last_used)
-            .map(|(key, last_used)| (key.clone(), last_used))
+            .min_by_key(|(_, entry)| entry.last_used)
+            .map(|(key, _)| key.clone())
     }
 }
 
@@ -509,7 +486,6 @@ impl CatalogSnapshots {
     pub(crate) fn new(settings: CatalogCacheSettings) -> Self {
         Self {
             settings,
-            home_rows: moka::sync::Cache::new(512),
             metadata: moka::sync::Cache::builder()
                 .max_capacity((settings.max_bytes / 32).min(16 * 1024 * 1024))
                 .weigher(|_, value: &SourceDocument| {
@@ -519,15 +495,17 @@ impl CatalogSnapshots {
                 .build(),
             store: Arc::default(),
             cache: Mutex::default(),
-            crowded: AtomicBool::default(),
             builds: InFlight::new(|error| Err(Arc::new(ApplicationError::Internal(error.into())))),
+            lookups: InFlight::new(|_| ()),
             shared: SharedListings::default(),
             revisions: Mutex::default(),
-            feed_sources: moka::future::Cache::builder()
-                .max_capacity(256)
-                .time_to_live(FEED_MAX_AGE.min(settings.max_age))
-                .build(),
+            matched: Mutex::default(),
         }
+    }
+
+    /// What each viewer's titles were last matched from.
+    pub(super) fn matched(&self) -> MutexGuard<'_, HashMap<String, Basis>> {
+        self.matched.lock().expect("matched titles poisoned")
     }
 
     pub(super) fn resume_scanned(&self, viewer: &str) {
@@ -542,8 +520,7 @@ impl CatalogSnapshots {
     ) -> Option<DocumentIdentity> {
         let (server, session) = (target.server(), target.session()?);
         let body = request.body();
-        if !self.caching_enabled()
-            || request.method() != reqwest::Method::GET
+        if request.method() != reqwest::Method::GET
             || body.is_some_and(|body| body.as_bytes() != Some(&[]))
             || target.access_scope().is_none()
         {
@@ -647,34 +624,14 @@ impl CatalogSnapshots {
         Ok(payload)
     }
 
-    pub(crate) fn caching_enabled(&self) -> bool {
-        self.settings.max_bytes > 0
-    }
-
-    /// Whether a prepared listing did not find room since the last call.
-    pub(super) fn was_crowded(&self) -> bool {
-        self.crowded.swap(false, Ordering::AcqRel)
+    /// Whether the listing would have to be built for each request.
+    pub(super) fn is_oversized(&self, key: &str) -> bool {
+        self.cache().oversized.contains(key)
     }
 
     /// Bytes the cached listings may take.
     pub(super) fn budget(&self) -> usize {
         usize::try_from(self.settings.max_bytes).unwrap_or(usize::MAX)
-    }
-
-    /// The page last rendered from the listing at `key`, if it shows `id`
-    /// with the same user-data refresh.
-    pub(super) fn rendered_page(
-        &self,
-        key: &str,
-        id: PageId,
-        refreshed_at: Option<u64>,
-    ) -> Option<ServedPage> {
-        self.cache()
-            .entries
-            .get(key)
-            .and_then(|entry| entry.page.as_ref())
-            .filter(|page| page.id == id && page.refreshed_at == refreshed_at)
-            .cloned()
     }
 
     /// Fresh cached listings whose index can answer `search`, newest first.
@@ -683,6 +640,7 @@ impl CatalogSnapshots {
     pub(super) fn indexed(
         &self,
         search: &SearchRequest,
+        matches: u64,
         by_id: bool,
         user_data: Option<u64>,
     ) -> Vec<Arc<Snapshot>> {
@@ -693,18 +651,13 @@ impl CatalogSnapshots {
                 .values_mut()
                 .filter_map(|entry| {
                     let s = &entry.snapshot;
-                    let (index, keys) = (s.listing.index()?, s.keys.as_ref()?);
-                    let compatible = if by_id {
-                        search.accepts_ids(&index, keys)
-                    } else {
-                        search.accepts(&index, keys)
-                    };
                     let shows = |revision| s.viewed.is_some() || s.user_data_revision == revision;
-                    (compatible
+                    (s.answers(search, by_id)
                         && user_data.is_none_or(shows)
                         && entry.inserted.elapsed() < entry.max_age
+                        && s.is_matched(matches)
                         && !s.has_changed()
-                        && ((search.home_key.is_some() && entry.inserted.elapsed() < FEED_MAX_AGE)
+                        && ((search.is_home && entry.inserted.elapsed() < FEED_MAX_AGE)
                             || !s.is_due()))
                     .then(|| {
                         // An index hit keeps its backing listing in the LRU.
@@ -742,43 +695,12 @@ impl CatalogSnapshots {
     /// references, once, plus what each cached listing owns.
     fn retained_bytes(&self) -> usize {
         let cache = self.cache();
-        cache.listing_bytes + cache.page_bytes + self.store.stats().cached_bytes
-    }
-
-    /// Keep a small rendered page only in spare space. A concurrent rebuild
-    /// may have replaced the listing while this page was being assembled.
-    pub(super) fn remember_page(&self, key: &str, snapshot: u64, page: &ServedPage) {
-        let budget = self.budget();
-        if page.json.len() > (256 * 1024).min(budget / 32) {
-            return;
-        }
-        let mut cache = self.cache();
-        let ListingCache {
-            entries,
-            listing_bytes,
-            page_bytes,
-            ..
-        } = &mut *cache;
-        let Some(entry) = entries.get_mut(key) else {
-            return;
-        };
-        if entry.snapshot.id != snapshot {
-            return;
-        }
-        let old = entry.page.as_ref().map_or(0, |p| p.json.len());
-        let bytes = *page_bytes - old + page.json.len();
-        if bytes <= budget / 32
-            && *listing_bytes + bytes + self.store.stats().cached_bytes <= budget
-        {
-            entry.page = Some(page.clone());
-            *page_bytes = bytes;
-        }
+        cache.listing_bytes + self.store.stats().cached_bytes
     }
 
     /// Cache a complete listing, evicting the least recently used ones until
-    /// the budget fits. If it `yields`, it goes itself before another one that
-    /// was used recently. Victims are released outside the cache lock.
-    fn admit(&self, key: String, snapshot: Arc<Snapshot>, max_age: Duration, yields: bool) {
+    /// the budget fits. Victims are released outside the cache lock.
+    fn admit(&self, key: String, snapshot: Arc<Snapshot>, max_age: Duration) {
         let budget = self.budget();
         let items = snapshot.listing.len();
         let bytes = snapshot.listing.own_bytes();
@@ -792,7 +714,10 @@ impl CatalogSnapshots {
                 budget,
                 "Catalog listing exceeds the cache budget and is not retained"
             );
-            let replaced = self.cache().remove(&key);
+            let mut cache = self.cache();
+            let replaced = cache.remove(&key);
+            cache.oversized.insert(key);
+            drop(cache);
             release(replaced);
             return;
         }
@@ -814,7 +739,6 @@ impl CatalogSnapshots {
             cache.entries.insert(
                 key.clone(),
                 CachedListing {
-                    page: None,
                     snapshot,
                     inserted: Instant::now(),
                     max_age,
@@ -841,136 +765,84 @@ impl CatalogSnapshots {
         while self.retained_bytes() > budget {
             let victim = {
                 let mut cache = self.cache();
-                // Rendered pages are disposable. Drop them before evicting inventories.
-                if cache.page_bytes > 0 {
-                    for entry in cache.entries.values_mut() {
-                        entry.page = None;
-                    }
-                    cache.page_bytes = 0;
-                    continue;
-                }
-                let Some((victim, last_used)) = cache.least_recently_used(&key) else {
+                let Some(victim) = cache.least_recently_used(&key) else {
                     break;
                 };
-                if yields && last_used.elapsed() < READY_FOR {
-                    self.crowded.store(true, Ordering::Release);
-                    cache.remove(&key)
-                } else {
-                    cache.remove(&victim)
-                }
+                cache.remove(&victim)
             };
             release(victim);
         }
     }
 
-    /// Hand out `listing` from now on. Viewers who are around get it when they
-    /// ask or are prepared for, and use the one from before the change until
-    /// then. Nobody else keeps that.
-    pub(super) fn share(&self, listing: &Arc<SharedListing>) {
-        self.shared.insert(listing);
-        let outdated: Vec<_> = {
-            let mut cache = self.cache();
-            let keys = cache.entries.iter().filter(|(_, entry)| {
-                let viewed = entry.snapshot.viewed.as_ref();
-                viewed.is_some_and(|viewed| viewed.shared.is_replaced_by(listing))
-                    && entry.last_used.elapsed() >= READY_FOR
-            });
-            let keys: Vec<_> = keys.map(|(key, _)| key.clone()).collect();
-            let outdated = keys.iter().filter_map(|key| cache.remove(key));
-            outdated.collect()
-        };
-        release(outdated);
-    }
-
-    /// Drop what is too old, and what viewers did who left. The latter is
-    /// worked out again when they come back.
+    /// Drop what is too old, and what nobody asked for since it changed. What
+    /// viewers did who left is worked out again when they come back.
     pub(super) fn purge_expired(&self) {
-        let expired = {
-            let mut cache = self.cache();
-            for entry in cache.entries.values() {
-                let viewed = entry.snapshot.viewed.as_ref();
-                if let Some(viewed) = viewed.filter(|_| entry.last_used.elapsed() >= READY_FOR) {
-                    viewed.forget_view();
-                }
+        let mut cache = self.cache();
+        let mut expired = Vec::new();
+        for (key, entry) in &cache.entries {
+            let unused = entry.last_used.elapsed() >= READY_FOR;
+            if entry.inserted.elapsed() >= entry.max_age || (unused && entry.snapshot.has_changed())
+            {
+                expired.push(key.clone());
+            } else if let Some(viewed) = entry.snapshot.viewed.as_ref().filter(|_| unused) {
+                viewed.forget_view();
             }
-            let keys = cache
-                .entries
-                .iter()
-                .filter(|(_, entry)| entry.inserted.elapsed() >= entry.max_age)
-                .map(|(key, _)| key.clone())
-                .collect::<Vec<_>>();
-            keys.into_iter()
-                .filter_map(|key| cache.remove(&key))
-                .collect::<Vec<_>>()
-        };
+        }
+        let expired: Vec<_> = expired.iter().filter_map(|key| cache.remove(key)).collect();
+        drop(cache);
         release(expired);
     }
 
-    /// Serve the cached listing, or build it. A stale hit also returns the
-    /// rebuild it claimed, which starts when the caller drops it, so the
-    /// rebuild does not compete with serving the page.
+    /// Serve the cached listing, or build it. One that is outdated is built again,
+    /// and served itself if the new one does not come in time. The build then goes
+    /// on, so that a later request gets it. A partial one leaves it alone.
     pub(super) async fn get_or_build(
         self: &Arc<Self>,
         wanted: &Wanted,
         build: impl std::future::Future<Output = Result<SnapshotResponse, ApplicationError>>
             + Send
             + 'static,
-    ) -> Result<(Arc<Snapshot>, Option<PendingRefresh>), ApplicationError> {
-        let revision = wanted.user_data_revision;
-        let hit = self
-            .cached(&wanted.key)
-            .filter(|snapshot| snapshot.matched == wanted.matched)
-            .filter(|snapshot| !wanted.current_user_data || snapshot.reflects(revision));
-        if let Some(snapshot) = hit {
-            let outdated = wanted.prepares && snapshot.is_due();
-            if snapshot.report.failure_count() == 0 && !outdated {
-                // The library index usually has the current one in a moment.
-                if snapshot.has_changed()
-                    && snapshot.report.is_only_indexed()
-                    && snapshot.claim_refresh()
-                {
-                    let rebuilt = self.start_build(wanted, build);
-                    let rebuilt = tokio::time::timeout(REBUILT_WITHIN, rebuilt).await;
-                    let current = rebuilt.ok().and_then(Result::ok);
-                    return Ok((current.unwrap_or(snapshot), None));
-                }
-                let refresh = snapshot
-                    .claim_refresh()
-                    .then(|| self.refresh_later(wanted, &snapshot, build));
-                return Ok((snapshot, refresh));
-            }
-            if snapshot.is_current(revision) {
-                return Ok((snapshot, None));
-            }
-            // A due outage listing must be rebuilt before serving it. Leave its
-            // deadline expired so concurrent readers join the build and failures retry.
+    ) -> Result<Arc<Snapshot>, ApplicationError> {
+        let Some(known) = self.cached(&wanted.key) else {
+            return self.finish_build(wanted, build).await;
+        };
+        let right = known.is_matched(wanted.matches)
+            && (!wanted.current_user_data || known.reflects(wanted.user_data_revision));
+        if right && !known.is_due() {
+            return Ok(known);
         }
-        let built = self.start_build(wanted, build).await;
-        built
-            .map(|snapshot| (snapshot, None))
-            .map_err(ApplicationError::Shared)
+        // Nobody can tell what the viewer may see until they are heard of.
+        if wanted.only_indexed && (wanted.current || !known.hears_changes()) {
+            return self.finish_build(wanted, build).await;
+        }
+        let needed = !right || known.report.failure_count() > 0;
+        if !needed && !wanted.only_indexed && !known.claim_refresh() {
+            return Ok(known);
+        }
+        let patience = if needed {
+            FEED_WAIT
+        } else if known.report.is_only_indexed() {
+            REBUILT_WITHIN
+        } else {
+            Duration::ZERO
+        };
+        let (rebuilt, since) = self.start_build(wanted, build);
+        match tokio::time::timeout_at((since + patience).into(), rebuilt).await {
+            Ok(Ok(current)) => Ok(current),
+            Ok(Err(error)) if needed || wanted.only_indexed => Err(ApplicationError::Shared(error)),
+            _ => Ok(known),
+        }
     }
 
-    /// Serve the stale listing now. The rebuild replaces it for later
-    /// requests, and a failed or partial one leaves it alone.
-    fn refresh_later(
+    async fn finish_build(
         self: &Arc<Self>,
         wanted: &Wanted,
-        stale: &Arc<Snapshot>,
         build: impl std::future::Future<Output = Result<SnapshotResponse, ApplicationError>>
             + Send
             + 'static,
-    ) -> PendingRefresh {
-        let (snapshots, wanted) = (Arc::clone(self), wanted.clone());
-        let stale = Arc::clone(stale);
-        PendingRefresh(Some(Box::new(move || {
-            let build = async move {
-                let result = build.await;
-                stale.postpone_refresh();
-                result
-            };
-            drop(snapshots.start_build(&wanted, build));
-        })))
+    ) -> Result<Arc<Snapshot>, ApplicationError> {
+        let built = self.start_build(wanted, build).0.await;
+        built.map_err(ApplicationError::Shared)
     }
 
     pub(super) fn listing_freshness(&self) -> Freshness {
@@ -996,7 +868,7 @@ impl CatalogSnapshots {
         build: impl std::future::Future<Output = Result<SnapshotResponse, ApplicationError>>
             + Send
             + 'static,
-    ) -> SharedWork<BuildOutcome> {
+    ) -> Running<BuildOutcome> {
         let (snapshots, wanted) = (Arc::clone(self), wanted.clone());
         self.builds.join(wanted.build_key(), async move {
             let built = build.await;
@@ -1010,7 +882,11 @@ impl CatalogSnapshots {
     fn keep(
         self: &Arc<Self>,
         wanted: Wanted,
-        SnapshotResponse { response, report }: SnapshotResponse,
+        SnapshotResponse {
+            response,
+            report,
+            matches,
+        }: SnapshotResponse,
     ) -> Result<Arc<Snapshot>, ApplicationError> {
         let freshness = wanted.freshness;
         let (listing, viewed) = match response {
@@ -1023,19 +899,21 @@ impl CatalogSnapshots {
         } else {
             report.can_cache_listing()
         };
-        let revision = wanted.user_data_revision;
-        let known = |follows: &Follows| follows.announced || report.is_only_indexed();
-        let snapshot = Snapshot {
+        let snapshot = Arc::new(Snapshot {
+            listing,
             keys: wanted.keys,
-            matched: wanted.matched,
             viewed,
-            follows: wanted.follows.filter(known),
-            ..Snapshot::new(listing, report, revision, freshness.fresh_for)
-        };
-        let snapshot = Arc::new(snapshot);
-        if cacheable && self.caching_enabled() {
-            let (kept, yields) = (Arc::clone(&snapshot), wanted.prepares);
-            self.admit(wanted.key, kept, freshness.max_age, yields);
+            report,
+            user_data_revision: wanted.user_data_revision,
+            matches,
+            refresh_at: Mutex::new(Instant::now() + freshness.fresh_for),
+            follows: wanted.follows,
+            claimed: AtomicU64::default(),
+            fresh_for: freshness.fresh_for,
+            user_data: Mutex::default(),
+        });
+        if cacheable {
+            self.admit(wanted.key, Arc::clone(&snapshot), freshness.max_age);
         }
         Ok(snapshot)
     }
@@ -1109,11 +987,6 @@ impl CatalogSnapshots {
         });
     }
 
-    /// Listings from before can show copies of one title side by side.
-    pub(super) fn rematched(&self, viewer: &str) {
-        self.viewer(viewer, |revisions| revisions.matched += 1);
-    }
-
     /// Only the viewer's watched, favorite or progress state changed. Listings
     /// keep their inventory and refresh the user data of the page they serve.
     pub(crate) fn user_data_changed(&self, viewer: &str) {
@@ -1156,23 +1029,10 @@ impl CatalogSnapshots {
     }
 }
 
-/// A rebuild claimed by a stale hit. It starts when dropped: after the page
-/// is served, or at once if the request goes away first.
-pub(super) struct PendingRefresh(Option<Box<dyn FnOnce() + Send>>);
-
-impl Drop for PendingRefresh {
-    fn drop(&mut self) {
-        if let Some(start) = self.0.take() {
-            start();
-        }
-    }
-}
-
 #[cfg(test)]
 impl CatalogSnapshots {
     pub(crate) fn expire(&self) {
         self.metadata.invalidate_all();
-        self.feed_sources.invalidate_all();
         self.clear();
     }
 
@@ -1206,10 +1066,6 @@ impl CatalogSnapshots {
         cache.entries.values().map(|e| e.snapshot.clone()).collect()
     }
 
-    pub(crate) fn cached_for_test(&self, key: &str) -> Option<Arc<Snapshot>> {
-        self.cached(key)
-    }
-
     /// Wait until no build is running.
     pub(crate) async fn settle(&self) {
         loop {
@@ -1224,7 +1080,7 @@ impl CatalogSnapshots {
             if running.is_empty() {
                 return;
             }
-            for build in running {
+            for (build, _) in running {
                 let _ = build.await;
             }
             // The finished task unregisters itself just after resolving.
@@ -1262,36 +1118,15 @@ impl From<serde_json::Value> for SnapshotBody {
 pub(crate) struct SnapshotResponse {
     pub(crate) response: SnapshotBody,
     pub(crate) report: CatalogReport,
+    /// How often titles had been matched when copies were merged. `None` if the
+    /// listing merges none.
+    pub(crate) matches: Option<u64>,
 }
 
 /// Stands in for the caller's token while a shared listing is built. Builds
 /// write the token into delivery URLs; serving swaps in each caller's own.
 /// Alphanumeric, so URL encoding leaves it unchanged.
 pub(crate) const SHARED_TOKEN: &str = "jellyswarrmsharedlistingtoken7c1e04b9";
-
-/// A page of a cached snapshot, rendered as JSON text.
-#[derive(Clone)]
-pub(super) struct ServedPage {
-    /// The snapshot and range the page shows.
-    pub(super) id: PageId,
-    pub(super) json: Bytes,
-    pub(super) has_token: bool,
-    /// User-data revision applied on top of the original listing, if any.
-    refreshed_at: Option<u64>,
-}
-
-impl ServedPage {
-    pub(super) fn new(id: PageId, page: RawPage, refreshed_at: Option<u64>) -> Self {
-        let json = page.into_bytes();
-        let has_token = std::str::from_utf8(&json).is_ok_and(|text| text.contains(SHARED_TOKEN));
-        Self {
-            id,
-            json: json.into(),
-            has_token,
-            refreshed_at,
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -1305,7 +1140,7 @@ mod tests {
         let _runtime = handle.enter();
         let work = InFlight::new(|error| error.is_cancelled());
         let cancelled = work.join("key".into(), async { false });
-        assert_eq!(cancelled.now_or_never(), Some(true));
+        assert_eq!(cancelled.0.now_or_never(), Some(true));
     }
 
     #[test]

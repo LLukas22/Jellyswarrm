@@ -107,8 +107,7 @@ impl RequestedItems {
         request: ClientRequest,
         mut query: CatalogQuery,
     ) -> Result<serde_json::Value, ApplicationError> {
-        if !state.catalog_snapshots.caching_enabled()
-            || request.context.access_scope().is_none()
+        if request.context.access_scope().is_none()
             || query.parameters().iter().any(|(key, value)| {
                 match key.to_ascii_lowercase().as_str() {
                     "ids" | "userid" | "api_key" | "apikey" | "imagetypelimit" | "enableimages"
@@ -144,7 +143,7 @@ impl RequestedItems {
             .filter(|entry| !entry.copies.is_empty())
             .map(|entry| entry.id.clone())
             .collect::<Vec<_>>();
-        let mut indexed = index.items(state, &ids).await;
+        let mut indexed = index.items(state, &request, &ids).await;
         if indexed.is_empty() {
             return self.fetch(state, request, &query, Duration::MAX).await;
         }

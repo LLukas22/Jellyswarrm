@@ -12,6 +12,7 @@
 pub mod access;
 mod copy;
 mod query;
+mod rows;
 mod show;
 mod viewer;
 

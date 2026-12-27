@@ -25,7 +25,7 @@ use super::{
     ItemId,
 };
 use crate::{
-    auth::service::AuthorizationSession, domain::user_id::UserId, error::ApplicationError,
+    auth::service::AuthorizationSession, error::ApplicationError,
     media::storage::ReconciliationGeneration, servers::Server, services::Services,
 };
 
@@ -148,10 +148,7 @@ pub(super) struct Account {
     /// The backend's ID of the account.
     pub(super) id: String,
     session: RwLock<AuthorizationSession>,
-    /// A stored login can supply the initial shared scan. It says nothing
-    /// about which local viewers have requested a catalog since startup.
-    pub(super) saved_use: Option<Instant>,
-    used: Mutex<HashMap<UserId, Instant>>,
+    used: Mutex<Option<Instant>>,
     /// What it may see. `None` if that is not known.
     view: RwLock<Option<Arc<View>>>,
     /// The last view that was known.
@@ -161,6 +158,8 @@ pub(super) struct Account {
     access_since: Mutex<Option<ReconciliationGeneration>>,
     /// `view` is up to date, also if there is none.
     planned: AtomicBool,
+    /// All of its libraries were read once.
+    admitted: AtomicBool,
     /// By [`Topic`].
     revisions: [AtomicU64; Topic::ALL.len()],
     /// The number of its latest change to the library, see [`super::sync`].
@@ -251,16 +250,16 @@ impl Loaded {
 }
 
 impl Account {
-    pub(super) fn new(session: AuthorizationSession, saved_use: Option<Instant>) -> Self {
+    pub(super) fn new(session: AuthorizationSession) -> Self {
         Self {
             id: session.original_user_id.clone(),
             session: RwLock::new(session),
-            saved_use,
             used: Mutex::default(),
             view: RwLock::default(),
             known_view: Mutex::default(),
             access_since: Mutex::default(),
             planned: AtomicBool::default(),
+            admitted: AtomicBool::default(),
             revisions: Default::default(),
             write: AtomicU64::default(),
             connected: watch::channel(false).0,
@@ -307,36 +306,22 @@ impl Account {
     }
 
     /// Note a use by a client. Returns whether the account was idle.
-    pub(super) fn touch(&self, viewer: &UserId) -> bool {
+    pub(super) fn touch(&self) -> bool {
         let mut used = lock(&self.used);
-        let idle = used.values().all(|at| at.elapsed() >= ACTIVE_FOR);
-        let now = Instant::now();
-        if let Some(at) = used.get_mut(viewer) {
-            *at = now;
-        } else {
-            used.insert(viewer.clone(), now);
-        }
+        let idle = used.is_none_or(|at| at.elapsed() >= ACTIVE_FOR);
+        *used = Some(Instant::now());
         idle
     }
 
     #[cfg(test)]
     pub(super) fn go_idle(&self) {
-        for at in lock(&self.used).values_mut() {
+        if let Some(at) = &mut *lock(&self.used) {
             *at -= ACTIVE_FOR;
         }
     }
 
     pub(super) fn last_used(&self) -> Option<Instant> {
-        lock(&self.used).values().copied().max()
-    }
-
-    pub(super) fn recent_viewers(&self, within: Duration, viewers: &mut HashMap<UserId, Instant>) {
-        let mut used = lock(&self.used);
-        used.retain(|_, at| at.elapsed() < ACTIVE_FOR);
-        for (viewer, &at) in used.iter().filter(|(_, at)| at.elapsed() < within) {
-            let last = viewers.entry(viewer.clone()).or_insert(at);
-            *last = (*last).max(at);
-        }
+        *lock(&self.used)
     }
 
     pub(super) fn is_active(&self) -> bool {
@@ -367,6 +352,11 @@ impl Account {
         self.replace_view(view);
     }
 
+    /// It may still see everything it did.
+    pub(super) fn confirm_view(&self) {
+        self.planned.store(true, Ordering::Release);
+    }
+
     /// Nobody can tell what it may see.
     pub(super) fn forget_view(&self) {
         self.replace_view(None);
@@ -387,6 +377,15 @@ impl Account {
 
     pub(super) fn is_planned(&self) -> bool {
         self.planned.load(Ordering::Acquire)
+    }
+
+    pub(super) fn is_admitted(&self) -> bool {
+        self.admitted.load(Ordering::Acquire)
+    }
+
+    /// Clients see its server from now on.
+    pub(super) fn admit(&self) {
+        self.admitted.store(true, Ordering::Release);
     }
 
     /// Do not use the view until the next plan confirmed it.
@@ -577,6 +576,10 @@ impl Account {
             }
             missed
         });
+    }
+
+    pub(super) fn is_loading(&self) -> bool {
+        self.loading.try_lock().is_err()
     }
 
     pub(super) fn cached_watched(&self, fresh_for: Duration) -> Option<Arc<Watched>> {

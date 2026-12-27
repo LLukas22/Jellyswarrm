@@ -18,7 +18,7 @@ use crate::{
     error::ApplicationError,
     index::{
         fetch::{address, fetch_rows, Fetched},
-        library_root,
+        inventory, library_root,
         merge::{self, Merging, RowReader, Rows},
         postprocessing::interleave_sources,
         report::CatalogReport,
@@ -68,6 +68,10 @@ pub(super) async fn listing(
         Combine::Owner => {}
         Combine::Interleave => names = name_policy(state).await,
     }
+    let merges = merging.as_ref().is_some_and(|merging| merging.deduplicate);
+    if merges && policy.may_list_episodes() {
+        inventory::match_titles(state, &request).await;
+    }
     // Taken before the scan, so a scan that started later wins.
     let generation = state.media_storage.begin_media_reconciliation().await?;
     let mut requests = address(state, &request.http, &policy, sources).await?;
@@ -81,8 +85,8 @@ pub(super) async fn listing(
     if let Some(shared) = shared::listing(state, &request, &requests, &reader, generation).await? {
         return Ok(shared);
     }
-    // A speculative build must not fall through to a personal read or an
-    // upstream scan if sharing failed (for example after an access change).
+    // An inventory comes from the library index or not at all, also if it cannot
+    // be shared (for example after an access change).
     if reader.policy.only_indexed {
         return Err(ApplicationError::NotIndexed);
     }
@@ -91,6 +95,7 @@ pub(super) async fn listing(
     Ok(SnapshotResponse {
         response: SnapshotBody::Stored(built.listing),
         report: built.report,
+        matches: built.matches,
     })
 }
 
@@ -103,6 +108,8 @@ pub(super) struct Built {
     pub(super) rows: Option<RowMap>,
     /// Set if this is for everybody and copies were merged.
     pub(super) published: Option<Published>,
+    /// See [`SnapshotResponse::matches`].
+    pub(super) matches: Option<u64>,
 }
 
 /// Make one listing of what the sources returned.
@@ -145,6 +152,7 @@ pub(super) async fn build(
             report,
             rows,
             published: None,
+            matches: None,
         }
     })
     .await

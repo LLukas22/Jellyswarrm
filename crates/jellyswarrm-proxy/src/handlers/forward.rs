@@ -12,6 +12,7 @@ use hyper::{
     header::{self, HeaderValue},
     Method, StatusCode,
 };
+use jellyswarrm_catalog::Projection;
 use serde_json::Value;
 use tracing::{debug, info, warn, Level};
 
@@ -32,7 +33,7 @@ use crate::{
     },
     request::{
         caller::AuthorizedTarget,
-        route::{RouteKind, WriteEffect},
+        route::{IndexRead, RouteKind, WriteEffect},
         ClientRequest, Incoming, SignedIn,
     },
     response::json_response,
@@ -59,7 +60,14 @@ pub(crate) async fn forward(
         return Ok(status.into_response());
     }
     let request = ClientRequest::collect(req, incoming, &state).await?;
-    if let Some(read) = &request.route.index {
+    let read = request.route.index.as_ref();
+    let counts = matches!(read, Some(IndexRead::Projection(Projection::Counts)));
+    if counts && request.can_reuse_read() {
+        // The item route only knows the usual spellings.
+        let counts = index::get_item_counts(&state, request).await?;
+        return Ok(Json(counts).into_response());
+    }
+    if let Some(read) = read {
         if let Some(value) = index::try_index(&state, &request, read).await? {
             return Ok(Json(value).into_response());
         }

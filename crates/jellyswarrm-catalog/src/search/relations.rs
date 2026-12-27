@@ -123,10 +123,7 @@ impl Selection {
             return false;
         }
         if matches!(self, Self::GroupedLatest) && request.scope.kinds.is_empty() {
-            // A typed parent grid only covers Latest when it includes the
-            // full set of leaf kinds for that library.
-            return request.scope.has_parent
-                && (inventory.library_feed || inventory.kinds.is_empty());
+            return request.scope.has_parent && inventory.kinds.is_empty();
         }
         // New episodes can be listed as their season, and photos as their album.
         let grouped = |kind: &str| {

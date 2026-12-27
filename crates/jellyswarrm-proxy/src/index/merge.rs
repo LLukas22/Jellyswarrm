@@ -363,7 +363,9 @@ pub(super) async fn build(
     let mut counts = HashMap::new();
     let mut published = None;
     let mut shows = HashMap::new();
+    let mut matches = None;
     if deduplicate {
+        matches = Some(storage.matches());
         (sources, shows) =
             match_shows(state, sources, &scope, &scopes, generation, &viewer).await?;
         let authoritative = !policy.inventory_types.is_empty();
@@ -440,6 +442,7 @@ pub(super) async fn build(
             report,
             rows,
             published,
+            matches,
         })
     })
     .await?

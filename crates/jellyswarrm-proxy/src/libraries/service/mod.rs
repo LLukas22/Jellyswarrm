@@ -39,12 +39,6 @@ pub(crate) fn automatic_library_key(kind: &str, name: &str) -> String {
     )
 }
 
-const GROUP_DOMAINS: &[&crate::persistence::epochs::Epoch] = &[
-    &crate::persistence::epochs::LIBRARY_GROUPS,
-    &crate::persistence::epochs::LIBRARIES,
-    &crate::persistence::epochs::SERVERS,
-];
-
 const LIBRARY_DOMAINS: &[&crate::persistence::epochs::Epoch] = &[
     &crate::persistence::epochs::LIBRARIES,
     &crate::persistence::epochs::SERVERS,
@@ -86,7 +80,7 @@ impl VirtualLibraryService {
                 20_000,
                 std::time::Duration::from_secs(30 * 60),
             ),
-            index: EpochCache::new(GROUP_DOMAINS, 1, std::time::Duration::from_secs(3600)),
+            index: EpochCache::new(LIBRARY_DOMAINS, 1, std::time::Duration::from_secs(3600)),
         }
     }
 
@@ -95,7 +89,6 @@ impl VirtualLibraryService {
     }
 
     fn assignments_changed(&self) {
-        crate::persistence::epochs::LIBRARY_GROUPS.bump();
         crate::persistence::epochs::LIBRARIES.bump();
         self.assignments_revision.fetch_add(1, Ordering::AcqRel);
     }

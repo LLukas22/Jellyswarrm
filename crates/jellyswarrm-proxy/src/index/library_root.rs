@@ -185,6 +185,7 @@ pub(super) async fn build(
     Ok(SnapshotResponse {
         response: SnapshotBody::Json(items.into_json(&policy, shape)?),
         report,
+        matches: None,
     })
 }
 

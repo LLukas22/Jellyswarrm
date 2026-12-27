@@ -126,6 +126,13 @@ async fn expand_wildcard(mut request: Request) -> Request {
     request
 }
 
+/// The answer to clients until the library index is read.
+pub(crate) fn starting() -> Response {
+    let message = "Jellyswarrm is starting and reads the libraries of its servers.";
+    let retry = [(header::RETRY_AFTER, "5")];
+    (StatusCode::SERVICE_UNAVAILABLE, retry, message).into_response()
+}
+
 impl IntoResponse for ApplicationError {
     fn into_response(self) -> Response {
         match self {

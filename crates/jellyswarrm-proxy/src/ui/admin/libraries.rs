@@ -451,9 +451,8 @@ impl LibraryAdministration {
             admin: admin.as_ref().map(|a| (a.id, a.updated_at)),
             mappings: admin.is_none().then(|| epochs::stamp(&[&epochs::AUTH])),
         };
-        let recent = |(previous, at): &(DiscoveryKey, Instant)| {
-            *previous == key && at.elapsed() < WINDOW && self.views.caching_enabled()
-        };
+        let recent =
+            |(previous, at): &(DiscoveryKey, Instant)| *previous == key && at.elapsed() < WINDOW;
         if !force && last.as_ref().is_some_and(recent) {
             return Ok(Vec::new());
         }

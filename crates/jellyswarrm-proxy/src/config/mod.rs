@@ -201,11 +201,13 @@ pub(crate) struct AppConfig {
     pub(crate) deduplicate_media: bool,
 
     /// Memory budget for cached catalog listings, in MiB of estimated retained
-    /// memory. Items shared between listings count once. 0 disables the cache.
+    /// memory. Items shared between listings count once, and what the library
+    /// index holds anyway does not count. At least [`MIN_CATALOG_CACHE_MB`].
     #[serde(deserialize_with = "lenient::catalog_cache_size_mb")]
     pub(crate) catalog_cache_size_mb: u64,
 
-    /// How long a cached listing is served without being rebuilt.
+    /// How often to look for changes that a server does not announce, and to
+    /// rebuild listings that no announcement covers.
     #[serde(deserialize_with = "lenient::catalog_cache_fresh_secs")]
     pub(crate) catalog_cache_fresh_secs: u64,
 
@@ -226,11 +228,13 @@ pub(crate) struct AppConfig {
     pub(crate) prefer_best_version: bool,
 }
 
+/// Room for the listings of a few viewers.
+pub(crate) const MIN_CATALOG_CACHE_MB: u64 = 32;
+
 const CATALOG_CACHE_FRESH_SECS: u64 = 5 * 60;
 
-/// A listing older than its freshness period is still served once while it
-/// is rebuilt, so a long maximum age keeps libraries instant, including after
-/// a restart, without serving outdated listings more than once.
+/// An outdated listing can be served while it is rebuilt, so a long maximum age
+/// keeps libraries instant.
 const CATALOG_CACHE_MAX_AGE_SECS: u64 = 7 * 24 * 60 * 60;
 
 impl Default for AppConfig {

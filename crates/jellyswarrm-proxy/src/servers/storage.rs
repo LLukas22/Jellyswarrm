@@ -296,11 +296,10 @@ impl ServerStorageService {
             );
             (server.id, status)
         });
-        let checks = futures_util::stream::iter(checks).buffer_unordered(5);
-        let statuses: Vec<_> = checks.collect().await;
-
-        let mut known = self.health_status.write().await;
-        for (server_id, status) in statuses {
+        let mut checks = futures_util::stream::iter(checks).buffer_unordered(5);
+        // A server that takes long to answer does not keep the others waiting.
+        while let Some((server_id, status)) = checks.next().await {
+            let mut known = self.health_status.write().await;
             if let Some(previous) = known.get(&server_id).filter(|known| **known != status) {
                 info!("Server ID {server_id} health status changed: {previous:?} -> {status:?}");
             }

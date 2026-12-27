@@ -271,9 +271,9 @@ impl Rows {
         Some(keys.into_iter().map(|(row, _)| row).collect())
     }
 
-    /// Bytes of the rows, including the records of their items.
+    /// Bytes of the rows, including the records only they keep.
     pub(crate) fn total_bytes(&self) -> usize {
-        let records = self.record_bytes.get_or_init(|| self.list.record_bytes());
+        let records = self.record_bytes.get_or_init(|| self.list.unpinned_bytes());
         self.bytes + records
     }
 

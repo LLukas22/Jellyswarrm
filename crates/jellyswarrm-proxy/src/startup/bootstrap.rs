@@ -9,7 +9,7 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilte
 
 use crate::{
     auth::UserAuthorizationService,
-    config::{service::ConfigurationService, Paths, PreconfiguredServer},
+    config::{service::ConfigurationService, Paths, PreconfiguredServer, MIN_CATALOG_CACHE_MB},
     error::diagnostic,
     index::snapshots::CatalogSnapshots,
     servers::ServerStorageService,
@@ -31,6 +31,9 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
 async fn serve(paths: Paths) -> Result<(), Box<dyn Error>> {
     let config = crate::config::load_config(&paths)?;
     info!("Loaded configuration: {config:?}");
+    if config.catalog_cache_size_mb < MIN_CATALOG_CACHE_MB {
+        warn!("catalog_cache_size_mb is raised to {MIN_CATALOG_CACHE_MB}. The library index is always on");
+    }
     let startup = config.startup_config();
     let pool = crate::persistence::database::connect(&paths).await?;
     let users = UserAuthorizationService::from_config(pool.clone(), &config).await?;

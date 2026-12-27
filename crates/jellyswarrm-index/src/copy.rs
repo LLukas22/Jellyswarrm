@@ -14,6 +14,7 @@ use serde_json::Map;
 
 use crate::{
     digest,
+    rows::{Row, Rows, State},
     show::{place, show_progress, Contents},
     WatchedItems,
 };
@@ -62,9 +63,8 @@ pub const FIELDS: &str = "CanDelete,DateCreated,Genres,ItemCounts,MediaSourceCou
 pub struct LibraryCopy {
     items: ItemList,
     /// In the same order as `items`.
-    rows: Box<[Row]>,
+    rows: Rows,
     kinds: Vec<Kind>,
-    positions: HashMap<ItemId, u32>,
     /// What rows belong to but is not listed itself, such as directories.
     folders: HashSet<ItemId>,
     /// The number of episodes in each show and season.
@@ -99,35 +99,6 @@ impl Kind {
                 kinds.len() - 1
             })
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-struct Row {
-    id: ItemId,
-    series: ItemId,
-    season: ItemId,
-    parent: ItemId,
-    /// Position in [`LibraryCopy::kinds`].
-    kind: usize,
-    /// See [`place`]. 0 for anything but episodes and seasons.
-    place: u64,
-    /// Counts for the progress of its show and season.
-    playable_episode: bool,
-    /// Only UUIDs can be reconstructed from their compact index key.
-    #[serde(default)]
-    addressable: bool,
-    state: State,
-}
-
-/// Where a row's watched state comes from.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-enum State {
-    /// The account's own state of the item.
-    Item,
-    /// How many of its episodes are played.
-    Episodes,
-    /// How many of its items are played, which only the backend can tell.
-    Backend,
 }
 
 /// Items read from the backend, not yet part of a copy.
@@ -222,7 +193,7 @@ impl Batch {
         for (position, count) in self.reported {
             let row = &mut self.rows[position];
             let known = previous.and_then(|copy| {
-                let old = &copy.rows[*copy.positions.get(&row.id)? as usize];
+                let old = copy.rows.find(row.id)?;
                 (old.state != State::Item && copy.kinds[old.kind] == self.kinds[row.kind])
                     .then_some(old.state)
             });
@@ -294,15 +265,16 @@ impl LibraryCopy {
         copy
     }
 
-    fn from_rows(items: ItemList, rows: Vec<Row>, kinds: Vec<Kind>, aliases: Aliases) -> Self {
+    fn from_rows(mut items: ItemList, rows: Vec<Row>, kinds: Vec<Kind>, aliases: Aliases) -> Self {
         assert_eq!(items.len(), rows.len(), "every item has a row");
-        let positions: HashMap<_, _> = (0..).zip(&rows).map(|(i, row)| (row.id, i)).collect();
+        items.pin();
+        let packed = Rows::new(&rows);
         let mut episodes = HashMap::new();
         let mut folders = HashSet::new();
         for row in &rows {
             row.count_episode(&mut episodes);
-            folders.extend(row.parents().filter(|id| !positions.contains_key(id)));
         }
+        folders.extend(packed.parents().filter(|id| packed.position(*id).is_none()));
         let mut seasons = HashMap::new();
         for row in &rows {
             // Only seasons are in a show themselves and have episodes.
@@ -315,9 +287,8 @@ impl LibraryCopy {
             seasons,
             aliases,
             items,
-            rows: rows.into_boxed_slice(),
+            rows: packed,
             kinds,
-            positions,
             folders,
             groups_collections: false,
         }
@@ -361,7 +332,7 @@ impl LibraryCopy {
         if !gone.is_empty() {
             loop {
                 let before = gone.len();
-                for row in &self.rows {
+                for row in self.rows.iter() {
                     if row.parents().any(|parent| gone.contains(&parent)) {
                         gone.insert(row.id);
                     }
@@ -376,21 +347,20 @@ impl LibraryCopy {
         }
         let (changes, added, kinds, mut aliases) = changed.finish(Some(self));
         let unchanged = |(position, row): (usize, &Row)| {
-            self.positions.get(&row.id).is_some_and(|&old| {
-                self.rows[old as usize] == *row
-                    && self.items.same_row(old as usize, &changes, position)
+            self.rows.position(row.id).is_some_and(|old| {
+                self.rows.get(old) == *row && self.items.same_row(old as usize, &changes, position)
             })
         };
-        let removes = gone.iter().any(|id| self.positions.contains_key(id));
+        let removes = gone.iter().any(|id| self.lists(*id));
         if !removes && added.iter().enumerate().all(unchanged) {
             return None;
         }
         gone.extend(added.iter().map(|row| row.id));
-        let keep = |row: &Row| !gone.contains(&row.id);
-        let mut items = self.items.retained(|position| keep(&self.rows[position]));
+        let keep = |id: ItemId| !gone.contains(&id);
+        let mut items = self.items.retained(|position| keep(self.id(position)));
         items.append(changes);
         let mut rows = Vec::with_capacity(items.len());
-        rows.extend(self.rows.iter().filter(|row| keep(row)).copied());
+        rows.extend(self.rows.iter().filter(|row| keep(row.id)));
         for row in &rows {
             if let Some(others) = self.aliases.get(&row.place) {
                 aliases.entry(row.place).or_default().extend(others);
@@ -407,15 +377,7 @@ impl LibraryCopy {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.rows.is_empty()
-    }
-
-    /// The memory that `copies` take together. They share equal items.
-    pub fn joint_bytes<'a>(copies: impl Iterator<Item = &'a Self>) -> usize {
-        const ROW: usize = size_of::<Row>() + 2 * size_of::<(ItemId, u32)>();
-        let items: Vec<_> = copies.map(|copy| &copy.items).collect();
-        let rows: usize = items.iter().map(|items| items.len()).sum();
-        ItemList::joint_bytes(&items) + rows * ROW
+        self.rows.len() == 0
     }
 
     pub fn items(&self) -> &ItemList {
@@ -433,29 +395,29 @@ impl LibraryCopy {
     }
 
     pub fn id(&self, position: usize) -> ItemId {
-        self.rows[position].id
+        self.rows.id(position as u32)
     }
 
     pub(super) fn page_id(&self, position: u32) -> Option<ItemId> {
-        let row = &self.rows[position as usize];
+        let row = self.rows.get(position);
         row.addressable.then_some(row.id)
     }
 
     /// Whether the item is listed, or has listed items in it.
     pub fn knows(&self, id: ItemId) -> bool {
-        self.positions.contains_key(&id) || self.folders.contains(&id)
+        self.lists(id) || self.folders.contains(&id)
     }
 
     /// Whether the item itself is listed.
     pub fn lists(&self, id: ItemId) -> bool {
-        self.positions.contains_key(&id)
+        self.rows.position(id).is_some()
     }
 
     /// Whether the item is listed and has a watched state of its own, unlike a
     /// show, whose state is that of its episodes.
     pub fn is_watched_alone(&self, id: ItemId) -> bool {
-        let row = self.positions.get(&id);
-        row.is_some_and(|row| self.rows[*row as usize].state == State::Item)
+        let row = self.rows.find(id);
+        row.is_some_and(|row| row.state == State::Item)
     }
 
     /// The rows of the kinds that `wanted` accepts.
@@ -467,7 +429,7 @@ impl LibraryCopy {
         if !wanted.contains(&false) {
             return (0..self.rows.len() as u32).collect();
         }
-        let rows = (0..).zip(&self.rows);
+        let rows = (0..).zip(self.rows.iter());
         rows.filter(|(_, row)| wanted[row.kind])
             .map(|(position, _)| position)
             .collect()
@@ -475,16 +437,16 @@ impl LibraryCopy {
 
     /// Digest of everything the copy holds. Copies with another one differ, for
     /// as long as they exist.
-    pub fn digest(&self) -> u64 {
+    pub(super) fn digest(&self) -> u64 {
         digest((self.items.digest(), &self.rows, &self.kinds))
     }
 
     /// The items at `positions` as somebody gets them who never touched any.
     /// Those only the backend knows the state of come without one.
     pub(super) fn read(&self, positions: &[u32]) -> Result<Vec<MediaItem>, CatalogError> {
-        let positions = || positions.iter().map(|position| *position as usize);
-        let rows = positions().map(|position| &self.rows[position]);
-        let items = self.items.media_items(positions()).zip(rows);
+        let rows = positions.iter().map(|position| self.rows.get(*position));
+        let items = positions.iter().map(|position| *position as usize);
+        let items = self.items.media_items(items).zip(rows);
         items
             .map(|(item, row)| {
                 let mut item = item?;
@@ -513,12 +475,12 @@ impl LibraryCopy {
         let mut touched = HashMap::new();
         let mut progress = HashMap::new();
         for (id, data) in watched.iter() {
-            let Some(position) = self.positions.get(id) else {
+            let Some(position) = self.rows.position(*id) else {
                 continue;
             };
-            let row = &self.rows[*position as usize];
+            let row = self.rows.get(position);
             if !complete || row.state != State::Backend {
-                touched.insert(*position, Arc::clone(data));
+                touched.insert(position, Arc::clone(data));
             }
             if !complete {
                 continue;
@@ -531,10 +493,10 @@ impl LibraryCopy {
             }
         }
         for (id, played) in progress {
-            let Some(&position) = self.positions.get(&id) else {
+            let Some(position) = self.rows.position(id) else {
                 continue;
             };
-            if self.rows[position as usize].state == State::Episodes {
+            if self.rows.get(position).state == State::Episodes {
                 let data = Arc::make_mut(touched.entry(position).or_default());
                 let all = self.episodes.get(&id).copied().unwrap_or_default();
                 show_progress(data, played, all);
@@ -546,7 +508,7 @@ impl LibraryCopy {
     /// How many seasons or episodes are directly in the show or season at
     /// `position`, and how many episodes in total. `None` for anything else.
     pub(super) fn sizes(&self, position: u32) -> Option<(u32, u32)> {
-        let row = &self.rows[position as usize];
+        let row = self.rows.get(position);
         let episodes = self.episodes.get(&row.id).copied().unwrap_or_default();
         match self.kinds[row.kind].name.as_str() {
             "Series" => Some((
@@ -567,8 +529,8 @@ impl LibraryCopy {
         state: impl Fn(u32, ItemId) -> Option<Arc<PersonalData>>,
     ) -> HashMap<usize, Contents> {
         let known = |id: &ItemId| {
-            let position = self.positions.get(id);
-            position.is_some_and(|row| self.rows[*row as usize].state == State::Episodes)
+            let row = self.rows.find(*id);
+            row.is_some_and(|row| row.state == State::Episodes)
         };
         let wanted = wanted.into_iter().filter(|(id, _)| known(id));
         let wanted: HashMap<ItemId, usize> = wanted.collect();
@@ -577,7 +539,7 @@ impl LibraryCopy {
             return contents;
         }
         contents.extend(wanted.values().map(|number| (*number, Contents::default())));
-        for (position, row) in (0..).zip(&self.rows) {
+        for (position, row) in (0..).zip(self.rows.iter()) {
             if row.playable_episode {
                 for number in [row.series, row.season]
                     .iter()
@@ -606,34 +568,16 @@ impl LibraryCopy {
         watched: &'a WatchedItems,
     ) -> impl Iterator<Item = (u32, u64, &'a Arc<PersonalData>)> {
         watched.iter().flat_map(move |(id, data)| {
-            let row = self.positions.get(id);
-            let row = row.map(|position| &self.rows[*position as usize]);
+            let row = self.rows.find(*id);
             let row = row.filter(|row| row.playable_episode);
             let containers = row.map(|row| [row.series, row.season].map(|id| (id, row.place)));
             let containers = containers.into_iter().flatten();
-            containers.filter_map(move |(id, place)| Some((*self.positions.get(&id)?, place, data)))
+            containers.filter_map(move |(id, place)| Some((self.rows.position(id)?, place, data)))
         })
     }
 
     /// The ID that clients know the item at `position` by.
     pub(super) fn public_id(&self, position: u32) -> Result<String, CatalogError> {
         Ok(self.items.media_item(position as usize)?.id)
-    }
-}
-
-impl Row {
-    fn count_episode(&self, counts: &mut HashMap<ItemId, u32>) {
-        if self.playable_episode {
-            for id in [self.series, self.season] {
-                if id != ItemId::NONE {
-                    *counts.entry(id).or_default() += 1;
-                }
-            }
-        }
-    }
-
-    fn parents(&self) -> impl Iterator<Item = ItemId> {
-        let parents = [self.series, self.season, self.parent];
-        parents.into_iter().filter(|id| *id != ItemId::NONE)
     }
 }

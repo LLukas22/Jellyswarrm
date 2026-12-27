@@ -12,7 +12,7 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use futures_util::future::try_join_all;
@@ -28,7 +28,7 @@ use crate::{
         fetch::{read_answer, Fetched, FetchedSource, Requests, SharedSource},
         merge::{shows_as_matched, MatchedShows, RowReader},
         report::{CatalogReport, FetchOutcome, SourceOutcome},
-        snapshots::{next_id, InFlight, SnapshotBody, SnapshotResponse},
+        snapshots::{InFlight, SnapshotBody, SnapshotResponse},
     },
     indexer::{blocking, Followed},
     media::storage::{Indexed, PublishedInventory, ReconciliationGeneration},
@@ -70,8 +70,6 @@ pub(super) struct Published {
     pub(super) shows: MatchedShows,
 }
 
-/// Wait this long for what a viewer did before showing what is known of it.
-pub(super) const WATCHED_WITHIN: Duration = Duration::from_secs(2);
 type SharedBuild = Result<Arc<SharedListing>, Arc<ApplicationError>>;
 
 /// The shared listings in use.
@@ -131,6 +129,8 @@ pub(super) async fn listing(
         return Ok(None);
     };
     let skipped = requests.skipped();
+    let merges = reader.merging.as_ref().is_some_and(|m| m.deduplicate);
+    let matches = state.media_storage.matches();
     let version = version(reader, &sources, skipped);
     let snapshots = &state.catalog_snapshots;
     let response = |listing: Arc<SharedListing>| {
@@ -139,7 +139,11 @@ pub(super) async fn listing(
         let accounts = sources.iter().map(|source| source.found.account().clone());
         let viewed = Viewed::new(listing, accounts.collect());
         let response = SnapshotBody::Shared(viewed);
-        SnapshotResponse { response, report }
+        SnapshotResponse {
+            response,
+            report,
+            matches: merges.then_some(matches),
+        }
     };
 
     let known = snapshots.shared.get(version);
@@ -171,12 +175,13 @@ pub(super) async fn listing(
                 )
             };
             let listing = Arc::new(built.await?);
-            state.catalog_snapshots.share(&listing);
+            state.catalog_snapshots.shared.insert(&listing);
             Ok(listing)
         }
     };
-    let key = format!("{}@{}", hex::encode(version.identity), version.change);
-    let built = snapshots.shared.builds.join(key, build).await;
+    let key = hex::encode(version.identity);
+    let key = format!("{key}@{}@{matches}", version.change);
+    let built = snapshots.shared.builds.join(key, build).0.await;
     let built = built.map_err(ApplicationError::Shared)?;
     // Who gets other copies as one title than the others builds a listing of
     // their own.
@@ -368,8 +373,6 @@ pub(crate) struct Viewed {
 /// A listing as its viewer gets it.
 #[derive(Clone)]
 pub(super) struct View {
-    /// Changes with what the viewer did.
-    pub(super) id: u64,
     pub(super) listing: StoredListing,
     /// The viewer's user-data revision that it shows. `None` if it is not known
     /// what they did.
@@ -398,13 +401,14 @@ impl Viewed {
     }
 
     /// The listing with everything that the viewer did until `revision`. If the
-    /// backends do not tell that `within` this time, it is the last one that is
-    /// known.
+    /// backends do not tell that, it is the last one that is known. Unless it
+    /// `waits`, only history that is already in memory counts, and the rest is
+    /// loaded for the next request.
     pub(super) async fn view(
         &self,
         state: &Services,
         revision: u64,
-        within: Option<Duration>,
+        waits: bool,
         positions: Option<&[usize]>,
     ) -> Option<View> {
         let sources = self
@@ -421,24 +425,24 @@ impl Viewed {
             .zip(&self.shared.sources)
             .map(|(account, source)| {
                 let ids = ids.as_mut().and_then(Iterator::next);
+                let known = (!waits && source.items.needs_user_data())
+                    .then(|| account.watched_or_load(state));
                 async move {
                     if !source.items.needs_user_data() || ids.as_ref().is_some_and(Vec::is_empty) {
                         return Ok(None);
                     }
-                    if within.is_none() {
-                        return account
-                            .cached_watched()
-                            .map(Some)
-                            .ok_or(ApplicationError::NotIndexed);
+                    if let Some(known) = known {
+                        return known.map(Some).ok_or(ApplicationError::NotIndexed);
                     }
                     account.watched_for(state, ids).await.map(Some)
                 }
             });
-        let watched =
-            tokio::time::timeout(within.unwrap_or(Duration::MAX), try_join_all(watched)).await;
+        let watched = try_join_all(watched).await;
         let mut seen = self.seen.lock().await;
-        let Ok(Ok(watched)) = watched else {
-            within?;
+        let Ok(watched) = watched else {
+            if !waits {
+                return None;
+            }
             return seen
                 .as_ref()
                 .filter(|seen| seen.complete)
@@ -493,7 +497,6 @@ impl Viewed {
                 .await;
         }
         let view = View {
-            id: next_id(),
             listing,
             reflects: Some(revision),
         };

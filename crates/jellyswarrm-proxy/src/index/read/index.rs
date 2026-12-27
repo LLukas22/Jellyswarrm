@@ -7,14 +7,15 @@ use jellyswarrm_media::normalize_media_id;
 use serde_json::Value;
 
 use crate::{
-    client_sessions::PageId,
+    error::diagnostic,
     index::{
+        inventory::inventory,
         read::{
-            page::{refresh_user_data, restore_token_text},
+            page::{refresh_user_data, restore_token_text, ServedPage},
             plan::{IndexQuery, Planner, ReadMode},
         },
-        shared::{View, WATCHED_WITHIN},
-        snapshots::{next_id, ServedPage, Snapshot},
+        shared::View,
+        snapshots::Snapshot,
         sources::{resolve_plan, CatalogPlan, Sources},
     },
     request::ClientRequest,
@@ -44,9 +45,6 @@ pub(in crate::index) async fn read_projection(
 ) -> Option<Value> {
     use Projection::*;
     let viewer = request.context.access_scope()?.user_id();
-    if !state.catalog_snapshots.caching_enabled() {
-        return None;
-    }
     if matches!(projection, Latest | Resume)
         && !matches!(
             state.remove_prefix(&query.viewer_path(viewer)?),
@@ -90,7 +88,7 @@ pub(in crate::index) async fn read_projection(
         index.search.as_mut()?.restrict_to_latest(hides_played);
     }
     if matches!(projection, Latest | Resume | NextUp) {
-        index.home_window(query);
+        index.is_home_row();
     }
     if projection == NextUp && sources.targets.len() > 1 {
         // Wait for the history if it is not in memory. No server can tell what is
@@ -100,6 +98,7 @@ pub(in crate::index) async fn read_projection(
     let mut result = index
         .project(
             state,
+            request,
             projection,
             criteria.selection,
             criteria.excluded_kinds,
@@ -153,7 +152,7 @@ async fn search_hints(
         };
         let mut source = planner
             .index(query, LOOKUP)
-            .project(state, Projection::Hints, None, excluded)
+            .project(state, request, Projection::Hints, None, excluded)
             .await;
         if source.is_none()
             && directory == "Persons"
@@ -164,7 +163,7 @@ async fn search_hints(
             let query = directory_query(state, directory, &parameters, window);
             source = planner
                 .index(query, LOOKUP)
-                .project(state, Projection::Hints, None, Vec::new())
+                .project(state, request, Projection::Hints, None, Vec::new())
                 .await;
         }
         let mut result = source?;
@@ -213,7 +212,7 @@ pub(super) async fn named_entry(
     Planner::new(state, request, &sources, query)
         .await
         .index(listing, LOOKUP)
-        .named_item(state)
+        .named_item(state, request)
         .await
 }
 
@@ -234,7 +233,7 @@ pub(super) async fn user_data(
     let mut item = Planner::new(state, request, &sources, query)
         .await
         .index(listing, LOOKUP)
-        .items(state, std::slice::from_ref(&id))
+        .items(state, request, std::slice::from_ref(&id))
         .await
         .remove(&id)?;
     let mut data = item.get_mut("UserData")?.take();
@@ -270,7 +269,7 @@ fn directory_query(
     CatalogQuery::new(listing_path(state, directory), parameters, page)
 }
 
-fn listing_path(state: &Services, directory: &str) -> String {
+pub(in crate::index) fn listing_path(state: &Services, directory: &str) -> String {
     match state.url_prefix() {
         Some(prefix) => format!("/{prefix}/{directory}"),
         None => format!("/{directory}"),
@@ -294,6 +293,7 @@ impl IndexQuery {
     async fn project(
         mut self,
         state: &Services,
+        request: &ClientRequest,
         projection: Projection,
         selection: Option<Selection>,
         excluded: Vec<String>,
@@ -319,7 +319,7 @@ impl IndexQuery {
             // Summaries return no personal fields. A filter such as
             // IsFavorite can still need progress to decide what to count.
             self.wants_user_data = false;
-            let snapshot = self.candidates(state, false).into_iter().next()?;
+            let snapshot = self.listing(state, request).await?;
             let View { listing, .. } = self.view(state, &snapshot, true).await?;
             let search = self.search.take()?;
             return tokio::task::spawn_blocking(move || {
@@ -328,12 +328,12 @@ impl IndexQuery {
             .await
             .ok()?;
         }
-        self.json_page(state).await
+        self.json_page(state, request).await
     }
 
-    async fn named_item(mut self, state: &Services) -> Option<Value> {
+    async fn named_item(mut self, state: &Services, request: &ClientRequest) -> Option<Value> {
         self.search.as_mut()?.exact_name = true;
-        let mut page = self.json_page(state).await?;
+        let mut page = self.json_page(state, request).await?;
         if page["TotalRecordCount"].as_u64()? != 1 {
             return None;
         }
@@ -345,31 +345,27 @@ impl IndexQuery {
     pub(in crate::index) async fn items(
         &self,
         state: &Services,
+        request: &ClientRequest,
         ids: &[String],
     ) -> HashMap<String, Value> {
         let mut found = HashMap::new();
-        for snapshot in self.candidates(state, true) {
-            let missing = ids
-                .iter()
-                .filter(|id| !found.contains_key(*id))
-                .cloned()
-                .collect::<Vec<_>>();
-            if missing.is_empty() {
-                break;
-            }
+        let mut listings = self.candidates(state, true);
+        if listings.is_empty() {
+            listings.extend(self.inventory(state, request, true).await);
+        }
+        for snapshot in listings {
             let Some(index) = snapshot.listing.index() else {
                 continue;
             };
-            let positions: Vec<_> = missing.iter().filter_map(|id| index.position(id)).collect();
+            let missing = ids.iter().filter(|id| !found.contains_key(*id));
+            let positions: Vec<_> = missing.filter_map(|id| index.position(id)).collect();
             if positions.is_empty() {
                 continue;
             }
             let view =
                 if self.mode == ReadMode::Browse && self.wants_user_data && snapshot.is_shared() {
                     let revision = self.user_data_revision;
-                    let view = snapshot
-                        .view(state, revision, Some(WATCHED_WITHIN), Some(&positions))
-                        .await;
+                    let view = snapshot.view(state, revision, true, Some(&positions)).await;
                     (view.reflects >= Some(revision)).then_some(view)
                 } else {
                     self.view(state, &snapshot, true).await
@@ -377,8 +373,8 @@ impl IndexQuery {
             let Some(View { listing, .. }) = view else {
                 continue;
             };
-            let Ok(Some(raw)) = tokio::task::spawn_blocking(move || listing.by_ids(&missing)).await
-            else {
+            let raw = tokio::task::spawn_blocking(move || listing.raw_items(positions));
+            let Ok(raw) = raw.await else {
                 continue;
             };
             let lacking = match self.wants_user_data && snapshot.may_lack_user_data() {
@@ -401,9 +397,7 @@ impl IndexQuery {
                         continue;
                     }
                     if let Some(search) = &self.search {
-                        if let Some(index) = snapshot.listing.index() {
-                            search.project_item(&mut item, index.scope);
-                        }
+                        search.project_item(&mut item, index.scope);
                     }
                     if let Some(id) = item["Id"].as_str() {
                         found.insert(id.to_owned(), item);
@@ -419,8 +413,8 @@ impl IndexQuery {
         found
     }
 
-    async fn json_page(mut self, state: &Services) -> Option<Value> {
-        let page = self.page(state).await?;
+    async fn json_page(mut self, state: &Services, request: &ClientRequest) -> Option<Value> {
+        let page = self.page(state, request).await?;
         page.deliver(state, self.token.as_deref())
             .await
             .ok()?
@@ -428,10 +422,13 @@ impl IndexQuery {
             .ok()
     }
 
-    /// Select the requested page from the newest listing that covers it.
-    pub(super) async fn page(&mut self, state: &Services) -> Option<ServedPage> {
-        let snapshots = &state.catalog_snapshots;
-        let snapshot = self.candidates(state, false).into_iter().next()?;
+    /// Select the requested page from a listing that covers it.
+    pub(super) async fn page(
+        &mut self,
+        state: &Services,
+        request: &ClientRequest,
+    ) -> Option<ServedPage> {
+        let snapshot = self.listing(state, request).await?;
         // A new order can require decoding a large library. Keep it off
         // the HTTP worker and never hold the listing cache lock while sorting.
         let hydrate = self.refresh
@@ -450,12 +447,7 @@ impl IndexQuery {
             .await
             .ok()??;
             let view = snapshot
-                .view(
-                    state,
-                    self.user_data_revision,
-                    Some(WATCHED_WITHIN),
-                    Some(&selected.0),
-                )
+                .view(state, self.user_data_revision, true, Some(&selected.0))
                 .await;
             (view, search, Some(selected))
         } else {
@@ -465,22 +457,9 @@ impl IndexQuery {
                 None,
             )
         };
-        let View {
-            id,
-            listing,
-            reflects,
-        } = view;
-        let page = search.page;
-        // Candidate selection above checks viewer, sources, playback and
-        // freshness on every hit. Another view gets a new ID. Coalesce
-        // simultaneous loads, including known coverage misses, per window.
-        let rows = snapshots.home_rows.clone();
+        let View { listing, reflects } = view;
         let mut raw = tokio::task::spawn_blocking(move || {
-            let select = || selected.or_else(|| listing.search_positions(&search));
-            let (positions, total) = match search.home_key {
-                Some(key) => rows.get_with((id, key), select),
-                None => select(),
-            }?;
+            let (positions, total) = selected.or_else(|| listing.search_positions(&search))?;
             listing.render_search_page(&search, positions, total)
         })
         .await
@@ -498,27 +477,62 @@ impl IndexQuery {
                 }
             }
         }
-        tracing::debug!(snapshot = snapshot.id, "Served page from catalog index");
-        let id = PageId {
-            snapshot: next_id(),
-            start: page.start_index,
-            limit: page.limit,
-        };
-        Some(ServedPage::new(id, raw, None))
+        tracing::debug!("Served page from catalog index");
+        Some(ServedPage::new(raw))
     }
 
     /// The listing of `snapshot` with what the viewer did. `None` if it has to
     /// be `current` and is not. Then the backend can still tell.
     async fn view(&self, state: &Services, snapshot: &Snapshot, current: bool) -> Option<View> {
-        if self.mode == ReadMode::Prepare
-            || (!self.wants_user_data && !self.search.as_ref()?.uses_user_data())
-        {
+        if !self.wants_user_data && !self.search.as_ref()?.uses_user_data() {
             return Some(snapshot.built());
         }
         let revision = self.user_data_revision;
-        let wait = (self.mode == ReadMode::Browse).then_some(WATCHED_WITHIN);
+        let wait = self.mode == ReadMode::Browse;
         let view = snapshot.view(state, revision, wait, None).await;
         (!current || view.reflects >= Some(revision)).then_some(view)
+    }
+
+    /// The newest listing that covers the query.
+    async fn listing(&self, state: &Services, request: &ClientRequest) -> Option<Arc<Snapshot>> {
+        match self.candidates(state, false).into_iter().next() {
+            None => self.inventory(state, request, false).await,
+            found => found,
+        }
+    }
+
+    /// The listing that has everything the query can select, from the library
+    /// index. It is built if there is none.
+    async fn inventory(
+        &self,
+        state: &Services,
+        request: &ClientRequest,
+        by_id: bool,
+    ) -> Option<Arc<Snapshot>> {
+        let search = self.search.as_ref()?;
+        let accounts = self.accounts.as_ref()?;
+        let personal = self.wants_user_data || search.uses_user_data();
+        // A home row does not wait for the history. The backends answer it until
+        // that is loaded.
+        if self.mode == ReadMode::Home && personal {
+            let known: Vec<_> = accounts
+                .iter()
+                .map(|on| on.watched_or_load(state))
+                .collect();
+            if known.iter().any(Option::is_none) {
+                return None;
+            }
+        }
+        let separate = search.scope.separate_copies;
+        let path = self.inventory.as_deref()?;
+        let listing = inventory(state, request, path, separate, false).await;
+        let listing = listing.inspect_err(|error| {
+            let error = diagnostic(error);
+            tracing::debug!(path, error, "The library index does not hold a listing");
+        });
+        listing
+            .ok()
+            .filter(|listing| listing.answers(search, by_id))
     }
 
     /// Fresh listings whose index may answer this query, newest first.
@@ -529,6 +543,7 @@ impl IndexQuery {
         // A page whose user data can be refreshed may come from a listing
         // that predates the viewer's latest change.
         let user_data = (by_id || !self.refresh).then_some(self.user_data_revision);
-        state.catalog_snapshots.indexed(search, by_id, user_data)
+        let snapshots = &state.catalog_snapshots;
+        snapshots.indexed(search, self.matches, by_id, user_data)
     }
 }

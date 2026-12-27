@@ -263,7 +263,7 @@ impl MediaStorageService {
                         g.id AS group_id, ids.virtual_media_id AS canonical_id,
                         scope.scope_key AS scope
                  FROM json_each(?1) AS wanted
-                 JOIN media_mappings mapping ON mapping.virtual_media_id = wanted.value
+                 CROSS JOIN media_mappings mapping ON mapping.virtual_media_id = wanted.value
                  JOIN movie_version_members member ON member.media_mapping_id = mapping.id
                  JOIN movie_version_groups g ON g.id = member.group_id AND g.published = 1
                  JOIN movie_version_group_ids ids ON ids.group_id = g.id AND ids.canonical = 1

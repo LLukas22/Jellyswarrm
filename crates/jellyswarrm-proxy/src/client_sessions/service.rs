@@ -86,17 +86,9 @@ pub(crate) struct ClientSessionService {
     /// With the time each entry was stored, so unchanged entries that are
     /// still fresh are not written again (see [`Self::cache_media_response`]).
     media_metadata: moka::future::Cache<([u8; 32], String), (Instant, Arc<Value>)>,
-    /// Cached listing pages whose items went into `media_metadata` recently,
+    /// Listing pages whose items went into `media_metadata` recently,
     /// by credential and page (see [`Self::first_page_serving`]).
-    served_pages: moka::sync::Cache<([u8; 32], PageId), ()>,
-}
-
-/// A range of a snapshot at a particular version of the shared items.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct PageId {
-    pub(crate) snapshot: u64,
-    pub(crate) start: usize,
-    pub(crate) limit: Option<usize>,
+    served_pages: moka::sync::Cache<([u8; 32], u64), ()>,
 }
 
 /// How long served item metadata stays available to remote controls.
@@ -238,11 +230,11 @@ impl ClientSessionService {
         }
     }
 
-    /// True the first time within [`METADATA_REFRESH`] that `page`, a
-    /// snapshot and range, is served to `token`. Serving it again soon after
+    /// True the first time within [`METADATA_REFRESH`] that `page`, the
+    /// digest of one, is served to `token`. Serving it again soon after
     /// would store the same entries, so callers skip
     /// [`Self::cache_media_response`] when this is false.
-    pub(crate) fn first_page_serving(&self, token: &str, page: PageId) -> bool {
+    pub(crate) fn first_page_serving(&self, token: &str, page: u64) -> bool {
         self.served_pages
             .entry((Self::credential_hash(token), page))
             .or_insert(())
@@ -596,22 +588,10 @@ mod tests {
     #[test]
     fn a_page_counts_as_first_served_once_per_credential() {
         let service = ClientSessionService::new(ConnectionHub::default());
-        let page = PageId {
-            snapshot: 1,
-            start: 0,
-            limit: Some(20),
-        };
-        assert!(service.first_page_serving("a", page));
-        assert!(!service.first_page_serving("a", page));
-        assert!(service.first_page_serving("a", PageId { start: 20, ..page }));
-        assert!(service.first_page_serving(
-            "a",
-            PageId {
-                snapshot: 2,
-                ..page
-            }
-        ));
-        assert!(service.first_page_serving("b", page));
+        assert!(service.first_page_serving("a", 1));
+        assert!(!service.first_page_serving("a", 1));
+        assert!(service.first_page_serving("a", 2));
+        assert!(service.first_page_serving("b", 1));
     }
 
     #[tokio::test]

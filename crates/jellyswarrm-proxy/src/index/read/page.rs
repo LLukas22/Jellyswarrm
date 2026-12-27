@@ -1,20 +1,20 @@
 //! Serve the page a plan selects: from the index, from the listing's cached
 //! snapshot, or from a build that the snapshot cache shares between readers.
 //! Pages of shared listings carry [`SHARED_TOKEN`] until each caller gets its own.
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 
-use futures_util::FutureExt;
+use futures_util::future::{BoxFuture, FutureExt};
 use hyper::body::Bytes;
 use jellyswarrm_catalog::RawPage;
+use jellyswarrm_index::digest;
+use jellyswarrm_media::ServerId;
 
 use crate::{
-    client_sessions::PageId,
     error::ApplicationError,
     index::{
         item_lookup,
         read::plan::{ListingPlan, ReadMode},
-        shared::WATCHED_WITHIN,
-        snapshots::{ServedPage, Snapshot, SnapshotResponse, FEED_WAIT, SHARED_TOKEN},
+        snapshots::{Snapshot, SnapshotResponse, FEED_WAIT, SHARED_TOKEN},
         CatalogResponse,
     },
     protocol::url::{
@@ -25,141 +25,119 @@ use crate::{
 };
 
 impl ListingPlan {
-    /// Answer from the index, else from the listing's snapshot, which `build`
-    /// makes if there is none. `build` runs as its own task, so it owns
-    /// everything it uses.
+    /// Answer from the listing's snapshot, which `build` makes if there is none.
+    /// `build` runs as its own task, so it owns everything it uses.
     pub(in crate::index) async fn serve(
         self,
         state: &Services,
-        build: impl std::future::Future<Output = Result<SnapshotResponse, ApplicationError>>
-            + Send
-            + 'static,
+        build: impl Future<Output = Result<SnapshotResponse, ApplicationError>> + Send + 'static,
     ) -> Result<CatalogResponse, ApplicationError> {
         let ListingPlan {
-            mut index,
+            index,
             snapshot: wanted,
-            reuse,
             page: pagination,
             viewer,
             servers,
         } = self;
         let snapshots = &state.catalog_snapshots;
-        // Exact full snapshots have a cheaper rendered-page cache. A bounded
-        // row may still be answered from a broader complete inventory.
-        let exact_cached = index.search.as_ref().is_some_and(|s| s.is_inventory())
-            && wanted
-                .as_ref()
-                .is_some_and(|w| !w.windowed && snapshots.cached(&w.key).is_some());
-        if !exact_cached {
-            if let Some(page) = index.page(state).await {
-                return page.deliver(state, index.token.as_deref()).await;
-            }
-        }
         let token = index.token.as_deref();
         let (lookup, refresh_page) = (index.lookup, index.refresh);
         let mode = index.mode;
         let wants_user_data = index.wants_user_data;
-        // The build can contain an entire discovery and merge workflow.
-        // Keep it off the stack as it moves through refresh scheduling.
-        let build = {
-            let snapshots = Arc::clone(snapshots);
-            let viewer = viewer.clone();
-            async move {
-                let result = build.await;
-                // Even a failed build may have merged some items.
-                snapshots.build_ended(&viewer, &servers);
-                result
-            }
-        }
-        .boxed();
+        let build = noting_end(state, viewer.clone(), servers, build);
         let Some(wanted) = wanted else {
             return serve_built(state, build, token).await;
         };
-        let key = &wanted.key;
-        let serve_page = |snapshot: Arc<Snapshot>| async move {
-            // Sample before rendering. An edit during assembly will also
-            // invalidate this page on the next read.
-            let current = snapshots.revisions(&viewer).user_data;
-            // A larger page cannot be refreshed, so it has to wait.
-            let within = if refresh_page {
-                WATCHED_WITHIN
-            } else {
-                Duration::MAX
-            };
-            let view = match mode {
-                ReadMode::Browse if !wants_user_data && refresh_page => snapshot.built(),
-                ReadMode::Browse => {
-                    let positions = (refresh_page && snapshot.is_shared()).then(|| {
-                        let start = if wanted.windowed {
-                            0
-                        } else {
-                            pagination.start_index
-                        };
-                        let end = start
-                            .saturating_add(pagination.limit.unwrap_or_default())
-                            .min(snapshot.listing.len());
-                        (start..end).collect::<Vec<_>>()
-                    });
-                    snapshot
-                        .view(state, current, Some(within), positions.as_deref())
-                        .await
-                }
-                ReadMode::Home | ReadMode::Prepare => snapshot.built(),
-            };
-            let id = PageId {
-                snapshot: view.id,
-                start: pagination.start_index,
-                limit: pagination.limit,
-            };
-            let refreshed_at = lookup.is_some().then_some(current);
-            if let Some(page) = snapshots.rendered_page(key, id, refreshed_at) {
-                return page;
+        let snapshot = snapshots.get_or_build(&wanted, build).await?;
+        // Sample before rendering. An edit during assembly will also
+        // invalidate this page on the next read.
+        let current = snapshots.revisions(&viewer).user_data;
+        let view = match mode {
+            ReadMode::Browse if !wants_user_data && refresh_page => snapshot.built(),
+            ReadMode::Browse => {
+                let positions = (refresh_page && snapshot.is_shared()).then(|| {
+                    let start = if wanted.windowed {
+                        0
+                    } else {
+                        pagination.start_index
+                    };
+                    let end = start
+                        .saturating_add(pagination.limit.unwrap_or_default())
+                        .min(snapshot.listing.len());
+                    (start..end).collect::<Vec<_>>()
+                });
+                snapshot
+                    .view(state, current, true, positions.as_deref())
+                    .await
             }
-            let mut raw = if wanted.windowed {
-                view.listing.raw_window(pagination)
-            } else {
-                view.listing.raw_page(pagination)
-            };
-            let complete = match lookup {
-                Some(lookup) => {
-                    let outdated = refresh_page && view.reflects < Some(current);
-                    refresh_user_data(state, lookup, &snapshot, current, outdated, &mut raw).await
-                }
-                None => view.reflects.is_some(),
-            };
-            let page = ServedPage::new(id, raw, refreshed_at);
-            if complete {
-                snapshots.remember_page(key, snapshot.id, &page);
-            }
-            page
+            ReadMode::Home | ReadMode::Prepare => snapshot.built(),
         };
-        let (snapshot, refresh) = match reuse {
-            Some(snapshot) => (snapshot, None),
-            None => {
-                let pending = snapshots.get_or_build(&wanted, build);
-                // The shared build owns its task, so it goes on without this
-                // reader. A cold build gives up on slow sources by itself.
-                if wanted.windowed {
-                    tokio::pin!(pending);
-                    match tokio::time::timeout(FEED_WAIT, &mut pending).await {
-                        Ok(result) => result?,
-                        Err(_) => match snapshots.cached(key) {
-                            Some(previous) => (previous, None),
-                            None => pending.await?,
-                        },
-                    }
-                } else {
-                    pending.await?
-                }
-            }
+        let mut raw = if wanted.windowed {
+            view.listing.raw_window(pagination)
+        } else {
+            view.listing.raw_page(pagination)
         };
-        let page = serve_page(snapshot).await;
-        drop(refresh);
-        page.deliver(state, token).await
+        if let Some(lookup) = lookup {
+            let outdated = refresh_page && view.reflects < Some(current);
+            refresh_user_data(state, lookup, &snapshot, current, outdated, &mut raw).await;
+        }
+        ServedPage::new(raw).deliver(state, token).await
+    }
+
+    /// The whole listing, which `build` makes if it is not cached. If `current`,
+    /// it is never one from before a change. Otherwise it is not made if the
+    /// cache has no room for it, as each request would have to do that.
+    pub(super) async fn snapshot(
+        self,
+        state: &Services,
+        current: bool,
+        build: impl Future<Output = Result<SnapshotResponse, ApplicationError>> + Send + 'static,
+    ) -> Result<Arc<Snapshot>, ApplicationError> {
+        let mut wanted = self.snapshot.ok_or(ApplicationError::NotIndexed)?;
+        let snapshots = &state.catalog_snapshots;
+        if !current && snapshots.is_oversized(&wanted.key) {
+            return Err(ApplicationError::NotIndexed);
+        }
+        wanted.current = current;
+        let build = noting_end(state, self.viewer, self.servers, build);
+        snapshots.get_or_build(&wanted, build).await
     }
 }
 
+/// Tell the cache when `build` ended. A build can contain an entire discovery
+/// and merge workflow, so it is kept off the stack.
+fn noting_end(
+    state: &Services,
+    viewer: String,
+    servers: Vec<ServerId>,
+    build: impl Future<Output = Result<SnapshotResponse, ApplicationError>> + Send + 'static,
+) -> BoxFuture<'static, Result<SnapshotResponse, ApplicationError>> {
+    let snapshots = Arc::clone(&state.catalog_snapshots);
+    async move {
+        let result = build.await;
+        // Even a failed build may have merged some items.
+        snapshots.build_ended(&viewer, &servers);
+        result
+    }
+    .boxed()
+}
+
+/// A page rendered as JSON text.
+pub(super) struct ServedPage {
+    json: Bytes,
+    has_token: bool,
+}
+
 impl ServedPage {
+    pub(super) fn new(page: RawPage) -> Self {
+        let json = page.into_bytes();
+        let has_token = std::str::from_utf8(&json).is_ok_and(|text| text.contains(SHARED_TOKEN));
+        Self {
+            json: json.into(),
+            has_token,
+        }
+    }
+
     /// The page as sent to the caller holding `token`. Snapshots are shared
     /// builds, so their pages carry [`SHARED_TOKEN`] until this restores it.
     pub(super) async fn deliver(
@@ -170,14 +148,14 @@ impl ServedPage {
         let Some(token) = token else {
             return Ok(CatalogResponse::Encoded(self.json));
         };
+        let page = digest(&self.json);
         let json = if self.has_token {
             restore_token_text(&self.json, token)
         } else {
             self.json
         };
-        // A page served again soon after holds the same items; decode it for
-        // the metadata cache only the first time.
-        if state.client_sessions.first_page_serving(token, self.id) {
+        // Decode the same page for the metadata cache only the first time.
+        if state.client_sessions.first_page_serving(token, page) {
             let response =
                 serde_json::from_slice(&json).map_err(ApplicationError::Serialization)?;
             state
@@ -248,60 +226,66 @@ const REFRESH_LOOKUP_IDS: usize = 100;
 /// and order stay as in the snapshot.
 /// Results are remembered on the snapshot at revision `current`, so later
 /// pages look up only items they have not refreshed since the last change.
-/// Return false if any lookup is missing so the next request retries it.
-/// If a server fails or takes too long, its items keep their snapshot user data.
+/// If a server fails, its items keep their snapshot user data. So do all if one
+/// takes too long, until the lookup is done.
 pub(super) async fn refresh_user_data(
     state: &Services,
     template: ClientRequest,
-    snapshot: &Snapshot,
+    snapshot: &Arc<Snapshot>,
     current: u64,
     outdated: bool,
     page: &mut RawPage,
-) -> bool {
+) {
     let url = template.http.url();
     if query_values(url, "EnableUserData").any(|value| value.eq_ignore_ascii_case("false")) {
-        return true;
+        return;
     }
-    let missing = if outdated {
-        None
-    } else {
+    let ids = page.item_ids().into_iter().enumerate();
+    let mut page_ids: Vec<_> = ids.filter_map(|(index, id)| Some((index, id?))).collect();
+    if !outdated {
         if !snapshot.may_lack_user_data() {
-            return true;
+            return;
         }
         let missing = page.missing_user_data();
-        if missing.is_empty() {
-            return true;
-        }
-        Some(missing)
-    };
-    let mut page_ids = page.item_ids();
-    if let Some(missing) = missing {
-        for (index, id) in page_ids.iter_mut().enumerate() {
-            if missing.binary_search(&index).is_err() {
-                *id = None;
-            }
-        }
+        page_ids.retain(|(index, _)| missing.binary_search(index).is_ok());
     }
-    let mut user_data = HashMap::new();
-    let ids = {
-        let known = snapshot
+    if page_ids.is_empty() {
+        return;
+    }
+    let known = || {
+        snapshot
             .user_data
             .lock()
-            .expect("snapshot user data poisoned");
-        page_ids
-            .iter()
-            .flatten()
-            .map(String::as_str)
-            .filter(|id| match known.get(*id) {
-                Some((revision, value)) if *revision >= current => {
-                    user_data.insert(id.to_string(), value.clone());
-                    false
-                }
-                _ => true,
-            })
-            .map(str::to_string)
-            .collect::<Vec<_>>()
+            .expect("snapshot user data poisoned")
     };
+    let ids: Vec<_> = {
+        let known = known();
+        let ids = page_ids.iter().map(|(_, id)| id);
+        let is_old = |id: &&String| known.get(*id).is_none_or(|(as_of, _)| *as_of < current);
+        ids.filter(is_old).cloned().collect()
+    };
+    if !ids.is_empty() {
+        let key = format!("{:p}@{current}@{}", Arc::as_ptr(snapshot), ids.join(","));
+        let lookup = look_up_user_data(state.clone(), template, Arc::clone(snapshot), current, ids);
+        let (lookup, since) = state.catalog_snapshots.lookups.join(key, lookup);
+        let _ = tokio::time::timeout_at((since + FEED_WAIT).into(), lookup).await;
+    }
+    let known = known();
+    for (index, id) in &page_ids {
+        if let Some((_, value)) = known.get(id).filter(|(as_of, _)| *as_of >= current) {
+            page.set_item_field(*index, "UserData", value);
+        }
+    }
+}
+
+/// Remember the current `UserData` of the items `ids` on `snapshot`.
+async fn look_up_user_data(
+    state: Services,
+    template: ClientRequest,
+    snapshot: Arc<Snapshot>,
+    current: u64,
+    ids: Vec<String>,
+) {
     let lookups = ids.chunks(REFRESH_LOOKUP_IDS).map(|ids| {
         let mut lookup = template
             .http
@@ -317,19 +301,19 @@ pub(super) async fn refresh_user_data(
                 .append_pair("EnableImages", "false")
                 .append_pair("EnableUserData", "true");
         }
+        let state = &state;
         async move {
             let lookup = lookup.ok_or(ApplicationError::MissingIdentity("cloneable refresh"))?;
             let query = lookup.catalog_query();
             match item_lookup::RequestedItems::resolve(state, &lookup, &query).await? {
                 Some(requested) => {
-                    let fetch = requested.fetch(state, lookup, &query, FEED_WAIT);
+                    let fetch = requested.fetch(state, lookup, &query, Duration::MAX);
                     fetch.await.map(Some)
                 }
                 None => Ok(None),
             }
         }
     });
-    let mut fetched = Vec::new();
     for fresh in futures_util::future::join_all(lookups).await {
         let fresh = match fresh {
             Ok(Some(fresh)) => fresh,
@@ -339,37 +323,18 @@ pub(super) async fn refresh_user_data(
                 continue;
             }
         };
-        let fresh_items = fresh
-            .get("Items")
-            .and_then(serde_json::Value::as_array)
-            .or_else(|| fresh.as_array());
-        fetched.extend(fresh_items.into_iter().flatten().filter_map(|item| {
-            Some((
-                item.get("Id")?.as_str()?.to_string(),
-                item.get("UserData")?.clone(),
-            ))
-        }));
-    }
-    if !fetched.is_empty() {
+        let items = fresh["Items"].as_array().or_else(|| fresh.as_array());
         let mut known = snapshot
             .user_data
             .lock()
             .expect("snapshot user data poisoned");
-        for (id, value) in &fetched {
-            known.insert(id.clone(), (current, value.clone()));
+        for item in items.into_iter().flatten() {
+            let (Some(id), Some(data)) = (item["Id"].as_str(), item.get("UserData")) else {
+                continue;
+            };
+            if known.get(id).is_none_or(|(as_of, _)| *as_of <= current) {
+                known.insert(id.to_owned(), (current, data.clone()));
+            }
         }
     }
-    user_data.extend(fetched);
-    let mut complete = true;
-    for (index, id) in page_ids.iter().enumerate() {
-        let Some(id) = id else {
-            continue;
-        };
-        if let Some(value) = user_data.get(id) {
-            page.set_item_field(index, "UserData", value);
-        } else {
-            complete = false;
-        }
-    }
-    complete
 }

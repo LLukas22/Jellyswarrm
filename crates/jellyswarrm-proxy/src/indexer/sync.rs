@@ -58,8 +58,6 @@ const CLOCK_INTERVAL: Duration = Duration::from_secs(3600);
 const SAVE_INTERVAL: Duration = Duration::from_secs(15 * 60);
 /// Copies that are read at the same time.
 const CONCURRENT_COPIES: usize = 3;
-/// Share of the cache budget the copies may take. The rest is for listings.
-const BUDGET_SHARE: usize = 2;
 
 /// What has to be looked at next.
 #[derive(Default)]
@@ -113,7 +111,6 @@ impl Backend {
                 CopyState::Ready(copy) => Some((key.clone(), Some(Arc::clone(copy)))),
                 // It may already have read past the change.
                 CopyState::Reading => Some((key.clone(), None)),
-                CopyState::TooLarge => Some((key.clone(), None)),
                 CopyState::Failed => None,
             })
             .filter(|(key, _)| !matches!(key.source, Source::Directory(_)))
@@ -177,7 +174,7 @@ impl Backend {
             .filter(|key| {
                 let state = self.copies();
                 let state = state.get(key);
-                matches!(state, Some(CopyState::Ready(_) | CopyState::TooLarge))
+                matches!(state, Some(CopyState::Ready(_)))
             })
             .cloned()
             .collect();
@@ -241,6 +238,10 @@ impl Backend {
 
     /// Replace a copy, and tell everyone who uses it.
     fn publish(&self, key: &CopyKey, state: CopyState) {
+        // The plan can have changed since it was asked for.
+        if !self.plan().iter().any(|planned| planned.key == *key) {
+            return;
+        }
         let mut copies = self.copies.write().unwrap_or_else(PoisonError::into_inner);
         copies.insert(key.clone(), state);
         drop(copies);
@@ -341,6 +342,10 @@ impl Sync {
             self.tracks.retain(|key, _| planned(key));
             for Planned { key, reader, .. } in plan.iter() {
                 let track = self.tracks.entry(key.clone()).or_default();
+                if matches!(self.backend.copies().get(key), Some(CopyState::Reading)) {
+                    // It was dropped meanwhile, and is planned again.
+                    track.due.get_or_insert_with(Instant::now);
+                }
                 if track.reader != reader.id {
                     let before = std::mem::replace(&mut track.reader, reader.id.clone());
                     // Nobody took in what was announced after that one was gone.
@@ -431,6 +436,8 @@ impl Sync {
             let looks = futures_util::stream::iter(looks).buffer_unordered(CONCURRENT_COPIES);
             let mut looks = std::pin::pin!(looks);
             while let Some((planned, session, look)) = looks.next().await {
+                let lost = matches!(look, Err(ApplicationError::UpstreamTransport(_)));
+                this.backend.unreachable.store(lost, Ordering::Release);
                 let track = match look {
                     Ok(mut look) => {
                         requests += look.requests;
@@ -445,7 +452,7 @@ impl Sync {
                                     look.track.save_soon();
                                 }
                             }
-                            this.keep(&planned, copy).await;
+                            this.backend.publish(&planned.key, CopyState::Ready(copy));
                         } else if let Some(as_of) = look.current {
                             let copy = this.backend.copy(&planned.key);
                             copy.inspect(|copy| copy.is_current(as_of));
@@ -463,6 +470,7 @@ impl Sync {
                 };
                 tracks.push((planned.key, track));
                 this.backend.progress.send_replace(());
+                this.state.indexer.changed.send_replace(());
             }
         }
         self.tracks.extend(tracks);
@@ -526,29 +534,13 @@ impl Sync {
         removed: &HashSet<ItemId>,
     ) -> Result<Look, ApplicationError> {
         let mut track = self.tracks.get(key).cloned().unwrap_or_default();
-        let too_large = matches!(self.backend.copies().get(key), Some(CopyState::TooLarge));
-        if too_large {
-            // Whoever lists it has to read it. Only tell that it changed.
-            self.backend.publish(key, CopyState::TooLarge);
-            return Ok(Look {
-                copy: None,
-                restored: false,
-                current: None,
-                track: Track {
-                    due: None,
-                    looked: Some(Instant::now()),
-                    ..track
-                },
-                requests: 0,
-            });
-        }
         // Listen before reading, so that no change falls between the two. If
         // that takes too long, look once more afterwards.
         let missed = track.read.is_none() && !reader.await_connection().await;
         let mut copy = self.backend.copy(key);
         let restored = match track.read {
-            None => self.restore(key).await,
-            Some(_) => None,
+            None if key.source != Source::Own => self.restore(key).await,
+            _ => None,
         };
         if let Some((reach, restored)) = &restored {
             track.read = Some(reach.read);
@@ -569,7 +561,9 @@ impl Sync {
         let current = copy.filter(|_| track.read.is_some_and(is_recent));
         let mut look = match (&key.source, current) {
             (Source::Library(id), Some(copy)) => {
-                self.update(reader, id, &copy, removed, track).await?
+                let restored = restored.is_some();
+                self.update(reader, id, &copy, removed, track, restored)
+                    .await?
             }
             (Source::Library(id), None) => self.read_library(reader, id, track).await?,
             (Source::Directory(path), copy) => {
@@ -624,7 +618,7 @@ impl Sync {
     /// was drawn. Make sure that this is still what the reader has: Jellyfin
     /// can announce a new access late or not at all.
     async fn confirm(&self, planned: &Planned, mut look: Look) -> Result<Look, ApplicationError> {
-        let Planned { key, reader, .. } = planned;
+        let key = &planned.key;
         let differs = look.copy.is_some() || look.track.missing != 0;
         if !differs || key.source == Source::Own {
             return Ok(look);
@@ -639,7 +633,7 @@ impl Sync {
             ));
         }
         let server = &self.backend.server;
-        if !plan::may_read(&self.state, server, reader, key).await? {
+        if !plan::may_read(&self.state, server, planned).await? {
             self.backend.replan.notify_one();
             return Err(ApplicationError::Conflict("the reader has another access"));
         }
@@ -706,7 +700,8 @@ impl Sync {
         })
     }
 
-    /// Read what changed in a library since the last look.
+    /// Read what changed in a library since the last look. The proxy did not
+    /// run before if it is `restored`.
     async fn update(
         &self,
         reader: &Account,
@@ -714,6 +709,7 @@ impl Sync {
         copy: &Arc<SourceCopy>,
         removed: &HashSet<ItemId>,
         track: Track,
+        restored: bool,
     ) -> Result<Look, ApplicationError> {
         let until = self.now();
         let since = (track.until - OVERLAP).to_rfc3339_opts(SecondsFormat::Millis, true);
@@ -730,7 +726,7 @@ impl Sync {
         let next = blocking(move || old.data.updated(&removed, batch.data)).await?;
         let items = next.as_ref().map_or(copy.data.len(), LibraryCopy::len);
         let missing = count as i64 - items as i64;
-        if missing != 0 && missing == track.missing {
+        if missing != 0 && (restored || missing == track.missing) {
             tracing::info!(
                 server = %self.backend.server.name,
                 library = id,
@@ -804,7 +800,9 @@ impl Sync {
         removed: &HashSet<ItemId>,
         write: Option<u64>,
     ) -> Track {
-        let Planned { key, name, reader } = planned;
+        let Planned {
+            key, name, reader, ..
+        } = planned;
         if reader.is_rejected() {
             self.backend.replan.notify_one();
         }
@@ -828,40 +826,6 @@ impl Sync {
             None => self.backend.publish(key, CopyState::Failed),
         }
         track
-    }
-
-    /// Use `copy` from now on, if there is room for it.
-    async fn keep(&self, planned: &Planned, copy: Arc<SourceCopy>) {
-        let indexer = &self.state.indexer;
-        let _admission = indexer.admission.lock().await;
-        let previous = self.backend.copy(&planned.key);
-        let mut copies = indexer.copies();
-        copies.retain(|other| !previous.as_ref().is_some_and(|p| Arc::ptr_eq(p, other)));
-        copies.push(Arc::clone(&copy));
-        let bytes = blocking(move || {
-            LibraryCopy::joint_bytes(copies.iter().map(|copy| copy.data.as_ref()))
-        })
-        .await;
-        let bytes = bytes.unwrap_or(usize::MAX);
-        let budget = usize::try_from(indexer.settings.max_bytes).unwrap_or(usize::MAX);
-        let state = if bytes > budget / BUDGET_SHARE {
-            tracing::warn!(
-                server = %self.backend.server.name,
-                copy = planned.name,
-                items = copy.data.len(),
-                bytes,
-                budget = budget / BUDGET_SHARE,
-                "The catalog cache is too small for this library. Its listings are read from the backend"
-            );
-            CopyState::TooLarge
-        } else {
-            copy.data.items().mark_cached();
-            CopyState::Ready(copy)
-        };
-        self.backend.publish(&planned.key, state);
-        if let Some(previous) = previous {
-            previous.data.items().unmark_cached();
-        }
     }
 
     /// Directories list who and what the libraries mention.

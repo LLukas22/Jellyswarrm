@@ -20,7 +20,7 @@ use jellyswarrm_catalog::ItemStore;
 use jellyswarrm_index::{access::CopyKey, LibraryCopy, Reach, FIELDS};
 use jellyswarrm_media::ServerId;
 
-use super::{copy::SourceCopy, digest, lock, Backend, CopyState};
+use super::{copy::SourceCopy, digest, lock, Backend};
 use crate::media::storage::ReconciliationGeneration;
 
 /// Raise this when a copy keeps something else of an item. Files of another
@@ -120,15 +120,12 @@ impl Disk {
         saved
     }
 
-    /// Remove the files of copies that the backend's plan no longer has, or
-    /// that do not fit into memory. Blocking.
+    /// Remove the files of copies that the backend's plan no longer has.
+    /// Blocking.
     pub(super) fn retain_planned(&self, backend: &Backend) {
         let copies = backend.copies();
-        let kept = copies
-            .iter()
-            .filter(|(_, state)| !matches!(state, CopyState::TooLarge))
-            .map(|(key, _)| prefix(backend, key))
-            .collect::<Vec<_>>();
+        let kept = copies.keys().map(|key| prefix(backend, key));
+        let kept: Vec<_> = kept.collect();
         drop(copies);
         self.remove(|name| {
             belongs_to(name, backend.server.id)
