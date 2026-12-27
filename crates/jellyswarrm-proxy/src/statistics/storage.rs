@@ -1,6 +1,6 @@
-//! Persist what the library index and scans found on each host.
+//! Persist what scans found on each host, and join it with the library index.
 use super::{
-    inventory::{combine, pack, unpack, Index, IndexedItem, LibrarySize, Scan, ScannedItem},
+    inventory::{combine, pack, unpack, Index, LibrarySize, Scan, ScannedItem},
     rankings::rank,
     HostReport, Statistics, Totals,
 };
@@ -14,7 +14,8 @@ const DOMAINS: &[&epochs::Epoch] = &[&epochs::SERVERS, &epochs::STATISTICS];
 #[derive(Debug)]
 pub(crate) struct StatisticsService {
     pool: SqlitePool,
-    current: EpochCache<(), Arc<Statistics>>,
+    /// By the versions of the indexed libraries.
+    current: EpochCache<Vec<u64>, Arc<Statistics>>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -32,7 +33,6 @@ struct HostRow {
     report: Option<Json<Report>>,
     previous_totals: Option<Json<Totals>>,
     files: Option<Vec<u8>>,
-    items: Option<Vec<u8>>,
 }
 
 impl StatisticsService {
@@ -43,18 +43,25 @@ impl StatisticsService {
         }
     }
 
-    /// Every host's figures and titles, kept until an index or scan changes.
-    pub(crate) async fn current(&self) -> Result<Arc<Statistics>, sqlx::Error> {
-        self.current.get_or_load((), self.load()).await
+    /// Every host's figures and titles, kept until a library or scan changes.
+    /// `index` reads the libraries of a host, which have these `versions`.
+    pub(crate) async fn current(
+        &self,
+        versions: Vec<u64>,
+        index: impl Fn(ServerId) -> std::io::Result<Option<Index>> + Send + 'static,
+    ) -> Result<Arc<Statistics>, sqlx::Error> {
+        self.current.get_or_load(versions, self.load(index)).await
     }
 
-    async fn load(&self) -> Result<Arc<Statistics>, sqlx::Error> {
+    async fn load(
+        &self,
+        index: impl Fn(ServerId) -> std::io::Result<Option<Index>> + Send + 'static,
+    ) -> Result<Arc<Statistics>, sqlx::Error> {
         let rows: Vec<HostRow> = sqlx::query_as(
             "SELECT s.id, s.name, scan.scanned_at, scan.issue, scan.report, scan.previous_totals,
-                    scan.files, i.items
+                    scan.files
              FROM servers s
              LEFT JOIN statistics_scans scan ON scan.server_id = s.id
-             LEFT JOIN statistics_index i ON i.server_id = s.id
              ORDER BY s.name COLLATE NOCASE, s.id",
         )
         .fetch_all(&self.pool)
@@ -63,7 +70,7 @@ impl StatisticsService {
             let mut statistics = Statistics::default();
             let mut copies = Vec::new();
             for row in rows {
-                let index = row.items.as_deref().map(unpack_index).transpose()?;
+                let index = index(ServerId::new(row.id))?;
                 let scan = row.files.as_deref().map(unpack::<ScannedItem>);
                 let indexed = index.is_some();
                 let (mut totals, titles) = combine(row.id, index, scan.transpose()?);
@@ -87,58 +94,16 @@ impl StatisticsService {
         .await
     }
 
-    /// Everything in the host's libraries, or `None` before they were indexed.
-    pub(crate) async fn index(&self, server: ServerId) -> Result<Option<Index>, sqlx::Error> {
-        let packed = sqlx::query_scalar::<_, Vec<u8>>(
-            "SELECT items FROM statistics_index WHERE server_id = ?",
-        )
-        .bind(server.as_i64())
-        .fetch_optional(&self.pool)
-        .await?;
-        match packed {
-            Some(packed) => blocking(move || unpack_index(&packed)).await.map(Some),
-            None => Ok(None),
-        }
-    }
-
-    /// Replaces what the host's libraries hold.
-    pub(crate) async fn save_index(
-        &self,
-        server: ServerId,
-        mut items: Vec<IndexedItem>,
-    ) -> Result<(), sqlx::Error> {
-        let packed = blocking(move || {
-            // Backends may change their order without changing the library.
-            items.sort_unstable_by(|a, b| a.id().cmp(b.id()));
-            pack(&items)
-        })
-        .await?;
-        let saved = sqlx::query(
-            "INSERT INTO statistics_index(server_id, items)
-             SELECT id, ?1 FROM servers WHERE id = ?2
-             ON CONFLICT(server_id) DO UPDATE SET items = excluded.items
-             WHERE statistics_index.items IS NOT excluded.items",
-        )
-        .bind(packed)
-        .bind(server.as_i64())
-        .execute(&self.pool)
-        .await?;
-        if saved.rows_affected() > 0 {
-            epochs::STATISTICS.bump();
-        }
-        Ok(())
-    }
-
-    /// Saves one host's scan. A failed scan keeps the previous one.
+    /// Saves the scan of a host with this `index`. A failed scan keeps the previous one.
     pub(crate) async fn save_scan(
         &self,
         id: ServerId,
+        index: Option<Index>,
         result: Result<Scan, &'static str>,
     ) -> Result<(), sqlx::Error> {
         let (report, files, issue) = match result {
             Ok(scan) => {
                 let note = scan.note;
-                let index = self.index(id).await?;
                 let (report, files) = blocking(move || {
                     let files = pack(&scan.items)?;
                     let (mut totals, _) = combine(id.as_i64(), index, Some(scan.items));
@@ -174,11 +139,6 @@ impl StatisticsService {
     }
 }
 
-fn unpack_index(packed: &[u8]) -> std::io::Result<Index> {
-    let items = unpack::<IndexedItem>(packed)?.into_iter();
-    Ok(items.map(|item| (item.id().to_owned(), item)).collect())
-}
-
 /// Large libraries take a while to pack and join.
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> std::io::Result<T> + Send + 'static,
@@ -195,7 +155,10 @@ mod tests {
     use jellyswarrm_media::MediaItem;
     use serde_json::json;
 
-    use crate::{config::MediaStreamingMode, persistence::MIGRATOR, servers::ServerStorageService};
+    use crate::{
+        config::MediaStreamingMode, persistence::MIGRATOR, servers::ServerStorageService,
+        statistics::inventory::IndexedItem,
+    };
 
     use super::*;
 
@@ -216,13 +179,13 @@ mod tests {
         (StatisticsService::new(pool), ids)
     }
 
-    fn movies(ids: &[&str]) -> Vec<IndexedItem> {
+    fn movies(ids: &[&str]) -> Index {
         let movie =
             |id: &&str| json!({"Id": id, "Name": id, "Type": "Movie", "ProviderIds": {"Tmdb": id}});
         let items = ids.iter().map(movie);
         items
             .map(|item| serde_json::from_value::<MediaItem>(item).unwrap())
-            .map(|item| IndexedItem::new(&item.id, &item).unwrap())
+            .map(|item| (item.id.clone(), IndexedItem::new(&item.id, &item).unwrap()))
             .collect()
     }
 
@@ -237,10 +200,13 @@ mod tests {
     #[tokio::test]
     async fn scans_keep_failed_hosts_and_compare_with_the_scan_before() {
         let (service, ids) = service(&["Host"]).await;
-        service.save_scan(ids[0], Ok(scan(10))).await.unwrap();
-        service.save_scan(ids[0], Ok(scan(30))).await.unwrap();
-        service.save_scan(ids[0], Err("Offline")).await.unwrap();
-        let statistics = service.current().await.unwrap();
+        service.save_scan(ids[0], None, Ok(scan(10))).await.unwrap();
+        service.save_scan(ids[0], None, Ok(scan(30))).await.unwrap();
+        service
+            .save_scan(ids[0], None, Err("Offline"))
+            .await
+            .unwrap();
+        let statistics = service.current(vec![], |_| Ok(None)).await.unwrap();
         let host = &statistics.hosts[0];
         assert_eq!(host.totals.bytes, 30);
         assert_eq!(host.previous_totals.as_ref().unwrap().bytes, 10);
@@ -248,65 +214,59 @@ mod tests {
         assert!(!host.totals.partial);
 
         service
-            .save_scan(ids[0], Ok(Scan::default()))
+            .save_scan(ids[0], None, Ok(Scan::default()))
             .await
             .unwrap();
-        let statistics = service.current().await.unwrap();
+        let statistics = service.current(vec![], |_| Ok(None)).await.unwrap();
         assert_eq!(statistics.hosts[0].totals.bytes, 0);
         assert!(statistics.hosts[0].issue.is_none());
 
         // A finished scan with a note keeps its report and shows the note.
         let note = Some("Library changed during scan");
         let noted = Scan { note, ..scan(40) };
-        service.save_scan(ids[0], Ok(noted)).await.unwrap();
-        let host = &service.current().await.unwrap().hosts[0];
+        service.save_scan(ids[0], None, Ok(noted)).await.unwrap();
+        let host = &service.current(vec![], |_| Ok(None)).await.unwrap().hosts[0];
         assert_eq!((host.totals.bytes, host.issue.as_deref()), (40, note));
     }
 
     #[tokio::test]
     async fn titles_and_counts_need_no_scan() {
         let (service, ids) = service(&["First", "Second"]).await;
-        let save = |server, items: &[&str]| service.save_index(server, movies(items));
-        save(ids[0], &["dune", "heat", "alien"]).await.unwrap();
-        save(ids[1], &["dune"]).await.unwrap();
-        // A server that was removed meanwhile has nothing to save.
-        save(ServerId::new(99), &["ghost"]).await.unwrap();
-
-        let statistics = service.current().await.unwrap();
+        let (first, second) = (ids[0], ids[1]);
+        let current = |version, held: &'static [&str]| {
+            service.current(vec![version], move |server| {
+                let held = if server == first { held } else { &["dune"] };
+                Ok(Some(movies(held)))
+            })
+        };
+        let statistics = current(1, &["dune", "heat", "alien"]).await.unwrap();
         assert_eq!(statistics.hosts[0].totals.counts["Movie"], 3);
         assert_eq!(statistics.hosts[1].totals.counts["Movie"], 1);
+        assert_eq!(statistics.hosts[1].id, second.as_i64());
         assert!(statistics.hosts[0].totals.partial);
         let top = &statistics.titles[0];
         assert_eq!(
             (top.name.as_str(), top.hosts.len(), top.scanned),
             ("dune", 2, 0)
         );
+        // Libraries are only read again once they changed.
+        let again = service.current(vec![1], |_| panic!("the same libraries"));
+        assert!(Arc::ptr_eq(&again.await.unwrap(), &statistics));
 
-        service.save_scan(ids[0], Ok(scan(10))).await.unwrap();
-        let statistics = service.current().await.unwrap();
+        let index = Some(movies(&["dune", "heat", "alien"]));
+        service.save_scan(first, index, Ok(scan(10))).await.unwrap();
+        let statistics = current(1, &["dune", "heat", "alien"]).await.unwrap();
         let top = &statistics.titles[0];
         assert_eq!((top.scanned, top.uhd), (1, 1));
 
         // Removed from the host.
-        save(ids[0], &["heat", "alien"]).await.unwrap();
-        let statistics = service.current().await.unwrap();
+        let statistics = current(2, &["heat", "alien"]).await.unwrap();
         assert_eq!(statistics.hosts[0].totals.counts["Movie"], 2);
         assert_eq!(statistics.hosts[0].totals.bytes, 0);
-    }
 
-    #[tokio::test]
-    async fn saving_an_unchanged_index_keeps_the_cached_statistics() {
-        let (service, ids) = service(&["Host"]).await;
-        let save = |items: &[&str]| service.save_index(ids[0], movies(items));
-        save(&["dune", "heat"]).await.unwrap();
-        let packed = || async {
-            sqlx::query_scalar::<_, Vec<u8>>("SELECT items FROM statistics_index")
-                .fetch_one(&service.pool)
-                .await
-                .unwrap()
-        };
-        let before = packed().await;
-        save(&["heat", "dune"]).await.unwrap();
-        assert_eq!(packed().await, before);
+        // Until a host is read, there is only its scan.
+        let statistics = service.current(vec![], |_| Ok(None)).await.unwrap();
+        assert!(!statistics.hosts[0].indexed);
+        assert_eq!(statistics.hosts[0].totals.bytes, 10);
     }
 }

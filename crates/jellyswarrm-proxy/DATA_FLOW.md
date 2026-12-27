@@ -30,7 +30,10 @@ flowchart TD
    artists, genres, studios and years. Playlists and channels are private: they are
    read for each active account, never shared and never saved to disk.
 3. **Keep a copy** in memory and on disk, with virtual IDs and without anything a user
-   watched. Only complete copies are saved to disk.
+   watched. Only complete copies are saved to disk: once a library was read, and after
+   that at most once a day, because that writes all of it. New virtual IDs are
+   written for twenty pages at a time: backend IDs are random, so every write touches
+   most of their index.
 
 **This happens at startup, before anybody signs in.** Every group is read with the saved
 login of one of its linked accounts. If that login ends, another one takes over. A group
@@ -128,7 +131,7 @@ nothing unless it hears of a change. Permissions are the exception.
 | Watched, favorite or rating | The announcement contains the new state. Nothing is asked. |
 | Libraries added, renamed or removed | Ask for the list of libraries again, and read the new ones. |
 | Permissions | Ask for them again and stop using the user's old listings. Jellyfin before 12.1 does not announce this, so the proxy checks regularly while the server is in use. |
-| People, artists, genres, studios, years | Never announced. Checked after a library changed, at most every 30 minutes. |
+| People, artists, genres, studios, years | Never announced. Checked after a library changed, at most every 30 minutes. Years are read again instead, because Jellyfin does not tell how many there are. |
 | A change made through the proxy | That account's next read waits briefly for it. If it does not arrive, the read goes to the server. |
 | Connection lost | Check regularly while the server is in use, and once when it is back, also which libraries there are. |
 | Restart | Load the shared copies from disk and ask only for changes. |

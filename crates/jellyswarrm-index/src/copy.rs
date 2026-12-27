@@ -58,6 +58,11 @@ pub const PRIVATE_TYPES: &str = "Playlist,TvChannel";
 pub const FIELDS: &str = "CanDelete,DateCreated,Genres,ItemCounts,MediaSourceCount,\
     OriginalTitle,Overview,ParentId,Path,PrimaryImageAspectRatio,ProviderIds,SortName,Tags";
 
+/// [`FIELDS`] for directories. For `ItemCounts`, Jellyfin would search the library
+/// for the items of each person, genre and studio.
+pub const DIRECTORY_FIELDS: &str = "CanDelete,DateCreated,Genres,MediaSourceCount,\
+    OriginalTitle,Overview,ParentId,Path,PrimaryImageAspectRatio,ProviderIds,SortName,Tags";
+
 /// A version of a copy. It never changes: updates make a new one, which
 /// shares the unchanged items.
 pub struct LibraryCopy {

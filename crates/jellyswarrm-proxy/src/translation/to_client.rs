@@ -12,8 +12,8 @@ use crate::{
     servers::Server,
     translation::json::{
         walk, Field, DELIVERY_URL_FIELDS, DISABLED_BOOL_FIELDS, ID_FIELDS, MEDIA_ID_ARRAY_FIELDS,
-        MEDIA_ID_LIST_PARENT_FIELDS, MEDIA_ID_MAP_KEY_FIELDS, MEDIA_ID_MAP_VALUE_FIELDS,
-        MEDIA_ID_NESTED_MAP_KEY_FIELDS, RESPONSE_MEDIA_ID_FIELDS, SERVER_ID_FIELDS,
+        MEDIA_ID_LIST_PARENT_FIELDS, MEDIA_ID_MAP_KEY_FIELDS, RESPONSE_MEDIA_ID_FIELDS,
+        SERVER_ID_FIELDS,
     },
 };
 
@@ -47,21 +47,7 @@ impl Translator {
         token: Option<&str>,
         genres: NamedKind,
     ) -> Result<Translated, sqlx::Error> {
-        let mut ids = NamedIds::new();
-        let mut urls = HashMap::new();
-        walk(payload, |field, value| {
-            match (Rewrite::of(field), value.as_str(), field.key()) {
-                (Some(Rewrite::MediaKey), _, Some(id)) | (Some(Rewrite::MediaId), Some(id), _) => {
-                    ids.insert(normalize_media_id(id), None);
-                }
-                (Some(Rewrite::DeliveryUrl), Some(url), _) => {
-                    urls.insert(url.to_owned(), None);
-                }
-                _ => {}
-            }
-            None
-        });
-        name_entries(payload, genres, None, &mut ids);
+        let (ids, mut urls) = mentioned(payload, genres);
         let ids = self.media.virtual_media_ids(ids, server).await?;
         for (url, translated) in &mut urls {
             *translated = self.delivery_url(url, server, token).await?;
@@ -122,6 +108,34 @@ impl Translator {
         }
         Ok(())
     }
+}
+
+/// The media IDs in a document, to map those of several with one write.
+pub(crate) fn media_ids(payload: &mut Value) -> NamedIds {
+    mentioned(payload, NamedKind::Genre).0
+}
+
+/// The media IDs and delivery URLs in a document, still without a translation.
+fn mentioned(
+    payload: &mut Value,
+    genres: NamedKind,
+) -> (NamedIds, HashMap<String, Option<String>>) {
+    let mut ids = NamedIds::new();
+    let mut urls = HashMap::new();
+    walk(payload, |field, value| {
+        match (Rewrite::of(field), value.as_str(), field.key()) {
+            (Some(Rewrite::MediaKey), _, Some(id)) | (Some(Rewrite::MediaId), Some(id), _) => {
+                ids.insert(normalize_media_id(id), None);
+            }
+            (Some(Rewrite::DeliveryUrl), Some(url), _) => {
+                urls.insert(url.to_owned(), None);
+            }
+            _ => {}
+        }
+        None
+    });
+    name_entries(payload, genres, None, &mut ids);
+    (ids, urls)
 }
 
 /// Note in `ids` which of them are genres, studios, people and years, by the names
@@ -221,20 +235,12 @@ enum Rewrite {
 
 impl Rewrite {
     fn of(field: &Field<'_>) -> Option<Self> {
-        if field.is_item_of(MEDIA_ID_ARRAY_FIELDS)
-            || field.is_item_of(MEDIA_ID_LIST_PARENT_FIELDS)
-            || field.is_directly_in(MEDIA_ID_MAP_VALUE_FIELDS)
+        if field.is_item_of(MEDIA_ID_ARRAY_FIELDS) || field.is_item_of(MEDIA_ID_LIST_PARENT_FIELDS)
         {
             return Some(Self::MediaId);
         }
         let key = field.key()?;
-        // `ImageBlurHashes` maps an image type to a map keyed by media ID.
-        if field.is_directly_in(MEDIA_ID_MAP_KEY_FIELDS)
-            || field
-                .enclosing()
-                .skip(1)
-                .any(|name| matches_case_insensitive(name, MEDIA_ID_NESTED_MAP_KEY_FIELDS))
-        {
+        if field.is_directly_in(MEDIA_ID_MAP_KEY_FIELDS) {
             return Some(Self::MediaKey);
         }
         let within = |name: &str| {
@@ -383,6 +389,19 @@ mod tests {
         media_item["ParentPrimaryImageItemId"] = json!(original_parent_primary_id);
         media_item["ParentPrimaryImageTag"] = json!(original_parent_primary_tag);
 
+        let tags = [
+            "/ParentPrimaryImageTag",
+            "/ParentLogoImageTag",
+            "/ParentThumbImageTag",
+            "/SeriesPrimaryImageTag",
+            "/ImageTags",
+            "/ImageBlurHashes",
+            "/BackdropImageTags",
+            "/ParentBackdropImageTags",
+            "/Chapters",
+        ];
+        let tags = tags.map(|path| (path, media_item.pointer(path).unwrap().clone()));
+
         let translated = state
             .translation
             .to_client(&mut media_item, &server, Some("proxy-token"))
@@ -426,10 +445,9 @@ mod tests {
             original_parent_primary_id
         );
         assert_eq!(parent_primary_mapping.server_id, server.id);
-        assert_ne!(
-            media_item["ParentPrimaryImageTag"].as_str(),
-            Some(original_parent_primary_tag)
-        );
+        for (path, tag) in tags {
+            assert_eq!(media_item.pointer(path).unwrap(), &tag, "{path}");
+        }
         assert_ne!(
             media_item["People"][0]["Id"].as_str(),
             Some(original_person_id)

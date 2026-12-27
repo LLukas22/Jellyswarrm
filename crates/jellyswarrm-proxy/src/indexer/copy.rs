@@ -1,5 +1,6 @@
 //! Tie each immutable library copy to the proxy's reconciliation clock and
 //! track writes that its backend has yet to confirm.
+use jellyswarrm_catalog::CatalogError;
 use jellyswarrm_index::{Batch, LibraryCopy, PreparedPage};
 use jellyswarrm_media::ItemsResponseVariants;
 use std::sync::{
@@ -12,8 +13,11 @@ use super::{
     scan::{Pages, Scan, PAGE_SIZE},
 };
 use crate::{
-    error::ApplicationError, media::storage::ReconciliationGeneration, servers::Server,
-    services::Services, statistics::inventory::IndexedItem,
+    error::ApplicationError,
+    media::storage::ReconciliationGeneration,
+    servers::Server,
+    services::Services,
+    statistics::inventory::{Index, IndexedItem},
 };
 
 pub(super) struct SourceCopy {
@@ -56,18 +60,18 @@ impl SourceCopy {
         self.lacks.load(Ordering::Acquire) <= write
     }
 
-    /// What the admin statistics count.
-    pub(super) fn indexed_items(&self) -> Result<Vec<IndexedItem>, ApplicationError> {
-        let mut indexed = Vec::with_capacity(self.data.len());
+    /// Add what the admin statistics count to `index`.
+    pub(super) fn index(&self, index: &mut Index) -> Result<(), CatalogError> {
         // Decoding everything at once would hold the library twice.
         for start in (0..self.data.len()).step_by(PAGE_SIZE) {
             let rows = start..self.data.len().min(start + PAGE_SIZE);
             let items = self.data.items().media_items(rows.clone());
             for (item, row) in items.zip(rows) {
-                indexed.extend(IndexedItem::new(&self.data.id(row).to_string(), &item?));
+                let item = IndexedItem::new(&self.data.id(row).to_string(), &item?);
+                index.extend(item.map(|item| (item.id().to_owned(), item)));
             }
         }
-        Ok(indexed)
+        Ok(())
     }
 }
 

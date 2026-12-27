@@ -210,7 +210,7 @@ impl MediaStorageService {
                     .push_unseparated(")");
             });
             query.push(
-                " ON CONFLICT(original_media_id, server_id) DO UPDATE \
+                " ON CONFLICT(server_id, original_media_id) DO UPDATE \
                  SET named_entry_id = excluded.named_entry_id \
                  WHERE media_mappings.named_entry_id IS NULL \
                      AND excluded.named_entry_id IS NOT NULL \

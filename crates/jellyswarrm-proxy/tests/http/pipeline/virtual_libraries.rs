@@ -1057,14 +1057,13 @@ async fn indexed_directory_details_use_exact_names_and_translated_ids() {
                 vec![]
             };
             let mock = Mock::given(path(format!("/{dir}")));
-            // Jellyfin's /Years total counts media items, so its scan
-            // ends on an empty page instead of the reported total.
+            // Jellyfin's /Years total counts media items.
             let mock = if dir == "Years" {
-                mock.respond_with(paged(items, 40)).expect(1..=2)
+                mock.respond_with(paged(items, 40))
             } else {
-                mock.respond_with(list(items)).expect(1)
+                mock.respond_with(list(items))
             };
-            mock.mount(server).await;
+            mock.expect(1).mount(server).await;
         }
         let listing = catalog(&f, &format!("/{dir}")).await;
         let item = catalog(&f, &format!("/{dir}/{encoded}")).await;

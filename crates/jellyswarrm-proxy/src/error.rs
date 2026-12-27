@@ -93,6 +93,15 @@ impl ApplicationError {
         Self::UpstreamTransport(error.without_url())
     }
 
+    /// Whether there was no connection. A server that takes too long to answer one
+    /// request can still answer others.
+    pub(crate) fn is_unreachable(&self) -> bool {
+        match self {
+            Self::UpstreamTransport(error) => error.is_connect() || !error.is_timeout(),
+            _ => false,
+        }
+    }
+
     /// Configured-library fallback applies to source failures, not local denial.
     pub(crate) fn allows_detail_fallback(&self) -> bool {
         match self {
@@ -252,6 +261,21 @@ mod tests {
         )));
         assert!(preparation.source().unwrap().is::<std::io::Error>());
         assert!(!format!("{preparation:?}").contains("private"));
+    }
+
+    #[tokio::test]
+    async fn a_slow_server_is_not_an_unreachable_one() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let get = || async {
+            let request = reqwest::Client::new().get(&url);
+            let request = request.timeout(std::time::Duration::from_millis(100));
+            ApplicationError::transport(request.send().await.unwrap_err())
+        };
+        // It takes the connection and never answers.
+        assert!(!get().await.is_unreachable());
+        drop(listener);
+        assert!(get().await.is_unreachable());
     }
 
     #[test]

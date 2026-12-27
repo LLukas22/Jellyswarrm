@@ -1933,6 +1933,50 @@ async fn a_cached_id_follows_a_link_from_a_scan_or_a_slower_lookup() {
 }
 
 #[tokio::test]
+async fn the_mapping_table_is_rebuilt_without_losing_what_refers_to_it() {
+    let (pool, service) = migrated_service().await;
+    let snapshots = copies_of_a_movie(&pool, &service, &["one", "two"]).await;
+    let generation = service.begin_media_reconciliation().await.unwrap();
+    let groups = service
+        .reconcile_media_catalog("configured:library", "viewer", generation, &snapshots, true)
+        .await
+        .unwrap();
+    let id = &groups[&snapshots[0].observations[0].virtual_media_id].virtual_media_id;
+    let server = create_test_server(&pool).await;
+    let gone = service.virtual_media_id("gone", &server).await.unwrap();
+    let delete = sqlx::query("DELETE FROM media_mappings WHERE virtual_media_id = ?");
+    delete.bind(gone).execute(&pool).await.unwrap();
+    let newest = service.newest_item().await.unwrap();
+    let rows = "SELECT id, virtual_media_id, original_media_id, server_id, named_entry_id
+        FROM media_mappings ORDER BY id";
+    type Row = (i64, String, String, i64, Option<i64>);
+    let before: Vec<Row> = sqlx::query_as(rows).fetch_all(&pool).await.unwrap();
+
+    MIGRATOR.undo(&pool, 20261226000000).await.unwrap();
+    MIGRATOR.run(&pool).await.unwrap();
+
+    let after: Vec<Row> = sqlx::query_as(rows).fetch_all(&pool).await.unwrap();
+    assert_eq!(before, after);
+    assert_eq!(service.newest_item().await.unwrap(), newest);
+    let fresh = MediaStorageService::new(pool.clone());
+    assert_eq!(fresh.copies(id, None).await.unwrap().len(), 2);
+    let indexes = "SELECT name FROM pragma_index_list('media_mappings') ORDER BY name";
+    let indexes: Vec<String> = sqlx::query_scalar(indexes).fetch_all(&pool).await.unwrap();
+    let expected = [
+        "idx_media_mappings_named_entry",
+        "idx_media_mappings_server_original",
+        "sqlite_autoindex_media_mappings_1",
+    ];
+    assert_eq!(indexes, expected);
+    let checks: bool = sqlx::query_scalar("PRAGMA foreign_keys")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(checks);
+    assert_no_foreign_key_violations(&pool).await;
+}
+
+#[tokio::test]
 async fn servers_that_name_an_entry_at_the_same_time_share_it() {
     let dir = tempfile::tempdir().unwrap();
     let options = SqliteConnectOptions::new()

@@ -280,7 +280,12 @@ fn scan_view(state: &ManagementState) -> Option<ScanView> {
 }
 
 async fn current(state: &ManagementState) -> Result<Arc<Statistics>, UiError> {
-    let statistics = state.statistics.current().await;
+    let libraries = state.indexer.libraries();
+    let versions = libraries.versions();
+    let statistics = state
+        .statistics
+        .current(versions, move |server| libraries.index(server))
+        .await;
     statistics.map_err(UiError::failed("Could not load library statistics."))
 }
 

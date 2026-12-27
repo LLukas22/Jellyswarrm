@@ -1180,11 +1180,14 @@ async fn compact_scan_releases_staged_records_after_a_failed_continuation() {
     Mock::given(method("GET"))
         .and(path("/Items"))
         .respond_with(move |request: &wiremock::Request| {
-            if offset(request) == 0 {
+            // Twenty pages are staged together, while up to three more are on their way.
+            let start = offset(request);
+            if start < 11_500 {
+                let movie = |index| json!({"Id": format!("staged-{index}"), "Type": "Movie"});
                 ResponseTemplate::new(200).set_body_json(json!({
-                    "Items": [{"Id": "staged-only", "Type": "Movie"}],
-                    "StartIndex": 0,
-                    "TotalRecordCount": 2
+                    "Items": (start..start + 500).map(movie).collect::<Vec<_>>(),
+                    "StartIndex": start,
+                    "TotalRecordCount": 12_000
                 }))
             } else {
                 saw_staged.store(snapshots.store_stats().records > 0, Ordering::Relaxed);
@@ -1636,12 +1639,11 @@ async fn a_single_short_page_does_not_shrink_the_rest_of_the_scan() {
                 .map(|request| query_value(request, "Limit"))
                 .collect::<Vec<_>>()
         );
-        // The pages fetched alongside the short one are discarded, the next
-        // page is probed alone, and batching resumes from there.
-        assert_eq!(
-            upstream_offsets(&requests),
-            vec![0, 500, 700, 1_000, 1_200, 1_500, 1_700, 2_000, 2_200]
-        );
+        // The next page is probed alone, and batching resumes from there. The pages
+        // fetched alongside the short one are discarded, if they were asked for yet.
+        let mut offsets = upstream_offsets(&requests);
+        offsets.retain(|offset| ![1_000, 1_500, 2_000].contains(offset));
+        assert_eq!(offsets, vec![0, 500, 700, 1_200, 1_700, 2_200]);
     }
 }
 

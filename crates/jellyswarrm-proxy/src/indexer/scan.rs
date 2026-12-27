@@ -3,7 +3,11 @@
 //! The index uses this for client requests that its indexed listings do not
 //! cover, the indexer for its own copies. A scan only succeeds if the pages
 //! add up to one complete listing.
-use std::{collections::VecDeque, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    sync::Arc,
+    time::Duration,
+};
 
 use jellyswarrm_catalog::ResponseShape;
 use jellyswarrm_index::BackendIds;
@@ -13,10 +17,11 @@ use tracing::{debug, error};
 
 use crate::{
     error::ApplicationError,
+    media::storage::NamedIds,
     protocol::url::remove_query,
     servers::Server,
     services::Services,
-    translation::update_posted_guide,
+    translation::{media_ids, update_posted_guide},
     upstream::{execute_json_request, response_json_to_payload},
 };
 
@@ -28,6 +33,10 @@ const CONCURRENT_PAGES: usize = 4;
 /// Pages that may be in flight against one backend across every running scan.
 /// Two scans can overlap, and further ones queue instead of flooding it.
 pub(super) const PAGES_PER_BACKEND: usize = 2 * CONCURRENT_PAGES;
+
+/// Items whose new IDs are written together. Backend IDs are random, so every write
+/// touches most of their index, however few it adds.
+const ITEMS_PER_WRITE: usize = 20 * PAGE_SIZE;
 
 /// Uncounted listings end here, so an endless one is noticed.
 const MAX_SCAN_ITEMS: usize = 100_000;
@@ -57,21 +66,30 @@ pub(crate) struct Scan<'a> {
 
 impl Scan<'_> {
     /// Pass each validated page to `accept` with its items' backend IDs,
-    /// strictly in offset order. `prepare` runs on the page's own task.
+    /// strictly in offset order. `prepare` runs on a task for each page.
     ///
     /// Once a counted page has told us the size of the listing, up to
     /// [`CONCURRENT_PAGES`] further pages are in flight while earlier ones are
     /// consumed, so pages are processed in parallel and the backend never
     /// waits for the proxy. Uncounted listings stay sequential.
     pub(crate) async fn run<P: Send + 'static>(
-        self,
+        mut self,
         prepare: impl Fn(ItemsResponseVariants) -> Result<P, ApplicationError> + Send + Sync + 'static,
         mut accept: impl FnMut(Vec<BackendIds>, P),
     ) -> Result<ResponseShape, ApplicationError> {
         let state = self.state;
         // The configured timeout bounds each page, not the size of a valid catalog.
-        let page_timeout = Duration::from_secs(state.config.read().await.timeout.clamp(1, 300));
-        let paged = self.pages != Pages::Unpaged;
+        let page_timeout = match self.request.timeout() {
+            Some(timeout) => *timeout,
+            None => Duration::from_secs(state.config.read().await.timeout.clamp(1, 300)),
+        };
+        let mut paged = self.pages != Pages::Unpaged;
+        if !counts_rows(self.request.url()) {
+            // Only an empty page would tell the end, and every page costs Jellyfin
+            // as much as all of them.
+            paged = false;
+            remove_query(self.request.url_mut(), &["StartIndex", "Limit"]);
+        }
         let job = Arc::new(PageJob {
             state: state.clone(),
             server: self.server.clone(),
@@ -92,7 +110,10 @@ impl Scan<'_> {
         let mut short_page: Option<usize> = None;
         // Pages requested ahead of the one being consumed, with their end offset.
         // They have the same size until a short page clears the queue.
-        let mut in_flight = VecDeque::<(usize, PageTask<P>)>::new();
+        let mut in_flight = VecDeque::<(usize, PageTask<ScannedPage>)>::new();
+        // Pages in order that `accept` is still to get.
+        let mut received_pages = Vec::new();
+        let mut received_items = 0;
         loop {
             let offset = progress.offset();
             let mut next = in_flight.back().map_or(offset, |(end, _)| *end);
@@ -117,17 +138,26 @@ impl Scan<'_> {
                 in_flight.push_back((next, PageTask(task)));
             }
             let (_, mut task) = in_flight.pop_front().expect("a page is in flight");
-            let (page, processed) = (&mut task.0)
+            let page = (&mut task.0)
                 .await
                 .map_err(|error| ApplicationError::Internal(error.into()))?
                 .map_err(|error| page_failure(error, offset == 0))?;
-            known_total = page.total().or(known_total);
-            counted |= page.count.is_some();
-            let received = page.ids.len();
-            let uncounted = page.count.is_none();
-            let step = progress.accept(&page)?;
-            accept(page.ids, processed?);
-            if step == ScanStep::Complete || (!paged && uncounted) {
+            let meta = &page.meta;
+            known_total = meta.total().or(known_total);
+            counted |= meta.count.is_some();
+            let received = meta.ids.len();
+            let unbounded = meta.total().is_none();
+            let step = progress.accept(meta)?;
+            let complete = step == ScanStep::Complete || (!paged && unbounded);
+            received_pages.push(page);
+            received_items += received;
+            if complete || !job.translate || received_items >= ITEMS_PER_WRITE {
+                received_items = 0;
+                for (ids, page) in job.process(std::mem::take(&mut received_pages)).await? {
+                    accept(ids, page);
+                }
+            }
+            if complete {
                 break;
             }
             if received >= page_size {
@@ -153,17 +183,21 @@ impl Scan<'_> {
     }
 }
 
-/// A page being fetched, which ends with the scan that asked for it.
-struct PageTask<P>(JoinHandle<Result<ScannedPage<P>, ApplicationError>>);
+/// Work on a page, which ends with the scan that asked for it.
+struct PageTask<T>(JoinHandle<Result<T, ApplicationError>>);
 
-impl<P> Drop for PageTask<P> {
+impl<T> Drop for PageTask<T> {
     fn drop(&mut self) {
         self.0.abort();
     }
 }
 
-/// What validation needs of the page, and the page as its consumer takes it.
-type ScannedPage<P> = (PageMeta, Result<P, ApplicationError>);
+struct ScannedPage {
+    meta: PageMeta,
+    items: ItemsResponseVariants,
+    /// The media IDs in it, if it is one of several pages to translate.
+    media_ids: NamedIds,
+}
 
 /// The first page's failure is the scan's. A later one comes after the scan
 /// already got data, so what it has is only incomplete.
@@ -192,29 +226,73 @@ struct PageJob<F> {
 }
 
 impl<F> PageJob<F> {
-    async fn run<P>(
+    async fn run(
         self: Arc<Self>,
         request: reqwest::Request,
-    ) -> Result<ScannedPage<P>, ApplicationError>
-    where
-        F: Fn(ItemsResponseVariants) -> Result<P, ApplicationError> + Send + Sync + 'static,
-        P: Send + 'static,
-    {
+    ) -> Result<ScannedPage, ApplicationError> {
         let url = request.url().clone();
-        let mut page = {
+        let items = {
             // Waiting for a backend slot does not consume the request timeout.
             let _permit = self.permits.acquire().await;
             let page = fetch_items(&self.state, request, &self.server);
             tokio::time::timeout(self.page_timeout, page).await??
         };
-        let meta = PageMeta::of_listing(&page, &url);
-        if self.translate {
-            let token = self.token.as_deref();
-            if let Err(error) = translate(&mut page, &self.state, &self.server, token).await {
-                return Ok((meta, Err(error)));
+        let meta = PageMeta::of_listing(&items, &url);
+        let mut page_ids = NamedIds::new();
+        if self.translate && meta.total().is_some_and(|total| total > items.len()) {
+            let page = serde_json::to_value(items.items());
+            page_ids = media_ids(&mut page.map_err(ApplicationError::Serialization)?);
+        }
+        Ok(ScannedPage {
+            meta,
+            items,
+            media_ids: page_ids,
+        })
+    }
+
+    /// Translate and prepare `pages`, each on its own task.
+    async fn process<P>(
+        self: &Arc<Self>,
+        mut pages: Vec<ScannedPage>,
+    ) -> Result<Vec<(Vec<BackendIds>, P)>, ApplicationError>
+    where
+        F: Fn(ItemsResponseVariants) -> Result<P, ApplicationError> + Send + Sync + 'static,
+        P: Send + 'static,
+    {
+        // Translating a page then finds its IDs. It would write those that are missing.
+        let mut ids = NamedIds::new();
+        for page in &mut pages {
+            for (id, entry) in std::mem::take(&mut page.media_ids) {
+                let known = ids.entry(id).or_default();
+                *known = entry.or(known.take());
             }
         }
-        Ok((meta, (self.prepare)(page)))
+        if !ids.is_empty() {
+            let media = &self.state.media_storage;
+            let created = media.virtual_media_ids(ids, &self.server).await?.created;
+            let items = pages.iter().flat_map(|page| page.items.items());
+            let media_ids = items.filter(|item| is_media(item)).map(|item| &*item.id);
+            log_new_media(created, media_ids, &self.server);
+        }
+        let tasks = pages.into_iter().map(|page| {
+            let (job, mut items) = (Arc::clone(self), page.items);
+            let task = tokio::spawn(async move {
+                if job.translate {
+                    let token = job.token.as_deref();
+                    translate(&mut items, &job.state, &job.server, token).await?;
+                }
+                (job.prepare)(items)
+            });
+            (page.meta.ids, PageTask(task))
+        });
+        let tasks: Vec<_> = tasks.collect();
+        let mut processed = Vec::with_capacity(tasks.len());
+        for (ids, mut task) in tasks {
+            let page = (&mut task.0).await;
+            let page = page.map_err(|error| ApplicationError::Internal(error.into()))??;
+            processed.push((ids, page));
+        }
+        Ok(processed)
     }
 }
 
@@ -287,11 +365,11 @@ async fn translate_page(
     // holds the JSON page and waits for database batches.
     let mut media_ids = Vec::with_capacity(page.len());
     for item in page {
-        if jellyswarrm_media::MediaKind::from_item_kind(&item.item_type).is_some() {
+        if is_media(&item) {
             media_ids.push(item.id);
         }
     }
-    let mut discovered = state
+    let translated = state
         .translation
         .to_client(&mut page_json, server, token)
         .await
@@ -300,19 +378,34 @@ async fn translate_page(
                 "Failed to process media items from server '{}': {error:?}",
                 server.name
             )
-        })?
-        .discovered;
-    // Exclude nested IDs, folders and mappings committed by a concurrent scan.
-    if !discovered.is_empty() {
-        let count = media_ids
-            .iter()
-            .filter(|id| discovered.remove(&jellyswarrm_media::normalize_media_id(id)))
-            .count();
-        if count > 0 {
-            tracing::info!(server = %server.name, server_id = %server.id, count, "Discovered new media in catalog page");
-        }
-    }
+        })?;
+    log_new_media(
+        translated.discovered,
+        media_ids.iter().map(String::as_str),
+        server,
+    );
     response_json_to_payload(page_json)
+}
+
+fn is_media(item: &MediaItem) -> bool {
+    jellyswarrm_media::MediaKind::from_item_kind(&item.item_type).is_some()
+}
+
+/// Leaves out the nested IDs and folders among those that were `created`.
+fn log_new_media<'a>(
+    mut created: BTreeSet<String>,
+    media_ids: impl Iterator<Item = &'a str>,
+    server: &Server,
+) {
+    if created.is_empty() {
+        return;
+    }
+    let count = media_ids
+        .filter(|id| created.remove(&jellyswarrm_media::normalize_media_id(id)))
+        .count();
+    if count > 0 {
+        tracing::info!(server = %server.name, server_id = %server.id, count, "Discovered new media in the catalog");
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -338,13 +431,21 @@ enum ScanStep {
     Complete,
 }
 
+/// Whether the `TotalRecordCount` of a listing is the number of its rows.
+/// Jellyfin's `/Years` reports how many media items are behind the years instead.
+/// For any page of it, Jellyfin reads the whole library.
+pub(super) fn counts_rows(url: &url::Url) -> bool {
+    let path = url.path().trim_end_matches('/');
+    let last = path.rsplit('/').next();
+    last.is_none_or(|segment| !segment.eq_ignore_ascii_case("Years"))
+}
+
 /// What paging validation needs of an upstream page, taken before the page
 /// is translated.
 struct PageMeta {
     /// `StartIndex` and `TotalRecordCount` of a counted page.
     count: Option<(i64, i64)>,
-    /// The page is counted, but its `TotalRecordCount` does not count the
-    /// rows it pages through. Only an empty page then ends the scan.
+    /// The page is counted, but its `TotalRecordCount` does not count its rows.
     unreliable_total: bool,
     ids: Vec<BackendIds>,
 }
@@ -363,18 +464,10 @@ impl PageMeta {
         }
     }
 
-    /// Jellyfin's `/Years` reports the number of media items behind the
-    /// years as `TotalRecordCount`, not the number of years it lists. Such a
-    /// count proves nothing, so the scan must end on an empty page instead.
     /// The page keeps its counted shape for the client response.
     fn of_listing(page: &ItemsResponseVariants, url: &url::Url) -> Self {
         let mut meta = Self::of(page);
-        meta.unreliable_total = url
-            .path()
-            .trim_end_matches('/')
-            .rsplit('/')
-            .next()
-            .is_some_and(|segment| segment.eq_ignore_ascii_case("Years"));
+        meta.unreliable_total = !counts_rows(url);
         meta
     }
 
