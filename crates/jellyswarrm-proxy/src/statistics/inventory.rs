@@ -4,8 +4,8 @@ use super::{
     rankings::{Formats, HostedTitle, Title},
     Totals, KINDS,
 };
-use crate::{domain::ids::normalize_media_id, protocol::models::MediaItem};
 use jellyfin_api::models::BaseItem;
+use jellyswarrm_media::{normalize_media_id, MediaItem};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -216,8 +216,9 @@ pub(super) fn unpack<T: DeserializeOwned>(bytes: &[u8]) -> std::io::Result<Vec<T
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use serde_json::json;
+
+    use super::*;
 
     fn indexed(kind: &str, id: &str) -> IndexedItem {
         let item = json!({"Id": id, "Name": id, "Type": kind, "ProviderIds": {"Tmdb": id}});

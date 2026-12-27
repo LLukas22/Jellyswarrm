@@ -1,17 +1,9 @@
-{% if let Some(username) = username %}
+{% match status %}
+{% when Ok(login) %}
     <span style="color: var(--pico-primary-color);">
         <i class="fas fa-check-circle" style="margin-right: 0.25rem;"></i>
-        {{ username }} - ({{ server_version }})
+        {{ login }}
     </span>
-{% else %}
-    {% if let Some(error) = error_message %}
-        <span style="color: var(--pico-del-color);">
-            <i class="fas fa-exclamation-circle" style="margin-right: 0.25rem;"></i>
-            {{ error }}
-        </span>
-    {% else %}
-        <span style="color: var(--pico-muted-color);">
-            <i class="fas fa-circle-notch fa-spin"></i>
-        </span>
-    {% endif %}
-{% endif %}
+{% when Err(error) %}
+    <span style="color: #dc3545;">{{ error }}</span>
+{% endmatch %}

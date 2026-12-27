@@ -29,10 +29,10 @@ To connect your Jellyfin servers to Jellyswarrm, follow these steps:
 
 You can change the streaming mode for an existing server directly from the server list. To remove a server, simply click the **Delete** button next to the one you want to remove.  
 
-#### Federarated Servers
+#### Federated Servers
 
 <p align="center">
-  <img src="./images/federated.png" alt="Add User with Federation" width="90%">
+  <img src="./images/federated.png" alt="Two federated servers and one without admin credentials" width="90%">
 </p>
 
 
@@ -76,7 +76,7 @@ Counts and titles come from the local index, so they need no scan. Whenever Jell
 
 The index does not hold file sizes or video formats. Choose **Scan hosts** to read them. They are stored only for these pages. Media added since the last scan counts as a file without a size until the next one. If a scan fails, the previous one stays visible. A page that does not arrive in time is asked for again in smaller parts. A library that changes while it is read is still counted, each item once, and the host shows **Library changed during scan**; scan again for exact figures.
 
-A scan signs in with the host’s saved admin account, or else with the accounts your users linked to that host. Without an admin account, libraries hidden from all linked users are missing from the figures, and the host shows **Scanned via linked users**. An admin scan adds those libraries too. A host with an admin account but no linked user is filled in by the scan alone, as is every host when the catalog cache is turned off.
+A scan signs in with the host’s saved admin account, or else with the accounts your users linked to that host. Without an admin account, libraries hidden from all linked users are missing from the figures, and the host shows **Scanned via linked users**. An admin scan adds those libraries too. A host with an admin account but no linked user is filled in by the scan alone.
 
 While a scan runs, Overview shows a progress bar for each host with the library being read. The scan continues if you leave the page, and each host’s results are saved as soon as it finishes. Up to three hosts are scanned at a time.
 
@@ -160,6 +160,14 @@ When deleting a user, you can optionally choose to **Delete from all servers**, 
 
 ## Browsing and refreshing libraries
 
+<p align="center">
+  <img src="./images/libraries.png" alt="Real libraries grouped into virtual libraries" width="90%">
+</p>
+
+With **Automatic grouping**, libraries whose names and types match appear as one.
+To combine others, create a virtual library on the admin **Libraries** page and
+drag real libraries into it.
+
 **My Media** shows each mapped server separately. Recently viewed folders and
 counts appear when the page opens. Uncached servers load independently, and
 opening a folder loads its first 20 items. An unavailable count is omitted.
@@ -189,5 +197,7 @@ The **Settings** section lets you configure global options that affect how Jelly
 
 - **Public Address** – The external address reported to Jellyfin clients.  
 - **Server Name** – The display name shown to users when they log in.  
-- **Add Server Name to Title** – When enabled, Jellyswarrm will append the server name to media titles in the format:  
+- **Add Server Names to Media** – When enabled, Jellyswarrm will append the server name to media titles in the format:  
   `Title [Server Name]`.  
+- **Auto Create Users On Login** – See [Automatic Mapping](#automatic-mapping-login).  
+- **Merge Duplicate Movies, Shows and Music Across Servers** and **Preselect the Best Version** – See `deduplicate_media` and `prefer_best_version` in [config.md](config.md).  

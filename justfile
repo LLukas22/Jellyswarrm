@@ -119,3 +119,38 @@ reset:
 # Print direct server URLs and development entry points.
 urls:
     @printf '%-12s %s\n' 'Movies 1' 'http://localhost:8096' 'Shows 1' 'http://localhost:8097' 'Music 1' 'http://localhost:8098' 'Movies 2' 'http://localhost:8099' 'Shows 2' 'http://localhost:8100' 'Music 2' 'http://localhost:8101' 'Caddy' 'http://localhost:8000' 'Seerr' 'http://localhost:5055' 'Proxy target' 'http://host.docker.internal:3000'
+
+# --- Optional opt-in IMDb top-titles test setup (dev/imdb-seeder) ---
+
+imdb_dir := env("IMDB_SEEDER_DATA_DIR", justfile_directory() / "dev/imdb-seeder/data")
+
+# Opt-in: create a multi-server Jellyfin cluster with top IMDb movies & series (.disc + NFO).
+imdb-create: doctor
+    uv --directory dev/imdb-seeder run imdb-seeder create --data-dir "{{imdb_dir}}"
+
+# Start or stop the optional IMDb Jellyfin test containers.
+imdb-start: doctor
+    uv --directory dev/imdb-seeder run imdb-seeder start --data-dir "{{imdb_dir}}"
+
+imdb-stop:
+    uv --directory dev/imdb-seeder run imdb-seeder stop --data-dir "{{imdb_dir}}"
+
+# Show provisioning and live scan status for the optional IMDb cluster.
+imdb-status:
+    uv --directory dev/imdb-seeder run imdb-seeder status --data-dir "{{imdb_dir}}"
+
+# Start Jellyswarrm (debug build: auto-creates user + maps all IMDb servers).
+imdb-proxy:
+    JELLYSWARRM_DATA_DIR="{{imdb_dir}}/export" cargo run --package jellyswarrm-proxy
+
+# Start Jellyswarrm (release build; log in once at http://localhost:3000 as benchmark / benchmark-local-only).
+imdb-proxy-release:
+    JELLYSWARRM_DATA_DIR="{{imdb_dir}}/export" cargo run --release --package jellyswarrm-proxy
+
+# Run the optional IMDb seeder unit tests.
+imdb-test:
+    uv --directory dev/imdb-seeder run pytest
+
+# Stop containers and remove all generated IMDb seeder data.
+imdb-destroy:
+    uv --directory dev/imdb-seeder run imdb-seeder destroy --data-dir "{{imdb_dir}}" --confirm

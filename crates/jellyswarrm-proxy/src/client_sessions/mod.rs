@@ -5,7 +5,7 @@ pub(crate) mod connections;
 pub(crate) mod models;
 mod service;
 
-pub(crate) use service::{ClientSession, ClientSessionService, PageId};
+pub(crate) use service::{ClientSession, ClientSessionService};
 
 /// Authenticated caller data, independent of its HTTP extractor.
 #[derive(Clone)]

@@ -7,11 +7,16 @@ Jellyswarrm exposes two unauthenticated monitoring endpoints:
   have completed and the database is accessible. Database errors or a check taking
   longer than two seconds return `503 Service Unavailable` with `not ready`.
 
+Both already answer while Jellyswarrm reads the libraries of its servers after a start.
+Until that is done, Jellyfin clients get `503 Service Unavailable` with `Retry-After`,
+while the management pages work. This can take a minute or two the first time. Later
+starts load the libraries from disk and only ask for changes.
+
 These endpoints always live at the root, even when `url_prefix` is configured, and
 do not depend on the availability or configuration of upstream Jellyfin servers.
 
-The incoming monitoring handlers live in `src/http/health.rs` in the proxy crate.
-`src/http/router.rs` attaches them outside prefix and authentication/session layers;
+The incoming monitoring handlers live in `src/handlers/system.rs` in the proxy crate.
+`src/router.rs` attaches them outside prefix and authentication/session layers;
 backend health tracking is separately owned by `src/servers/storage.rs`.
 
 ## Docker health check

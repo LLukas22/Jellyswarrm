@@ -73,8 +73,9 @@ impl fmt::Display for UserId {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::collections::HashSet;
+
+    use super::*;
 
     const SIMPLE: &str = "550e8400e29b41d4a716446655440000";
     const DASHED: &str = "550E8400-E29B-41D4-A716-446655440000";

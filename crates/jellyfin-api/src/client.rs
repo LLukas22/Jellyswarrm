@@ -285,10 +285,6 @@ impl JellyfinClient {
         Ok(())
     }
 
-    pub async fn get_me(&self) -> Result<User, Error> {
-        self.request(reqwest::Method::GET, "Users/Me", None).await
-    }
-
     pub async fn get_media_folders(
         &self,
         user_id: Option<&str>,

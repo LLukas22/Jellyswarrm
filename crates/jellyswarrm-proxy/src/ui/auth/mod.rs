@@ -7,12 +7,12 @@ use axum::{
     http::{request::Parts, StatusCode},
 };
 use axum_login::{AuthUser, AuthnBackend, UserId as AuthUserId};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use tokio::task;
 use tracing::info;
 
 use crate::{
-    auth::service::{LocalCredential, UserAuthorizationService},
+    auth::service::{LocalCredential, LocalUser, UserAuthorizationService},
     config::AdminCredentials,
 };
 
@@ -20,13 +20,13 @@ mod routes;
 
 pub(crate) use routes::router;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum UserRole {
     Admin,
     User,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone)]
 pub(crate) struct UiUser {
     pub(crate) id: UserId,
     pub(crate) username: String,
@@ -50,6 +50,17 @@ where
         match auth_session.user().await {
             Some(user) => Ok(AuthenticatedUser(user)),
             None => Err(StatusCode::UNAUTHORIZED),
+        }
+    }
+}
+
+impl From<LocalUser> for UiUser {
+    fn from(user: LocalUser) -> Self {
+        Self {
+            id: user.id,
+            username: user.original_username,
+            local_credential: user.local_credential,
+            role: UserRole::User,
         }
     }
 }
@@ -104,6 +115,15 @@ impl Backend {
             user_auth,
         }
     }
+
+    fn administrator(&self, username: String) -> UiUser {
+        UiUser {
+            id: "admin".into(),
+            username,
+            local_credential: LocalCredential::Password((&self.credentials.password()).into()),
+            role: UserRole::Admin,
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -128,14 +148,7 @@ impl AuthnBackend for Backend {
         if creds.username == self.credentials.username() && password == self.credentials.password()
         {
             info!("Admin authentication successful");
-            // If the password is correct, we return the default user.
-            let user = UiUser {
-                id: "admin".into(),
-                username: creds.username,
-                local_credential: LocalCredential::Password(self.credentials.password().into()),
-                role: UserRole::Admin,
-            };
-            return Ok(Some(user));
+            return Ok(Some(self.administrator(creds.username)));
         }
 
         if let Some(user) = self
@@ -144,13 +157,7 @@ impl AuthnBackend for Backend {
             .await?
         {
             info!("User authentication successful: {}", user.original_username);
-            let user = UiUser {
-                id: user.id,
-                username: user.original_username,
-                local_credential: user.local_credential,
-                role: UserRole::User,
-            };
-            return Ok(Some(user));
+            return Ok(Some(user.into()));
         }
 
         info!("Authentication failed for user: {}", creds.username);
@@ -162,25 +169,12 @@ impl AuthnBackend for Backend {
         user_id: &AuthUserId<Self>,
     ) -> Result<Option<Self::User>, Self::Error> {
         if user_id.as_str() == "admin" {
-            return Ok(Some(UiUser {
-                id: "admin".into(),
-                username: self.credentials.username().to_owned(),
-                local_credential: LocalCredential::Password(self.credentials.password().into()),
-                role: UserRole::Admin,
-            }));
+            let username = self.credentials.username().to_owned();
+            return Ok(Some(self.administrator(username)));
         }
 
-        if let Some(user) = self.user_auth.get_user_by_id(user_id).await? {
-            let user = UiUser {
-                id: user.id,
-                username: user.original_username,
-                local_credential: user.local_credential,
-                role: UserRole::User,
-            };
-            return Ok(Some(user));
-        }
-
-        Ok(None)
+        let user = self.user_auth.get_user_by_id(user_id).await?;
+        Ok(user.map(UiUser::from))
     }
 }
 
@@ -192,20 +186,19 @@ pub(crate) type AuthSession = axum_login::AuthSession<Backend>;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use crate::domain::security::HashedPassword;
 
+    /// Sessions of earlier releases hold this hash and end if it changes.
     #[test]
-    fn existing_ui_sessions_keep_their_json_shape_and_authentication_hash() {
-        for (id, role) in [
-            ("admin", UserRole::Admin),
-            ("550e8400e29b41d4a716446655440000", UserRole::User),
-        ] {
-            let legacy = json!({"id": id, "username": "viewer",
-                "local_credential": {"Password": "existing-password-hash"}, "role": role});
-            let user: UiUser = serde_json::from_value(legacy.clone()).unwrap();
-            assert_eq!(user.id.as_str(), id);
-            assert_eq!(user.session_auth_hash(), b"existing-password-hash");
-            assert_eq!(serde_json::to_value(user).unwrap(), legacy);
-        }
+    fn existing_ui_sessions_keep_their_authentication_hash() {
+        let user = UiUser {
+            id: UserId::from("viewer"),
+            username: "viewer".into(),
+            local_credential: LocalCredential::Password(HashedPassword::from_hashed(
+                "existing-password-hash".into(),
+            )),
+            role: UserRole::User,
+        };
+        assert_eq!(user.session_auth_hash(), b"existing-password-hash");
     }
 }

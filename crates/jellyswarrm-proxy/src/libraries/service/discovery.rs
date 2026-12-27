@@ -18,7 +18,6 @@ impl VirtualLibraryService {
         .bind(name)
         .fetch_one(&self.pool)
         .await?;
-        crate::persistence::epochs::LIBRARY_GROUPS.bump();
         crate::persistence::epochs::LIBRARIES.bump();
         Ok(library)
     }

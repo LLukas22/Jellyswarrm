@@ -4,16 +4,27 @@ use std::{
     time::{Duration, Instant},
 };
 
+use jellyswarrm_media::{ServerId, VirtualItemId};
 use tokio::sync::{RwLock, RwLockWriteGuard};
 
-use crate::auth::service::AuthorizationSession;
-use crate::domain::ids::{
-    BackendItemId, BackendLiveStreamId, PlaybackSessionId, ServerId, ViewerId, VirtualItemId,
-    VirtualLiveStreamId,
+use crate::{
+    auth::service::AuthorizationSession,
+    domain::{
+        ids::{BackendItemId, BackendLiveStreamId, PlaybackSessionId, VirtualLiveStreamId},
+        user_id::UserId,
+    },
+    error::ApplicationError,
 };
-use crate::domain::user_id::UserId;
 
 const PLAYBACK_SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
+
+/// What a client's playback report does to its play session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlaybackSessionAction {
+    Start,
+    Refresh,
+    Remove,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PlaybackRevision(uuid::Uuid);
@@ -27,6 +38,12 @@ pub(crate) struct PlaybackSession {
     pub(crate) server_id: ServerId,
     /// Exact backend item selected by PlaybackInfo, shared by its item aliases.
     pub(crate) original_item_id: Option<BackendItemId>,
+}
+
+impl PlaybackSession {
+    fn is(&self, id: &PlaybackSessionId, user: &UserId) -> bool {
+        &self.session_id == id && &self.user_id == user
+    }
 }
 
 /// A snapshot of one binding and its fencing token. Only storage can pair them;
@@ -107,7 +124,7 @@ impl PreparedLiveStream {
 pub(crate) struct LiveStreamBinding {
     pub(crate) virtual_id: VirtualLiveStreamId,
     pub(crate) original_id: BackendLiveStreamId,
-    pub(crate) user_id: ViewerId,
+    pub(crate) user_id: UserId,
     pub(crate) server_id: ServerId,
     updated_at: Instant,
 }
@@ -116,6 +133,14 @@ struct TrackedPlaybackSession {
     session: PlaybackSession,
     revision: PlaybackRevision,
     updated_at: Instant,
+}
+
+impl TrackedPlaybackSession {
+    /// Still the one `binding` was read from.
+    fn is(&self, binding: &RevisionedPlaybackSession) -> bool {
+        let read = &binding.session;
+        self.session.is(&read.session_id, &read.user_id) && self.revision == binding.revision
+    }
 }
 
 impl Default for PlaybackRegistry {
@@ -155,9 +180,9 @@ impl PlaybackRegistry {
         &self,
         session: &AuthorizationSession,
         member: &VirtualItemId,
-        data: &crate::protocol::models::UserData,
+        ticks: i64,
+        last_played_date: Option<&str>,
     ) -> Option<ResumePoint> {
-        let ticks = data.playback_position_ticks;
         if ticks <= 0 {
             return None;
         }
@@ -168,10 +193,7 @@ impl PlaybackRegistry {
             .await
             .filter(|p| p.ticks == ticks)
             .and_then(|p| p.source);
-        let played_at = data
-            .last_played_date
-            .as_deref()
-            .and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok());
+        let played_at = last_played_date.and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok());
         let point = ResumePoint {
             ticks,
             source,
@@ -216,8 +238,7 @@ impl PlaybackRegistry {
             session.original_item_id = sessions
                 .iter()
                 .find(|tracked| {
-                    tracked.session.session_id == session.session_id
-                        && tracked.session.user_id == session.user_id
+                    tracked.session.is(&session.session_id, &session.user_id)
                         && tracked.session.server_id == session.server_id
                 })
                 .and_then(|tracked| tracked.session.original_item_id.clone());
@@ -225,18 +246,16 @@ impl PlaybackRegistry {
         let revision = PlaybackRevision(uuid::Uuid::new_v4());
 
         sessions.retain(|tracked| {
-            let same_authority = tracked.session.session_id == session.session_id
-                && tracked.session.user_id == session.user_id;
-            !same_authority
+            !tracked.session.is(&session.session_id, &session.user_id)
                 || (tracked.session.server_id == session.server_id
                     && tracked.session.item_id != session.item_id)
         });
 
         // Retained item aliases share one binding revision, even on identical upserts.
-        for tracked in sessions.iter_mut().filter(|tracked| {
-            tracked.session.session_id == session.session_id
-                && tracked.session.user_id == session.user_id
-        }) {
+        for tracked in sessions
+            .iter_mut()
+            .filter(|tracked| tracked.session.is(&session.session_id, &session.user_id))
+        {
             tracked.revision = revision;
         }
         sessions.push(TrackedPlaybackSession {
@@ -246,13 +265,14 @@ impl PlaybackRegistry {
         });
     }
 
-    pub(crate) async fn sessions_for_user(&self, user_id: &ViewerId) -> Vec<PlaybackSession> {
-        self.live_sessions()
-            .await
-            .iter()
-            .filter(|tracked| tracked.session.user_id.as_str() == user_id.as_str())
-            .map(|tracked| tracked.session.clone())
-            .collect()
+    /// The live sessions that match, latest first.
+    pub(crate) async fn sessions(
+        &self,
+        matches: impl Fn(&PlaybackSession) -> bool,
+    ) -> Vec<PlaybackSession> {
+        let sessions = self.live_sessions().await;
+        let sessions = sessions.iter().rev().map(|tracked| &tracked.session);
+        sessions.filter(|s| matches(s)).cloned().collect()
     }
 
     /// Live IDs are backend-local, and may collide across servers. Keep their
@@ -260,7 +280,7 @@ impl PlaybackRegistry {
     pub(crate) async fn register_live_binding(
         &self,
         original_id: &BackendLiveStreamId,
-        user_id: &ViewerId,
+        user_id: &UserId,
         server_id: ServerId,
     ) -> VirtualLiveStreamId {
         loop {
@@ -276,7 +296,7 @@ impl PlaybackRegistry {
     pub(crate) async fn prepare_live_binding(
         &self,
         original_id: &BackendLiveStreamId,
-        user_id: &ViewerId,
+        user_id: &UserId,
         server_id: ServerId,
     ) -> Arc<PreparedLiveStream> {
         let mut streams = self.live_streams.write().await;
@@ -350,7 +370,7 @@ impl PlaybackRegistry {
     pub(crate) async fn live_binding(
         &self,
         id: &VirtualLiveStreamId,
-        user_id: &ViewerId,
+        user_id: &UserId,
     ) -> Option<LiveStreamBinding> {
         let mut streams = self.live_streams.write().await;
         streams
@@ -364,7 +384,7 @@ impl PlaybackRegistry {
         Some(stream.clone())
     }
 
-    pub(crate) async fn close_live_binding(&self, id: &VirtualLiveStreamId, user_id: &ViewerId) {
+    pub(crate) async fn close_live_binding(&self, id: &VirtualLiveStreamId, user_id: &UserId) {
         let mut streams = self.live_streams.write().await;
         streams
             .bindings
@@ -379,16 +399,14 @@ impl PlaybackRegistry {
     pub(crate) async fn bind_original_item(
         &self,
         session_id: &PlaybackSessionId,
-        user_id: &ViewerId,
+        user_id: &UserId,
         server_id: ServerId,
         original_item_id: &BackendItemId,
     ) {
         let mut sessions = self.live_sessions().await;
         let revision = PlaybackRevision(uuid::Uuid::new_v4());
         for tracked in sessions.iter_mut().filter(|tracked| {
-            &tracked.session.session_id == session_id
-                && tracked.session.user_id.as_str() == user_id.as_str()
-                && tracked.session.server_id == server_id
+            tracked.session.is(session_id, user_id) && tracked.session.server_id == server_id
         }) {
             tracked.session.original_item_id = Some(original_item_id.clone());
             tracked.revision = revision;
@@ -398,25 +416,21 @@ impl PlaybackRegistry {
     pub(crate) async fn get_session_for_user(
         &self,
         session_id: &PlaybackSessionId,
-        user_id: &ViewerId,
+        user_id: &UserId,
     ) -> Option<PlaybackSession> {
         let sessions = self.live_sessions().await;
-
-        sessions
-            .iter()
-            .rev()
-            .find(|tracked| {
-                &tracked.session.session_id == session_id
-                    && tracked.session.user_id.as_str() == user_id.as_str()
-            })
+        let mut newest_first = sessions.iter().rev();
+        newest_first
+            .find(|tracked| tracked.session.is(session_id, user_id))
             .map(|tracked| tracked.session.clone())
     }
 
-    pub(crate) async fn resolve_report_binding(
+    /// A play session by its ID. Another viewer's is refused, not unknown.
+    pub(crate) async fn owned_session(
         &self,
         session_id: &PlaybackSessionId,
-        user_id: &ViewerId,
-    ) -> anyhow::Result<Option<RevisionedPlaybackSession>> {
+        user_id: &UserId,
+    ) -> Result<Option<RevisionedPlaybackSession>, ApplicationError> {
         let sessions = self.live_sessions().await;
         let matching = sessions
             .iter()
@@ -424,7 +438,7 @@ impl PlaybackRegistry {
             .filter(|tracked| &tracked.session.session_id == session_id);
         if let Some(tracked) = matching
             .clone()
-            .find(|tracked| tracked.session.user_id.as_str() == user_id.as_str())
+            .find(|tracked| &tracked.session.user_id == user_id)
         {
             return Ok(Some(RevisionedPlaybackSession {
                 session: tracked.session.clone(),
@@ -432,7 +446,7 @@ impl PlaybackRegistry {
             }));
         }
         if matching.count() != 0 {
-            anyhow::bail!("playback session does not belong to the user");
+            return Err(ApplicationError::AccessDenied);
         }
         Ok(None)
     }
@@ -441,28 +455,10 @@ impl PlaybackRegistry {
         &self,
         binding: &RevisionedPlaybackSession,
     ) -> bool {
-        self.refresh_session_for_user(
-            &binding.session.session_id,
-            &binding.session.user_id,
-            binding.revision,
-        )
-        .await
-    }
-
-    async fn refresh_session_for_user(
-        &self,
-        session_id: &PlaybackSessionId,
-        user_id: &UserId,
-        revision: PlaybackRevision,
-    ) -> bool {
         let mut sessions = self.live_sessions().await;
         let now = Instant::now();
         let mut refreshed = false;
-        for tracked in sessions.iter_mut().filter(|tracked| {
-            &tracked.session.session_id == session_id
-                && &tracked.session.user_id == user_id
-                && tracked.revision == revision
-        }) {
+        for tracked in sessions.iter_mut().filter(|tracked| tracked.is(binding)) {
             tracked.updated_at = now;
             refreshed = true;
         }
@@ -474,37 +470,12 @@ impl PlaybackRegistry {
         item_id: &VirtualItemId,
     ) -> Vec<PlaybackSession> {
         let item_id = item_id.normalized();
-        let sessions = self.live_sessions().await;
-
-        sessions
-            .iter()
-            .rev()
-            .filter(|tracked| tracked.session.item_id == item_id)
-            .map(|tracked| tracked.session.clone())
-            .collect()
+        self.sessions(|session| session.item_id == item_id).await
     }
 
     pub(crate) async fn remove_revisioned_session(&self, binding: &RevisionedPlaybackSession) {
-        self.remove_session_for_user(
-            &binding.session.session_id,
-            &binding.session.user_id,
-            binding.revision,
-        )
-        .await;
-    }
-
-    async fn remove_session_for_user(
-        &self,
-        session_id: &PlaybackSessionId,
-        user_id: &UserId,
-        revision: PlaybackRevision,
-    ) {
         let mut sessions = self.sessions.write().await;
-        sessions.retain(|tracked| {
-            &tracked.session.session_id != session_id
-                || &tracked.session.user_id != user_id
-                || tracked.revision != revision
-        });
+        sessions.retain(|tracked| !tracked.is(binding));
     }
 
     pub(crate) async fn remove_sessions_for_server(&self, server_id: ServerId) {
@@ -515,16 +486,8 @@ impl PlaybackRegistry {
     async fn live_sessions(&self) -> RwLockWriteGuard<'_, Vec<TrackedPlaybackSession>> {
         let now = Instant::now();
         let mut sessions = self.sessions.write().await;
-        Self::prune_stale_sessions(&mut sessions, self.session_ttl, now);
+        sessions.retain(|tracked| now.duration_since(tracked.updated_at) <= self.session_ttl);
         sessions
-    }
-
-    fn prune_stale_sessions(
-        sessions: &mut Vec<TrackedPlaybackSession>,
-        session_ttl: Duration,
-        now: Instant,
-    ) {
-        sessions.retain(|tracked| now.duration_since(tracked.updated_at) <= session_ttl);
     }
 }
 
@@ -545,7 +508,7 @@ impl PlaybackRegistry {
         session_id: &str,
         item_id: &str,
     ) -> Option<PlaybackSession> {
-        let item_id = crate::media::storage::MediaStorageService::normalize_uuid(item_id);
+        let item_id = jellyswarrm_media::normalize_media_id(item_id);
         let sessions = self.live_sessions().await;
 
         sessions
@@ -589,7 +552,7 @@ mod tests {
             .is_some());
         assert_eq!(
             storage
-                .sessions_for_user(&alternate.as_str().into())
+                .sessions(|session| session.user_id == alternate.as_str().into())
                 .await
                 .len(),
             1
@@ -603,7 +566,7 @@ mod tests {
             )
             .await;
         let binding = storage
-            .resolve_report_binding(&"play".into(), &alternate.as_str().into())
+            .owned_session(&"play".into(), &alternate.as_str().into())
             .await
             .unwrap()
             .unwrap();
@@ -849,12 +812,9 @@ mod tests {
             storage
                 .add_session(playback_session("session", "item", "user", 1))
                 .await;
-            let (_, old_revision) = storage
-                .resolve_report_session("session", "user")
-                .await
-                .unwrap()
-                .unwrap()
-                .into_parts();
+            let old = storage.resolve_report_session("session", "user").await;
+            let old = old.unwrap().unwrap();
+            let old_revision = old.revision();
             storage
                 .add_session(playback_session(
                     "session",
@@ -864,14 +824,10 @@ mod tests {
                 ))
                 .await;
             assert!(
-                !storage
-                    .refresh_session_for_user(&"session".into(), &"user".into(), old_revision)
-                    .await,
+                !storage.refresh_revisioned_session(&old).await,
                 "{case}: stale refresh before alias"
             );
-            storage
-                .remove_session_for_user(&"session".into(), &"user".into(), old_revision)
-                .await;
+            storage.remove_revisioned_session(&old).await;
             let (replacement, replacement_revision) = storage
                 .resolve_report_session("session", "user")
                 .await
@@ -889,12 +845,9 @@ mod tests {
                     server_id.as_i64(),
                 ))
                 .await;
-            let (_, revision) = storage
-                .resolve_report_session("session", "user")
-                .await
-                .unwrap()
-                .unwrap()
-                .into_parts();
+            let current = storage.resolve_report_session("session", "user").await;
+            let current = current.unwrap().unwrap();
+            let revision = current.revision();
             assert_ne!(old_revision, revision, "{case}");
             let before: Vec<_> = storage
                 .sessions
@@ -905,14 +858,10 @@ mod tests {
                 .collect();
 
             assert!(
-                !storage
-                    .refresh_session_for_user(&"session".into(), &"user".into(), old_revision)
-                    .await,
+                !storage.refresh_revisioned_session(&old).await,
                 "{case}: stale refresh after alias"
             );
-            storage
-                .remove_session_for_user(&"session".into(), &"user".into(), old_revision)
-                .await;
+            storage.remove_revisioned_session(&old).await;
             let sessions = storage.sessions.read().await;
             assert_eq!(
                 sessions
@@ -943,9 +892,7 @@ mod tests {
             drop(sessions);
 
             assert!(
-                storage
-                    .refresh_session_for_user(&"session".into(), &"user".into(), revision)
-                    .await,
+                storage.refresh_revisioned_session(&current).await,
                 "{case}: current refresh"
             );
             let sessions = storage.sessions.read().await;
@@ -956,9 +903,7 @@ mod tests {
                 "{case}: aliases refreshed together"
             );
             drop(sessions);
-            storage
-                .remove_session_for_user(&"session".into(), &"user".into(), revision)
-                .await;
+            storage.remove_revisioned_session(&current).await;
             assert!(
                 storage.sessions.read().await.is_empty(),
                 "{case}: current removal"

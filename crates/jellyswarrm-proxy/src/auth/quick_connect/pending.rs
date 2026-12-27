@@ -1,5 +1,6 @@
 //! Backend approvals owned by one server instance. Removal atomically claims redemption.
-use crate::{domain::ids::ServerId, domain::user_id::UserId};
+use crate::domain::user_id::UserId;
+use jellyswarrm_media::ServerId;
 use moka::future::Cache;
 use std::time::{Duration, Instant};
 
@@ -62,6 +63,7 @@ impl PendingConnects {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[tokio::test]
     async fn expired_approvals_cannot_be_read_or_redeemed() {
         let pending = PendingConnects::with_ttl(Duration::ZERO);

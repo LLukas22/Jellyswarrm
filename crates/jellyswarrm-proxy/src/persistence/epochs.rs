@@ -38,8 +38,8 @@ pub(crate) static SERVERS: Epoch = Epoch::new();
 pub(crate) static STATISTICS: Epoch = Epoch::new();
 /// Movie-version groups, members, aliases, sightings and source routes.
 pub(crate) static MEDIA_VERSIONS: Epoch = Epoch::new();
-/// Configured assignments and automatic definitions, independent of viewer inventories.
-pub(crate) static LIBRARY_GROUPS: Epoch = Epoch::new();
+/// Links between backend items and the named entries they are.
+pub(crate) static NAMED_ENTRIES: Epoch = Epoch::new();
 /// Library groups, their members, discovered libraries and viewer inventories.
 pub(crate) static LIBRARIES: Epoch = Epoch::new();
 
@@ -105,11 +105,6 @@ where
         if stamp == self.stamp() {
             self.entries.insert(key, (stamp, value));
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn invalidate(&self, key: &K) {
-        self.entries.invalidate(key);
     }
 
     /// The cached value, or `load`'s, kept when no domain changed meanwhile.
