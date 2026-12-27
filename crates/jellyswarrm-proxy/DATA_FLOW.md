@@ -42,6 +42,9 @@ the start. A server that comes back or is added later, or an account that is lin
 later, shows up once all of its libraries were read. Nobody sees half a library.
 Connected clients of the linked users are then told to look again.
 
+A new user gets the same 503 for listings until all of their online servers were read:
+libraries are merged by name, so half of the servers would give them other libraries.
+
 When an account is linked, the user's devices are signed in there with their next
 request. Listings wait up to a second for that, so that no row of a home page lacks the
 new server. Playback does not wait.

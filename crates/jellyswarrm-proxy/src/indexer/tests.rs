@@ -638,6 +638,12 @@ fn names(page: &Value) -> Vec<String> {
         .collect()
 }
 
+/// Whether a listing of `viewer` includes the libraries of their server.
+async fn serves(indexer: &crate::indexer::Indexer, viewer: &Viewer) -> bool {
+    let session = (viewer.session.clone(), viewer.server.clone());
+    indexer.admit(vec![session], true).await.is_some()
+}
+
 async fn eventually(what: &str, done: impl Fn() -> bool) {
     let end = Instant::now() + Duration::from_secs(10);
     while !done() {
@@ -2110,16 +2116,13 @@ async fn nobody_is_served_before_the_servers_that_are_online_were_read() {
 
     // A server that is added later is left out until it was read.
     assert!(!world.state.server_storage.is_online(gone.id).await);
-    let Viewer {
-        user,
-        session,
-        server,
-    } = &world.viewers["alice"];
-    assert!(indexer.admits(session, server).await);
+    let alice = &world.viewers["alice"];
+    assert!(serves(&indexer, alice).await);
+    let accounts = ["alice", "carol"].map(|name| (name.to_owned(), everything()));
     let other = Jellyfin {
         lists_accounts: true,
         version: "12.4.0",
-        accounts: HashMap::from([("alice".to_owned(), everything())]),
+        accounts: HashMap::from(accounts),
         held: Some(MOVIES),
         ..Jellyfin::default()
     };
@@ -2128,23 +2131,53 @@ async fn nobody_is_served_before_the_servers_that_are_online_were_read() {
     let added = world.state.add_server("Other", &url, 50).await;
     let auth = &world.state.user_authorization;
     let password = "pw".into();
-    let mapping = auth.add_server_mapping(&user.id, &added, "alice", &password);
+    let mapping = auth.add_server_mapping(&alice.user.id, &added, "alice", &password);
     mapping.await.unwrap();
-    let new = Viewer::sign_in(&world.state, user.clone(), &added, "alice").await;
+    let new = Viewer::sign_in(&world.state, alice.user.clone(), &added, "alice").await;
     world.state.server_storage.check_servers_health().await;
     let asked = || other.lock().unwrap().requests.len();
     eventually("the other server", || asked() > 0).await;
     let end = Instant::now() + Duration::from_millis(300);
     while Instant::now() < end {
-        assert!(!indexer.admits(&new.session, &added).await);
+        assert!(!serves(&indexer, &new).await);
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(indexer.is_ready());
+    let sessions = |viewers: [&Viewer; 2]| {
+        let session = |viewer: &Viewer| (viewer.session.clone(), viewer.server.clone());
+        viewers.map(session).to_vec()
+    };
+    let served = indexer.admit(sessions([alice, &new]), true).await;
+    assert_eq!(served.unwrap().len(), 1);
+
+    // A new user would get the libraries of one server, and keep them.
+    let policy = everything();
+    world.jellyfin().accounts.insert("carol".into(), policy);
+    let carol = auth.fixture_user("carol", &password).await.unwrap();
+    for server in [&alice.server, &added] {
+        let mapping = auth.add_server_mapping(&carol.id, server, "carol", &password);
+        mapping.await.unwrap();
+    }
+    let first = Viewer::sign_in(&world.state, carol.clone(), &alice.server, "carol").await;
+    let second = Viewer::sign_in(&world.state, carol, &added, "carol").await;
+    let carol = [&first, &second];
+    let end = Instant::now() + Duration::from_secs(10);
+    // Anything but a listing only needs the server that it is about.
+    while indexer.admit(sessions(carol), false).await.is_none() {
+        assert!(Instant::now() < end, "no server lets carol in");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(indexer.admit(sessions(carol), true).await.is_none());
+
     other.lock().unwrap().held = None;
     let end = Instant::now() + Duration::from_secs(10);
-    while !indexer.admits(&new.session, &added).await {
+    while !serves(&indexer, &new).await {
         assert!(Instant::now() < end, "the other server is still left out");
         tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    for viewers in [[alice, &new], carol] {
+        let served = indexer.admit(sessions(viewers), true).await;
+        assert_eq!(served.unwrap().len(), 2);
     }
 }
 
@@ -2160,10 +2193,8 @@ async fn an_index_that_broke_down_does_not_hold_up_the_start() {
     eventually("the end of the start", || world.state.indexer.is_ready()).await;
     world.jellyfin().held = None;
     // The server answers itself.
-    let Viewer {
-        session, server, ..
-    } = &world.viewers["alice"];
-    assert!(world.state.indexer.admits(session, server).await);
+    let alice = &world.viewers["alice"];
+    assert!(serves(&world.state.indexer, alice).await);
     assert_eq!(world.films_and_shows("alice").await, ALL);
 }
 
@@ -2235,18 +2266,17 @@ async fn clients_look_again_once_a_new_server_was_read() {
     let mut changes = auth.library_changes.subscribe();
     eventually("the server", || world.account("alice").is_some()).await;
     world.settled().await;
-    let Viewer {
-        user,
-        session,
-        server,
-    } = &world.viewers["alice"];
-    assert!(!world.state.indexer.admits(session, server).await);
+    let alice = &world.viewers["alice"];
+    assert!(!serves(&world.state.indexer, alice).await);
     assert!(changes.try_recv().is_err());
 
     world.jellyfin().held = None;
     let told = tokio::time::timeout(Duration::from_secs(10), changes.recv());
-    assert_eq!(told.await.unwrap().unwrap(), (user.id.to_string(), None));
-    assert!(world.state.indexer.admits(session, server).await);
+    assert_eq!(
+        told.await.unwrap().unwrap(),
+        (alice.user.id.to_string(), None)
+    );
+    assert!(serves(&world.state.indexer, alice).await);
     world.settled().await;
     assert!(changes.try_recv().is_err());
 }

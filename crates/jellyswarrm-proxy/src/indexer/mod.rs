@@ -12,7 +12,8 @@
 //!
 //! Everything is read when the proxy starts, with the logins of the linked
 //! accounts. Until that is done no client gets an answer ([`Indexer::is_ready`]),
-//! and a server that joins later shows up once it is read ([`Indexer::admits`]).
+//! a new user waits for all of their servers, and a server that joins later shows
+//! up once it is read ([`Indexer::admit`]).
 //!
 //! Each backend has two tasks:
 //! - [`follow`] knows the accounts and what each may see ([`plan`]). It picks
@@ -83,6 +84,15 @@ const RESTART_AFTER: Duration = wait(60);
 /// Seconds of waiting for something that is not due yet. Tests wait less.
 pub(crate) const fn wait(seconds: u64) -> Duration {
     Duration::from_millis(seconds * if cfg!(test) { 20 } else { 1000 })
+}
+
+/// Whether an account can use its server.
+enum Admission {
+    /// Its libraries are being read for the first time.
+    Unread,
+    /// From now on, if its user does not have to wait for other servers.
+    Read(Arc<Account>),
+    Admitted,
 }
 
 pub(crate) struct Indexer {
@@ -277,7 +287,20 @@ impl Indexer {
         self.ready.store(false, Ordering::Release);
     }
 
+    /// Whoever has an account already does not wait for what joins later.
     pub(crate) fn open(&self) {
+        let backends = self.backends.read().unwrap_or_else(PoisonError::into_inner);
+        for backend in backends.values() {
+            for account in backend.accounts() {
+                if account
+                    .view()
+                    .is_some_and(|view| !backend.is_reading(&view))
+                {
+                    account.admit();
+                }
+            }
+        }
+        drop(backends);
         self.ready.store(true, Ordering::Release);
     }
 
@@ -313,44 +336,71 @@ impl Indexer {
         true
     }
 
-    /// Whether the account behind `session` can use `server`: not before all of
-    /// its libraries were read once. Waits until it is known what these are.
-    pub(crate) async fn admits(&self, session: &AuthorizationSession, server: &Server) -> bool {
+    /// Those of `sessions` whose servers were read. A server that joins later is
+    /// left out meanwhile. A user who was not served yet waits for all of them
+    /// instead (`None`): what a listing shows, down to the IDs of its libraries,
+    /// depends on which servers are in it, and clients keep it.
+    pub(crate) async fn admit(
+        &self,
+        sessions: Vec<(AuthorizationSession, Server)>,
+        is_listing: bool,
+    ) -> Option<Vec<(AuthorizationSession, Server)>> {
+        let count = sessions.len();
+        let mut is_new = true;
+        let mut read = Vec::new();
+        let mut usable = Vec::with_capacity(count);
+        for (session, server) in sessions {
+            match self.admission(&session, &server).await {
+                Admission::Unread => continue,
+                Admission::Read(account) => read.push(account),
+                Admission::Admitted => is_new = false,
+            }
+            usable.push((session, server));
+        }
+        let is_partial = usable.len() < count;
+        if is_partial && (usable.is_empty() || is_new && is_listing) {
+            return None;
+        }
+        if !(is_partial && is_new) {
+            read.iter().for_each(|account| account.admit());
+        }
+        Some(usable)
+    }
+
+    /// Waits until it is known what the account behind `session` can see.
+    async fn admission(&self, session: &AuthorizationSession, server: &Server) -> Admission {
         if !self.started.load(Ordering::Acquire) {
-            return true;
+            return Admission::Admitted;
         }
         let Some(backend) = self.known(server) else {
-            return false;
+            return Admission::Unread;
         };
         let mut progress = backend.progress.subscribe();
         loop {
             progress.borrow_and_update();
-            if backend.is_retired() {
-                // It broke down. Reads go to the backend meanwhile.
-                return true;
-            }
             // Another one, if everybody signed out in between.
             let account = backend.account(session);
             if account.is_admitted() {
-                return true;
+                return Admission::Admitted;
+            }
+            if backend.is_retired() {
+                // It broke down. Reads go to the backend meanwhile.
+                return Admission::Read(account);
             }
             if !backend.attempted.load(Ordering::Acquire) {
-                return false;
+                return Admission::Unread;
             }
             if account.is_planned() {
-                let Some(view) = account.view() else {
-                    // Nobody can tell what it may see, so nothing is read.
-                    return true;
+                // Without a view nobody can tell what it may see, so nothing is read.
+                let is_reading = account.view().is_some_and(|view| backend.is_reading(&view));
+                return match is_reading {
+                    true => Admission::Unread,
+                    false => Admission::Read(account),
                 };
-                let read = !backend.is_reading(&view);
-                if read {
-                    account.admit();
-                }
-                return read;
             }
             backend.replan.notify_one();
             if progress.changed().await.is_err() {
-                return false;
+                return Admission::Unread;
             }
         }
     }

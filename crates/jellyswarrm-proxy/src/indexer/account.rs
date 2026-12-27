@@ -158,7 +158,7 @@ pub(super) struct Account {
     access_since: Mutex<Option<ReconciliationGeneration>>,
     /// `view` is up to date, also if there is none.
     planned: AtomicBool,
-    /// All of its libraries were read once.
+    /// All of its libraries were read once, and clients can see them.
     admitted: AtomicBool,
     /// By [`Topic`].
     revisions: [AtomicU64; Topic::ALL.len()],

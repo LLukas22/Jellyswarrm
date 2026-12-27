@@ -242,20 +242,13 @@ async fn backend_sessions(
         sessions = users.sessions(&user.id, Some(login_id)).await?;
     }
     let mut healthy = Vec::with_capacity(sessions.len());
-    let mut unread = false;
     for (session, server) in sessions {
-        if !state.server_storage.is_online(server.id).await {
-            continue;
-        }
-        if state.indexer.admits(&session, &server).await {
+        if state.server_storage.is_online(server.id).await {
             healthy.push((session, server));
-        } else {
-            unread = true;
         }
     }
-    if unread && healthy.is_empty() {
-        return Err(ApplicationError::Unavailable);
-    }
+    let healthy = state.indexer.admit(healthy, reads_listing(url)).await;
+    let healthy = healthy.ok_or(ApplicationError::Unavailable)?;
     let scope = VirtualLibraryAccessScope::new(&user.id, mapped.iter().map(|server| server.id));
     Ok((healthy, scope))
 }
