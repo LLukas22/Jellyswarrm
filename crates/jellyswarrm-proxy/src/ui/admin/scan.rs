@@ -18,9 +18,10 @@ use tracing::Instrument;
 
 use crate::{
     auth::temporary_login::{AdminLoginError, AdminLogins, TemporaryLogin},
+    indexer::blocking,
     servers::Server,
     services::Services,
-    statistics::inventory::{self, Scan},
+    statistics::inventory::{self, Index, Scan},
     ui::library_views::LibraryViews,
 };
 
@@ -106,7 +107,9 @@ impl StatisticsAdministration {
                     },
                     Err(issue) => HostStage::Failed(issue),
                 };
-                match self.services.statistics.save_scan(server.id, result).await {
+                let index = self.index(server.id).await.unwrap_or_default();
+                let saved = self.services.statistics.save_scan(server.id, index, result);
+                match saved.await {
                     Ok(()) => report(outcome),
                     Err(error) => {
                         tracing::error!(error = &error as &dyn std::error::Error, server = %server.name, "Could not save a statistics scan");
@@ -117,14 +120,22 @@ impl StatisticsAdministration {
             .await;
     }
 
+    /// What the library index has of the host.
+    async fn index(&self, server: ServerId) -> Result<Option<Index>, &'static str> {
+        let libraries = self.services.indexer.libraries();
+        let index = blocking(move || libraries.index(server)).await;
+        let index = index.map_err(|_| "Could not read the local index")?;
+        index.map_err(|_| "Could not read the local index")
+    }
+
     pub(super) async fn scan_host(
         &self,
         server: &Server,
         progress: &(impl Fn(HostStage) + Sync),
     ) -> Result<Scan, &'static str> {
-        let index = self.services.statistics.index(server.id).await;
-        let indexed: HashSet<String> = index
-            .map_err(|_| "Could not read the local index")?
+        let indexed: HashSet<String> = self
+            .index(server.id)
+            .await?
             .into_iter()
             .flat_map(|index| index.into_keys())
             .collect();

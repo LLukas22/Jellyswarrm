@@ -12,7 +12,7 @@ use crate::{
     access::{CopyKey, View, DIRECTORIES},
     copy::Kind,
     show::Contents,
-    LibraryCopy, WatchedItems, FIELDS,
+    LibraryCopy, WatchedItems, DIRECTORY_FIELDS, FIELDS,
 };
 
 /// Item types a library lists. Asked for others, such as people, Jellyfin
@@ -337,6 +337,7 @@ impl Question {
             may_group: !directory,
             fields: Fields::default(),
         };
+        let held_fields = if directory { DIRECTORY_FIELDS } else { FIELDS };
         let mut recursive = directory;
         for (key, value) in query.parameters() {
             let values = || value.split(',').map(|value| value.trim().to_owned());
@@ -368,7 +369,7 @@ impl Question {
                             question.fields.recursive_item_count = true;
                             continue;
                         }
-                        FIELDS.split(',').any(held).then_some(())?;
+                        held_fields.split(',').any(held).then_some(())?;
                         question.fields.path |= held("Path");
                         question.fields.overview |= held("Overview");
                         question.fields.provider_ids |= held("ProviderIds");

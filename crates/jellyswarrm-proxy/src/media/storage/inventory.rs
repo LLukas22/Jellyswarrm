@@ -1214,8 +1214,10 @@ impl MediaStorageService {
             .collect::<Vec<_>>();
         let mut found = HashMap::with_capacity(virtual_ids.len());
         for chunk in virtual_ids.chunks(BATCH_ROWS) {
+            // With the plus, SQLite looks up the IDs instead of reading all there is
+            // of the server.
             let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-                "SELECT virtual_media_id, id FROM media_mappings WHERE server_id = ",
+                "SELECT virtual_media_id, id FROM media_mappings WHERE +server_id = ",
             );
             query
                 .push_bind(server.as_i64())

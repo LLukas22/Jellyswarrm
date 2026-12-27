@@ -67,6 +67,7 @@ pub(crate) use read::Found;
 use crate::{
     auth::service::AuthorizationSession, config::CatalogCacheSettings, error::ApplicationError,
     persistence::epochs, protocol::url::join_server_url, servers::Server, services::Services,
+    statistics::inventory::Index,
 };
 use account::Account;
 use copy::SourceCopy;
@@ -110,6 +111,31 @@ pub(crate) struct Indexer {
     started: AtomicBool,
     /// Whether everything that was online at the start was read, or could not be.
     ready: AtomicBool,
+}
+
+/// What the admin statistics count, by server.
+pub(crate) struct Libraries(HashMap<ServerId, Vec<Arc<SourceCopy>>>);
+
+impl Libraries {
+    /// These change with every item.
+    pub(crate) fn versions(&self) -> Vec<u64> {
+        let copies = self.0.values().flatten();
+        let mut versions: Vec<_> = copies.map(|copy| copy.version).collect();
+        versions.sort_unstable();
+        versions
+    }
+
+    /// `None` until the server was read. Blocking.
+    pub(crate) fn index(&self, server: ServerId) -> std::io::Result<Option<Index>> {
+        let Some(copies) = self.0.get(&server) else {
+            return Ok(None);
+        };
+        let mut index = Index::new();
+        for copy in copies {
+            copy.index(&mut index).map_err(std::io::Error::other)?;
+        }
+        Ok(Some(index))
+    }
 }
 
 /// What the indexer knows about one backend.
@@ -439,6 +465,23 @@ impl Indexer {
             held.extend(backend.copies().values().filter_map(CopyState::ready));
         }
         held
+    }
+
+    /// The libraries of every backend that were all read. Without one of them,
+    /// titles would seem to be gone.
+    pub(crate) fn libraries(&self) -> Libraries {
+        let backends = self.backends.read().unwrap_or_else(PoisonError::into_inner);
+        let read = backends.iter().filter_map(|(server, backend)| {
+            let plan = backend.plan();
+            let keys = plan.iter().map(|planned| &planned.key);
+            let mut libraries = keys.filter(|key| matches!(key.source, Source::Library(_)));
+            let copies = libraries.try_fold(Vec::new(), |mut copies, key| {
+                copies.push(backend.copy(key)?);
+                Some(copies)
+            })?;
+            (!copies.is_empty()).then_some((*server, copies))
+        });
+        Libraries(read.collect())
     }
 
     /// The backend account behind `session`. `None` if the indexer does not

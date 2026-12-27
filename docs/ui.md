@@ -70,7 +70,7 @@ For direct connections, Jellyswarrm multiplies the seconds of media a player rec
 
 **Statistics → Titles** lists every movie and series (including anime), ranked by how many hosts have it. Search by name, filter by type, or pick HD, 4K or HDR to rank by the hosts offering that format. Expand a title to see its hosts. Several editions on one host count once.
 
-Counts and titles come from the local index, so they need no scan. Whenever Jellyswarrm indexes the library of a linked user, it records which items that host has. A host combines everything its linked users can see. New and removed media show up with the next index refresh.
+Counts and titles come from the local index, so they need no scan. A host combines everything its linked users can see. New and removed media show up as soon as the index has them. The index of a host that is offline when Jellyswarrm starts is not available until the host is back. Until then, only the figures of its last scan are shown.
 
 ![Counts from the local index, before any scan, with sample data](./images/statistics-index.png)
 

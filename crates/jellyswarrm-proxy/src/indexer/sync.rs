@@ -21,7 +21,7 @@ use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use futures_util::StreamExt;
 use jellyswarrm_index::{
     access::{CopyKey, Source, View, DIRECTORIES},
-    LibraryCopy, Reach, FIELDS, PRIVATE_TYPES,
+    LibraryCopy, Reach, DIRECTORY_FIELDS, FIELDS, PRIVATE_TYPES,
 };
 
 use super::{
@@ -31,6 +31,7 @@ use super::{
     disk::Disk,
     get, lock,
     plan::{self, Planned},
+    scan::counts_rows,
     socket::LibraryChange,
     wait, Backend, CopyState, ItemId, TICK,
 };
@@ -45,6 +46,9 @@ const SETTLE: Duration = wait(1);
 const SETTLE_IDLE: Duration = Duration::from_secs(300);
 /// Reading a list of people or genres again is only worth it now and then.
 const DIRECTORY_INTERVAL: Duration = Duration::from_secs(30 * 60);
+/// Jellyfin searches the whole library for these lists, at the same time as it is
+/// read. They get this many times the configured timeout.
+const DIRECTORY_PATIENCE: u32 = 3;
 /// A library scan of the backend can be half way through. Count again after it.
 const RECOUNT_AFTER: Duration = wait(60);
 const RETRY_AFTER: Duration = wait(60);
@@ -53,9 +57,10 @@ const MAX_RETRY_AFTER: Duration = wait(3600);
 const OVERLAP: TimeDelta = TimeDelta::seconds(10);
 /// How long to rely on the measured difference to the backend's clock.
 const CLOCK_INTERVAL: Duration = Duration::from_secs(3600);
-/// Saving a copy or the statistics writes all of it. After a restart, the
-/// backend is asked for what a saved copy lacks.
-const SAVE_INTERVAL: Duration = Duration::from_secs(15 * 60);
+/// Saving a copy writes all of it, however little changed. It only spares reading
+/// the library again after a restart, and the backend is then asked for what
+/// it lacks.
+const SAVE_INTERVAL: Duration = Duration::from_secs(24 * 3600);
 /// Copies that are read at the same time.
 const CONCURRENT_COPIES: usize = 3;
 
@@ -264,8 +269,6 @@ pub(super) async fn run(state: Services, backend: Arc<Backend>, disk: Option<Arc
         disk,
         tracks: HashMap::new(),
         clock: None,
-        statistics_due: None,
-        statistics_saved: None,
     };
     loop {
         sync.wait().await;
@@ -280,9 +283,6 @@ struct Sync {
     tracks: HashMap<CopyKey, Track>,
     /// How far the backend's clock is ahead, and when that was measured.
     clock: Option<(TimeDelta, Instant)>,
-    /// When to save the statistics, if a library changed since.
-    statistics_due: Option<Instant>,
-    statistics_saved: Option<Instant>,
 }
 
 /// What is known about the state of one copy.
@@ -305,6 +305,7 @@ struct Track {
     removed: HashSet<ItemId>,
     /// When to save it, if it changed since the last time.
     save_due: Option<Instant>,
+    /// When it was written, or found on disk.
     saved: Option<Instant>,
 }
 
@@ -369,7 +370,7 @@ impl Sync {
             let due = tracks
                 .flat_map(|track| [track.due, track.saves_at()])
                 .flatten();
-            let due = due.chain(settled).chain(self.statistics_due).min();
+            let due = due.chain(settled).min();
             if due.is_some_and(|due| due <= Instant::now()) {
                 return;
             }
@@ -436,7 +437,7 @@ impl Sync {
             let looks = futures_util::stream::iter(looks).buffer_unordered(CONCURRENT_COPIES);
             let mut looks = std::pin::pin!(looks);
             while let Some((planned, session, look)) = looks.next().await {
-                let lost = matches!(look, Err(ApplicationError::UpstreamTransport(_)));
+                let lost = look.as_ref().is_err_and(ApplicationError::is_unreachable);
                 this.backend.unreachable.store(lost, Ordering::Release);
                 let track = match look {
                     Ok(mut look) => {
@@ -522,7 +523,6 @@ impl Sync {
         *lock(&self.backend.checked) = oldest;
         self.backend.progress.send_replace(());
         self.state.indexer.changed.send_replace(());
-        self.save_statistics().await;
         self.save_copies().await;
     }
 
@@ -569,20 +569,24 @@ impl Sync {
             (Source::Directory(path), copy) => {
                 let parameter = DIRECTORIES.iter().find(|(name, _)| name == path);
                 let parameter = parameter.and_then(|(_, parameter)| *parameter);
-                let request = |fields| {
-                    let mut query = vec![("Fields", fields), ("SortBy", "SortName")];
+                let timeout = self.state.config.read().await.timeout.clamp(1, 300);
+                let timeout = Duration::from_secs(timeout) * DIRECTORY_PATIENCE;
+                let request = || {
+                    let mut query = vec![("Fields", DIRECTORY_FIELDS), ("SortBy", "SortName")];
                     query.extend(parameter);
-                    get(&reader.session(), &self.backend.server, path, &query)
+                    let mut request = get(&reader.session(), &self.backend.server, path, &query);
+                    *request.timeout_mut() = Some(timeout);
+                    request
                 };
-                match copy {
-                    Some(copy) if self.count(request("")).await? == copy.data.len() => Look {
+                match copy.filter(|_| counts_rows(request().url())) {
+                    Some(copy) if self.count(request()).await? == copy.data.len() => Look {
                         copy: None,
                         restored: false,
                         current: None,
                         track,
                         requests: 1,
                     },
-                    _ => self.read(request(FIELDS), track).await?,
+                    _ => self.read(request(), track).await?,
                 }
             }
             (Source::Own, _) => {
@@ -596,9 +600,15 @@ impl Sync {
                 self.read(request, track).await?
             }
         };
-        if let (None, Some((_, restored))) = (&look.copy, restored) {
-            look.copy = Some(restored);
-            look.restored = true;
+        if let Some((reach, restored)) = restored {
+            // If it had to be read again, so would the next start without a new file.
+            if look.track.read == Some(reach.read) {
+                look.track.saved = Some(Instant::now());
+            }
+            if look.copy.is_none() {
+                look.copy = Some(restored);
+                look.restored = true;
+            }
         }
         Ok(look)
     }
@@ -841,9 +851,6 @@ impl Sync {
                 track.due.get_or_insert(looked + DIRECTORY_INTERVAL);
             }
         }
-        let saved = self.statistics_saved;
-        let due = saved.map_or_else(Instant::now, |saved| saved + SAVE_INTERVAL);
-        self.statistics_due.get_or_insert(due);
     }
 
     /// Keep what changed for the next start.
@@ -881,51 +888,5 @@ impl Sync {
             disk.retain_planned(&backend);
         });
         let _ = saved.await;
-    }
-
-    /// The statistics count what the libraries hold for anyone.
-    async fn save_statistics(&mut self) {
-        if self.statistics_due.is_none_or(|due| due > Instant::now()) {
-            return;
-        }
-        self.statistics_due = None;
-        let plan = self.backend.plan();
-        let mut libraries = plan
-            .iter()
-            .filter(|planned| matches!(planned.key.source, Source::Library(_)));
-        // Without all of them, titles would seem to be gone. The one that is
-        // missing gets here again.
-        let Some(libraries): Option<Vec<_>> =
-            libraries.try_fold(Vec::new(), |mut libraries, planned| {
-                libraries.push(self.backend.copy(&planned.key)?);
-                Some(libraries)
-            })
-        else {
-            return;
-        };
-        let items = blocking(move || {
-            let mut seen = HashSet::new();
-            let mut items = Vec::new();
-            for library in libraries {
-                let mut indexed = library.indexed_items()?;
-                indexed.retain(|item| seen.insert(item.id().to_owned()));
-                items.append(&mut indexed);
-            }
-            Ok::<_, ApplicationError>(items)
-        });
-        let server = &self.backend.server;
-        let saved = match items.await.and_then(|items| items) {
-            Ok(items) => {
-                let saved = self.state.statistics.save_index(server.id, items).await;
-                saved.map_err(|error| error.to_string())
-            }
-            Err(error) => Err(error.to_string()),
-        };
-        match saved {
-            Ok(()) => self.statistics_saved = Some(Instant::now()),
-            Err(error) => {
-                tracing::warn!(error, server = %server.name, "Could not update library statistics");
-            }
-        }
     }
 }

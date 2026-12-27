@@ -77,6 +77,8 @@ struct Jellyfin {
     hang_watched: bool,
     /// Do not tell what is in this library yet.
     held: Option<u128>,
+    /// How long it takes to list the years.
+    years_take: Duration,
     /// Whether everybody wants Latest without what they played.
     hides_played: bool,
 }
@@ -176,6 +178,12 @@ impl Jellyfin {
                 let seasons =
                     items.filter(|item| item["Type"] == "Season" && item["SeriesId"] == show);
                 return page(seasons.cloned().collect(), query);
+            }
+            // The total is that of the items from these years.
+            "/Years" => {
+                let year = |n| json!({"Id": id(n), "Name": n.to_string(), "Type": "Year"});
+                let years = json!({"Items": [year(2024), year(2025)], "TotalRecordCount": 40, "StartIndex": 0});
+                return Json(years).into_response();
             }
             "/Items" => {}
             _ => return page(Vec::new(), query),
@@ -305,6 +313,10 @@ async fn answer(State(jellyfin): State<Shared>, request: Request) -> Response {
     let is_held = |library| url.contains(&format!("ParentId={}", id(library)));
     while jellyfin.lock().unwrap().held.is_some_and(is_held) {
         tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    if request.uri().path() == "/Years" {
+        let years_take = jellyfin.lock().unwrap().years_take;
+        tokio::time::sleep(years_take).await;
     }
     let answer = answer_now(&mut jellyfin.lock().unwrap(), &request);
     // The request itself cannot be kept while this waits.
@@ -2182,6 +2194,37 @@ async fn nobody_is_served_before_the_servers_that_are_online_were_read() {
 }
 
 #[tokio::test]
+async fn years_are_read_with_one_request_that_may_take_long() {
+    let settings = CatalogCacheSettings::default();
+    let mut world = world_with(&[("alice", everything())], settings, |_| {}).await;
+    world.indexed().await;
+    world.state.config.write().await.timeout = 1;
+    let years_take = Duration::from_millis(1500);
+    let restart = world.restart(async |world| world.jellyfin().years_take = years_take);
+    restart.await;
+    let has_years = || {
+        let Some(on) = world.account("alice") else {
+            return false;
+        };
+        let copies = on.backend.copies();
+        let mut years = copies
+            .iter()
+            .filter(|(key, _)| key.source == Source::Directory("Years"));
+        years.any(|(_, copy)| copy.ready().is_some_and(|copy| copy.data.len() == 2))
+    };
+    eventually("the years", has_years).await;
+    world.settled().await;
+    let requests = world.take_requests();
+    let years = requests.iter().filter(|r| r.contains(" /Years?"));
+    let years: Vec<_> = years.collect();
+    assert_eq!(years.len(), 1, "{requests:#?}");
+    assert!(!years[0].contains("Limit="), "{years:#?}");
+    let directories = requests.iter().filter(|r| !r.contains(" /Items?"));
+    let counting: Vec<_> = directories.filter(|r| r.contains("ItemCounts")).collect();
+    assert!(counting.is_empty(), "{counting:#?}");
+}
+
+#[tokio::test]
 async fn an_index_that_broke_down_does_not_hold_up_the_start() {
     let hold = |jellyfin: &mut Jellyfin| jellyfin.held = Some(SHOWS);
     let settings = CatalogCacheSettings::default();
@@ -2358,7 +2401,7 @@ async fn after_a_restart_only_changes_are_read() {
         assert_eq!(asked.count(), 2, "{requests:#?}");
     }
 
-    // The new film is in the file, and what is gone is never served.
+    // What is gone is never served.
     world.saved(COPIES).await;
     world
         .restart(async |world| {
@@ -2378,6 +2421,97 @@ async fn after_a_restart_only_changes_are_read() {
     world.indexed().await;
     assert_eq!(world.films_and_shows("bob").await, left);
     assert!(scans(&world.take_requests(), MOVIES).is_empty());
+}
+
+#[tokio::test]
+async fn a_change_does_not_write_the_library_to_disk_again() {
+    let many = |jellyfin: &mut Jellyfin| {
+        for n in 1000..1100 {
+            jellyfin.save(MOVIES, n, "Movie", &format!("Film {n}"), json!({}));
+        }
+    };
+    let accounts = [("alice", everything())];
+    let mut world = world_with(&accounts, CatalogCacheSettings::default(), many).await;
+    world.indexed().await;
+    world.saved(COPIES).await;
+    let size = |file: &String| {
+        let file = world.dir.path().join(file);
+        std::fs::metadata(file).unwrap().len()
+    };
+    let films = world.files().into_iter().max_by_key(size).unwrap();
+    let mut names = world.films_and_shows("alice").await;
+    for n in [1100, 1101] {
+        {
+            let mut jellyfin = world.jellyfin();
+            jellyfin.save(MOVIES, n, "Movie", &format!("Film {n}"), json!({}));
+            jellyfin.announce_library(&json!({"ItemsAdded": [id(n)]}));
+        }
+        let last = names.iter().rposition(|name| name.starts_with("Film "));
+        names.insert(last.unwrap() + 1, format!("Film {n}"));
+        let shown: Vec<_> = names.iter().map(String::as_str).collect();
+        world.sees("alice", &shown).await;
+        world.settled().await;
+        // A new file would have the number of the newest item in its name.
+        assert!(world.files().contains(&films), "{:?}", world.files());
+
+        world.restart(async |_| {}).await;
+        world.indexed().await;
+        assert_eq!(world.films_and_shows("alice").await, names);
+        assert!(scans(&world.take_requests(), MOVIES).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn the_new_ids_of_several_pages_are_written_together() {
+    let many = |jellyfin: &mut Jellyfin| {
+        for n in 1000..2200 {
+            jellyfin.save(MOVIES, n, "Movie", &format!("Film {n}"), json!({}));
+        }
+    };
+    let accounts = [("alice", everything())];
+    let world = world_with(&accounts, CatalogCacheSettings::default(), many).await;
+    world.indexed().await;
+    let films = "Items?Recursive=true&IncludeItemTypes=Movie&Limit=1";
+    assert_eq!(world.get("alice", films).await["TotalRecordCount"], 1202);
+    let writes = "SELECT COUNT(*), COUNT(DISTINCT created_at) FROM media_mappings
+        WHERE original_media_id BETWEEN ? AND ?";
+    let writes = sqlx::query_as::<_, (i64, i64)>(writes);
+    let writes = writes.bind(id(1000)).bind(id(2199)).fetch_one(&world.pool);
+    assert_eq!(writes.await.unwrap(), (1200, 1));
+}
+
+#[tokio::test]
+async fn statistics_count_all_libraries_once_they_were_read() {
+    let hold = |jellyfin: &mut Jellyfin| jellyfin.held = Some(SHOWS);
+    let settings = CatalogCacheSettings::default();
+    let world = world_with(&[("alice", everything())], settings, hold).await;
+    let server = world.viewers["alice"].server.id;
+    let index = || world.state.indexer.libraries().index(server).unwrap();
+    let films = || {
+        world
+            .state
+            .indexer
+            .copies()
+            .iter()
+            .any(|copy| copy.data.len() == 2)
+    };
+    eventually("the films", films).await;
+    assert!(index().is_none());
+
+    world.jellyfin().held = None;
+    world.indexed().await;
+    let held = |ids: &[u128]| ids.iter().map(|n| id(*n)).collect::<BTreeSet<_>>();
+    let counted = || index().unwrap().into_keys().collect::<BTreeSet<_>>();
+    assert_eq!(counted(), held(&[10, 11, 20, 21, 22]));
+    let versions = world.state.indexer.libraries().versions();
+    {
+        let mut jellyfin = world.jellyfin();
+        jellyfin.items.retain(|item| item.json["Id"] != id(10));
+        jellyfin.announce_library(&json!({"ItemsRemoved": [id(10)]}));
+    }
+    world.sees("alice", &["Hidden film", "Show"]).await;
+    assert_eq!(counted(), held(&[11, 20, 21, 22]));
+    assert_ne!(world.state.indexer.libraries().versions(), versions);
 }
 
 #[tokio::test]

@@ -21,7 +21,9 @@ mod tests;
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-pub use copy::{BackendIds, Batch, LibraryCopy, PreparedPage, Reach, FIELDS, PRIVATE_TYPES};
+pub use copy::{
+    BackendIds, Batch, LibraryCopy, PreparedPage, Reach, DIRECTORY_FIELDS, FIELDS, PRIVATE_TYPES,
+};
 pub use query::{Answer, Missing, Page, Question, Resolved};
 pub use show::{Contents, Counts};
 pub use viewer::{Copies, RowMap, Touched, WatchedItems};
