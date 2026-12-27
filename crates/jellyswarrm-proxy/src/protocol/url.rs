@@ -1,6 +1,11 @@
 //! Jellyfin URL conventions for ID lookup/replacement and URL composition.
+use std::borrow::Cow;
+
+use jellyswarrm_media::VirtualItemId;
 use url::Url;
 use uuid::Uuid;
+
+use crate::{domain::ids::PlaybackSessionId, error::ApplicationError};
 
 pub(crate) fn is_id_like(segment: &str) -> bool {
     Uuid::parse_str(segment).is_ok()
@@ -49,11 +54,18 @@ pub(crate) fn decoded_path_segments(path: &str) -> Vec<String> {
 }
 
 /// The ID segment right after the `name` segments (`/`-separated, any case).
-/// Routing calls this for every known tag on every request, so it only
-/// allocates for the match.
 pub(crate) fn contains_id(url: &Url, name: &str) -> Option<String> {
-    let decoded = percent_encoding::percent_decode_str(url.path()).decode_utf8_lossy();
-    let mut rest = decoded.strip_prefix('/').unwrap_or(&decoded);
+    id_after(name, &decoded_path(url))
+}
+
+fn decoded_path(url: &Url) -> Cow<'_, str> {
+    percent_encoding::percent_decode_str(url.path()).decode_utf8_lossy()
+}
+
+/// [`path_media_ids`] calls this for every known tag on every request, so it
+/// only allocates for the match.
+fn id_after(name: &str, path: &str) -> Option<String> {
+    let mut rest = path.strip_prefix('/').unwrap_or(path);
     loop {
         let mut parts = rest.split('/');
         let tags_match = name.split('/').all(|tag| {
@@ -68,56 +80,229 @@ pub(crate) fn contains_id(url: &Url, name: &str) -> Option<String> {
     }
 }
 
-pub(crate) fn replace_id(url: Url, original: &str, replacement: &str) -> Url {
-    let mut url = url;
+/// Exchange whole path segments, compared without their percent encoding.
+pub(crate) fn rewrite_path<'a>(url: &mut Url, replacement: impl Fn(&str) -> Option<&'a str>) {
     let segments = decoded_path_segments(url.path());
     if let Ok(mut path) = url.path_segments_mut() {
-        path.clear().extend(segments.iter().map(|segment| {
-            if segment == original {
-                replacement
-            } else {
-                segment.as_str()
-            }
-        }));
+        let segments = segments.iter();
+        path.clear()
+            .extend(segments.map(|segment| replacement(segment).unwrap_or(segment)));
     }
-    url
 }
 
 /// Replaces the media ID immediately following `path_tag` without requiring
 /// callers to know the request's full route shape.
 pub(crate) fn replace_path_id(url: &Url, path_tag: &str, replacement: &str) -> Option<Url> {
     let original = contains_id(url, path_tag)?;
-    Some(replace_id(url.clone(), &original, replacement))
+    let mut url = url.clone();
+    rewrite_path(&mut url, |segment| {
+        (segment == original).then_some(replacement)
+    });
+    Some(url)
+}
+
+/// Repeating a value is fine, contradicting it is not.
+pub(crate) fn single<T: PartialEq>(
+    values: impl IntoIterator<Item = T>,
+    conflict: &'static str,
+) -> Result<Option<T>, ApplicationError> {
+    let mut values = values.into_iter();
+    let first = values.next();
+    if values.any(|value| first.as_ref() != Some(&value)) {
+        return Err(ApplicationError::InvalidInput(conflict));
+    }
+    Ok(first)
+}
+
+/// The media IDs after a [`MEDIA_ID_PATH_TAGS`] name, in the order of that list.
+pub(crate) fn path_media_ids(url: &Url) -> Vec<String> {
+    let path = decoded_path(url);
+    if !path.split('/').any(is_id_like) {
+        return Vec::new();
+    }
+    let tags = MEDIA_ID_PATH_TAGS.iter();
+    tags.filter_map(|tag| id_after(tag, &path)).collect()
+}
+
+/// The media IDs in the query.
+pub(crate) fn query_media_ids(url: &Url) -> Vec<String> {
+    let mut ids = Vec::new();
+    for (key, value) in url.query_pairs() {
+        if matches_case_insensitive(&key, MEDIA_ID_QUERY_TAGS) {
+            let values = value.split(',').map(str::trim);
+            ids.extend(values.filter(|id| !id.is_empty()).map(str::to_owned));
+        }
+    }
+    ids
+}
+
+/// The second ID of `Videos/{item}/{source}/Subtitles` and `…/Attachments`.
+pub(crate) fn path_media_source(url: &Url) -> Option<String> {
+    decoded_path_segments(url.path())
+        .windows(4)
+        .find(|parts| {
+            parts[0].eq_ignore_ascii_case("Videos")
+                && is_id_like(&parts[1])
+                && is_id_like(&parts[2])
+                && matches_case_insensitive(&parts[3], &["Subtitles", "Attachments"])
+        })
+        .map(|parts| parts[2].clone())
+}
+
+/// The version of an item a URL names. The path and the query count the same.
+pub(crate) fn selected_media_source(url: &Url) -> Result<Option<VirtualItemId>, ApplicationError> {
+    let query = query_list(url, "MediaSourceId");
+    let sources = path_media_source(url).into_iter().chain(query);
+    let sources = sources.map(|id| VirtualItemId::from(id).normalized());
+    single(sources, "conflicting media source selections")
+}
+
+pub(crate) fn play_session_id(url: &Url) -> Result<Option<PlaybackSessionId>, ApplicationError> {
+    let sessions = url.query_pairs().filter(|(key, value)| {
+        matches_case_insensitive(key, &["PlaySessionId", "SessionId"]) && !value.is_empty()
+    });
+    let sessions = sessions.map(|(_, id)| PlaybackSessionId::from(id.into_owned()));
+    single(sessions, "conflicting playback session IDs")
+}
+
+pub(crate) fn has_query_key(url: &Url, names: &[&str]) -> bool {
+    url.query_pairs()
+        .any(|(key, _)| matches_case_insensitive(&key, names))
+}
+
+/// Every value of one parameter, in order.
+pub(crate) fn query_values<'a>(
+    url: &'a Url,
+    name: &'a str,
+) -> impl Iterator<Item = Cow<'a, str>> + 'a {
+    url.query_pairs()
+        .filter(move |(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value)
+}
+
+/// The entries of a repeated or comma-separated parameter.
+pub(crate) fn query_list(url: &Url, name: &str) -> Vec<String> {
+    let mut entries = Vec::new();
+    for value in query_values(url, name) {
+        let values = value.split(',').map(str::trim);
+        entries.extend(values.filter(|entry| !entry.is_empty()).map(str::to_owned));
+    }
+    entries
+}
+
+/// Replace the value of each parameter in place; `None` drops the parameter.
+pub(crate) fn rewrite_query(
+    url: &mut Url,
+    mut rewrite: impl FnMut(&str, String) -> Option<String>,
+) {
+    let pairs = url
+        .query_pairs()
+        .filter_map(|(key, value)| Some((rewrite(&key, value.into_owned())?, key.into_owned())))
+        .collect::<Vec<_>>();
+    url.set_query(None);
+    if !pairs.is_empty() {
+        url.query_pairs_mut()
+            .extend_pairs(pairs.iter().map(|(value, key)| (key, value)));
+    }
+}
+
+pub(crate) fn remove_query(url: &mut Url, names: &[&str]) {
+    rewrite_query(url, |key, value| {
+        (!matches_case_insensitive(key, names)).then_some(value)
+    });
 }
 
 /// Consolidates repeated/comma-separated values into one query parameter,
-/// ensuring the requested value is present and preserving unrelated parameters.
-pub(crate) fn ensure_query_list_value(url: &mut Url, expected_key: &str, value: &str) {
-    let mut pairs = url
-        .query_pairs()
-        .map(|(key, entry)| (key.into_owned(), entry.into_owned()))
-        .collect::<Vec<_>>();
-
-    let mut values = Vec::<String>::new();
-    for entry in pairs
-        .iter()
-        .filter(|(key, _)| key.eq_ignore_ascii_case(expected_key))
-        .flat_map(|(_, entries)| entries.split(','))
-        .chain(std::iter::once(value))
-        .map(str::trim)
-        .filter(|entry| !entry.is_empty())
-    {
-        if !values
+/// ensuring the required values are present and preserving unrelated parameters.
+pub(crate) fn ensure_query_list_values(url: &mut Url, expected_key: &str, required: &[&str]) {
+    if required.is_empty() {
+        return;
+    }
+    let mut values = query_list(url, expected_key);
+    values.extend(required.iter().map(ToString::to_string));
+    let mut unique = Vec::<String>::new();
+    for entry in values {
+        if !unique
             .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(entry))
+            .any(|existing| existing.eq_ignore_ascii_case(&entry))
         {
-            values.push(entry.to_string());
+            unique.push(entry);
         }
     }
     // Jellyfin only splits comma-delimited collections when there is one value.
-    pairs.retain(|(key, _)| !key.eq_ignore_ascii_case(expected_key));
-    pairs.push((expected_key.to_string(), values.join(",")));
-    url.query_pairs_mut().clear().extend_pairs(pairs);
+    remove_query(url, &[expected_key]);
+    url.query_pairs_mut()
+        .append_pair(expected_key, &unique.join(","));
+}
+
+pub(crate) static MEDIA_ID_PATH_TAGS: &[&str] = &[
+    "Items",
+    "Items/RemoteSearch/Apply",
+    "Audio",
+    "Songs",
+    "Albums",
+    "Artists",
+    "Movies",
+    "Trailers",
+    "Shows",
+    "Videos",
+    "Playlists",
+    "Collections",
+    "PlayedItems",
+    "FavoriteItems",
+    "MediaSegments",
+    "PlayingItems",
+    "Recordings",
+    "Channels",
+    "Programs",
+    "SeriesTimers",
+    "Timers",
+    "UserFavoriteItems",
+    "UserItems",
+    "UserPlayedItems",
+];
+
+// Image Tag values are opaque cache tokens, not media identities.
+/// Filters by genre, studio and person, which are one entry on all servers. They
+/// are among [`MEDIA_ID_QUERY_TAGS`] too.
+pub(crate) const NAMED_ENTRY_QUERY_TAGS: &[&str] = &["GenreIds", "StudioIds", "PersonIds"];
+
+pub(crate) static MEDIA_ID_QUERY_TAGS: &[&str] = &[
+    "AlbumId",
+    "AlbumIds",
+    "ParentId",
+    "ItemId",
+    "SeriesId",
+    "LibrarySeriesId",
+    "ChannelIds",
+    "ProgramId",
+    "GenreIds",
+    "StudioIds",
+    "ExcludeItemIds",
+    "SeriesTimerId",
+    "MediaSourceId",
+    "SeasonId",
+    "startItemId",
+    "AdjacentTo",
+    "Id",
+    "IDs",
+    "EntryIds",
+    "PlaylistItemId",
+    "PlaylistItemIds",
+    "PersonIds",
+    "ArtistIds",
+    "ContributingArtistIds",
+    "AlbumArtistIds",
+    "ExcludeArtistIds",
+];
+pub(crate) static API_KEY_QUERY_TAGS: &[&str] = &["api_key", "ApiKey"];
+pub(crate) static USER_ID_PATH_TAGS: &[&str] = &["Users", "Jellyfin.Plugin.KodiSyncQueue"];
+pub(crate) static USER_ID_QUERY_TAGS: &[&str] = &["UserId"];
+
+pub(crate) fn matches_case_insensitive(value: &str, candidates: &[&str]) -> bool {
+    candidates
+        .iter()
+        .any(|candidate| value.eq_ignore_ascii_case(candidate))
 }
 
 #[cfg(test)]
@@ -143,7 +328,8 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(contains_id(&url, "Playlists"), Some(id.into()));
-        let rewritten = replace_id(url, id, "backend");
+        let mut rewritten = url;
+        rewrite_path(&mut rewritten, |part| (part == id).then_some("backend"));
         assert_eq!(rewritten.path(), "/Playlists/backend/Users/name%252Fvalue/");
         assert_eq!(rewritten.query(), Some("keep=%2F"));
     }
@@ -209,14 +395,14 @@ mod tests {
     }
 
     #[test]
-    fn test_replace_id() {
+    fn rewrites_matching_path_segments() {
         let url =
             Url::parse("https://example.com/foo/0123456789abcdef0123456789abcdef/bar").unwrap();
-        let replaced = replace_id(
-            url,
-            "0123456789abcdef0123456789abcdef",
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        );
+        let mut replaced = url;
+        rewrite_path(&mut replaced, |part| {
+            (part == "0123456789abcdef0123456789abcdef")
+                .then_some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        });
         assert_eq!(replaced.path(), "/foo/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bar");
     }
 
@@ -238,8 +424,7 @@ mod tests {
     #[test]
     fn query_list_consolidates_sdk_repeated_fields_without_losing_values() {
         let mut url = Url::parse("https://example.com/Items/Latest?fields=PrimaryImageAspectRatio&fields=Path&FIELDS=path,%20ProviderIds,,&enableImageTypes=Primary&enableImageTypes=Backdrop&limit=16").unwrap();
-        ensure_query_list_value(&mut url, "Fields", "DateCreated");
-        ensure_query_list_value(&mut url, "Fields", "ProviderIds");
+        ensure_query_list_values(&mut url, "Fields", &["DateCreated", "ProviderIds"]);
         assert_eq!(
             url.query_pairs().collect::<Vec<_>>(),
             vec![
@@ -253,7 +438,7 @@ mod tests {
             ]
         );
         let normalized = url.clone();
-        ensure_query_list_value(&mut url, "Fields", "providerids");
+        ensure_query_list_values(&mut url, "Fields", &["providerids", "DATECREATED"]);
         assert_eq!(url, normalized);
     }
 
@@ -261,8 +446,8 @@ mod tests {
     fn query_list_value_is_added_once() {
         let mut url = Url::parse("https://example.com/Items/id?Fields=Overview").unwrap();
 
-        ensure_query_list_value(&mut url, "Fields", "MediaSources");
-        ensure_query_list_value(&mut url, "fields", "mediasources");
+        ensure_query_list_values(&mut url, "Fields", &["MediaSources", "mediasources"]);
+        ensure_query_list_values(&mut url, "fields", &["mediasources"]);
 
         assert_eq!(
             url.query_pairs()
@@ -270,5 +455,14 @@ mod tests {
                 .map(|(_, value)| value.into_owned()),
             Some("Overview,MediaSources".to_string())
         );
+    }
+
+    #[test]
+    fn requiring_no_values_leaves_the_client_query_unchanged() {
+        let original =
+            Url::parse("https://example.com/Items?fields=Path&fields=Genres&Limit=1").unwrap();
+        let mut url = original.clone();
+        ensure_query_list_values(&mut url, "Fields", &[]);
+        assert_eq!(url, original);
     }
 }

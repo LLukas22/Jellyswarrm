@@ -4,6 +4,7 @@ pub(crate) mod federation;
 pub(crate) mod mapping_authentication;
 pub(crate) mod quick_connect;
 pub(crate) mod service;
+pub(crate) mod temporary_login;
 
 pub(crate) use service::UserAuthorizationService;
 

@@ -13,10 +13,10 @@ use uuid::Uuid;
 
 use crate::persistence::epochs::EpochCache;
 use crate::{
-    domain::ids::ServerId,
-    media::storage::{MappedMember, MediaStorageService},
+    media::storage::{Copies, MappedMember, MediaStorageService},
     servers::storage::ServerStorageService,
 };
+use jellyswarrm_media::ServerId;
 
 pub(crate) fn normalize_library_id(id: &str) -> String {
     match Uuid::parse_str(id) {
@@ -38,12 +38,6 @@ pub(crate) fn automatic_library_key(kind: &str, name: &str) -> String {
         name.trim().to_lowercase()
     )
 }
-
-const GROUP_DOMAINS: &[&crate::persistence::epochs::Epoch] = &[
-    &crate::persistence::epochs::LIBRARY_GROUPS,
-    &crate::persistence::epochs::LIBRARIES,
-    &crate::persistence::epochs::SERVERS,
-];
 
 const LIBRARY_DOMAINS: &[&crate::persistence::epochs::Epoch] = &[
     &crate::persistence::epochs::LIBRARIES,
@@ -86,7 +80,7 @@ impl VirtualLibraryService {
                 20_000,
                 std::time::Duration::from_secs(30 * 60),
             ),
-            index: EpochCache::new(GROUP_DOMAINS, 1, std::time::Duration::from_secs(3600)),
+            index: EpochCache::new(LIBRARY_DOMAINS, 1, std::time::Duration::from_secs(3600)),
         }
     }
 
@@ -95,7 +89,6 @@ impl VirtualLibraryService {
     }
 
     fn assignments_changed(&self) {
-        crate::persistence::epochs::LIBRARY_GROUPS.bump();
         crate::persistence::epochs::LIBRARIES.bump();
         self.assignments_revision.fetch_add(1, Ordering::AcqRel);
     }
@@ -140,12 +133,12 @@ fn resolution(
     catalog_scope_key: String,
 ) -> VirtualLibraryResolution {
     if members.is_empty() {
-        VirtualLibraryResolution::Empty { name }
+        VirtualLibraryResolution::Empty
     } else {
         VirtualLibraryResolution::Resolved(ResolvedVirtualLibrary {
             name,
             mixed,
-            members,
+            members: members.into(),
             catalog_scope_key,
         })
     }

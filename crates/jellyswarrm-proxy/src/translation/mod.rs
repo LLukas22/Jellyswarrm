@@ -1,54 +1,62 @@
-//! Translate request/response JSON fields, identifiers and URLs between the virtual
-//! server and a selected backend. JSON body framing lives in `protocol::body`.
-mod delivery_urls;
-pub(crate) mod field_matcher;
-mod json_processor;
-pub(crate) mod request_analyzer;
-pub(crate) mod request_processor;
-pub(crate) mod response_processor;
-pub(crate) mod url_processor;
-mod user_ids;
+//! The virtual server and its backends name the same things differently: items,
+//! users, live streams, URLs and credentials. [`Translator`] changes the names in
+//! a request on the way to one backend, and in its answer on the way back.
+//!
+//! ```text
+//! to_backend.rs      the whole request: URL, credentials, JSON body
+//! to_client.rs       a JSON response
+//! delivery_urls.rs   the media URLs in responses and playlists
+//! ```
+pub(crate) mod delivery_urls;
+pub(crate) mod json;
+mod to_backend;
+mod to_client;
+pub(crate) use to_backend::update_posted_guide;
 
-pub(crate) use json_processor::ProcessingErrors;
-pub(crate) use json_processor::{analyze_json, process_json};
-pub(crate) use user_ids::UserIdError;
+use std::sync::Arc;
 
-mod pipeline;
-pub(crate) use pipeline::ProxyProcessors;
+use jellyswarrm_media::ServerId;
 
-/// A selection the target backend cannot serve because part of it lives on
-/// another backend. The message is safe and actionable for clients.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("{}", self.message())]
-pub(crate) enum MixedServerSelection {
-    Playlist,
-    Collection,
+use crate::{
+    auth::{service::AuthorizationSession, UserAuthorizationService},
+    config::SettingsView,
+    domain::user_id::UserId,
+    libraries::VirtualLibraryService,
+    media::MediaStorageService,
+    playback::PlaybackRegistry,
+};
+
+pub(crate) struct Translator {
+    pub(crate) media: Arc<MediaStorageService>,
+    pub(crate) libraries: Arc<VirtualLibraryService>,
+    pub(crate) users: Arc<UserAuthorizationService>,
+    pub(crate) playback: Arc<PlaybackRegistry>,
+    pub(crate) config: SettingsView,
+    /// Where clients reach the proxy, without slashes.
+    pub(crate) url_prefix: Option<String>,
 }
 
-impl MixedServerSelection {
-    pub(crate) fn message(self) -> &'static str {
-        match self {
-            Self::Playlist => "Playlist track or entry is unavailable on the selected server; mixed-server playlists are unsupported",
-            Self::Collection => "Collection item is unavailable on the selected server; mixed-server collections are unsupported",
+pub(crate) const NO_ACCOUNT_ON_SERVER: &str =
+    "Requested user has no mapping on the selected server";
+pub(crate) const MIXED_PLAYLIST: &str = "Playlist track or entry is unavailable on the selected server; mixed-server playlists are unsupported";
+pub(crate) const MIXED_COLLECTION: &str = "Collection item is unavailable on the selected server; mixed-server collections are unsupported";
+
+impl Translator {
+    /// The ID a user has on a server. `None` without an account there.
+    pub(crate) async fn backend_user(
+        &self,
+        user_id: &str,
+        session: Option<&AuthorizationSession>,
+        server_id: ServerId,
+    ) -> Result<Option<String>, sqlx::Error> {
+        let user_id = UserId::new(user_id);
+        if let Some(session) = session {
+            if user_id == session.user_id || user_id == UserId::new(&session.original_user_id) {
+                return Ok(Some(session.original_user_id.clone()));
+            }
         }
-    }
-}
-
-/// Translation failures retain causes; application owns their routing/input policy.
-#[derive(thiserror::Error)]
-pub(crate) enum ProcessingError {
-    #[error("request body translation failed")]
-    RequestBody(#[source] anyhow::Error),
-    #[error("response translation failed")]
-    Response(#[source] anyhow::Error),
-    #[error("playlist response translation failed")]
-    Playlist(#[source] response_processor::PlaylistResponseError),
-    #[error("JSON body encoding failed")]
-    JsonBody(#[from] crate::protocol::body::JsonBodyError),
-}
-
-impl std::fmt::Debug for ProcessingError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(self, f)
+        let mut sessions = self.users.sessions(&user_id, None).await?.into_iter();
+        let on_server = sessions.find(|(_, server)| server.id == server_id);
+        Ok(on_server.map(|(session, _)| session.original_user_id))
     }
 }

@@ -1,0 +1,38 @@
+[project]
+name = "imdb-seeder"
+version = "0.1.0"
+description = "Optional opt-in IMDb top-titles multi-instance Jellyfin test seeder for Jellyswarrm"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.28.1",
+    "polars>=1.20.0",
+    "pyyaml>=6.0.2",
+    "rich>=13.9.0",
+]
+
+[project.scripts]
+imdb-seeder = "seeder.__main__:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "ruff>=0.9.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["seeder"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]

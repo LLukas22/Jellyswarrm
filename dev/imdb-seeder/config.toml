@@ -1,0 +1,36 @@
+[environment]
+name = "jellyswarrm-imdb"
+data_dir = "./data"
+seed = 42
+
+[dataset]
+# Selects the top N most-voted IMDb movies and series (plus their episodes).
+max_movies = 1000
+max_series = 1000
+# Zero means all episodes of the selected top series.
+max_episodes = 0
+include_adult = false
+
+[distribution]
+instances = 3
+overlap = 0.20
+partial_series_overlap = false
+partial_overlap_fraction = 0.50
+
+[jellyfin]
+image = "jellyfin/jellyfin:12.4"
+base_port = 18096
+username = "benchmark"
+password = "benchmark-local-only"
+bind_address = "127.0.0.1"
+network_name = "jellyswarrm-imdb-net"
+# Opt-in: let Jellyfin fetch real posters/plots from TMDb/remote providers.
+fetch_remote_metadata = false
+dotnet_gc_heap_hard_limit_percent = "75"
+sqlite_cache_size = "-65536"
+
+[resources]
+memory_limit_gb = 2.0
+cpu_limit = 2.0
+scan_concurrency = 3
+stop_after_scan = false

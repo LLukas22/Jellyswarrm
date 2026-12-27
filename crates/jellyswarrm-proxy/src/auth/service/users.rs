@@ -11,23 +11,17 @@ pub(crate) enum LoginScreenError {
 }
 
 impl UserAuthorizationService {
-    pub(super) fn normalized_username_key(username: &str) -> String {
-        username.trim().to_string()
-    }
-
     /// Create or get a user by username without changing an existing credential.
+    #[cfg(any(test, debug_assertions))]
     pub(crate) async fn get_or_create_user(
         &self,
         username: &str,
         password: &Password,
     ) -> Result<LocalUser, sqlx::Error> {
-        let _changed = super::AuthChange;
-        if let Some(user) = self.get_user_by_username(username).await? {
-            return Ok(user);
+        match self.get_user_by_username(username).await? {
+            Some(user) => Ok(user),
+            None => self.create_user(username, password).await,
         }
-        let user = self.insert_user(username, password).await?;
-        info!("Created new user for: {}", username);
-        Ok(user)
     }
 
     /// Resolve an existing login identity or create it after upstream authentication.
@@ -37,23 +31,13 @@ impl UserAuthorizationService {
         username: &str,
         password: &Password,
     ) -> Result<Option<LocalUser>, sqlx::Error> {
-        if let Some(user) = self.get_user_by_username(username).await? {
-            return if user.local_credential.verify_async(password).await? {
-                self.upgrade_local_password_hash(user, password)
-                    .await
-                    .map(Some)
-            } else {
-                Ok(None)
-            };
-        }
-
-        match self.create_user(username, password).await {
-            Ok(user) => Ok(Some(user)),
-            Err(sqlx::Error::Database(error)) if error.is_unique_violation() => {
-                self.get_user_by_credentials(username, password).await
+        if self.get_user_by_username(username).await?.is_none() {
+            match self.create_user(username, password).await {
+                Err(sqlx::Error::Database(error)) if error.is_unique_violation() => {}
+                created => return created.map(Some),
             }
-            Err(error) => Err(error),
         }
+        self.get_user_by_credentials(username, password).await
     }
 
     /// Create a new user. Fails if a user with the same normalized username already exists.
@@ -63,47 +47,23 @@ impl UserAuthorizationService {
         password: &Password,
     ) -> Result<LocalUser, sqlx::Error> {
         let _changed = super::AuthChange;
-        self.insert_user(username, password).await
-    }
-
-    async fn insert_user(
-        &self,
-        username: &str,
-        password: &Password,
-    ) -> Result<LocalUser, sqlx::Error> {
         let local_credential = LocalCredential::from_password(password).await?;
-        let username_key = Self::normalized_username_key(username);
-        let virtual_key = generate_token();
-        let user_id = UserId::from(generate_token());
-        let now = chrono::Utc::now();
-
-        sqlx::query(
-            r#"
-            INSERT INTO users
-                (id, virtual_key, original_username, original_password_hash, local_credential_kind, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            "#,
+        let user = sqlx::query_as(
+            "INSERT INTO users
+                 (id, virtual_key, original_username, original_password_hash,
+                  local_credential_kind, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6) RETURNING *",
         )
-        .bind(&user_id)
-        .bind(&virtual_key)
-        .bind(&username_key)
+        .bind(generate_token())
+        .bind(generate_token())
+        .bind(username.trim())
         .bind(local_credential.stored_hash())
         .bind(local_credential.kind())
-        .bind(now)
-        .bind(now)
-        .execute(&self.pool)
+        .bind(chrono::Utc::now())
+        .fetch_one(&self.pool)
         .await?;
-
-        Ok(LocalUser {
-            id: user_id.clone(),
-            login_id: None,
-            #[cfg(test)]
-            fixture_token: format!("fixture-login-{user_id}"),
-            original_username: username_key,
-            local_credential,
-            created_at: now,
-            updated_at: now,
-        })
+        info!("Created user {username}");
+        Ok(user)
     }
 
     /// Get user by username (case-insensitive, trimmed)
@@ -111,19 +71,10 @@ impl UserAuthorizationService {
         &self,
         username: &str,
     ) -> Result<Option<LocalUser>, sqlx::Error> {
-        let user = sqlx::query_as::<_, LocalUser>(
-            r#"
-            SELECT id, original_username, original_password_hash,
-                   local_credential_kind, created_at, updated_at
-            FROM users
-            WHERE lower(trim(original_username)) = lower(trim(?))
-            "#,
-        )
-        .bind(username)
-        .fetch_optional(&self.pool)
-        .await?;
-
-        Ok(user)
+        sqlx::query_as("SELECT * FROM users WHERE lower(trim(original_username)) = lower(trim(?))")
+            .bind(username)
+            .fetch_optional(&self.pool)
+            .await
     }
 
     pub(crate) async fn resolve_credential(
@@ -141,7 +92,7 @@ impl UserAuthorizationService {
         let Some(cached) = cached else {
             return Ok(None);
         };
-        if !cached.api_key {
+        if let CallerCredential::Login(id) = cached.credential {
             let now = chrono::Utc::now().timestamp();
             let last_used_at = cached.last_used_at.load(Ordering::Acquire);
             if last_used_at <= now - 600
@@ -150,7 +101,7 @@ impl UserAuthorizationService {
                     .compare_exchange(last_used_at, now, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
             {
-                sqlx::query("UPDATE client_logins SET last_used_at=unixepoch() WHERE id=? AND last_used_at<=unixepoch()-600").bind(cached.login_id).execute(&self.pool).await?;
+                sqlx::query("UPDATE client_logins SET last_used_at=unixepoch() WHERE id=? AND last_used_at<=unixepoch()-600").bind(id).execute(&self.pool).await?;
             }
         }
         Ok(Some((cached.user, cached.credential)))
@@ -174,149 +125,112 @@ impl UserAuthorizationService {
         .fetch_optional(&self.pool)
         .await?;
         row.map(|row| {
-            let api_key = row.try_get::<bool, _>("api_key")?;
-            let login_id: i64 = row.try_get("login_id")?;
-            let credential = if api_key {
+            let login_id = row.try_get("login_id")?;
+            let credential = if row.try_get("api_key")? {
                 CallerCredential::ApplicationKey(login_id)
             } else {
                 CallerCredential::Login(login_id)
             };
             let mut user = LocalUser::from_row(&row)?;
             user.login_id = Some(login_id);
+            let last_used_at: i64 = row.try_get("last_used_at")?;
             Ok(super::CachedCredential {
                 user,
                 credential,
-                login_id,
-                api_key,
-                last_used_at: std::sync::Arc::new(std::sync::atomic::AtomicI64::new(
-                    row.try_get("last_used_at")?,
-                )),
+                last_used_at: std::sync::Arc::new(last_used_at.into()),
             })
         })
         .transpose()
     }
 
-    #[cfg(test)]
-    pub(crate) async fn get_user_by_token(
-        &self,
-        token: &str,
-    ) -> Result<Option<LocalUser>, sqlx::Error> {
-        Ok(self.resolve_credential(token).await?.map(|(user, _)| user))
-    }
-
     /// Get user by virtual ID, accepting equivalent UUID formats.
     pub(crate) async fn get_user_by_id(&self, id: &str) -> Result<Option<LocalUser>, sqlx::Error> {
-        let user = sqlx::query_as::<_, LocalUser>(
-            r#"
-            SELECT id, original_username, original_password_hash,
-                   local_credential_kind, created_at, updated_at
-            FROM users
-            WHERE id = ?
-            "#,
-        )
-        .bind(UserId::new(id))
-        .fetch_optional(&self.pool)
-        .await?;
-
-        Ok(user)
+        sqlx::query_as("SELECT * FROM users WHERE id = ?")
+            .bind(UserId::new(id))
+            .fetch_optional(&self.pool)
+            .await
     }
 
-    /// Get user by credentials
     pub(crate) async fn get_user_by_credentials(
         &self,
         username: &str,
         password: &Password,
     ) -> Result<Option<LocalUser>, sqlx::Error> {
-        let user = self.get_user_by_username(username).await?;
-        if let Some(user) = user {
-            if user.local_credential.verify_async(password).await? {
-                return self
-                    .upgrade_local_password_hash(user, password)
-                    .await
-                    .map(Some);
-            }
+        match self.get_user_by_username(username).await? {
+            Some(user) if user.local_credential.verify_async(password).await? => self
+                .upgrade_local_password_hash(user, password)
+                .await
+                .map(Some),
+            _ => Ok(None),
         }
-        Ok(None)
     }
 
-    pub(super) async fn upgrade_local_password_hash(
+    async fn upgrade_local_password_hash(
         &self,
-        mut user: LocalUser,
+        user: LocalUser,
         password: &Password,
     ) -> Result<LocalUser, sqlx::Error> {
-        let _changed = super::AuthChange;
         let LocalCredential::Password(old_hash) = &user.local_credential else {
             return Ok(user);
         };
         // Legacy mapping ciphertext may depend on this exact SHA-256 verifier.
         // Upgrade mappings first, and retain the old verifier if any mapping
         // cannot yet be decrypted or validated against the backend.
-        if self.mapping_key.is_none()
-            || self
-                .upgrade_mappings_with_verified_password(&user.id, password, None)
-                .await?
-                .iter()
-                .any(|mapping| mapping.credential_format == CredentialFormat::Legacy)
-        {
+        let mappings = self.list_upgraded_mappings(&user.id, Some(password));
+        let legacy =
+            |mapping: &ServerMapping| mapping.credential_format == CredentialFormat::Legacy;
+        if mappings.await?.iter().any(legacy) {
             return Ok(user);
         }
+        let _changed = super::AuthChange;
         let updated = LocalCredential::from_password(password).await?;
-        let changed = sqlx::query("UPDATE users SET original_password_hash = ?, local_credential_kind = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND local_credential_kind = 'password' AND original_password_hash = ?")
-            .bind(updated.stored_hash()).bind(updated.kind()).bind(&user.id).bind(old_hash)
-            .execute(&self.pool).await?;
-        if changed.rows_affected() > 0 {
-            user.local_credential = updated;
-        } else {
-            let current = self
-                .get_user_by_id(&user.id)
-                .await?
-                .ok_or(sqlx::Error::RowNotFound)?;
-            if !current.local_credential.verify_async(password).await? {
-                return Err(sqlx::Error::Protocol(
-                    "local credentials changed during login".into(),
-                ));
-            }
-            return Ok(current);
+        sqlx::query(
+            "UPDATE users SET original_password_hash = ?, local_credential_kind = ?, updated_at = CURRENT_TIMESTAMP
+             WHERE id = ? AND local_credential_kind = 'password' AND original_password_hash = ?",
+        )
+        .bind(updated.stored_hash())
+        .bind(updated.kind())
+        .bind(&user.id)
+        .bind(old_hash)
+        .execute(&self.pool)
+        .await?;
+        let current = self.get_user_by_id(&user.id).await?;
+        let current = current.ok_or(sqlx::Error::RowNotFound)?;
+        if current.local_credential != updated
+            && !current.local_credential.verify_async(password).await?
+        {
+            return Err(sqlx::Error::Protocol(
+                "local credentials changed during login".into(),
+            ));
         }
-        Ok(user)
+        Ok(current)
     }
 
-    /// List all users
     pub(crate) async fn list_users(&self) -> Result<Vec<LocalUser>, sqlx::Error> {
-        let users = sqlx::query_as::<_, LocalUser>(
-            r#"
-            SELECT id, original_username, original_password_hash,
-                   local_credential_kind, created_at, updated_at
-            FROM users
-            ORDER BY original_username COLLATE NOCASE
-            "#,
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(users)
+        sqlx::query_as("SELECT * FROM users ORDER BY original_username COLLATE NOCASE")
+            .fetch_all(&self.pool)
+            .await
     }
 
     /// Only accounts with a mapping to this server can contribute sightings.
     pub(crate) async fn mapped_users(
         &self,
-        server: crate::domain::ids::ServerId,
+        server: ServerId,
     ) -> Result<Vec<LocalUser>, sqlx::Error> {
-        sqlx::query_as("SELECT u.id, u.original_username, u.original_password_hash, u.local_credential_kind, u.created_at, u.updated_at
-            FROM users u JOIN server_mappings m ON m.user_id = u.id
-            WHERE m.server_id = ? ORDER BY u.original_username COLLATE NOCASE")
-            .bind(server.as_i64()).fetch_all(&self.pool).await
+        sqlx::query_as(
+            "SELECT u.* FROM users u JOIN server_mappings m ON m.user_id = u.id
+             WHERE m.server_id = ? ORDER BY u.original_username COLLATE NOCASE",
+        )
+        .bind(server.as_i64())
+        .fetch_all(&self.pool)
+        .await
     }
 
     /// Users an administrator chose to show as profile tiles on client login screens.
     pub(crate) async fn list_login_screen_users(&self) -> Result<Vec<LocalUser>, sqlx::Error> {
-        let mut users = sqlx::query_as::<_, LocalUser>(
-            r#"
-            SELECT id, original_username, original_password_hash,
-                   local_credential_kind, created_at, updated_at
-            FROM users
-            WHERE show_on_login_screen
-            ORDER BY original_username COLLATE NOCASE
-            "#,
+        let mut users: Vec<LocalUser> = sqlx::query_as(
+            "SELECT * FROM users WHERE show_on_login_screen
+             ORDER BY original_username COLLATE NOCASE",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -370,13 +284,12 @@ impl UserAuthorizationService {
         Ok(res.rows_affected() > 0)
     }
 
-    /// Update user password and re-encrypt server mappings
+    /// Returns false if `old_password` is not the user's password (any more).
     pub(crate) async fn update_user_password(
         &self,
         user_id: &str,
         old_password: &Password,
         new_password: &Password,
-        admin_password: &Password,
     ) -> Result<bool, sqlx::Error> {
         // Verification in the UI may predate slow backend validation. Capture
         // and verify a fresh credential here, then compare it atomically when
@@ -387,163 +300,66 @@ impl UserAuthorizationService {
         if !user.local_credential.verify_async(old_password).await? {
             return Ok(false);
         }
-        let local_credential = LocalCredential::from_password(new_password).await?;
-        self.update_user_password_if_current(&user, old_password, &local_credential, admin_password)
+        let credential = LocalCredential::from_password(new_password).await?;
+        self.replace_credential(&user, old_password, &credential)
             .await
     }
 
-    pub(super) async fn update_user_password_if_current(
+    /// Unless another writer replaced the credential of `user` meanwhile.
+    pub(super) async fn replace_credential(
         &self,
-        expected_user: &LocalUser,
+        user: &LocalUser,
         old_password: &Password,
-        local_credential: &LocalCredential,
-        admin_password: &Password,
+        credential: &LocalCredential,
     ) -> Result<bool, sqlx::Error> {
         let _changed = super::AuthChange;
-        let user_id = &expected_user.id;
-        let prior_key = expected_user.local_credential.mapping_key();
         let mut transaction = self.pool.begin().await?;
-
-        // 1. Update user password hash
-        let now = chrono::Utc::now();
-
-        let res = sqlx::query(
-            r#"
-            UPDATE users
-            SET original_password_hash = ?, local_credential_kind = ?, updated_at = ?
-            WHERE id = ? AND original_password_hash = ? AND local_credential_kind = ?
-            "#,
+        let updated = sqlx::query(
+            "UPDATE users
+             SET original_password_hash = ?, local_credential_kind = ?, updated_at = ?
+             WHERE id = ? AND original_password_hash = ? AND local_credential_kind = ?",
         )
-        .bind(local_credential.stored_hash())
-        .bind(local_credential.kind())
-        .bind(now)
-        .bind(user_id)
-        .bind(expected_user.local_credential.stored_hash())
-        .bind(expected_user.local_credential.kind())
+        .bind(credential.stored_hash())
+        .bind(credential.kind())
+        .bind(chrono::Utc::now())
+        .bind(&user.id)
+        .bind(user.local_credential.stored_hash())
+        .bind(user.local_credential.kind())
         .execute(&mut *transaction)
         .await?;
-
-        if res.rows_affected() == 0 {
+        if updated.rows_affected() == 0 {
             return Ok(false);
         }
-
-        // 2. Re-encrypt all server mappings
-        let mappings = sqlx::query_as::<_, ServerMapping>(
-            r#"
-            SELECT id, user_id, server_id, server_url, mapped_username, mapped_password, auth_method, backend_user_id, encrypted_token, credential_format, created_at, updated_at
-            FROM server_mappings
-            WHERE user_id = ?
-            "#,
+        // Old mappings may be readable only with the password that goes away.
+        let mappings: Vec<ServerMapping> = sqlx::query_as(
+            "SELECT * FROM server_mappings WHERE user_id = ? AND credential_format = 'legacy'",
         )
-        .bind(user_id)
+        .bind(&user.id)
         .fetch_all(&mut *transaction)
         .await?;
-
-        let old_password_hash: HashedPassword = old_password.into();
-        let admin_password_hash = admin_password.into();
-
         for mapping in mappings {
-            if mapping.credential_format == CredentialFormat::SessionV1 {
-                // No credential re-keying is needed for a local password change.
-                continue;
+            let saved = self.decrypt_mapping(user, &mapping, Some(old_password))?;
+            if !saved.certain {
+                return Err(sqlx::Error::Protocol(format!(
+                    "Ambiguous legacy mapping {}; reconnect before changing password",
+                    mapping.id
+                )));
             }
-            if let MappingAuth::QuickConnect { token, .. } = &mapping.auth {
-                let plaintext = decrypt_password(token, &admin_password_hash)
-                    .or_else(|_| decrypt_password(token, &prior_key))
-                    .or_else(|_| decrypt_password(token, &old_password_hash))
-                    .map_err(|_| {
-                        sqlx::Error::Protocol(format!(
-                            "Unable to decrypt legacy token for mapping {}",
-                            mapping.id
-                        ))
-                    })?;
-                let (encrypted, format) = if let Some(key) = &self.mapping_key {
-                    (key.encrypt(&plaintext), CredentialFormat::SessionV1)
-                } else {
-                    (
-                        encrypt_password(&plaintext, &local_credential.mapping_key()),
-                        CredentialFormat::Legacy,
-                    )
-                };
-                let encrypted = encrypted.map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
-                sqlx::query("UPDATE server_mappings SET encrypted_token = ?, credential_format = ?, updated_at = ? WHERE id = ?")
-                    .bind(encrypted.as_str()).bind(format.as_str()).bind(now).bind(mapping.id)
-                    .execute(&mut *transaction).await?;
-                continue;
-            }
-            // Decrypt with old credentials
-            if let MappingAuth::Password { password, .. } = &mapping.auth {
-                if !is_legacy_plaintext(password)
-                    && decrypt_password(password, &prior_key).is_err()
-                    && decrypt_password(password, &admin_password_hash).is_err()
-                    && decrypt_password_with_key_material(password, old_password.as_str()).is_err()
-                    && decrypt_password_with_key_material(password, admin_password.as_str())
-                        .is_err()
-                {
-                    return Err(sqlx::Error::Protocol(format!(
-                        "Ambiguous legacy mapping {}; reconnect before changing password",
-                        mapping.id
-                    )));
-                }
-            }
-            let decrypted_password = self
-                .decrypt_server_mapping_password(
-                    &mapping,
-                    &prior_key,
-                    &admin_password_hash,
-                    Some(old_password),
-                    Some(admin_password),
-                )
-                .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
-
-            // Encrypt with new password
-            let (new_encrypted_password, format) = if let Some(key) = &self.mapping_key {
-                (
-                    key.encrypt(&decrypted_password),
-                    CredentialFormat::SessionV1,
-                )
-            } else {
-                (
-                    encrypt_password(&decrypted_password, &local_credential.mapping_key()),
-                    CredentialFormat::Legacy,
-                )
-            };
-            let new_encrypted_password =
-                new_encrypted_password.map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
-
-            // Update mapping in DB
-            sqlx::query(
-                r#"
-                UPDATE server_mappings
-                SET mapped_password = ?, credential_format = ?, updated_at = ?
-                WHERE id = ?
-                "#,
-            )
-            .bind(new_encrypted_password)
-            .bind(format.as_str())
-            .bind(now)
-            .bind(mapping.id)
-            .execute(&mut *transaction)
-            .await?;
+            self.upgrade_mapping(&mut *transaction, &mapping, &saved.secret)
+                .await?;
         }
-
         transaction.commit().await?;
-
         Ok(true)
     }
 
-    /// Verify user password
     pub(crate) async fn verify_user_password(
         &self,
         user_id: &str,
         password: &Password,
     ) -> Result<bool, sqlx::Error> {
-        let user = self.get_user_by_id(user_id).await?;
-
-        if let Some(user) = user {
-            user.local_credential.verify_async(password).await
-        } else {
-            Ok(false)
+        match self.get_user_by_id(user_id).await? {
+            Some(user) => user.local_credential.verify_async(password).await,
+            None => Ok(false),
         }
     }
 }

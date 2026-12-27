@@ -4,11 +4,11 @@ use axum::{extract::State, response::IntoResponse};
 use tracing::info;
 
 use crate::{
-    http::{
-        assets::{JellyfinUiVersion, JELLYFIN_UI_VERSION},
-        state::AdapterPaths,
+    handlers::system::{JellyfinUiVersion, JELLYFIN_UI_VERSION},
+    ui::{
+        auth::{AuthenticatedUser, UserRole},
+        state::ManagementState,
     },
-    ui::auth::{AuthenticatedUser, UserRole},
 };
 
 /// Short commit hash set by `build.rs`; absent when built without git metadata.
@@ -21,7 +21,7 @@ pub(crate) struct UserIndexTemplate {
     pub(crate) build_hash: Option<&'static str>,
     pub(crate) ui_route: String,
     pub(crate) root: Option<String>,
-    pub(crate) jellyfin_ui_version: Option<JellyfinUiVersion>,
+    pub(crate) jellyfin_ui_version: Option<&'static JellyfinUiVersion>,
 }
 
 #[derive(Template)]
@@ -31,21 +31,21 @@ pub(crate) struct AdminIndexTemplate {
     pub(crate) build_hash: Option<&'static str>,
     pub(crate) ui_route: String,
     pub(crate) root: Option<String>,
-    pub(crate) jellyfin_ui_version: Option<JellyfinUiVersion>,
+    pub(crate) jellyfin_ui_version: Option<&'static JellyfinUiVersion>,
 }
 
 /// Root/home page
 pub(crate) async fn index(
-    State(state): State<AdapterPaths>,
+    State(state): State<ManagementState>,
     AuthenticatedUser(user): AuthenticatedUser,
 ) -> impl IntoResponse {
     if user.role == UserRole::User {
         let template = UserIndexTemplate {
             version: Some(env!("CARGO_PKG_VERSION").to_string()),
             build_hash: BUILD_HASH,
-            ui_route: state.ui_route(),
-            root: state.url_prefix(),
-            jellyfin_ui_version: JELLYFIN_UI_VERSION.clone(),
+            ui_route: state.paths.ui_route(),
+            root: state.paths.url_prefix(),
+            jellyfin_ui_version: JELLYFIN_UI_VERSION.as_ref(),
         };
 
         crate::ui::render(template)
@@ -54,9 +54,9 @@ pub(crate) async fn index(
         let template = AdminIndexTemplate {
             version: Some(env!("CARGO_PKG_VERSION").to_string()),
             build_hash: BUILD_HASH,
-            ui_route: state.ui_route(),
-            root: state.url_prefix(),
-            jellyfin_ui_version: JELLYFIN_UI_VERSION.clone(),
+            ui_route: state.paths.ui_route(),
+            root: state.paths.url_prefix(),
+            jellyfin_ui_version: JELLYFIN_UI_VERSION.as_ref(),
         };
 
         crate::ui::render(template)

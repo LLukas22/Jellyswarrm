@@ -28,7 +28,6 @@
 
 # Docker files
 docker-compose.yml
-Dockerfile.alpine
 
 # Static assets (will be rebuilt)
 /crates/jellyswarrm-proxy/static

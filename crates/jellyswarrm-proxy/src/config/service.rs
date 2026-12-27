@@ -3,16 +3,22 @@ use std::sync::Arc;
 
 use tokio::sync::RwLock;
 
-use super::AppConfig;
+use super::{AppConfig, SessionKey};
 
 /// Settings supported by the administrative edit operation. Listener, routing,
 /// transport and encryption settings are intentionally not part of this input.
+/// Browsers omit unchecked checkboxes, so a missing flag is off.
+#[derive(serde::Deserialize)]
 pub(crate) struct SettingsUpdate {
     pub(crate) public_address: String,
     pub(crate) server_name: String,
+    #[serde(default)]
     pub(crate) include_server_name_in_media: bool,
+    #[serde(default)]
     pub(crate) auto_create_users_on_login: bool,
+    #[serde(default)]
     pub(crate) deduplicate_media: bool,
+    #[serde(default)]
     pub(crate) prefer_best_version: bool,
 }
 
@@ -118,7 +124,7 @@ impl ConfigurationService {
 
     async fn reload_with(
         &self,
-        load: impl FnOnce(&[u8]) -> anyhow::Result<AppConfig> + Send + 'static,
+        load: impl FnOnce(&SessionKey) -> anyhow::Result<AppConfig> + Send + 'static,
     ) -> Result<(), ConfigurationError> {
         let writer = self.writers.clone().lock_owned().await;
         let previous = self.current.read().await.clone();
@@ -132,9 +138,7 @@ impl ConfigurationService {
             if previous.startup_config() != next.startup_config() {
                 return Err(ConfigurationError::StartupChanged);
             }
-            current
-                .blocking_write()
-                .publish_runtime_settings(next.runtime_settings());
+            *current.blocking_write() = next;
             Ok(())
         })
         .await
@@ -366,7 +370,7 @@ mod tests {
         service
             .reload_with(move |key| {
                 let mut next = initial.clone();
-                assert_eq!(key, initial.session_key);
+                assert_eq!(*key, initial.session_key);
                 next.server_name = "Reloaded".into();
                 Ok(next)
             })

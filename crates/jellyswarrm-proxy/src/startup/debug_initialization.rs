@@ -1,8 +1,9 @@
 //! Initialize configured debug users and backend mappings in debug builds only.
 use crate::{
-    auth::service::UserAuthorizationService, config::DebugUser, domain::ids::ServerId,
+    auth::service::UserAuthorizationService, config::DebugUser,
     servers::storage::ServerStorageService,
 };
+use jellyswarrm_media::ServerId;
 
 pub(crate) async fn initialize_debug_user(
     config: &DebugUser,
@@ -13,7 +14,6 @@ pub(crate) async fn initialize_debug_user(
     let user = user_authorization
         .get_or_create_user(&config.username, &config.password)
         .await?;
-    let encryption_key = user.local_credential.mapping_key();
 
     for server_id in server_ids {
         let server = server_storage
@@ -21,13 +21,7 @@ pub(crate) async fn initialize_debug_user(
             .await?
             .ok_or(sqlx::Error::RowNotFound)?;
         user_authorization
-            .add_server_mapping(
-                &user.id,
-                &server,
-                &config.username,
-                &config.password,
-                Some(&encryption_key),
-            )
+            .add_server_mapping(&user.id, &server, &config.username, &config.password)
             .await?;
     }
 
@@ -36,6 +30,8 @@ pub(crate) async fn initialize_debug_user(
 
 #[cfg(test)]
 mod tests {
+    use sqlx::SqlitePool;
+
     use crate::{
         auth::service::UserAuthorizationService,
         config::{DebugUser, MediaStreamingMode},
@@ -43,14 +39,13 @@ mod tests {
         persistence::MIGRATOR,
         servers::storage::ServerStorageService,
     };
-    use sqlx::SqlitePool;
 
     use super::initialize_debug_user;
 
     async fn setup() -> (
         UserAuthorizationService,
         ServerStorageService,
-        Vec<crate::domain::ids::ServerId>,
+        Vec<jellyswarrm_media::ServerId>,
     ) {
         let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
         MIGRATOR.run(&pool).await.unwrap();
@@ -101,16 +96,8 @@ mod tests {
         let mapped_passwords = mappings
             .iter()
             .map(|mapping| {
-                user_authorization
-                    .decrypt_server_mapping_password(
-                        mapping,
-                        &user.local_credential.mapping_key(),
-                        &user.local_credential.mapping_key(),
-                        None,
-                        None,
-                    )
-                    .unwrap()
-                    .into_inner()
+                let saved = user_authorization.decrypt_mapping(&user, mapping, None);
+                saved.unwrap().secret.into_inner()
             })
             .collect::<Vec<_>>();
 

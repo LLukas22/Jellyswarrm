@@ -6,4 +6,4 @@ and send commands to members through the shared client-session connections.
 
 Client identity, WebSockets and delivery are shared with remote control in the
 [client sessions module](../client_sessions/README.md). The HTTP handlers are in
-[`http/syncplay.rs`](../http/syncplay.rs).
+[`handlers/syncplay.rs`](../handlers/syncplay.rs).

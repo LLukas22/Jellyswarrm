@@ -9,7 +9,7 @@ const root = path.resolve(__dirname, '..');
 const requireUi = createRequire(path.join(root, 'ui/package.json'));
 const ts = requireUi('typescript');
 const sdkRoot = path.join(root, 'ui/node_modules/@jellyfin/sdk/lib/generated-client/api');
-const output = path.join(root, 'crates/jellyswarrm-proxy/src/http_tests/client_routes.json');
+const output = path.join(root, 'crates/jellyswarrm-proxy/tests/http/client_routes.json');
 function walk(node, visit) { visit(node); ts.forEachChild(node, child => walk(child, visit)); }
 function parse(name, text) { return ts.createSourceFile(name, text, ts.ScriptTarget.Latest, true, name.endsWith('.tsx') ? ts.ScriptKind.TSX : name.endsWith('.js') ? ts.ScriptKind.JSX : ts.ScriptKind.TS); }
 function literal(node) { return node && (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) ? node.text : undefined; }
