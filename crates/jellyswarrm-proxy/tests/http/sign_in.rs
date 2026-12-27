@@ -153,10 +153,10 @@ async fn until_both_bound(f: &Fixture, user: &LocalUser, browse: bool) {
 async fn slow_server_delays_sign_in_only_by_the_grace_period_and_joins_when_it_answers() {
     let f = Fixture::new().await;
     answer_logins(&f.upstreams[0], |_| (200, NOW)).await;
-    let slow = answer_logins(&f.upstreams[1], |_| (200, SLOW)).await;
+    let slow = answer_logins(&f.upstreams[1], |_| (200, HANGING)).await;
 
     let (user, elapsed) = sign_in(&f, "new-tv").await;
-    assert!(elapsed < SLOW, "waited {elapsed:?}");
+    assert!(elapsed < HANGING, "waited {elapsed:?}");
     assert_eq!(bound(&f, &user).await, [0]);
     until_both_bound(&f, &user, false).await;
     assert_eq!(slow.count(), 1);
@@ -267,10 +267,10 @@ async fn a_wrong_local_password_never_reaches_a_server() {
 async fn first_sign_in_maps_a_slow_server_when_it_answers() {
     let f = Fixture::new().await;
     answer_logins(&f.upstreams[0], |_| (200, NOW)).await;
-    answer_logins(&f.upstreams[1], |_| (200, SLOW)).await;
+    answer_logins(&f.upstreams[1], |_| (200, HANGING)).await;
     let (response, elapsed) = try_sign_in(&f, "carol", "new-tv").await;
     assert_eq!(response.status(), StatusCode::OK);
-    assert!(elapsed < SLOW, "waited {elapsed:?}");
+    assert!(elapsed < HANGING, "waited {elapsed:?}");
     let service = &f.state.user_authorization;
     let carol = service
         .get_user_by_username("carol")
