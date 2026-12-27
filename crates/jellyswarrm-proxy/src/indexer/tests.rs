@@ -2464,7 +2464,8 @@ async fn a_change_does_not_write_the_library_to_disk_again() {
 #[tokio::test]
 async fn the_new_ids_of_several_pages_are_written_together() {
     let many = |jellyfin: &mut Jellyfin| {
-        for n in 1000..2200 {
+        // The years have IDs as well.
+        for n in 3000..4200 {
             jellyfin.save(MOVIES, n, "Movie", &format!("Film {n}"), json!({}));
         }
     };
@@ -2476,7 +2477,7 @@ async fn the_new_ids_of_several_pages_are_written_together() {
     let writes = "SELECT COUNT(*), COUNT(DISTINCT created_at) FROM media_mappings
         WHERE original_media_id BETWEEN ? AND ?";
     let writes = sqlx::query_as::<_, (i64, i64)>(writes);
-    let writes = writes.bind(id(1000)).bind(id(2199)).fetch_one(&world.pool);
+    let writes = writes.bind(id(3000)).bind(id(4199)).fetch_one(&world.pool);
     assert_eq!(writes.await.unwrap(), (1200, 1));
 }
 
