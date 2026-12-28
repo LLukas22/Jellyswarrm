@@ -25,9 +25,9 @@ use crate::{
         service::{LocalCredential, LocalUser, ServerMapping},
         UserAuthorizationService,
     },
-    domain::security::Password,
+    domain::{security::Password, user_id::UserId},
     error::ApplicationError,
-    libraries::{service::normalize_library_id, view_preferences::ViewPreferences},
+    libraries::view_preferences::ViewPreferences,
     protocol::{
         authorization::Authorization,
         body::{payload_from_request, set_json_body},
@@ -130,10 +130,9 @@ pub(crate) async fn update_configuration(
         .path_segments()
         .and_then(|segments| segments.rev().nth(1));
     let path_user = path_user.filter(|segment| !segment.eq_ignore_ascii_case("Users"));
-    let user_id = user.id.to_string();
-    let expected = normalize_library_id(&user_id);
-    if path_user.is_some_and(|id| normalize_library_id(id) != expected)
-        || query_values(url, "UserId").any(|id| normalize_library_id(&id) != expected)
+    let user_id = user.id.clone();
+    if path_user.is_some_and(|id| UserId::from(id) != user_id)
+        || query_values(url, "UserId").any(|id| UserId::new(id) != user_id)
     {
         return Err(ApplicationError::AccessDenied);
     }
@@ -153,7 +152,7 @@ pub(crate) async fn update_configuration(
         let mut profile = reqwest::Request::new(Method::GET, url.clone());
         normalize_user_path(&mut profile, &user.id);
         let profile = state.translation.to_backend(&target, &profile).await?;
-        let profile = execute_json_request::<Value>(&state.reqwest_client, profile).await?;
+        let profile = execute_json_request(&state.reqwest_client, profile).await?;
         ViewPreferences::preserve_upstream(&mut configuration, profile);
         set_json_body(&mut input.http, &configuration)?;
         super::forward::relay(&state, input).await?.map(Body::from)

@@ -252,18 +252,19 @@ async fn home_preferences_contract(scenario: Scenario) {
         json!([ids[4]])
     );
     fresh_tv.token = login["AccessToken"].as_str().map(str::to_owned);
-    let views: Value = http
-        .get(format!("{}/UserViews", f.url))
-        .header("Authorization", fresh_tv.to_header_value())
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(view_ids(&views), &ids[..4]);
+    let tv_views = async || {
+        http.get(format!("{}/UserViews", f.url))
+            .header("Authorization", fresh_tv.to_header_value())
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    assert_eq!(view_ids(&tv_views().await), &ids[..4]);
 
     let save = f
         .request(post.clone(), "/Users/Configuration", &f.user, "web")
@@ -273,6 +274,9 @@ async fn home_preferences_contract(scenario: Scenario) {
         .unwrap();
     assert_eq!(save.status(), StatusCode::NO_CONTENT);
     assert_eq!(view_ids(&read_views("/UserViews").await), ids);
+
+    // The already signed-in TV must see the web save on its very next request.
+    assert_eq!(view_ids(&tv_views().await), ids);
 
     let denied = f
         .request(post, &configuration, &f.other, "other")

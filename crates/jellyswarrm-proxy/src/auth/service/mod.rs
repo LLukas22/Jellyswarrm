@@ -7,7 +7,9 @@ use crate::{
     domain::security::{
         generate_token, EncryptedPassword, EncryptionError, EncryptionKey, HashedPassword, Password,
     },
-    persistence::epochs::EpochCache,
+    domain::user_id::UserId,
+    libraries::view_preferences::ViewPreferences,
+    persistence::epochs::{self, EpochCache},
     protocol::{
         authorization::Authorization,
         caller::{normalize_device, Device},
@@ -49,6 +51,7 @@ impl Drop for AuthChange {
     }
 }
 
+const PREFERENCE_DOMAINS: &[&epochs::Epoch] = &[&epochs::VIEW_PREFERENCES, &epochs::AUTH];
 const AUTH_DOMAINS: &[&crate::persistence::epochs::Epoch] = &[&crate::persistence::epochs::AUTH];
 const SESSION_DOMAINS: &[&crate::persistence::epochs::Epoch] = &[
     &crate::persistence::epochs::AUTH,
@@ -84,9 +87,10 @@ pub(crate) struct SessionBinding {
     pub(crate) updated_at: chrono::DateTime<chrono::Utc>,
 }
 
-/// Lookups every authenticated request makes, until an auth write.
+/// Shared account lookups, invalidated when their source tables change.
 #[derive(Clone, Debug)]
 struct AuthCaches {
+    view_preferences: EpochCache<UserId, Option<std::sync::Arc<ViewPreferences>>>,
     credentials: EpochCache<[u8; 32], Option<CachedCredential>>,
     sessions: EpochCache<(String, Option<i64>), CachedSessions>,
     mapped_servers: EpochCache<String, std::sync::Arc<[Server]>>,
@@ -97,6 +101,8 @@ impl Default for AuthCaches {
     fn default() -> Self {
         const IDLE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
         Self {
+            // Deleting a user also removes their preferences via ON DELETE CASCADE.
+            view_preferences: EpochCache::new(PREFERENCE_DOMAINS, 10_000, IDLE),
             credentials: EpochCache::new(AUTH_DOMAINS, 20_000, IDLE),
             sessions: EpochCache::new(SESSION_DOMAINS, 20_000, IDLE),
             mapped_servers: EpochCache::new(SESSION_DOMAINS, 10_000, IDLE),

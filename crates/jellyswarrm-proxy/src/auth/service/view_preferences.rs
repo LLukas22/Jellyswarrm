@@ -1,14 +1,16 @@
-//! Home-view preferences belong to the proxy account and are read uncached.
+//! Home-view preferences shared by all devices on a proxy account.
+use std::sync::Arc;
+
 use sqlx::types::Json;
 
-use crate::{libraries::view_preferences::ViewPreferences, protocol::models::User};
+use crate::protocol::models::User;
 
-use super::UserAuthorizationService;
+use super::{epochs, UserAuthorizationService, UserId, ViewPreferences};
 
 impl UserAuthorizationService {
     pub(crate) async fn personalize_profile(
         &self,
-        user_id: &str,
+        user_id: &UserId,
         profile: &mut User,
     ) -> Result<(), sqlx::Error> {
         if let Some(preferences) = self.view_preferences(user_id).await? {
@@ -19,24 +21,26 @@ impl UserAuthorizationService {
 
     pub(crate) async fn view_preferences(
         &self,
-        user_id: &str,
-    ) -> Result<Option<ViewPreferences>, sqlx::Error> {
-        type Ids = Option<Json<Vec<String>>>;
-        let row: Option<(Ids, Ids)> = sqlx::query_as(
-            "SELECT ordered_views, my_media_excludes FROM library_view_preferences WHERE user_id = ?",
-        )
-        .bind(user_id)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row.map(|(order, excluded)| ViewPreferences {
-            ordered_views: order.map(|Json(ids)| ids),
-            my_media_excludes: excluded.map(|Json(ids)| ids),
-        }))
+        user_id: &UserId,
+    ) -> Result<Option<Arc<ViewPreferences>>, sqlx::Error> {
+        self.caches
+            .view_preferences
+            .get_or_load(user_id.clone(), async {
+                sqlx::query_as(
+                    "SELECT ordered_views, my_media_excludes
+                     FROM library_view_preferences WHERE user_id = ?",
+                )
+                .bind(user_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map(|row| row.map(Arc::new))
+            })
+            .await
     }
 
     pub(crate) async fn save_view_preferences(
         &self,
-        user_id: &str,
+        user_id: &UserId,
         preferences: ViewPreferences,
     ) -> Result<(), sqlx::Error> {
         sqlx::query(
@@ -51,6 +55,7 @@ impl UserAuthorizationService {
         .bind(preferences.my_media_excludes.map(Json))
         .execute(&self.pool)
         .await?;
+        epochs::VIEW_PREFERENCES.bump();
         Ok(())
     }
 }

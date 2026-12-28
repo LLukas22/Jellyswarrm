@@ -7,17 +7,39 @@ use serde_json::{Map, Value};
 use super::service::normalize_library_id;
 use crate::protocol::models::User;
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, sqlx::FromRow)]
 #[serde(rename_all = "PascalCase")]
 pub(crate) struct ViewPreferences {
+    #[sqlx(json(nullable))]
     pub(crate) ordered_views: Option<Vec<String>>,
+    #[sqlx(json(nullable))]
     pub(crate) my_media_excludes: Option<Vec<String>>,
 }
 
-fn preference_key(key: &str) -> Option<&'static str> {
-    ["OrderedViews", "MyMediaExcludes"]
-        .into_iter()
-        .find(|field| field.eq_ignore_ascii_case(key))
+/// Move only the two fields owned by the proxy, accepting any Jellyfin casing.
+fn move_fields(from: &mut Map<String, Value>, to: &mut Map<String, Value>) {
+    from.retain(|key, value| {
+        let Some(field) = ["OrderedViews", "MyMediaExcludes"]
+            .into_iter()
+            .find(|field| field.eq_ignore_ascii_case(key))
+        else {
+            return true;
+        };
+        to.insert(field.into(), value.take());
+        false
+    });
+}
+
+fn configuration_fields(profile: &mut HashMap<String, Value>) -> Option<&mut Map<String, Value>> {
+    let key = profile
+        .keys()
+        .find(|key| key.eq_ignore_ascii_case("Configuration"))
+        .cloned()
+        .unwrap_or_else(|| "Configuration".into());
+    profile
+        .entry(key)
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
 }
 
 impl ViewPreferences {
@@ -25,14 +47,7 @@ impl ViewPreferences {
         configuration: &mut Map<String, Value>,
     ) -> Result<Self, serde_json::Error> {
         let mut preferences = Map::new();
-        configuration.retain(|key, value| {
-            if let Some(field) = preference_key(key) {
-                preferences.insert(field.into(), value.take());
-                false
-            } else {
-                true
-            }
-        });
+        move_fields(configuration, &mut preferences);
         serde_json::from_value(Value::Object(preferences))
     }
 
@@ -42,35 +57,17 @@ impl ViewPreferences {
 
     /// A configuration update replaces the upstream configuration. Keep the
     /// backend's own IDs for the fields handled locally by the proxy.
-    pub(crate) fn preserve_upstream(configuration: &mut Map<String, Value>, mut upstream: Value) {
-        let Value::Object(profile) = &mut upstream else {
-            return;
-        };
-        let preferences = profile
-            .iter_mut()
-            .find(|(key, _)| key.eq_ignore_ascii_case("Configuration"))
-            .and_then(|(_, value)| value.as_object_mut());
-        if let Some(preferences) = preferences {
-            for (key, value) in preferences {
-                if let Some(field) = preference_key(key) {
-                    configuration.insert(field.into(), value.take());
-                }
-            }
+    pub(crate) fn preserve_upstream(
+        configuration: &mut Map<String, Value>,
+        mut profile: HashMap<String, Value>,
+    ) {
+        if let Some(config) = configuration_fields(&mut profile) {
+            move_fields(config, configuration);
         }
     }
 
     pub(crate) fn apply_to_profile(&self, user: &mut User) {
-        let key = user
-            .extra
-            .keys()
-            .find(|key| key.eq_ignore_ascii_case("Configuration"))
-            .cloned()
-            .unwrap_or_else(|| "Configuration".to_owned());
-        let config = user
-            .extra
-            .entry(key)
-            .or_insert_with(|| serde_json::json!({}));
-        let Some(config) = config.as_object_mut() else {
+        let Some(config) = configuration_fields(&mut user.extra) else {
             return;
         };
         for (field, ids) in [

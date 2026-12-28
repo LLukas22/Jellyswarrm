@@ -31,6 +31,8 @@ impl Epoch {
 
 /// Users, client logins, API keys, backend sessions and server mappings.
 pub(crate) static AUTH: Epoch = Epoch::new();
+/// Home screen library order and visibility for proxy accounts.
+pub(crate) static VIEW_PREFERENCES: Epoch = Epoch::new();
 /// The server registry. Deleting a server also deletes its media mappings,
 /// version memberships and library members.
 pub(crate) static SERVERS: Epoch = Epoch::new();

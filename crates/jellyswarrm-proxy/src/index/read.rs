@@ -349,15 +349,18 @@ pub(crate) async fn get_user_views(
         .is_some_and(|value| value.eq_ignore_ascii_case("true"));
     remove_query(url, &["StartIndex", "Limit"]);
     let mut result = get_catalog(state, request).await?.into_json()?;
-    if let Some(items) = result.as_array_mut() {
-        preferences.apply(items, include_hidden);
-        *items = pagination.apply(std::mem::take(items));
-    } else if let Some(items) = result.get_mut("Items").and_then(Value::as_array_mut) {
+    let items = match &mut result {
+        Value::Array(items) => Some(items),
+        object => object.get_mut("Items").and_then(Value::as_array_mut),
+    };
+    if let Some(items) = items {
         preferences.apply(items, include_hidden);
         let count = items.len();
         *items = pagination.apply(std::mem::take(items));
-        result["TotalRecordCount"] = count.into();
-        result["StartIndex"] = pagination.start_index.into();
+        if result.is_object() {
+            result["TotalRecordCount"] = count.into();
+            result["StartIndex"] = pagination.start_index.into();
+        }
     }
     Ok(result.into())
 }
