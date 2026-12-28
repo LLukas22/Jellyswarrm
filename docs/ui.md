@@ -143,7 +143,7 @@ To link an existing Jellyfin account to a local user:
 3. Review the selection and enter the Jellyfin password. Leave it blank for a passwordless account.
 4. Select **Add** to validate and save the mapping. Browsing and choosing accounts alone make no changes.
 
-Users can also link their own accounts from **Connected Servers** in the Jellyswarrm UI. For an available server, choose **Connect**, then select **Password** or **Quick Connect** in the dialog. Quick Connect displays a code to approve in an already signed-in Jellyfin client on that *backend* server, where Quick Connect must be enabled. The code is temporary. Jellyswarrm saves the resulting backend access token for future logins. If the token is revoked, choose **Reconnect** on the connected server and select either sign-in method. Expired codes or connection errors can be retried from the dialog. Jellyfin does not provide a refresh token for this flow.
+Users can also link their own accounts from **Connected Servers** in the Jellyswarrm UI. For an available server, choose **Connect**, then select **Password** or **Quick Connect** in the dialog. Quick Connect displays a code to approve in an already signed-in Jellyfin client on that *backend* server, where Quick Connect must be enabled. The code is temporary; Jellyswarrm saves the resulting backend access token for future logins. If the token is revoked, choose **Reconnect** on the connected server and select either sign-in method. Expired codes or connection errors can be retried from the dialog. Jellyfin does not provide a refresh token for this flow.
 
 Mapping credentials and backend tokens in per-client authorization sessions are encrypted using separate purpose-specific keys derived from the persistent `session_key` in `jellyswarrm.toml`. Back up that configuration file together with the database: losing or changing `session_key` makes encrypted mappings and sessions unreadable. Existing session tokens are encrypted on startup; existing mappings are upgraded when they can be decrypted, or after successful backend authentication if a legacy plaintext password resembles encrypted data. New local user passwords are stored with salted Argon2id hashes. Existing SHA-256 login hashes are upgraded after a successful login, once their legacy mappings have been safely re-encrypted. The admin password is still held in the administrator's configuration: protect that file and check permissions on existing installations (newly saved files use owner-only permissions on Unix).
 
@@ -153,11 +153,11 @@ Login-time migration also supports legacy mappings encrypted with the original r
 
 ### A newly linked server is missing from a player
 
-An online server still needs a mapping for this user. Signed-in players can pick up a new mapping without signing in again. If you still see only the original libraries, check these in order.
+An online server still needs a mapping for each user.
 
-1. As the affected user, open **Servers** in Jellyswarrm. Under **Your Connected Servers**, look for a checkmark and the expected Jellyfin username. If the server is under **Available Servers**, select **Connect**. If Jellyfin rejected the saved credentials, use **Reconnect**.
-2. Open **Media** and check each server’s libraries under **My Media**. If a library is missing there, verify that the linked account can see it directly in Jellyfin. [Automatic grouping](#browsing-and-refreshing-libraries) can combine matching libraries into one tile in a player.
-3. Give Jellyswarrm time to read the new server’s libraries. The bundled web client refreshes Home when connected over WebSocket. On a TV, try closing and reopening the app to refresh the library list. If only that player still shows the old list, sign out of Jellyswarrm on that device and sign back in.
+1. Open **Servers** as the affected user. Under **Your Connected Servers**, look for a checkmark beside the expected Jellyfin username. For **Available Servers**, choose **Connect**. If Jellyfin rejected the saved credentials, choose **Reconnect**.
+2. Check **Media** → **My Media**. If a library is missing, verify access directly in Jellyfin. [Automatic grouping](#browsing-and-refreshing-libraries) can combine matching libraries in a player.
+3. Once Jellyswarrm reads the libraries, the bundled web client refreshes Home over an active WebSocket. On a TV, reopen the app. If needed, sign out and back in on that device.
 
 ### Removing Users or Mappings
 
