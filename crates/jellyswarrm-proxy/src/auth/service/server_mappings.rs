@@ -26,7 +26,7 @@ impl UserAuthorizationService {
     }
 
     /// Whether `mapping` already signs in with this name and password.
-    pub(super) fn uses_password(
+    pub(crate) fn uses_password(
         &self,
         user: &LocalUser,
         mapping: &ServerMapping,
@@ -39,6 +39,65 @@ impl UserAuthorizationService {
         let saved = self.decrypt_mapping(user, mapping, None);
         name.trim().eq_ignore_ascii_case(username.trim())
             && saved.is_ok_and(|saved| saved.secret == *password)
+    }
+
+    /// Everybody's mappings that sign in to a server with this name and password.
+    pub(crate) async fn mappings_with_password(
+        &self,
+        server: ServerId,
+        username: &str,
+        password: &Password,
+    ) -> Result<Vec<ServerMapping>, sqlx::Error> {
+        let mut found = Vec::new();
+        for mapping in self.mappings_on(server).await? {
+            let Some(user) = self.get_user_by_id(&mapping.user_id).await? else {
+                continue;
+            };
+            if self.uses_password(&user, &mapping, username, password) {
+                found.push(self.upgraded(mapping, None).await?);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Save the password that a backend account has now. Its sessions end, like
+    /// Jellyfin ended them. Mappings that another writer changed since they were
+    /// read stay as they are.
+    pub(crate) async fn save_backend_password(
+        &self,
+        mappings: &[ServerMapping],
+        password: &Password,
+    ) -> Result<(), sqlx::Error> {
+        let changed = super::AuthChange;
+        let mut tx = self.pool.begin().await?;
+        for mapping in mappings {
+            let updated = sqlx::query(
+                "UPDATE server_mappings
+                 SET mapped_password = ?, credential_format = 'session_v1', updated_at = ?
+                 WHERE id = ? AND auth_method = 'password' AND mapped_password = ?",
+            )
+            .bind(self.mapping_key.encrypt(password)?)
+            .bind(chrono::Utc::now())
+            .bind(mapping.id)
+            .bind(mapping.auth.secret())
+            .execute(&mut *tx)
+            .await?;
+            if updated.rows_affected() > 0 {
+                sqlx::query("DELETE FROM login_sessions WHERE mapping_id = ?")
+                    .bind(mapping.id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        tx.commit().await?;
+        drop(changed);
+        self.session_changes.send_replace(());
+        for mapping in mappings {
+            let _ = self
+                .library_changes
+                .send((mapping.user_id.to_string(), None));
+        }
+        Ok(())
     }
 
     /// Link a backend account by name and password. Saving the same

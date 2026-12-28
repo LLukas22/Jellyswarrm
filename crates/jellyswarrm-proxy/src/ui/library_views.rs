@@ -327,7 +327,7 @@ impl LibraryViews {
     ) -> Result<TemporaryLogin, ViewError> {
         self.services
             .mapping_authenticator
-            .authenticate(server, mapping, None)
+            .authenticate(server, mapping)
             .await
             .map_err(|error| {
                 let user = mapping.auth.username();

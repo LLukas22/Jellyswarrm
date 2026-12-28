@@ -23,12 +23,13 @@ use crate::{
         service::{LocalCredential, LocalUser, ServerMapping},
         UserAuthorizationService,
     },
-    domain::security::Password,
+    domain::{security::Password, user_id::UserId},
     error::ApplicationError,
     protocol::{
         authorization::Authorization,
         models::{
-            AuthenticateRequest, AuthenticateResponse, PublicUser, SyncPlayUserAccessType, User,
+            AuthenticateRequest, AuthenticateResponse, ChangePasswordRequest, PublicUser,
+            SyncPlayUserAccessType, User,
         },
     },
     request::{caller::AuthorizedTarget, ClientRequest, LoginUser},
@@ -108,6 +109,44 @@ async fn caller_profile(
 fn normalize_user_path(request: &mut reqwest::Request, user_id: &str) {
     request.url_mut().set_path(&format!("/Users/{user_id}"));
     request.url_mut().set_query(None);
+}
+
+#[derive(Deserialize)]
+pub(crate) struct PasswordOwner {
+    #[serde(rename = "userId", alias = "UserId")]
+    user_id: Option<UserId>,
+}
+
+/// `POST /Users/Password`, for the caller on their backends and locally. Clients
+/// name the user in the query, older ones in the path.
+pub(crate) async fn change_password(
+    State(state): State<Services>,
+    LoginUser(user): LoginUser,
+    path: Option<Path<UserId>>,
+    Query(query): Query<PasswordOwner>,
+    Json(payload): Json<ChangePasswordRequest>,
+) -> Result<StatusCode, ApplicationError> {
+    let owner = path.map(|Path(id)| id).or(query.user_id);
+    // A reset would drop the password without checking the current one.
+    if owner.is_some_and(|id| id != user.id) || payload.reset_password {
+        return Err(ApplicationError::AccessDenied);
+    }
+    let new = payload.new_pw.ok_or(ApplicationError::InvalidInput(
+        "the new password is missing",
+    ))?;
+    let current = payload.current_pw.unwrap_or_else(|| "".into());
+    let authenticator = &state.mapping_authenticator;
+    let changed = authenticator.change_password(&user.id, &state.server_storage, current, new);
+    match changed.await {
+        Ok(true) => Ok(StatusCode::NO_CONTENT),
+        Ok(false) => Err(ApplicationError::AccessDenied),
+        Err(MappingAuthenticationError::Storage(error)) => Err(error.into()),
+        Err(error) => {
+            let error = &error as &dyn std::error::Error;
+            warn!(error, "A mapped server did not change the password");
+            Err(ApplicationError::Unavailable)
+        }
+    }
 }
 
 /// Once one server accepted a login, how long it still waits for the others.

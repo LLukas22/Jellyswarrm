@@ -48,6 +48,7 @@ mod live_tv;
 mod management;
 mod mutations;
 mod named_entries;
+mod password_change;
 mod pipeline;
 mod preferences;
 mod resources;

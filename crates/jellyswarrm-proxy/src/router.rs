@@ -89,6 +89,8 @@ fn routes() -> Router<Services> {
             .nest("/Users", Router::new()
                 .route("/AuthenticateByName", post(accounts::authenticate_by_name))
                 .route("/AuthenticateWithQuickConnect", post(quick_connect::authenticate))
+                .route("/Password", post(accounts::change_password))
+                .route("/{user_id}/Password", post(accounts::change_password))
                 .route("/Public", get(accounts::public_users))
                 .route("/Me", get(accounts::me))
                 .route("/{user_id}", get(accounts::user_by_id))

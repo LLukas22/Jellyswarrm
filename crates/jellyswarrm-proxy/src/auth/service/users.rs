@@ -352,6 +352,7 @@ impl UserAuthorizationService {
         Ok(true)
     }
 
+    #[cfg(test)]
     pub(crate) async fn verify_user_password(
         &self,
         user_id: &str,

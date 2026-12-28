@@ -2,6 +2,7 @@
 
 pub(crate) mod federation;
 pub(crate) mod mapping_authentication;
+mod password_change;
 pub(crate) mod quick_connect;
 pub(crate) mod service;
 pub(crate) mod temporary_login;
