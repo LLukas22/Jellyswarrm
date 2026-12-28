@@ -143,6 +143,12 @@ mod tests {
             EncryptedPassword::from_raw(ambiguous.into())
         };
         users.make_legacy(mapping, stored.as_str()).await;
+        users
+            .migrate_admin_mappings(&crate::auth::credentials::legacy_admin_keys(
+                &"admin".into(),
+            ))
+            .await
+            .unwrap();
         let state = AdapterFixture::from_media(fixture).await.management;
         Mock::given(method("POST"))
             .and(path("/Users/AuthenticateByName"))

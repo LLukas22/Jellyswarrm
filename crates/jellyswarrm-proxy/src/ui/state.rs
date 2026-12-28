@@ -69,7 +69,7 @@ impl ManagementState {
         let credentials = startup.credentials.clone();
         let admins = AdminLogins::new(
             services.server_storage.clone(),
-            &credentials.password(),
+            &startup.session_key,
             services.reqwest_client.clone(),
         );
         let library_views = LibraryViews::new(services.clone());

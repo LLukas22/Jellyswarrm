@@ -4,20 +4,17 @@ use super::{
     AppConfig, DebugUser, PreconfiguredServer, SessionKey, UrlSegment, CATALOG_CACHE_FRESH_SECS,
     CATALOG_CACHE_MAX_AGE_SECS, MIN_CATALOG_CACHE_MB,
 };
-use crate::domain::security::Password;
+use crate::auth::credentials::LocalCredential;
 
 /// Immutable, scoped administrator credentials, without configuration mutation.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct AdminCredentials {
     username: String,
-    password: Password,
+    pub(crate) credential: LocalCredential,
 }
 impl AdminCredentials {
     pub(crate) fn username(&self) -> &str {
         &self.username
-    }
-    pub(crate) fn password(&self) -> Password {
-        self.password.clone()
     }
 }
 
@@ -136,7 +133,7 @@ impl AppConfig {
             catalog_cache: self.into(),
             credentials: AdminCredentials {
                 username: self.username.clone(),
-                password: self.password.clone(),
+                credential: LocalCredential::admin(&self.password),
             },
             login_idle_expiry_days: self.login_idle_expiry_days,
             preserve_upstream_device_ids: self.preserve_upstream_device_ids,
@@ -154,7 +151,7 @@ mod tests {
     async fn scoped_credentials_are_immutable_and_settings_remain_secret_free() {
         let config = std::sync::Arc::new(tokio::sync::RwLock::new(AppConfig::default()));
         let credentials = config.read().await.startup_config().credentials;
-        let original_password = credentials.password();
+        let original_password = credentials.credential.clone();
         let original_username = credentials.username().to_owned();
         let settings = SettingsView::new(config.clone());
         {
@@ -163,7 +160,7 @@ mod tests {
             config.username = "different admin".into();
             config.server_name = "published name".into();
         }
-        assert_eq!(credentials.password(), original_password);
+        assert_eq!(credentials.credential, original_password);
         assert_eq!(credentials.username(), original_username);
         assert_eq!(settings.read().await.server_name, "published name");
     }

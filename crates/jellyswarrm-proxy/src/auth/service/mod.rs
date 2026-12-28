@@ -118,8 +118,6 @@ pub(crate) struct UserAuthorizationService {
     mapping_key: EncryptionKey,
     /// Encrypts the backend tokens of client logins.
     session_key: EncryptionKey,
-    /// Old installations encrypted some mappings with it.
-    admin_password: Password,
 }
 
 mod api_keys;
@@ -166,18 +164,13 @@ impl UserAuthorizationService {
         pool: SqlitePool,
         config: &crate::config::AppConfig,
     ) -> anyhow::Result<Self> {
-        let mut authorization =
-            Self::with_secret(pool, &config.session_key, config.password.clone())?;
+        let mut authorization = Self::with_secret(pool, &config.session_key)?;
         authorization.preserve_upstream_device_ids = config.preserve_upstream_device_ids;
         authorization.retire_plaintext_sessions().await?;
         Ok(authorization)
     }
 
-    pub(crate) fn with_secret(
-        pool: SqlitePool,
-        secret: &[u8],
-        admin_password: Password,
-    ) -> Result<Self, EncryptionError> {
+    pub(crate) fn with_secret(pool: SqlitePool, secret: &[u8]) -> Result<Self, EncryptionError> {
         Ok(Self {
             pool,
             session_changes: tokio::sync::watch::channel(()).0,
@@ -189,13 +182,12 @@ impl UserAuthorizationService {
             preserve_upstream_device_ids: false,
             mapping_key: EncryptionKey::for_mappings(secret)?,
             session_key: EncryptionKey::for_authorization_sessions(secret)?,
-            admin_password,
         })
     }
 
     #[cfg(test)]
     pub(crate) fn new(pool: SqlitePool) -> Self {
-        Self::with_secret(pool, &[7; 64], "admin".into()).unwrap()
+        Self::with_secret(pool, &[7; 64]).unwrap()
     }
 }
 

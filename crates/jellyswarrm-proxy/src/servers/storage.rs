@@ -14,7 +14,7 @@ use jellyswarrm_media::ServerId;
 
 use crate::{
     config::MediaStreamingMode,
-    domain::security::EncryptedPassword,
+    domain::security::{EncryptedPassword, EncryptionKey},
     error::ApplicationError,
     persistence::epochs::{Epoch, EpochCache, SERVERS},
     servers::url::ServerUrl,
@@ -344,6 +344,34 @@ impl ServerStorageService {
             error!("No healthy servers found, falling back to first available server");
         }
         Ok(servers.first().cloned())
+    }
+
+    /// One account per backend. Authenticated decryption identifies already migrated rows.
+    pub(crate) async fn migrate_admins(
+        &self,
+        key: &EncryptionKey,
+        legacy: &[EncryptionKey],
+    ) -> Result<(), sqlx::Error> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let rows: Vec<(i64, EncryptedPassword)> =
+            sqlx::query_as("SELECT server_id,password FROM server_admins")
+                .fetch_all(&mut *tx)
+                .await?;
+        for (server_id, saved) in rows {
+            if key.decrypt(&saved).is_ok() {
+                continue;
+            }
+            let Some(password) = legacy.iter().find_map(|k| k.decrypt(&saved).ok()) else {
+                tracing::warn!(server_id, "Cannot read saved administrator. Re-enter this backend account or restart with the original admin password");
+                continue;
+            };
+            sqlx::query("UPDATE server_admins SET password = ? WHERE server_id = ?")
+                .bind(key.encrypt(&password)?)
+                .bind(server_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await
     }
 
     pub(crate) async fn add_server_admin(
