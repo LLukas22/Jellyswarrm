@@ -100,6 +100,13 @@ async fn serve(paths: Paths) -> Result<(), Box<dyn Error>> {
 
     let configuration = ConfigurationService::new(config, paths);
     let management = ManagementState::new(services.clone(), configuration, &startup);
+    let startup_protection = management.admin_protection.clone();
+    tokio::spawn(async move {
+        let updated = startup_protection.sync_all_backend_admin_flags().await;
+        if updated > 0 {
+            info!("Synchronized {updated} backend administrator mapping protection flag(s)");
+        }
+    });
     let management = crate::ui::router(management, &startup, session_store);
     let addr = format!("{}:{}", startup.host, startup.port);
     let addr: SocketAddr = addr

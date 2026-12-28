@@ -1495,6 +1495,9 @@ i.danger {
 .access-tile:has(:checked) .fa-eye-slash, .access-tile:not(:has(:checked)) .fa-eye { display: none; }
 .access-mode label:has(:focus-visible), .access-tile:has(:focus-visible) { outline: 2px solid var(--pico-primary); outline-offset: 2px; }
 
+.access-server-auth { margin-top: .85rem; padding-top: .75rem; border-top: 1px solid var(--pico-muted-border-color); display: grid; gap: .5rem; }
+.access-server-auth label, .access-server-auth input { margin-bottom: 0; }
+
 .access-save { position: sticky; bottom: 0; padding-block: .75rem; background: var(--pico-background-color); }
 .access-save button { width: 100%; margin: 0; font-weight: 700; }
 .access-save p { margin: 0 0 .5rem; color: var(--pico-ins-color); text-align: center; }

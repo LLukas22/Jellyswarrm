@@ -61,20 +61,36 @@ impl ServerMappings {
         password: &Password,
     ) -> Result<Server, ServerMappingError> {
         let server = self.server(server_id).await?;
-        TemporaryLogin::open(
+        let login = TemporaryLogin::open(
             &self.services.reqwest_client,
             &server,
             "validation",
             username,
             password,
         )
-        .await?
-        .close()
-        .await;
-        self.services
+        .await?;
+        let is_admin = login.is_administrator();
+        login.close().await;
+        let is_server_admin = self
+            .services
+            .server_storage
+            .get_server_admin(server.id)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|a| username.trim().eq_ignore_ascii_case(a.username.trim()));
+        let mapping_id = self
+            .services
             .user_authorization
             .add_server_mapping(user_id, &server, username, password)
             .await?;
+        if is_admin || is_server_admin {
+            let _ = self
+                .services
+                .user_authorization
+                .set_mapping_backend_admin(mapping_id, true)
+                .await;
+        }
         Ok(server)
     }
 
@@ -142,7 +158,24 @@ impl ServerMappings {
         if login.access_token.is_empty() || login.user.id.is_empty() {
             return Err(ServerMappingError::IncompleteLogin);
         }
-        self.services
+        let is_server_admin = self
+            .services
+            .server_storage
+            .get_server_admin(server.id)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|a| {
+                login
+                    .user
+                    .name
+                    .trim()
+                    .eq_ignore_ascii_case(a.username.trim())
+            });
+        let is_backend_admin =
+            login.user.policy.is_some_and(|p| p.is_administrator) || is_server_admin;
+        let mapping_id = self
+            .services
             .user_authorization
             .add_quick_connect_mapping(
                 user,
@@ -152,6 +185,13 @@ impl ServerMappings {
                 &login.access_token,
             )
             .await?;
+        if is_backend_admin {
+            let _ = self
+                .services
+                .user_authorization
+                .set_mapping_backend_admin(mapping_id, true)
+                .await;
+        }
         Ok(true)
     }
 

@@ -39,6 +39,20 @@ pub(super) async fn password_work<T: Send + 'static>(
     .map_err(|e| sqlx::Error::Protocol(e.to_string()))
 }
 
+#[cfg(test)]
+pub(crate) async fn hash_argon2_password_async(password: Password) -> Result<String, sqlx::Error> {
+    password_work(move || {
+        let mut salt = [0u8; 16];
+        rand::rng().fill_bytes(&mut salt);
+        let salt = SaltString::encode_b64(&salt).expect("valid random salt");
+        Argon2::default()
+            .hash_password(password.as_str().as_bytes(), &salt)
+            .expect("Argon2id password hash")
+            .to_string()
+    })
+    .await
+}
+
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
 pub(crate) enum LocalCredential {
     Passwordless,

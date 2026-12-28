@@ -2,7 +2,8 @@
 use askama::Template;
 use axum::{
     extract::{Path, State},
-    response::{Html, IntoResponse},
+    http::{header::HeaderValue, StatusCode},
+    response::{Html, IntoResponse, Response},
     Form,
 };
 use jellyfin_api::error::Error as BackendError;
@@ -16,7 +17,7 @@ use crate::{
     domain::security::Password,
     error::{diagnostic, ApplicationError},
     servers::Server,
-    ui::{render, state::ManagementState, UiError, UiResult},
+    ui::{admin::protection::ProtectionError, render, state::ManagementState, UiError, UiResult},
 };
 
 #[derive(Template)]
@@ -32,6 +33,7 @@ pub(crate) struct ServerWithAdmin {
     pub(crate) has_admin: bool,
     pub(crate) is_redirect: bool,
     pub(crate) is_proxy: bool,
+    pub(crate) admin_prompt_label: String,
 }
 
 #[derive(Template)]
@@ -52,32 +54,100 @@ pub(crate) struct AddServerForm {
 #[derive(Deserialize)]
 pub(crate) struct UpdatePriorityForm {
     pub(crate) priority: i32,
+    #[serde(default)]
+    pub(crate) admin_password: Option<String>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct UpdateMediaStreamingModeForm {
     pub(crate) media_streaming_mode: String,
+    #[serde(default)]
+    pub(crate) admin_password: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct UpdateServerSettingsForm {
+    pub(crate) priority: i32,
+    pub(crate) media_streaming_mode: String,
+    #[serde(default)]
+    pub(crate) admin_password: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ServerAdminConfirmForm {
+    #[serde(default)]
+    pub(crate) admin_password: Option<String>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct AddServerAdminForm {
     pub(crate) username: String,
     pub(crate) password: Password,
+    #[serde(default)]
+    pub(crate) current_admin_password: Option<String>,
+}
+
+fn protection_error_response(err: ProtectionError) -> Response {
+    let status = err.status_code();
+    let msg = err.to_string();
+    let escaped = msg
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;");
+    let mut response = (
+        status,
+        Html(format!(
+            "<div style=\"background-color: #e74c3c; color: white; padding: 0.75rem; border-radius: 0.25rem; margin-bottom: 1rem;\">{escaped}</div>"
+        )),
+    )
+        .into_response();
+    response
+        .headers_mut()
+        .insert("X-Jellyswarrm-Swap-Error", HeaderValue::from_static("true"));
+    let payload = serde_json::json!({
+        "admin-popup": {
+            "message": msg,
+        }
+    })
+    .to_string();
+    if let Ok(value) = HeaderValue::from_str(&payload) {
+        response.headers_mut().insert("HX-Trigger", value);
+    }
+    response
+}
+
+fn swap_error(status: StatusCode, message: &str) -> Response {
+    let mut response = (
+        status,
+        Html(format!("<div class=\"alert alert-error\">{message}</div>")),
+    )
+        .into_response();
+    response
+        .headers_mut()
+        .insert("X-Jellyswarrm-Swap-Error", HeaderValue::from_static("true"));
+    response
 }
 
 async fn server_list(state: &ManagementState) -> Result<ServerListTemplate, sqlx::Error> {
     let with_admin = state.server_storage.server_ids_with_admin().await?;
     let servers = state.server_storage.list_servers().await?;
+    let mut views = Vec::with_capacity(servers.len());
+    for server in servers {
+        let admin_prompt_label = state
+            .admin_protection
+            .server_admin_prompt_label(server.id, &server.name)
+            .await;
+        views.push(ServerWithAdmin {
+            has_admin: with_admin.contains(&server.id),
+            is_redirect: server.media_streaming_mode == MediaStreamingMode::Redirect,
+            is_proxy: server.media_streaming_mode == MediaStreamingMode::Proxy,
+            admin_prompt_label,
+            server,
+        });
+    }
     Ok(ServerListTemplate {
-        servers: servers
-            .into_iter()
-            .map(|server| ServerWithAdmin {
-                has_admin: with_admin.contains(&server.id),
-                is_redirect: server.media_streaming_mode == MediaStreamingMode::Redirect,
-                is_proxy: server.media_streaming_mode == MediaStreamingMode::Proxy,
-                server,
-            })
-            .collect(),
+        servers: views,
         ui_route: state.paths.ui_route(),
     })
 }
@@ -163,35 +233,165 @@ pub(crate) async fn update_server_media_streaming_mode(
     State(state): State<ManagementState>,
     Path(server_id): Path<ServerId>,
     Form(form): Form<UpdateMediaStreamingModeForm>,
-) -> UiResult {
-    let mode = valid_streaming_mode(&form.media_streaming_mode)?;
-    let updated = state
+) -> Response {
+    if let Err(err) = state
+        .admin_protection
+        .verify_server_admin_password(server_id, form.admin_password.as_deref())
+        .await
+    {
+        return protection_error_response(err);
+    }
+    let mode = match valid_streaming_mode(&form.media_streaming_mode) {
+        Ok(mode) => mode,
+        Err(err) => return err.into_response(),
+    };
+    let updated = match state
         .server_storage
         .update_server_media_streaming_mode(server_id, mode)
         .await
-        .map_err(UiError::failed("Failed to update streaming mode"))?;
-    UiError::ensure_found(updated, "Server not found")?;
+    {
+        Ok(updated) => updated,
+        Err(error) => {
+            return UiError::failed("Failed to update streaming mode")(error).into_response()
+        }
+    };
+    if let Err(err) = UiError::ensure_found(updated, "Server not found") {
+        return err.into_response();
+    }
     state.catalog_snapshots.invalidate_all();
     info!("Set server {server_id} media streaming mode to {mode}");
-    get_server_list(State(state)).await
+    get_server_list(State(state)).await.into_response()
+}
+
+/// Update server priority and streaming mode together (used by password-gated modal)
+pub(crate) async fn update_server_settings(
+    State(state): State<ManagementState>,
+    Path(server_id): Path<ServerId>,
+    Form(form): Form<UpdateServerSettingsForm>,
+) -> Response {
+    if let Err(err) = state
+        .admin_protection
+        .verify_server_admin_password(server_id, form.admin_password.as_deref())
+        .await
+    {
+        return protection_error_response(err);
+    }
+    let priority = match valid_priority(form.priority) {
+        Ok(priority) => priority,
+        Err(_) => {
+            return swap_error(
+                StatusCode::BAD_REQUEST,
+                "Priority must be between 1 and 999",
+            )
+        }
+    };
+    let mode = match valid_streaming_mode(&form.media_streaming_mode) {
+        Ok(mode) => mode,
+        Err(_) => return swap_error(StatusCode::BAD_REQUEST, "Invalid streaming mode"),
+    };
+    let updated = match state
+        .server_storage
+        .update_server_priority(server_id, priority)
+        .await
+    {
+        Ok(updated) => updated,
+        Err(error) => {
+            error!("Failed to update server priority: {error}");
+            return swap_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to update priority",
+            );
+        }
+    };
+    if !updated {
+        return swap_error(StatusCode::NOT_FOUND, "Server not found");
+    }
+    if let Err(error) = state
+        .server_storage
+        .update_server_media_streaming_mode(server_id, mode)
+        .await
+    {
+        error!("Failed to update server media streaming mode: {error}");
+        return swap_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to update streaming mode",
+        );
+    }
+    state.catalog_snapshots.invalidate_all();
+    match server_list(&state).await.and_then(|list| {
+        list.render()
+            .map_err(|e| sqlx::Error::Protocol(e.to_string()))
+    }) {
+        Ok(html) => Html(format!(
+            r#"<div id="server-list" hx-swap-oob="innerHTML">{html}</div>"#
+        ))
+        .into_response(),
+        Err(error) => UiError::failed("Failed to render server list")(error).into_response(),
+    }
 }
 
 /// Delete a server
 pub(crate) async fn delete_server(
     State(state): State<ManagementState>,
     Path(server_id): Path<ServerId>,
-) -> UiResult {
-    let deleted = state
-        .server_storage
-        .delete_server(server_id)
+) -> Response {
+    if let Err(err) = state
+        .admin_protection
+        .verify_server_admin_password(server_id, None)
         .await
-        .map_err(UiError::failed("Failed to delete server"))?;
-    UiError::ensure_found(deleted, "Server not found")?;
+    {
+        return protection_error_response(err);
+    }
+    let deleted = match state.server_storage.delete_server(server_id).await {
+        Ok(deleted) => deleted,
+        Err(error) => return UiError::failed("Failed to delete server")(error).into_response(),
+    };
+    if let Err(err) = UiError::ensure_found(deleted, "Server not found") {
+        return err.into_response();
+    }
     state.catalog_snapshots.invalidate_all();
     let playback = &state.playback_registry;
     playback.remove_sessions_for_server(server_id).await;
     info!("Deleted server with ID: {server_id}");
-    get_server_list(State(state)).await
+    get_server_list(State(state)).await.into_response()
+}
+
+/// Delete a server with admin password confirmation via POST modal
+pub(crate) async fn delete_server_confirmed(
+    State(state): State<ManagementState>,
+    Path(server_id): Path<ServerId>,
+    Form(form): Form<ServerAdminConfirmForm>,
+) -> Response {
+    if let Err(err) = state
+        .admin_protection
+        .verify_server_admin_password(server_id, form.admin_password.as_deref())
+        .await
+    {
+        return protection_error_response(err);
+    }
+    let deleted = match state.server_storage.delete_server(server_id).await {
+        Ok(deleted) => deleted,
+        Err(error) => return UiError::failed("Failed to delete server")(error).into_response(),
+    };
+    if !deleted {
+        return swap_error(StatusCode::NOT_FOUND, "Server not found");
+    }
+    state.catalog_snapshots.invalidate_all();
+    state
+        .playback_registry
+        .remove_sessions_for_server(server_id)
+        .await;
+    info!("Deleted server with ID: {server_id}");
+    match server_list(&state).await.and_then(|list| {
+        list.render()
+            .map_err(|e| sqlx::Error::Protocol(e.to_string()))
+    }) {
+        Ok(html) => Html(format!(
+            r#"<div id="server-list" hx-swap-oob="innerHTML">{html}</div>"#
+        ))
+        .into_response(),
+        Err(error) => UiError::failed("Failed to render server list")(error).into_response(),
+    }
 }
 
 /// Update server priority
@@ -199,17 +399,32 @@ pub(crate) async fn update_server_priority(
     State(state): State<ManagementState>,
     Path(server_id): Path<ServerId>,
     Form(form): Form<UpdatePriorityForm>,
-) -> UiResult {
-    let priority = valid_priority(form.priority)?;
-    let updated = state
+) -> Response {
+    if let Err(err) = state
+        .admin_protection
+        .verify_server_admin_password(server_id, form.admin_password.as_deref())
+        .await
+    {
+        return protection_error_response(err);
+    }
+    let priority = match valid_priority(form.priority) {
+        Ok(priority) => priority,
+        Err(err) => return err.into_response(),
+    };
+    let updated = match state
         .server_storage
         .update_server_priority(server_id, priority)
         .await
-        .map_err(UiError::failed("Failed to update priority"))?;
-    UiError::ensure_found(updated, "Server not found")?;
+    {
+        Ok(updated) => updated,
+        Err(error) => return UiError::failed("Failed to update priority")(error).into_response(),
+    };
+    if let Err(err) = UiError::ensure_found(updated, "Server not found") {
+        return err.into_response();
+    }
     state.catalog_snapshots.invalidate_all();
     info!("Set server {server_id} priority to {priority}");
-    get_server_list(State(state)).await
+    get_server_list(State(state)).await.into_response()
 }
 
 /// Add server admin
@@ -217,17 +432,33 @@ pub(crate) async fn add_server_admin(
     State(state): State<ManagementState>,
     Path(server_id): Path<ServerId>,
     Form(form): Form<AddServerAdminForm>,
-) -> UiResult {
-    state
+) -> Response {
+    if let Ok(Some(_)) = state.server_storage.get_server_admin(server_id).await {
+        if let Err(err) = state
+            .admin_protection
+            .verify_server_admin_password(server_id, form.current_admin_password.as_deref())
+            .await
+        {
+            return protection_error_response(err);
+        }
+    }
+    if let Err(error) = state
         .admins
         .save(server_id, &form.username, &form.password)
-        .await?;
-    let list = server_list(&state).await?;
-    let html = list.render().map_err(UiError::failed("Template error"))?;
-    Ok(Html(format!(
-        r#"<div id="server-list" hx-swap-oob="innerHTML">{html}</div>"#
-    ))
-    .into_response())
+        .await
+    {
+        return UiError::from(error).into_response();
+    }
+    match server_list(&state).await.and_then(|list| {
+        list.render()
+            .map_err(|e| sqlx::Error::Protocol(e.to_string()))
+    }) {
+        Ok(html) => Html(format!(
+            r#"<div id="server-list" hx-swap-oob="innerHTML">{html}</div>"#
+        ))
+        .into_response(),
+        Err(error) => UiError::failed("Template error")(error).into_response(),
+    }
 }
 
 // Keep upstream failure details out of HTML (and credentials out of logs).
@@ -252,11 +483,56 @@ impl From<SaveAdminError> for UiError {
 pub(crate) async fn delete_server_admin(
     State(state): State<ManagementState>,
     Path(server_id): Path<ServerId>,
-) -> UiResult {
-    let deleted = state.server_storage.delete_server_admin(server_id).await?;
-    UiError::ensure_found(deleted, "Admin not found")?;
+) -> Response {
+    if let Err(err) = state
+        .admin_protection
+        .verify_server_admin_password(server_id, None)
+        .await
+    {
+        return protection_error_response(err);
+    }
+    let deleted = match state.server_storage.delete_server_admin(server_id).await {
+        Ok(deleted) => deleted,
+        Err(error) => return UiError::from(error).into_response(),
+    };
+    if let Err(err) = UiError::ensure_found(deleted, "Admin not found") {
+        return err.into_response();
+    }
     info!("Deleted admin for server ID: {server_id}");
-    get_server_list(State(state)).await
+    get_server_list(State(state)).await.into_response()
+}
+
+/// Delete server admin with admin password confirmation via POST modal
+pub(crate) async fn delete_server_admin_confirmed(
+    State(state): State<ManagementState>,
+    Path(server_id): Path<ServerId>,
+    Form(form): Form<ServerAdminConfirmForm>,
+) -> Response {
+    if let Err(err) = state
+        .admin_protection
+        .verify_server_admin_password(server_id, form.admin_password.as_deref())
+        .await
+    {
+        return protection_error_response(err);
+    }
+    let deleted = match state.server_storage.delete_server_admin(server_id).await {
+        Ok(deleted) => deleted,
+        Err(error) => return UiError::from(error).into_response(),
+    };
+    if !deleted {
+        return swap_error(StatusCode::NOT_FOUND, "Admin not found");
+    }
+    info!("Deleted admin for server ID: {server_id}");
+    match server_list(&state).await.and_then(|list| {
+        list.render()
+            .map_err(|e| sqlx::Error::Protocol(e.to_string()))
+    }) {
+        Ok(html) => Html(format!(
+            r#"<div id="server-list" hx-swap-oob="innerHTML">{html}</div>"#
+        ))
+        .into_response(),
+        Err(error) => UiError::failed("Template error")(error).into_response(),
+    }
 }
 
 #[cfg(test)]
@@ -311,15 +587,19 @@ mod tests {
                 original_item_id: Some("item".into()),
             })
             .await;
-        let priority = Form(UpdatePriorityForm { priority: 999 });
+        let priority = Form(UpdatePriorityForm {
+            priority: 999,
+            admin_password: None,
+        });
         let updated = update_server_priority(State(state.clone()), Path(id), priority).await;
-        assert!(updated.is_ok());
+        assert_eq!(updated.status(), StatusCode::OK);
         let mode = Form(UpdateMediaStreamingModeForm {
             media_streaming_mode: "Redirect".into(),
+            admin_password: None,
         });
         let updated =
             update_server_media_streaming_mode(State(state.clone()), Path(id), mode).await;
-        assert!(updated.is_ok());
+        assert_eq!(updated.status(), StatusCode::OK);
         let resolved = media
             .item(&mapping.virtual_media_id)
             .await
@@ -329,13 +609,13 @@ mod tests {
         assert_eq!(resolved.priority, 999);
         assert_eq!(resolved.media_streaming_mode, MediaStreamingMode::Redirect);
         let delete = || delete_server(State(state.clone()), Path(id));
-        assert!(delete().await.is_ok());
+        assert_eq!(delete().await.status(), StatusCode::OK);
         assert!(media
             .item(&mapping.virtual_media_id)
             .await
             .unwrap()
             .is_none());
         assert!(playback.get_session("play").await.is_none());
-        assert!(delete().await.is_err());
+        assert_eq!(delete().await.status(), StatusCode::NOT_FOUND);
     }
 }

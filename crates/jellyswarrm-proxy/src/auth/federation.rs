@@ -85,15 +85,26 @@ impl AdminLogins {
         user_id: &str,
         create_if_missing: bool,
     ) -> ServerSyncResult {
-        let mut outcome = self
+        let outcome = self
             .ensure_account_for_server(server, mapped_username, password, create_if_missing)
             .await;
-        if outcome.is_ok() {
-            let mapped = users.add_server_mapping(user_id, server, mapped_username, password);
-            if let Err(error) = mapped.await {
-                outcome = Err(failed(format!("Failed to save local mapping: {error}")));
+        let outcome = match outcome {
+            Ok((status, is_backend_admin)) => {
+                match users
+                    .add_server_mapping(user_id, server, mapped_username, password)
+                    .await
+                {
+                    Ok(mapping_id) => {
+                        if is_backend_admin {
+                            let _ = users.set_mapping_backend_admin(mapping_id, true).await;
+                        }
+                        Ok(status)
+                    }
+                    Err(error) => Err(failed(format!("Failed to save local mapping: {error}"))),
+                }
             }
-        }
+            Err(err) => Err(err),
+        };
         ServerSyncResult::new(server.clone(), mapped_username, outcome)
     }
 
@@ -122,7 +133,7 @@ impl AdminLogins {
         username: &str,
         password: &Password,
         create_if_missing: bool,
-    ) -> Outcome {
+    ) -> Result<(SyncStatus, bool), (SyncStatus, String)> {
         if !create_if_missing {
             let login =
                 TemporaryLogin::open(&self.transport, server, "validation", username, password)
@@ -132,17 +143,29 @@ impl AdminLogins {
                             "Credential validation failed for '{username}': {error}"
                         ))
                     })?;
+            let is_admin = login.is_administrator();
             login.close().await;
-            return Ok(SyncStatus::AlreadyExists);
+            let is_server_admin = self
+                .servers
+                .get_server_admin(server.id)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|a| username.trim().eq_ignore_ascii_case(a.username.trim()));
+            return Ok((SyncStatus::AlreadyExists, is_admin || is_server_admin));
         }
 
-        let (admin, remote_id) = self.find_account(server, username).await?;
-        let outcome = if remote_id.is_some() {
+        let (admin, remote) = self.find_account(server, username).await?;
+        let outcome = if let Some(remote) = remote {
             let transport = &self.transport;
             match TemporaryLogin::open(transport, server, "validation", username, password).await {
                 Ok(login) => {
+                    let is_admin = login.is_administrator();
                     login.close().await;
-                    Ok(SyncStatus::AlreadyExists)
+                    Ok((
+                        SyncStatus::AlreadyExists,
+                        is_admin || remote.is_administrator || remote.is_server_admin,
+                    ))
                 }
                 Err(_) => Err((
                     SyncStatus::ExistsWithDifferentPassword,
@@ -152,7 +175,7 @@ impl AdminLogins {
         } else {
             let password = Some(password.as_str()).filter(|password| !password.is_empty());
             match admin.client.create_user(username, password).await {
-                Ok(_) => Ok(SyncStatus::Created),
+                Ok(_) => Ok((SyncStatus::Created, false)),
                 Err(error) => Err(failed(format!("Sync failed: {error}"))),
             }
         };
@@ -161,10 +184,14 @@ impl AdminLogins {
     }
 
     async fn delete_account(&self, server: &Server, username: &str) -> Outcome {
-        let (admin, remote_id) = self.find_account(server, username).await?;
-        let outcome = match remote_id {
+        let (admin, remote) = self.find_account(server, username).await?;
+        let outcome = match remote {
             None => Ok(SyncStatus::NotFound),
-            Some(id) => match admin.client.delete_user(&id).await {
+            Some(remote) if remote.is_administrator || remote.is_server_admin => Err((
+                SyncStatus::Skipped,
+                "Protected backend administrator accounts cannot be deleted via Jellyswarrm".into(),
+            )),
+            Some(remote) => match admin.client.delete_user(&remote.id).await {
                 Ok(()) => Ok(SyncStatus::Deleted),
                 Err(error) => Err(failed(format!("Delete failed: {error}"))),
             },
@@ -173,23 +200,38 @@ impl AdminLogins {
         outcome
     }
 
-    /// The administrator's login and the ID of the account with this name, in
+    /// The administrator's login and the ID/role of the account with this name, in
     /// any case. A missing account is not the same as a failed lookup.
     async fn find_account(
         &self,
         server: &Server,
         username: &str,
-    ) -> Result<(TemporaryLogin, Option<String>), (SyncStatus, String)> {
+    ) -> Result<(TemporaryLogin, Option<RemoteUserInfo>), (SyncStatus, String)> {
         let admin = self.open(server, "federation").await;
         let admin = admin.map_err(|error| match error {
             AdminLoginError::NotConfigured => (SyncStatus::Skipped, error.to_string()),
             error => failed(error.to_string()),
         })?;
+        let server_admin_name = self
+            .servers
+            .get_server_admin(server.id)
+            .await
+            .ok()
+            .flatten()
+            .map(|a| a.username);
         match admin.client.get_users().await {
             Ok(users) => {
                 let mut users = users.into_iter();
-                let account = users.find(|user| user.name.eq_ignore_ascii_case(username));
-                Ok((admin, account.map(|user| user.id)))
+                let account = users
+                    .find(|user| user.name.eq_ignore_ascii_case(username))
+                    .map(|user| RemoteUserInfo {
+                        id: user.id,
+                        is_administrator: user.policy.is_some_and(|p| p.is_administrator),
+                        is_server_admin: server_admin_name.as_deref().is_some_and(|admin_name| {
+                            username.trim().eq_ignore_ascii_case(admin_name.trim())
+                        }),
+                    });
+                Ok((admin, account))
             }
             Err(error) => {
                 admin.close().await;
@@ -197,6 +239,12 @@ impl AdminLogins {
             }
         }
     }
+}
+
+struct RemoteUserInfo {
+    id: String,
+    is_administrator: bool,
+    is_server_admin: bool,
 }
 
 #[cfg(test)]
@@ -294,5 +342,59 @@ mod tests {
             admins.delete_user_from_all_servers("absent").await[0].status,
             SyncStatus::NotFound
         );
+    }
+
+    #[tokio::test]
+    async fn federated_delete_refuses_to_delete_backend_administrator() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        MIGRATOR.run(&pool).await.unwrap();
+        let storage = Arc::new(ServerStorageService::new(pool));
+        let backend = MockServer::start().await;
+        let server = storage
+            .add_server("media", &backend.uri(), 1, MediaStreamingMode::Proxy)
+            .await
+            .unwrap();
+        let session_key = [7u8; 64];
+        let password = AdminLogins::key(&session_key)
+            .encrypt(&"secret".into())
+            .unwrap();
+        storage
+            .add_server_admin(server, "admin", &password)
+            .await
+            .unwrap();
+        let admins = AdminLogins::new(storage, &session_key, reqwest::Client::new());
+
+        Mock::given(path("/Users/AuthenticateByName"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "AccessToken":"token", "User":{"Name":"admin","Id":"adm"}
+            })))
+            .mount(&backend)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/Users"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"Name":"ajprox","Id":"creator-id","Policy":{"IsAdministrator":true}},
+                {"Name":"regular","Id":"reg-id","Policy":{"IsAdministrator":false}}
+            ])))
+            .mount(&backend)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/Users/creator-id"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&backend)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/Users/reg-id"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&backend)
+            .await;
+
+        let admin_res = admins.delete_user_from_all_servers("ajprox").await;
+        assert_eq!(admin_res[0].status, SyncStatus::Skipped);
+        let reg_res = admins.delete_user_from_all_servers("regular").await;
+        assert_eq!(reg_res[0].status, SyncStatus::Deleted);
+        backend.verify().await;
     }
 }

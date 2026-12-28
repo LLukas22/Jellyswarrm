@@ -703,6 +703,7 @@ mod tests {
                 password: key.encrypt(&"remote-password".into()).unwrap(),
             },
             credential_format: CredentialFormat::Legacy,
+            is_backend_admin: false,
             updated_at: chrono::Utc::now(),
         };
         Mock::given(method("POST")).and(path("/Users/AuthenticateByName"))

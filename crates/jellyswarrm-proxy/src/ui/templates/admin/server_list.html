@@ -26,6 +26,14 @@
         <tr>
             <td style="vertical-align: middle;"><strong>{{ item.server.name }}</strong></td>
             <td style="vertical-align: middle;"><a href="{{ item.server.url }}" target="_blank" rel="noopener noreferrer">{{ item.server.url }}</a></td>
+            {% if item.has_admin %}
+            <td style="vertical-align: middle;">
+                <span class="badge secondary">{{ item.server.priority }}</span>
+            </td>
+            <td style="vertical-align: middle; min-width: 140px;">
+                <span class="badge secondary">{{ item.server.media_streaming_mode }}</span>
+            </td>
+            {% else %}
             <td style="vertical-align: middle;">
           <input type="number" value="{{ item.server.priority }}" min="1" max="999"
               hx-patch="/{{ ui_route }}/servers/{{ item.server.id }}/priority"
@@ -45,6 +53,7 @@
                         <option value="Proxy" {% if item.is_proxy %}selected{% endif %}>Proxy</option>
                     </select>
             </td>
+            {% endif %}
             <td style="vertical-align: middle;">
                 <div class="status-container">
                     <span hx-get="/{{ ui_route }}/servers/{{ item.server.id }}/status" 
@@ -108,15 +117,6 @@
                         </footer>
                     </article>
                 </dialog>
-                {% else %}
-                <button type="button" class="icon-btn danger"
-                        hx-delete="/{{ ui_route }}/servers/{{ item.server.id }}/admin"
-                        hx-confirm="Remove admin credentials for '{{ item.server.name }}'?"
-                        hx-target="#server-list" hx-swap="innerHTML"
-                        title="Remove Admin">
-                    <i class="fas fa-user-times" aria-hidden="true"></i>
-                </button>
-                {% endif %}
 
                 <button type="button" class="icon-btn danger"
                         hx-delete="/{{ ui_route }}/servers/{{ item.server.id }}"
@@ -125,6 +125,108 @@
                         title="Delete server">
                     <i class="fas fa-trash" aria-hidden="true"></i><span class="sr-only" style="position:absolute;left:-9999px;">Delete</span>
                 </button>
+                {% else %}
+                <button type="button" class="icon-btn"
+                        onclick="document.getElementById('server-settings-modal-{{ item.server.id }}').showModal()"
+                        title="Configure Server Settings">
+                    <i class="fas fa-sliders" aria-hidden="true"></i>
+                </button>
+
+                <dialog id="server-settings-modal-{{ item.server.id }}">
+                    <article>
+                        <header>
+                            <button type="button" aria-label="Close" rel="prev" onclick="this.closest('dialog').close()"></button>
+                            <h3>Configure {{ item.server.name }}</h3>
+                        </header>
+                        <div id="server-settings-error-{{ item.server.id }}"></div>
+                        <form id="server-settings-form-{{ item.server.id }}"
+                              hx-post="/{{ ui_route }}/servers/{{ item.server.id }}/settings"
+                              hx-target="#server-settings-error-{{ item.server.id }}"
+                              hx-swap="innerHTML"
+                              style="text-align: left;">
+                            <label>
+                                Priority
+                                <input type="number" name="priority" value="{{ item.server.priority }}" min="1" max="999" required>
+                            </label>
+                            <label>
+                                Streaming Mode
+                                <select name="media_streaming_mode" required>
+                                    <option value="Redirect" {% if item.is_redirect %}selected{% endif %}>Redirect</option>
+                                    <option value="Proxy" {% if item.is_proxy %}selected{% endif %}>Proxy</option>
+                                </select>
+                            </label>
+                            <label>
+                                {{ item.admin_prompt_label }}
+                                <input type="password" name="admin_password" autocomplete="current-password" required>
+                            </label>
+                        </form>
+                        <footer style="display: grid; grid-template-columns: 1fr 1fr; gap: 1rem;">
+                            <button type="button" class="secondary" onclick="this.closest('dialog').close()" style="margin-bottom: 0;">Cancel</button>
+                            <button type="submit" form="server-settings-form-{{ item.server.id }}" style="margin-bottom: 0;">Save Settings</button>
+                        </footer>
+                    </article>
+                </dialog>
+
+                <button type="button" class="icon-btn danger"
+                        onclick="document.getElementById('remove-admin-modal-{{ item.server.id }}').showModal()"
+                        title="Remove Admin">
+                    <i class="fas fa-user-times" aria-hidden="true"></i>
+                </button>
+
+                <dialog id="remove-admin-modal-{{ item.server.id }}">
+                    <article>
+                        <header>
+                            <button type="button" aria-label="Close" rel="prev" onclick="this.closest('dialog').close()"></button>
+                            <h3>Remove Admin for {{ item.server.name }}</h3>
+                        </header>
+                        <div id="remove-admin-error-{{ item.server.id }}"></div>
+                        <form id="remove-admin-form-{{ item.server.id }}"
+                              hx-post="/{{ ui_route }}/servers/{{ item.server.id }}/admin/delete"
+                              hx-target="#remove-admin-error-{{ item.server.id }}"
+                              hx-swap="innerHTML"
+                              style="text-align: left;">
+                            <label>
+                                {{ item.admin_prompt_label }}
+                                <input type="password" name="admin_password" autocomplete="current-password" required>
+                            </label>
+                        </form>
+                        <footer style="display: grid; grid-template-columns: 1fr 1fr; gap: 1rem;">
+                            <button type="button" class="secondary" onclick="this.closest('dialog').close()" style="margin-bottom: 0;">Cancel</button>
+                            <button type="submit" form="remove-admin-form-{{ item.server.id }}" class="secondary" style="margin-bottom: 0;">Remove Admin</button>
+                        </footer>
+                    </article>
+                </dialog>
+
+                <button type="button" class="icon-btn danger"
+                        onclick="document.getElementById('delete-server-modal-{{ item.server.id }}').showModal()"
+                        title="Delete server">
+                    <i class="fas fa-trash" aria-hidden="true"></i><span class="sr-only" style="position:absolute;left:-9999px;">Delete</span>
+                </button>
+
+                <dialog id="delete-server-modal-{{ item.server.id }}">
+                    <article>
+                        <header>
+                            <button type="button" aria-label="Close" rel="prev" onclick="this.closest('dialog').close()"></button>
+                            <h3>Delete Server '{{ item.server.name }}'</h3>
+                        </header>
+                        <div id="delete-server-error-{{ item.server.id }}"></div>
+                        <form id="delete-server-form-{{ item.server.id }}"
+                              hx-post="/{{ ui_route }}/servers/{{ item.server.id }}/delete"
+                              hx-target="#delete-server-error-{{ item.server.id }}"
+                              hx-swap="innerHTML"
+                              style="text-align: left;">
+                            <label>
+                                {{ item.admin_prompt_label }}
+                                <input type="password" name="admin_password" autocomplete="current-password" required>
+                            </label>
+                        </form>
+                        <footer style="display: grid; grid-template-columns: 1fr 1fr; gap: 1rem;">
+                            <button type="button" class="secondary" onclick="this.closest('dialog').close()" style="margin-bottom: 0;">Cancel</button>
+                            <button type="submit" form="delete-server-form-{{ item.server.id }}" class="secondary" style="margin-bottom: 0;">Delete Server</button>
+                        </footer>
+                    </article>
+                </dialog>
+                {% endif %}
                 </div>
             </td>
         </tr>

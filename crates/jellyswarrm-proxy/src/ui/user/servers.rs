@@ -154,6 +154,12 @@ pub(crate) async fn delete_server_mapping(
     let users = &state.user_authorization;
     let mapping = users.get_server_mapping(&user.id, server_id).await?;
     let mapping = mapping.ok_or(UiError::not_found("Mapping not found"))?;
+    if mapping.is_backend_admin {
+        return Err(UiError::new(
+            StatusCode::FORBIDDEN,
+            "Protected backend administrator mappings cannot be removed from self-service.",
+        ));
+    }
     users.delete_server_mapping(mapping.id).await?;
     info!(
         "Deleted mapping for user {} to server {server_id}",

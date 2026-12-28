@@ -25,6 +25,25 @@
 
     <!-- HTMX Configuration -->
     <script>
+        if (!window.__adminPopupBound) {
+            document.body.addEventListener('admin-popup', function (event) {
+                const detail = event.detail;
+                const message = typeof detail === 'string' ? detail : detail?.message;
+                if (message) {
+                    window.alert(message);
+                }
+            });
+            document.body.addEventListener('htmx:beforeSwap', function (event) {
+                const xhr = event.detail.xhr;
+                if (xhr && (xhr.status === 403 || xhr.status === 503 || xhr.status === 400) &&
+                    xhr.getResponseHeader('X-Jellyswarrm-Swap-Error') === 'true') {
+                    event.detail.shouldSwap = true;
+                    event.detail.isError = false;
+                }
+            });
+            window.__adminPopupBound = true;
+        }
+
         // Theme switcher
         function toggleTheme() {
             const html = document.documentElement;

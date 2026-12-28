@@ -6,7 +6,10 @@ use crate::{
     config::{service::ConfigurationService, AdminCredentials, StartupConfig},
     services::Services,
     ui::{
-        admin::{libraries::LibraryAdministration, scan::StatisticsAdministration},
+        admin::{
+            libraries::LibraryAdministration, protection::AdminProtectionService,
+            scan::StatisticsAdministration,
+        },
         bandwidth::ConnectionSpeeds,
         library_views::LibraryViews,
         server_mappings::ServerMappings,
@@ -50,6 +53,7 @@ pub(crate) struct ManagementState {
     pub(crate) library_views: LibraryViews,
     pub(crate) library_administration: LibraryAdministration,
     pub(crate) statistics_administration: StatisticsAdministration,
+    pub(crate) admin_protection: AdminProtectionService,
     pub(crate) connection_speeds: ConnectionSpeeds,
 }
 
@@ -72,6 +76,12 @@ impl ManagementState {
             &startup.session_key,
             services.reqwest_client.clone(),
         );
+        let admin_protection = AdminProtectionService::new(
+            services.server_storage.clone(),
+            services.user_authorization.clone(),
+            admins.clone(),
+            services.reqwest_client.clone(),
+        );
         let library_views = LibraryViews::new(services.clone());
         Self {
             configuration,
@@ -90,6 +100,7 @@ impl ManagementState {
                 // A statistics page lists every file of its items: allow more time.
                 Duration::from_secs(startup.timeout.saturating_mul(6).clamp(120, 600)),
             ),
+            admin_protection,
             library_views,
             connection_speeds: ConnectionSpeeds::new(services.clone()),
             admins,

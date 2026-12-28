@@ -31,9 +31,9 @@
 </section>
 
 {% if !servers.is_empty() %}
-<section id="merge-users" aria-labelledby="merge-users-heading">
-    <details id="merge-users-details" style="margin-top:0.75rem;">
-        <summary id="merge-users-heading" style="cursor:pointer;"><strong>Create &amp; Merge User Across Servers (Different Usernames)</strong></summary>
+<section id="merge-users" aria-label="Create and merge user across servers">
+    <details id="merge-users-details" style="margin-top:1rem;">
+        <summary>Create &amp; Merge User Across Servers (Different Usernames)</summary>
         <form hx-post="/{{ ui_route }}/users/merge" hx-target="#user-list" hx-swap="innerHTML" hx-disabled-elt="this" hx-on::after-request="if(event.detail.successful) this.reset()" style="margin-top:0.75rem;">
             <div class="grid" style="--pico-grid-gap:1rem;">
                 <label>Unified Jellyswarrm Username
@@ -94,7 +94,7 @@
 {% if can_browse_accounts %}
 {% include "account_browser.html" %}
 {% endif %}
-<section id="user-list" hx-get="/{{ ui_route }}/users/list" hx-trigger="load">
+<section id="user-list" hx-get="/{{ ui_route }}/users/list" hx-trigger="load, refreshUserList from:body">
     <p>Loading users...</p>
 </section>
 

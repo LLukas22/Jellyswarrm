@@ -138,12 +138,20 @@ fn routes() -> Router<ManagementState> {
             axum::routing::delete(admin::users::delete_mapping),
         )
         .route(
+            "/users/{user_id}/mappings/{mapping_id}/delete",
+            post(admin::users::delete_mapping_confirmed),
+        )
+        .route(
             "/users/{user_id}/login-screen",
             axum::routing::patch(admin::users::set_login_screen_visibility),
         )
         .route(
             "/users/{user_id}/sessions",
             axum::routing::delete(admin::users::delete_sessions),
+        )
+        .route(
+            "/users/{user_id}/sessions/reset",
+            post(admin::users::delete_sessions_confirmed),
         )
         .route("/servers", get(admin::servers::servers_page))
         .route("/servers", post(admin::servers::add_server))
@@ -152,6 +160,14 @@ fn routes() -> Router<ManagementState> {
         .route(
             "/servers/{id}",
             axum::routing::delete(admin::servers::delete_server),
+        )
+        .route(
+            "/servers/{id}/delete",
+            post(admin::servers::delete_server_confirmed),
+        )
+        .route(
+            "/servers/{id}/settings",
+            post(admin::servers::update_server_settings),
         )
         .route(
             "/servers/{id}/priority",
@@ -168,6 +184,10 @@ fn routes() -> Router<ManagementState> {
         .route(
             "/servers/{id}/admin",
             axum::routing::delete(admin::servers::delete_server_admin),
+        )
+        .route(
+            "/servers/{id}/admin/delete",
+            post(admin::servers::delete_server_admin_confirmed),
         )
         .route("/libraries", get(admin::libraries::libraries_page))
         .route(
