@@ -180,7 +180,7 @@ fn strangers(
 }
 
 #[tokio::test]
-async fn protected_catch_all_answers_404_without_a_token_and_401_for_an_unknown_one() {
+async fn protected_routes_answer_404_without_a_token_and_401_for_an_unknown_one() {
     use reqwest::Method;
     let fixture =
         super::support::Fixture::for_scenario(super::support::Scenario::NormalServers).await;
@@ -202,6 +202,14 @@ async fn protected_catch_all_answers_404_without_a_token_and_401_for_an_unknown_
         (Method::GET, format!("/Items/{item}/Ancestors")),
         (Method::GET, format!("/SomePlugin?UserId={viewer}")),
         (Method::GET, format!("/Videos/{item}/Trickplay/320/0.jpg")),
+        (
+            Method::GET,
+            format!("/Audio/{item}/hls/playlist/stream.mp3"),
+        ),
+        (
+            Method::HEAD,
+            format!("/Audio/{item}/hls/playlist/stream.aac"),
+        ),
         (Method::DELETE, format!("/Items/{item}")),
         (Method::POST, "/Sessions/Playing".to_owned()),
     ] {

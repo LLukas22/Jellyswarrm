@@ -82,6 +82,18 @@ pub(crate) async fn await_index(
     }
 }
 
+/// Apply the catch-all's access policy to a route with its own handler.
+pub(crate) async fn require_forwarding_access(request: Request) -> Result<Request, StatusCode> {
+    let incoming = request
+        .extensions()
+        .get::<Incoming>()
+        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+    match incoming.refusal() {
+        Some(status) => Err(status),
+        None => Ok(request),
+    }
+}
+
 impl Incoming {
     async fn of(
         method: &Method,
