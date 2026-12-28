@@ -24,6 +24,7 @@ contracts! {
     audio_mp3: "/Audio/{item}/stream.mp3";
     audio_master: "/Audio/{item}/master.m3u8";
     audio_variant: "/Audio/{item}/main.m3u8";
+    legacy_audio_segment: "/Audio/{item}/hls/playlist/stream.mp3";
     audio_segment: "/Audio/{item}/hls1/main/0.ts";
     subtitle: "/Videos/{item}/{item}/Subtitles/2/Stream.vtt";
     attachment: "/Videos/{item}/{item}/Attachments/0";
@@ -246,7 +247,7 @@ async fn catch_all_never_relays_media_in_redirect_mode() {
         .respond_with(ResponseTemplate::new(200).set_body_raw("media", "audio/mpeg"))
         .mount(&f.upstreams[1])
         .await;
-    let segment = format!("/Audio/{}/hls/playlist/stream.mp3", f.items[1]);
+    let segment = format!("/Audio/{}/init.mp4", f.items[1]);
     let unknown = format!("/Plugin/Clip?ItemId={}", f.items[1]);
     let get = |route: &str| f.request(reqwest::Method::GET, route, &f.user, "tv").send();
     for route in [&segment, &unknown] {
