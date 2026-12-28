@@ -1,0 +1,36 @@
+<header class="library-page-header">
+    <h1>Libraries</h1>
+    <p>Control which real libraries each user can see per server.</p>
+</header>
+
+{% let access_view = true %}{% include "admin/libraries_nav.html" %}
+
+{{ panel|safe }}
+
+<script>
+    (() => {
+        if (window.libraryAccessController) {
+            window.libraryAccessController.abort();
+        }
+        const controller = new AbortController();
+        window.libraryAccessController = controller;
+        const applyUserFilter = (input) => {
+            const panel = document.getElementById('library-access-panel');
+            if (!panel) return;
+            const query = (input?.value || '').toLocaleLowerCase().trim();
+            let visible = 0;
+            for (const row of panel.querySelectorAll('[data-access-user-row]')) {
+                const name = (row.dataset.username || '').toLocaleLowerCase();
+                const match = !query || name.includes(query);
+                row.hidden = !match;
+                if (match) visible += 1;
+            }
+            const empty = panel.querySelector('[data-access-user-empty]');
+            if (empty) empty.hidden = visible > 0;
+        };
+        document.body.addEventListener('input', (event) => {
+            if (!event.target.matches('[data-access-user-search]')) return;
+            applyUserFilter(event.target);
+        }, { signal: controller.signal });
+    })();
+</script>

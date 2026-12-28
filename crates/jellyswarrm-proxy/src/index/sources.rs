@@ -243,8 +243,89 @@ pub(super) async fn resolve_plan(
             skipped,
             combine,
         },
-        None => Sources::all(request, combine),
+        None if matches!(combine, Combine::Root { .. }) => Sources::all(request, combine),
+        None => {
+            let (targets, skipped, restricted_empty) =
+                scoped_targets(state, request, endpoint).await?;
+            if restricted_empty && targets.is_empty() && skipped == 0 {
+                return Ok(CatalogPlan::Empty);
+            }
+            Sources {
+                targets,
+                skipped,
+                combine,
+            }
+        }
     }))
+}
+
+async fn scoped_targets(
+    state: &Services,
+    request: &ClientRequest,
+    endpoint: CatalogEndpoint,
+) -> Result<(Vec<CatalogFetchTarget>, usize, bool), ApplicationError> {
+    let base = unique_targets(request.context.sessions()).collect::<Vec<_>>();
+    let missing = |id: &&_| !base.iter().any(|target| target.server.id == **id);
+    let skipped = request
+        .context
+        .access_scope()
+        .map_or(0, |scope| scope.server_ids().iter().filter(missing).count());
+    let Some(scope) = request.context.access_scope() else {
+        return Ok((base, skipped, false));
+    };
+    let policies = state
+        .virtual_library_service
+        .list_user_library_policies(scope.user_id())
+        .await?;
+
+    let supports_parent = matches!(
+        endpoint,
+        CatalogEndpoint::Items
+            | CatalogEndpoint::Latest
+            | CatalogEndpoint::Resume
+            | CatalogEndpoint::NextUp
+            | CatalogEndpoint::Suggestions
+    );
+
+    let mut targets = Vec::with_capacity(base.len());
+    let mut had_restricted = false;
+    for target in base {
+        let Some(policy) = policies.get(&target.server.id) else {
+            targets.push(target);
+            continue;
+        };
+        if policy.allow_all_libraries {
+            targets.push(target);
+            continue;
+        }
+        had_restricted = true;
+        if policy.allowed_library_ids.is_empty() {
+            continue;
+        }
+        if !supports_parent {
+            targets.push(target);
+            continue;
+        }
+        let mut allowed_ids: Vec<&String> = policy.allowed_library_ids.iter().collect();
+        allowed_ids.sort();
+        for lib_id in allowed_ids {
+            let mapping = state
+                .media_storage
+                .get_or_create_media_mapping(&lib_id.as_str().into(), &target.server)
+                .await?;
+            targets.push(CatalogFetchTarget {
+                session: target.session.clone(),
+                server: target.server.clone(),
+                parent: Some(ResolvedCatalogParent {
+                    requested: "".into(),
+                    member: mapping.virtual_media_id,
+                    backend: mapping.original_media_id,
+                }),
+            });
+        }
+    }
+
+    Ok((targets, skipped, had_restricted))
 }
 
 /// Keep session order stable for both index identity and backend fetches.
@@ -306,12 +387,26 @@ async fn owner_plan(
         return Ok(CatalogPlan::SingleServer);
     };
     let library = mapping.original_media_id.as_str();
+    let viewer_library = state
+        .virtual_library_service
+        .is_viewer_library(scope.user_id(), mapping.server_id, library)
+        .await?;
+    let is_library = viewer_library
+        || state
+            .virtual_library_service
+            .is_known_library(mapping.server_id, library)
+            .await?;
+    if is_library
+        && !state
+            .virtual_library_service
+            .is_library_allowed_for_user(scope.user_id(), mapping.server_id, library)
+            .await?
+    {
+        return Ok(CatalogPlan::Empty);
+    }
     if !scope.allows(mapping.server_id)
         || !(query.endpoint() == CatalogEndpoint::Items || query.is_search_directory())
-        || !state
-            .virtual_library_service
-            .is_viewer_library(scope.user_id(), mapping.server_id, library)
-            .await?
+        || !viewer_library
     {
         return Ok(CatalogPlan::SingleServer);
     }

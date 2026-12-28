@@ -1,5 +1,6 @@
 //! Compose administrative management routes for servers, users, settings, and libraries.
 pub(crate) mod libraries;
+pub(crate) mod library_access;
 mod linked;
 pub(crate) mod scan;
 pub(crate) mod servers;

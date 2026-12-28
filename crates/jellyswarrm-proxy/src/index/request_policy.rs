@@ -210,15 +210,23 @@ pub(super) fn replace_aggregate_parent_id(
     new_id: &jellyswarrm_media::VirtualItemId,
 ) -> url::Url {
     let mut new_url = url.clone();
+    let mut replaced = false;
     rewrite_query(&mut new_url, |key, value| {
-        let names_parent = value == resolved_id.as_str()
+        let names_parent = !resolved_id.as_str().is_empty()
+            && value == resolved_id.as_str()
             && matches_case_insensitive(key, &["ParentId", "SeriesId", "SeasonId"]);
-        Some(if names_parent {
-            new_id.as_str().to_owned()
+        if names_parent {
+            replaced = true;
+            Some(new_id.as_str().to_owned())
         } else {
-            value
-        })
+            Some(value)
+        }
     });
+    if resolved_id.as_str().is_empty() && !replaced && !has_query_key(&new_url, &["ParentId"]) {
+        new_url
+            .query_pairs_mut()
+            .append_pair("ParentId", new_id.as_str());
+    }
     new_url
 }
 
@@ -588,6 +596,19 @@ mod tests {
                 .unwrap()
                 .1,
             "member-season"
+        );
+    }
+
+    #[test]
+    fn replace_aggregate_parent_id_appends_parent_when_empty_requested() {
+        let url = url::Url::parse("http://localhost/Items?Recursive=true").unwrap();
+        let replaced = replace_aggregate_parent_id(&url, &"".into(), &"lib-1".into());
+        assert_eq!(
+            query_pairs(&replaced),
+            vec![
+                ("Recursive".into(), "true".into()),
+                ("ParentId".into(), "lib-1".into()),
+            ]
         );
     }
 

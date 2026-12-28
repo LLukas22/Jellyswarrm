@@ -68,7 +68,7 @@ impl RequestedItems {
                 .resolve(&id, request.context.access_scope())
                 .await?;
             let mut named = false;
-            let (copies, library_name) = match library {
+            let (mut copies, library_name) = match library {
                 VirtualLibraryResolution::Resolved(library) => {
                     (library.members, Some(library.name))
                 }
@@ -83,6 +83,32 @@ impl RequestedItems {
                 }
             };
             let scope = request.context.access_scope();
+            if library_name.is_none() && !named {
+                if let Some(scope) = scope {
+                    let mut allowed = Vec::with_capacity(copies.len());
+                    for copy in copies.iter() {
+                        let lib_id = copy.mapping.original_media_id.as_str();
+                        let is_library = state
+                            .virtual_library_service
+                            .is_known_library(copy.server.id, lib_id)
+                            .await?;
+                        if is_library
+                            && !state
+                                .virtual_library_service
+                                .is_library_allowed_for_user(
+                                    scope.user_id(),
+                                    copy.server.id,
+                                    lib_id,
+                                )
+                                .await?
+                        {
+                            continue;
+                        }
+                        allowed.push(copy.clone());
+                    }
+                    copies = allowed.into();
+                }
+            }
             let visible = scope.is_some_and(|scope| {
                 let mut copies = copies.iter();
                 copies.any(|copy| scope.allows(copy.server.id))

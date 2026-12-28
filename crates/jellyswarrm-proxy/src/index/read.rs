@@ -93,12 +93,31 @@ async fn count_on_servers(
     state: &Services,
     request: &ClientRequest,
 ) -> Result<Value, ApplicationError> {
-    let servers = request.context.some_sessions()?.iter();
-    let counts = servers.map(|(_, server)| async move {
-        let target = request.context.target(server.id)?;
-        let request = state.translation.to_backend(&target, &request.http).await?;
-        let counts = execute_json_request::<Map<String, Value>>(&state.reqwest_client, request);
-        counts.await
+    let sessions = request.context.some_sessions()?;
+    let policies = if let Some(scope) = request.context.access_scope() {
+        state
+            .virtual_library_service
+            .list_user_library_policies(scope.user_id())
+            .await?
+    } else {
+        std::collections::HashMap::new()
+    };
+    let counts = sessions.iter().map(|(session, server)| {
+        let policies = &policies;
+        async move {
+            let restricted = policies
+                .get(&server.id)
+                .filter(|policy| !policy.allow_all_libraries);
+            let Some(policy) = restricted else {
+                let target = request.context.target(server.id)?;
+                let req = state.translation.to_backend(&target, &request.http).await?;
+                return execute_json_request::<Map<String, Value>>(&state.reqwest_client, req)
+                    .await;
+            };
+            let mut allowed: Vec<&String> = policy.allowed_library_ids.iter().collect();
+            allowed.sort();
+            count_allowed_libraries(state, request, session, server, &allowed).await
+        }
     });
     let mut total = Map::new();
     let mut failures = Vec::new();
@@ -116,10 +135,76 @@ async fn count_on_servers(
             Err(error) => failures.push(error),
         }
     }
-    if failures.len() == all {
+    if all > 0 && failures.len() == all {
         return Err(ApplicationError::SourcesFailed(failures));
     }
     Ok(Value::Object(total))
+}
+
+async fn count_allowed_libraries(
+    state: &Services,
+    request: &ClientRequest,
+    session: &crate::auth::service::AuthorizationSession,
+    server: &crate::servers::Server,
+    allowed_ids: &[&String],
+) -> Result<Map<String, Value>, ApplicationError> {
+    const COUNT_FIELDS: [(&str, &str); 11] = [
+        ("MovieCount", "Movie"),
+        ("SeriesCount", "Series"),
+        ("EpisodeCount", "Episode"),
+        ("ArtistCount", "MusicArtist"),
+        ("ProgramCount", "LiveTvProgram"),
+        ("TrailerCount", "Trailer"),
+        ("SongCount", "Audio"),
+        ("AlbumCount", "MusicAlbum"),
+        ("MusicVideoCount", "MusicVideo"),
+        ("BoxSetCount", "BoxSet"),
+        ("BookCount", "Book"),
+    ];
+    let mut totals = Map::new();
+    if allowed_ids.is_empty() {
+        for (field, _) in COUNT_FIELDS {
+            totals.insert(field.to_owned(), 0.into());
+        }
+        totals.insert("ItemCount".to_owned(), 0.into());
+        return Ok(totals);
+    }
+    let target = request.context.target(server.id)?;
+    let mut item_total = 0u64;
+    for lib_id in allowed_ids {
+        for (field, item_type) in COUNT_FIELDS {
+            let mut url = request.http.url().clone();
+            url.set_path(&format!(
+                "{}/Users/{}/Items",
+                state
+                    .url_prefix()
+                    .map(|p| format!("/{p}"))
+                    .unwrap_or_default(),
+                session.original_user_id
+            ));
+            url.set_query(None);
+            let sub_req = reqwest::Request::new(reqwest::Method::GET, url);
+            let mut sub_req = state.translation.to_backend(&target, &sub_req).await?;
+            sub_req
+                .url_mut()
+                .query_pairs_mut()
+                .append_pair("ParentId", lib_id)
+                .append_pair("Recursive", "true")
+                .append_pair("IncludeItemTypes", item_type)
+                .append_pair("Limit", "0")
+                .append_pair("EnableTotalRecordCount", "true");
+            let page: Value = execute_json_request(&state.reqwest_client, sub_req).await?;
+            let count = page["TotalRecordCount"].as_u64().unwrap_or_default();
+            let cur = totals
+                .get(field)
+                .and_then(Value::as_u64)
+                .unwrap_or_default();
+            totals.insert(field.to_owned(), (cur + count).into());
+            item_total = item_total.saturating_add(count);
+        }
+    }
+    totals.insert("ItemCount".to_owned(), item_total.into());
+    Ok(totals)
 }
 
 /// `/Items/Filters` and `/Items/Filters2`: the options of the covered

@@ -161,6 +161,18 @@ fn routes() -> Router<ManagementState> {
             axum::routing::delete(admin::servers::delete_server_admin),
         )
         .route("/libraries", get(admin::libraries::libraries_page))
+        .route(
+            "/libraries/access",
+            get(admin::library_access::library_access_page),
+        )
+        .route(
+            "/libraries/access/users/{user_id}",
+            get(admin::library_access::get_user_library_access),
+        )
+        .route(
+            "/libraries/access/users/{user_id}/servers/{server_id}",
+            post(admin::library_access::update_user_server_libraries),
+        )
         .route("/libraries/check", get(admin::libraries::check_libraries))
         .route(
             "/libraries/list",
