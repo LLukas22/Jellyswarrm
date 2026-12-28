@@ -167,11 +167,7 @@ fn routes() -> Router<ManagementState> {
         )
         .route(
             "/libraries/access/users/{user_id}",
-            get(admin::library_access::get_user_library_access),
-        )
-        .route(
-            "/libraries/access/users/{user_id}/servers/{server_id}",
-            post(admin::library_access::update_user_server_libraries),
+            post(admin::library_access::save_library_access),
         )
         .route("/libraries/check", get(admin::libraries::check_libraries))
         .route(

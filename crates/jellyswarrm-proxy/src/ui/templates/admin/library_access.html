@@ -1,36 +1,108 @@
 <header class="library-page-header">
     <h1>Libraries</h1>
-    <p>Control which real libraries each user can see per server.</p>
+    <p>Everyone sees all libraries of their servers. Limit the users who should not.</p>
 </header>
 
 {% let access_view = true %}{% include "admin/libraries_nav.html" %}
 
-{{ panel|safe }}
+<div class="library-access">
+    <section aria-labelledby="limited-users-heading">
+        <div class="library-panel-heading">
+            <h2 id="limited-users-heading">Limited users</h2>
+            <span class="library-count">{{ limited.len() }}</span>
+        </div>
+        <ul class="access-users">
+            {% for user in limited %}
+            <li>
+                <button type="button" hx-get="/{{ ui_route }}/libraries/access?user_id={{ user.id.as_str() }}" hx-target="#main-content" {% if user.selected %}aria-current="true"{% endif %}>
+                    <strong>{{ user.username }}</strong>
+                    <small>{{ user.server_names }}</small>
+                </button>
+            </li>
+            {% else %}
+            <li><small>Everyone sees all libraries.</small></li>
+            {% endfor %}
+        </ul>
+        {% if !unlimited.is_empty() %}
+        <label>
+            Limit a user
+            <select name="user_id" autocomplete="off" hx-get="/{{ ui_route }}/libraries/access" hx-target="#main-content">
+                <option value="" disabled selected>Choose a user…</option>
+                {% for user in unlimited %}
+                <option value="{{ user.id.as_str() }}" {% if user.selected %}selected{% endif %}>{{ user.username }}</option>
+                {% endfor %}
+            </select>
+        </label>
+        {% endif %}
+    </section>
+
+    {% if let Some(user) = selected %}
+    <section aria-labelledby="access-user-heading">
+        <div class="library-panel-heading">
+            <h2 id="access-user-heading">{{ user.username }}</h2>
+        </div>
+        {% if user.servers.is_empty() %}
+        <div class="library-empty-state">
+            <h3>No servers</h3>
+            <p>Connect {{ user.username }} to a server on the Users page first.</p>
+        </div>
+        {% else %}
+        <form class="access-form" hx-post="/{{ ui_route }}/libraries/access/users/{{ user.id.as_str() }}" hx-target="#main-content" hx-disabled-elt="find button" onchange="libraryAccessChanged(event)">
+            {% for server in user.servers %}
+            <section class="access-server" aria-labelledby="access-server-{{ server.id }}">
+                <header>
+                    <div>
+                        <h3 id="access-server-{{ server.id }}">{{ server.name }}</h3>
+                        <small><output>{{ server.visible }} of {{ server.libraries.len() }} visible</output></small>
+                    </div>
+                    <div class="access-mode" role="radiogroup" aria-label="Libraries of {{ server.name }}">
+                        <label title="Libraries added later are visible too"><input class="sr-only" type="radio" name="access_{{ server.id }}" value="all" autocomplete="off" {% if server.allow_all %}checked{% endif %}>All libraries</label>
+                        <label title="Libraries added later stay hidden"><input class="sr-only" type="radio" name="access_{{ server.id }}" value="selected" autocomplete="off" {% if !server.allow_all %}checked{% endif %}>Selected only</label>
+                    </div>
+                </header>
+                {% for id in server.missing_library_ids %}
+                <input type="hidden" name="library_{{ server.id }}" value="{{ id }}">
+                {% endfor %}
+                <div class="access-tiles">
+                    {% for library in server.libraries %}
+                    <label class="access-tile" title="{% if library.collection_type.is_empty() %}mixed{% else %}{{ library.collection_type }}{% endif %}">
+                        <input class="sr-only" type="checkbox" name="library_{{ server.id }}" value="{{ library.id }}" autocomplete="off" {% if library.allowed %}checked{% endif %}>
+                        <i class="fas {% match library.collection_type.as_str() %}{% when "movies" %}fa-film{% when "tvshows" %}fa-tv{% when "music" %}fa-music{% when "books" %}fa-book{% when "homevideos" %}fa-photo-film{% when _ %}fa-folder{% endmatch %} fa-fw" aria-hidden="true"></i>
+                        <strong>{{ library.name }}</strong>
+                        <i class="fas fa-eye fa-fw" aria-hidden="true"></i>
+                        <i class="fas fa-eye-slash fa-fw" aria-hidden="true"></i>
+                    </label>
+                    {% else %}
+                    <small>No libraries found yet. Refresh them under Virtual libraries.</small>
+                    {% endfor %}
+                </div>
+            </section>
+            {% endfor %}
+            <footer class="access-save">
+                {% if saved %}<p role="status"><i class="fas fa-check" aria-hidden="true"></i> Saved</p>{% endif %}
+                <button type="submit">Save</button>
+            </footer>
+        </form>
+        {% endif %}
+    </section>
+    {% else %}
+    <div class="library-empty-state">
+        <i class="fas fa-eye" aria-hidden="true"></i>
+        <h3>Nobody selected</h3>
+        <p>Choose a user to hide libraries from them.</p>
+    </div>
+    {% endif %}
+</div>
 
 <script>
-    (() => {
-        if (window.libraryAccessController) {
-            window.libraryAccessController.abort();
-        }
-        const controller = new AbortController();
-        window.libraryAccessController = controller;
-        const applyUserFilter = (input) => {
-            const panel = document.getElementById('library-access-panel');
-            if (!panel) return;
-            const query = (input?.value || '').toLocaleLowerCase().trim();
-            let visible = 0;
-            for (const row of panel.querySelectorAll('[data-access-user-row]')) {
-                const name = (row.dataset.username || '').toLocaleLowerCase();
-                const match = !query || name.includes(query);
-                row.hidden = !match;
-                if (match) visible += 1;
-            }
-            const empty = panel.querySelector('[data-access-user-empty]');
-            if (empty) empty.hidden = visible > 0;
-        };
-        document.body.addEventListener('input', (event) => {
-            if (!event.target.matches('[data-access-user-search]')) return;
-            applyUserFilter(event.target);
-        }, { signal: controller.signal });
-    })();
+    function libraryAccessChanged(event) {
+        const server = event.target.closest('.access-server');
+        const libraries = [...server.querySelectorAll('[type="checkbox"]')];
+        // Hiding a library means choosing; "All libraries" selects every one again.
+        if (event.target.type === 'checkbox') server.querySelector('[value="selected"]').checked = true;
+        else if (event.target.value === 'all') libraries.forEach((library) => { library.checked = true; });
+        const visible = libraries.filter((library) => library.checked).length;
+        server.querySelector('output').value = `${visible} of ${libraries.length} visible`;
+        event.currentTarget.classList.add('is-changed');
+    }
 </script>

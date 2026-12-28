@@ -860,12 +860,19 @@ async fn per_user_per_server_library_access_scales_across_three_servers() {
         .await
         .unwrap());
 
+    let only = |library: &str| UserServerLibraryPolicy {
+        allow_all_libraries: false,
+        allowed_library_ids: [library.to_string()].into(),
+    };
     f.service
-        .set_user_server_library_policy("dave", ServerId::new(1), false, &["music-s1".into()])
-        .await
-        .unwrap();
-    f.service
-        .set_user_server_library_policy("dave", ServerId::new(2), false, &["anime-s2".into()])
+        .set_user_library_policies(
+            "dave",
+            &[
+                (ServerId::new(1), only("music-s1")),
+                (ServerId::new(2), only("anime-s2")),
+            ]
+            .into(),
+        )
         .await
         .unwrap();
 

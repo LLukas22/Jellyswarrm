@@ -86,17 +86,38 @@ impl VirtualLibraryService {
         Ok(policies)
     }
 
-    pub(crate) async fn set_user_server_library_policy(
+    /// The mapped servers on which users do not see every library.
+    pub(crate) async fn list_restricted_servers(
+        &self,
+    ) -> Result<HashMap<UserId, HashSet<ServerId>>, sqlx::Error> {
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT user_id, server_id FROM user_server_library_policies \
+             JOIN server_mappings USING (user_id, server_id) \
+             WHERE allow_all_libraries = FALSE",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut restricted: HashMap<UserId, HashSet<ServerId>> = HashMap::new();
+        for (user_id, server_id) in rows {
+            restricted
+                .entry(UserId::new(user_id))
+                .or_default()
+                .insert(ServerId::new(server_id));
+        }
+        Ok(restricted)
+    }
+
+    /// Replaces the policies of the given servers together; other servers keep theirs.
+    pub(crate) async fn set_user_library_policies(
         &self,
         user_id: &str,
-        server_id: ServerId,
-        allow_all_libraries: bool,
-        allowed_library_ids: &[String],
+        policies: &HashMap<ServerId, UserServerLibraryPolicy>,
     ) -> Result<(), sqlx::Error> {
         let user_id = UserId::new(user_id);
         let mut tx = self.pool.begin().await?;
 
-        if allow_all_libraries {
+        for (server_id, policy) in policies {
+            // Also removes the libraries allowed so far.
             sqlx::query(
                 "DELETE FROM user_server_library_policies WHERE user_id = ? AND server_id = ?",
             )
@@ -104,40 +125,26 @@ impl VirtualLibraryService {
             .bind(server_id.as_i64())
             .execute(&mut *tx)
             .await?;
-        } else {
+            if policy.allow_all_libraries {
+                continue;
+            }
+
             sqlx::query(
-                "INSERT INTO user_server_library_policies (user_id, server_id, allow_all_libraries, updated_at) \
-                 VALUES (?, ?, FALSE, CURRENT_TIMESTAMP) \
-                 ON CONFLICT(user_id, server_id) DO UPDATE SET \
-                     allow_all_libraries = FALSE, \
-                     updated_at = CURRENT_TIMESTAMP",
+                "INSERT INTO user_server_library_policies (user_id, server_id, allow_all_libraries) \
+                 VALUES (?, ?, FALSE)",
             )
             .bind(&user_id)
             .bind(server_id.as_i64())
             .execute(&mut *tx)
             .await?;
-
-            sqlx::query(
-                "DELETE FROM user_server_allowed_libraries WHERE user_id = ? AND server_id = ?",
-            )
-            .bind(&user_id)
-            .bind(server_id.as_i64())
-            .execute(&mut *tx)
-            .await?;
-
-            let mut seen = HashSet::new();
-            for lib_id in allowed_library_ids {
-                let normalized = normalize_library_id(lib_id.trim());
-                if normalized.is_empty() || !seen.insert(normalized.clone()) {
-                    continue;
-                }
+            for library_id in &policy.allowed_library_ids {
                 sqlx::query(
-                    "INSERT INTO user_server_allowed_libraries (user_id, server_id, original_library_id) \
+                    "INSERT OR IGNORE INTO user_server_allowed_libraries (user_id, server_id, original_library_id) \
                      VALUES (?, ?, ?)",
                 )
                 .bind(&user_id)
                 .bind(server_id.as_i64())
-                .bind(normalized)
+                .bind(normalize_library_id(library_id))
                 .execute(&mut *tx)
                 .await?;
             }
