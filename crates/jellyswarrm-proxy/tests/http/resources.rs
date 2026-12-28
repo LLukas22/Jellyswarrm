@@ -185,9 +185,9 @@ async fn proxied_media_preserves_head_validators_and_range_errors() {
     }
 }
 
-/// A redirect names the backend copy and its credential, without contacting it.
+/// Redirect mode sends players to the backend for progressive media and refuses stale segments.
 #[tokio::test]
-async fn progressive_redirects_are_empty_and_name_the_backend_resource() {
+async fn redirect_mode_redirects_progressive_media_and_refuses_legacy_audio_segments() {
     let f = Fixture::for_scenario(Scenario::NormalServers).await;
     f.healthy().await;
     f.set_streaming_mode(1, MediaStreamingMode::Redirect).await;
@@ -234,6 +234,19 @@ async fn progressive_redirects_are_empty_and_name_the_backend_resource() {
             assert!(response.bytes().await.unwrap().is_empty());
         }
     }
+
+    let response = client
+        .get(format!(
+            "{}/Audio/{}/hls/playlist/stream.mp3",
+            f.url, f.items[1]
+        ))
+        .header("Authorization", auth(&f.user, "tv"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert!(response.headers().get("Location").is_none());
+    assert!(response.bytes().await.unwrap().is_empty());
     f.no_upstream_requests().await;
 }
 
