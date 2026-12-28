@@ -4,7 +4,13 @@ Jellyswarrm keeps **one copy of every library** and builds listings from the cop
 Users with the same access share both. What each user watched is a thin layer on top.
 Most browsing therefore needs no request to a Jellyfin server.
 
-Jellyfin still owns the media files, playback and every saved change. For the
+Jellyfin owns the media files, playback and media edits. Jellyswarrm saves each
+viewer's library order and My Media exclusions using the IDs of the combined
+libraries. It applies those preferences after assembling the viewer's authorized
+library list, with each backend still applying its own view visibility. Requests
+with `IncludeHidden=true` include hidden libraries for
+editing these settings. Save Home settings again to establish preferences on an
+existing installation. For the
 modules named here, see [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ```mermaid

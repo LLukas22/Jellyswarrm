@@ -32,7 +32,10 @@ use crate::{
         sources::{merged_item, resolve_plan, CatalogPlan, Sources},
         CatalogResponse,
     },
-    protocol::url::{contains_id, has_query_key, matches_case_insensitive, rewrite_query},
+    protocol::url::{
+        contains_id, has_query_key, matches_case_insensitive, query_values, remove_query,
+        rewrite_query,
+    },
     request::{route::IndexRead, ClientRequest},
     services::Services,
     upstream::execute_json_request,
@@ -326,6 +329,37 @@ pub(crate) async fn get_media_folders(
     preprocessed.http.url_mut().set_path(&path);
 
     get_catalog(state, preprocessed).await
+}
+
+/// Present the full authorized view before slicing it into the requested page.
+pub(crate) async fn get_user_views(
+    state: &Services,
+    mut request: ClientRequest,
+) -> Result<CatalogResponse, ApplicationError> {
+    let Some(user) = request.context.user() else {
+        return get_catalog(state, request).await;
+    };
+    let Some(preferences) = state.user_authorization.view_preferences(&user.id).await? else {
+        return get_catalog(state, request).await;
+    };
+    let pagination = request.catalog_query().pagination;
+    let url = request.http.url_mut();
+    let include_hidden = query_values(url, "IncludeHidden")
+        .next()
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+    remove_query(url, &["StartIndex", "Limit"]);
+    let mut result = get_catalog(state, request).await?.into_json()?;
+    if let Some(items) = result.as_array_mut() {
+        preferences.apply(items, include_hidden);
+        *items = pagination.apply(std::mem::take(items));
+    } else if let Some(items) = result.get_mut("Items").and_then(Value::as_array_mut) {
+        preferences.apply(items, include_hidden);
+        let count = items.len();
+        *items = pagination.apply(std::mem::take(items));
+        result["TotalRecordCount"] = count.into();
+        result["StartIndex"] = pagination.start_index.into();
+    }
+    Ok(result.into())
 }
 
 /// Cause-preserving catalog service boundary. Only HTTP adapters reduce errors

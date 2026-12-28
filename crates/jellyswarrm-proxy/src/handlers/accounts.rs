@@ -7,13 +7,15 @@
 use std::time::Duration;
 
 use axum::{
+    body::Body,
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{Method, StatusCode},
+    response::{IntoResponse, Response},
     Json,
 };
 use hyper::HeaderMap;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use tokio::{task::JoinSet, time::Instant};
 use tracing::{debug, error, info, warn};
 
@@ -25,13 +27,16 @@ use crate::{
     },
     domain::security::Password,
     error::ApplicationError,
+    libraries::{service::normalize_library_id, view_preferences::ViewPreferences},
     protocol::{
         authorization::Authorization,
+        body::{payload_from_request, set_json_body},
         models::{
             AuthenticateRequest, AuthenticateResponse, PublicUser, SyncPlayUserAccessType, User,
         },
+        url::query_values,
     },
-    request::{caller::AuthorizedTarget, ClientRequest, LoginUser},
+    request::{caller::AuthorizedTarget, ClientRequest, LoginUser, SignedIn},
     response::{authentication_response, AuthenticationResponse},
     servers::Server,
     services::Services,
@@ -102,12 +107,64 @@ async fn caller_profile(
     profile.name = user.original_username.clone();
     profile.policy.is_administrator = false;
     profile.server_id = state.config.read().await.server_id;
+    state
+        .user_authorization
+        .personalize_profile(&user.id, &mut profile)
+        .await?;
     Ok(Json(profile))
 }
 
 fn normalize_user_path(request: &mut reqwest::Request, user_id: &str) {
     request.url_mut().set_path(&format!("/Users/{user_id}"));
     request.url_mut().set_query(None);
+}
+
+/// Keep cross-server view preferences local. Other settings still belong to Jellyfin.
+pub(crate) async fn update_configuration(
+    State(state): State<Services>,
+    SignedIn(mut input): SignedIn,
+) -> Result<Response, ApplicationError> {
+    let user = input.context.user().ok_or_else(unauthenticated)?;
+    let url = input.http.url();
+    let path_user = url
+        .path_segments()
+        .and_then(|segments| segments.rev().nth(1));
+    let path_user = path_user.filter(|segment| !segment.eq_ignore_ascii_case("Users"));
+    let user_id = user.id.to_string();
+    let expected = normalize_library_id(&user_id);
+    if path_user.is_some_and(|id| normalize_library_id(id) != expected)
+        || query_values(url, "UserId").any(|id| normalize_library_id(&id) != expected)
+    {
+        return Err(ApplicationError::AccessDenied);
+    }
+    let mut configuration: Map<String, Value> = payload_from_request(&input.http)?;
+    let preferences = ViewPreferences::take_update(&mut configuration)
+        .map_err(ApplicationError::InvalidRequestJson)?;
+    if preferences.is_empty() {
+        return super::forward::relay(&state, input)
+            .await
+            .map(|response| response.map(Body::from));
+    }
+
+    let response = if configuration.is_empty() {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        let target = input.resolve_target(&state).await?;
+        let mut profile = reqwest::Request::new(Method::GET, url.clone());
+        normalize_user_path(&mut profile, &user.id);
+        let profile = state.translation.to_backend(&target, &profile).await?;
+        let profile = execute_json_request::<Value>(&state.reqwest_client, profile).await?;
+        ViewPreferences::preserve_upstream(&mut configuration, profile);
+        set_json_body(&mut input.http, &configuration)?;
+        super::forward::relay(&state, input).await?.map(Body::from)
+    };
+    if response.status().is_success() {
+        state
+            .user_authorization
+            .save_view_preferences(&user_id, preferences)
+            .await?;
+    }
+    Ok(response)
 }
 
 /// Once one server accepted a login, how long it still waits for the others.
@@ -185,7 +242,7 @@ pub(crate) async fn authenticate_by_name(
     }
 
     let response = accepted[first].login.response.clone();
-    let mut response = present_login(&state, &user, &username, &client, response, token).await;
+    let mut response = present_login(&state, &user, &username, &client, response, token).await?;
     // Seerr requires this flag to finish setup. Authorization remains enforced by
     // Jellyswarrm and the user's real upstream sessions.
     response.user.policy.is_administrator = is_seerr_client(&client);
@@ -267,7 +324,11 @@ pub(crate) async fn present_login(
     client: &Authorization,
     mut response: AuthenticateResponse,
     token: String,
-) -> AuthenticateResponse {
+) -> Result<AuthenticateResponse, ApplicationError> {
+    state
+        .user_authorization
+        .personalize_profile(&user.id, &mut response.user)
+        .await?;
     let server_id = state.config.read().await.server_id;
     response.access_token = token;
     response.server_id = server_id.clone();
@@ -287,7 +348,7 @@ pub(crate) async fn present_login(
         let session = session.dto(&server_id, &sessions.connections);
         response.session_info = serde_json::from_value(session).expect("local SessionInfo DTO");
     }
-    response
+    Ok(response)
 }
 
 /// Whom to sign in on a server.

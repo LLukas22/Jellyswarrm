@@ -92,8 +92,10 @@ fn routes() -> Router<Services> {
                 .route("/Public", get(accounts::public_users))
                 .route("/Me", get(accounts::me))
                 .route("/{user_id}", get(accounts::user_by_id))
+                .route("/Configuration", post(accounts::update_configuration))
+                .route("/{user_id}/Configuration", post(accounts::update_configuration))
                 // The same listings as below, in older clients' spelling.
-                .route("/{user_id}/Views", get(library::listing))
+                .route("/{user_id}/Views", get(library::user_views))
                 .route("/{user_id}/Items", get(library::listing))
                 .route("/{user_id}/Items/Resume", get(library::listing))
                 .route("/{user_id}/Items/Latest", get(library::listing))
@@ -110,7 +112,7 @@ fn routes() -> Router<Services> {
                 .route("/Info/Public", get(system::public_server_info)))
             .route("/Branding/Configuration", get(system::handle_branding))
             // Browsing
-            .route("/UserViews", get(library::listing))
+            .route("/UserViews", get(library::user_views))
             .route("/UserItems/Resume", get(library::listing))
             .route("/Library/MediaFolders", get(library::media_folders))
             .nest("/Items", Router::new()

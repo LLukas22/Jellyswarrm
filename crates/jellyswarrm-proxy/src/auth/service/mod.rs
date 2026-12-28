@@ -126,6 +126,7 @@ mod api_keys;
 mod authorization_sessions;
 mod server_mappings;
 mod users;
+mod view_preferences;
 pub(crate) use users::LoginScreenError;
 
 impl UserAuthorizationService {

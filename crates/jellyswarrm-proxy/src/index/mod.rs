@@ -35,7 +35,7 @@ use crate::error::ApplicationError;
 
 pub(crate) use read::{
     get_catalog, get_filters, get_item_counts, get_live_tv_programs, get_media_folders,
-    get_show_children, try_index,
+    get_show_children, get_user_views, try_index,
 };
 
 /// A catalog answer. Pages of cached listings arrive as finished JSON text, so
