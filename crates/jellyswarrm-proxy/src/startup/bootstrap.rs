@@ -28,52 +28,53 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
     result
 }
 
+/// Keep the original file password until both database passes commit, so a
+/// failed upgrade can retry without losing the legacy key.
+async fn migrate_credentials(
+    paths: &Paths,
+    config: &mut crate::config::AppConfig,
+    users: &UserAuthorizationService,
+) -> anyhow::Result<()> {
+    let source = std::fs::read_to_string(&paths.config)?;
+    let file = toml::from_str::<crate::config::FilePassword>(&source)?.password;
+    let mut keys = crate::auth::credentials::legacy_admin_keys(&config.password);
+    if let Some(other) = file
+        .as_ref()
+        .map(|p| p.get_ref())
+        .filter(|p| *p != &config.password)
+    {
+        keys.extend(crate::auth::credentials::legacy_admin_keys(other));
+    }
+    let key = crate::domain::security::EncryptionKey::for_server_admins(&config.session_key)?;
+    ServerStorageService::new(users.pool.clone())
+        .migrate_admins(&key, &keys)
+        .await?;
+    users.migrate_admin_mappings(&keys).await?;
+    if let Some(password) = file {
+        match crate::config::upgrade_password(paths, source, password).await {
+            Ok(false) => (),
+            Ok(true) => {
+                *config =
+                    crate::config::load_config_with_session_key(paths, Some(&config.session_key))?
+            }
+            Err(error) => {
+                warn!(%error,"Could not upgrade plaintext administrator password. Check configuration permissions")
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn serve(paths: Paths) -> Result<(), Box<dyn Error>> {
-    let mut config = crate::config::load_config(&paths)?;
+    let mut config = crate::config::load_config(&paths).await?;
     info!("Loaded configuration: {config:?}");
     if config.catalog_cache_size_mb < MIN_CATALOG_CACHE_MB {
         warn!("catalog_cache_size_mb is raised to {MIN_CATALOG_CACHE_MB}. The library index is always on");
     }
     let pool = crate::persistence::database::connect(&paths).await?;
-    let server_storage = ServerStorageService::new(pool.clone());
-    // Upgrade legacy SHA-256-keyed server_admins BEFORE hashing any plaintext
-    // admin password in jellyswarrm.toml to Argon2id.
-    let upgraded_admins = server_storage
-        .upgrade_legacy_server_admins(&config.session_key, &config.password)
-        .await?;
-    if upgraded_admins > 0 {
-        info!("Migrated {upgraded_admins} server admin credential(s) to session_key AES-256-GCM encryption");
-    }
-    let legacy_users = UserAuthorizationService::from_config(pool.clone(), &config).await?;
-    let upgraded_mappings = legacy_users
-        .upgrade_legacy_admin_mappings(&config.password)
-        .await?;
-    if upgraded_mappings > 0 {
-        info!("Migrated {upgraded_mappings} legacy user mapping(s) to session_key AES-256-GCM encryption");
-    }
-    drop(legacy_users);
-    if !config.password.as_str().is_empty()
-        && !crate::auth::credentials::is_argon2_hash(config.password.as_str())
-    {
-        let hashed =
-            crate::auth::credentials::hash_argon2_password_async(config.password.clone()).await?;
-        config.password = crate::domain::security::Password::from(hashed);
-        if std::env::var_os("JELLYSWARRM_PASSWORD").is_none() {
-            match crate::config::save_config(&paths, &config) {
-                Ok(()) => info!("Upgraded administrator password in configuration to Argon2id hash"),
-                Err(error) => warn!(
-                    "Could not persist Argon2id admin password hash to configuration file ({error}); continuing with hashed credentials in memory"
-                ),
-            }
-        }
-    }
-    #[cfg(unix)]
-    if paths.config.exists() {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&paths.config, std::fs::Permissions::from_mode(0o600));
-    }
-    let startup = config.startup_config();
     let users = UserAuthorizationService::from_config(pool.clone(), &config).await?;
+    migrate_credentials(&paths, &mut config, &users).await?;
+    let startup = config.startup_config();
     let snapshots = CatalogSnapshots::new(startup.catalog_cache);
     let config = Arc::new(RwLock::new(config));
     let services = Services::new(pool.clone(), config.clone(), &startup, users, snapshots)?;
@@ -222,5 +223,90 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        config::{load_config, MediaStreamingMode},
+        domain::security::{EncryptionKey, HashedPassword},
+        test_support::memory_pool,
+    };
+
+    #[tokio::test]
+    async fn migration_is_retryable_and_one_stale_account_does_not_block_the_rest() {
+        let paths = Paths::temporary();
+        std::fs::write(&paths.config, "password = 'original'\nport = 3001\n").unwrap();
+        let mut config = load_config(&paths).await.unwrap();
+        let pool = memory_pool().await;
+        let users = UserAuthorizationService::from_config(pool.clone(), &config)
+            .await
+            .unwrap();
+        let servers = ServerStorageService::new(pool);
+        let id = servers
+            .add_server("A", "http://localhost:8096", 1, MediaStreamingMode::Proxy)
+            .await
+            .unwrap();
+        let stale = servers
+            .add_server("B", "http://localhost:8097", 1, MediaStreamingMode::Proxy)
+            .await
+            .unwrap();
+        let old = EncryptionKey::from_password(HashedPassword::from(&config.password).as_str());
+        let saved = old.encrypt(&"backend".into()).unwrap();
+        let unreadable = EncryptionKey::from_password("earlier")
+            .encrypt(&"other".into())
+            .unwrap();
+        servers.add_server_admin(id, "admin", &saved).await.unwrap();
+        servers
+            .add_server_admin(stale, "admin", &unreadable)
+            .await
+            .unwrap();
+
+        // Simulate an override and an interrupted file replacement after the database commit.
+        config.password = "override".into();
+        config.port = 3999;
+        let blocked = paths
+            .config
+            .with_extension(format!("toml.tmp-{}", std::process::id()));
+        std::fs::create_dir(&blocked).unwrap();
+        migrate_credentials(&paths, &mut config, &users)
+            .await
+            .unwrap();
+        assert_eq!(
+            load_config(&paths).await.unwrap().password.as_str(),
+            "original"
+        );
+        let migrated = servers
+            .get_server_admin(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .password;
+        let key = EncryptionKey::for_server_admins(&config.session_key).unwrap();
+        assert_eq!(key.decrypt(&migrated).unwrap().as_str(), "backend");
+        std::fs::remove_dir(blocked).unwrap();
+        migrate_credentials(&paths, &mut config, &users)
+            .await
+            .unwrap();
+        let mut restarted = load_config(&paths).await.unwrap();
+        assert_eq!(restarted.port, 3001);
+        assert!(restarted.password.as_str().starts_with("$argon2id$"));
+        assert!(restarted
+            .startup_config()
+            .credentials
+            .credential
+            .verify_async(&"original".into())
+            .await
+            .unwrap());
+        restarted.password = "changed".into();
+        migrate_credentials(&paths, &mut restarted, &users)
+            .await
+            .unwrap();
+        for (server, expected) in [(id, migrated), (stale, unreadable)] {
+            let actual = servers.get_server_admin(server).await.unwrap().unwrap();
+            assert_eq!(actual.password.as_str(), expected.as_str());
+        }
     }
 }

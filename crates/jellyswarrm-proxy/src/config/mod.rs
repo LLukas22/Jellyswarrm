@@ -14,7 +14,7 @@ use uuid::Uuid;
 pub(crate) use paths::Paths;
 pub(crate) use snapshots::{AdminCredentials, CatalogCacheSettings, SettingsView, StartupConfig};
 
-use crate::domain::security::Password;
+use crate::{auth::credentials::LocalCredential, domain::security::Password};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) enum MediaStreamingMode {
@@ -280,9 +280,57 @@ fn environment() -> config::Environment {
         .separator("__")
 }
 
-/// Load configuration from known files and environment. Falls back to defaults.
-pub(crate) fn load_config(paths: &Paths) -> anyhow::Result<AppConfig> {
-    load_config_with_session_key(paths, None)
+/// Never write a plaintext administrator password, even on first boot.
+pub(crate) async fn load_config(paths: &Paths) -> anyhow::Result<AppConfig> {
+    let mut config = load_config_with_session_key(paths, None)?;
+    if !paths.config.try_exists()? {
+        if let Some(hash) = admin_hash(&config.password).await? {
+            config.password = hash.into();
+        }
+        write_config(paths, &toml::to_string_pretty(&config)?)?;
+        config = load_config_with_session_key(paths, None)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if fs::metadata(&paths.config)?.permissions().mode() & 0o777 != 0o600 {
+            if let Err(error) =
+                fs::set_permissions(&paths.config, fs::Permissions::from_mode(0o600))
+            {
+                tracing::warn!(%error, "Cannot restrict configuration permissions to 0600");
+            }
+        }
+    }
+    Ok(config)
+}
+
+async fn admin_hash(password: &Password) -> anyhow::Result<Option<String>> {
+    if password.as_str().starts_with("$argon2id$") || password.as_str().is_empty() {
+        return Ok(None);
+    }
+    let LocalCredential::Argon2(hash) = LocalCredential::from_password(password).await? else {
+        unreachable!("nonempty passwords use Argon2id")
+    };
+    Ok(Some(hash.as_str().to_owned()))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct FilePassword {
+    pub password: Option<toml::Spanned<Password>>,
+}
+
+/// Replace only the original password literal, after its database users have migrated.
+pub(crate) async fn upgrade_password(
+    paths: &Paths,
+    mut source: String,
+    password: toml::Spanned<Password>,
+) -> anyhow::Result<bool> {
+    if let Some(hash) = admin_hash(password.get_ref()).await? {
+        source.replace_range(password.span(), &toml::Value::String(hash).to_string());
+        write_config(paths, &source)?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// On hot reload, preserve the key held by the active session middleware if
@@ -320,16 +368,35 @@ pub(crate) fn load_config_with_session_key(
 
     // An older config may omit this field. Never use a freshly generated
     // key for durable credentials without persisting it first.
-    if !path.exists() || !had_session_key {
-        save_config(paths, &config)?;
+    if !had_session_key && path.exists() {
+        let mut file: toml::Table = toml::from_str(&fs::read_to_string(path)?)?;
+        file.insert(
+            "session_key".into(),
+            BASE64_STANDARD.encode(&*config.session_key).into(),
+        );
+        write_config(paths, &toml::to_string_pretty(&file)?)?;
     }
-
     Ok(config)
 }
 
-/// Persist configuration to the first existing file or the primary default file.
+/// Management saves must never copy the effective environment credentials to disk.
 pub(crate) fn save_config(paths: &Paths, cfg: &AppConfig) -> std::io::Result<()> {
-    let toml_str = toml::to_string_pretty(cfg).map_err(std::io::Error::other)?;
+    let mut next = toml::Table::try_from(cfg).map_err(std::io::Error::other)?;
+    let mut file: toml::Table =
+        toml::from_str(&fs::read_to_string(&paths.config)?).map_err(std::io::Error::other)?;
+    for key in ["username", "password", "session_key"] {
+        next.remove(key);
+        if let Some(value) = file.remove(key) {
+            next.insert(key.into(), value);
+        }
+    }
+    write_config(
+        paths,
+        &toml::to_string_pretty(&next).map_err(std::io::Error::other)?,
+    )
+}
+
+fn write_config(paths: &Paths, toml_str: &str) -> std::io::Result<()> {
     let path = &paths.config;
     let temp_path = path.with_extension(format!("toml.tmp-{}", std::process::id()));
     let write_result = (|| {
@@ -455,5 +522,43 @@ mod tests {
             excessive.startup_config().catalog_cache,
             CatalogCacheSettings::default()
         );
+    }
+
+    #[tokio::test]
+    async fn first_boot_hashes_once_and_saves_never_publish_overrides() {
+        let paths = Paths::temporary();
+        let mut cfg = load_config(&paths).await.unwrap();
+        let original = fs::read_to_string(&paths.config).unwrap();
+        let file: AppConfig = toml::from_str(&original).unwrap();
+        assert!(file.password.as_str().starts_with("$argon2id$"));
+        let admin = cfg.startup_config().credentials;
+        assert!(admin
+            .credential
+            .verify_async(&"jellyswarrm".into())
+            .await
+            .unwrap());
+        assert!(!admin.credential.verify_async(&file.password).await.unwrap());
+        assert!(
+            admin
+                == load_config(&paths)
+                    .await
+                    .unwrap()
+                    .startup_config()
+                    .credentials
+        );
+        assert_eq!(original, fs::read_to_string(&paths.config).unwrap());
+        fs::write(
+            &paths.config,
+            original.replace("deduplicate_media", "deduplicate_movies"),
+        )
+        .unwrap();
+        cfg.password = "environment-only".into();
+        cfg.username = "other".into();
+        cfg.deduplicate_media = false;
+        save_config(&paths, &cfg).unwrap();
+        let saved = load_config(&paths).await.unwrap();
+        assert!(!saved.deduplicate_media);
+        assert_eq!(saved.password, file.password);
+        assert_eq!(saved.username, file.username);
     }
 }

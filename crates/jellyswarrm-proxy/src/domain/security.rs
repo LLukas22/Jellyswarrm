@@ -147,16 +147,13 @@ impl EncryptionKey {
         Self::derive(secret, b"jellyswarrm/authorization-session/v1")
     }
 
-    /// For administrator accounts, and for backend credentials of old
-    /// installations: a password or its hash is the key.
-    pub(crate) fn from_password(password_or_hash: &str) -> Self {
-        Self(Sha256::digest(password_or_hash).into())
-    }
-
-    /// For saved backend server administrator credentials, derived from the
-    /// persistent UI session secret with a dedicated purpose label.
     pub(crate) fn for_server_admins(secret: &[u8]) -> Result<Self, EncryptionError> {
         Self::derive(secret, b"jellyswarrm/server-admin/v1")
+    }
+
+    /// Legacy credentials only.
+    pub(crate) fn from_password(password_or_hash: &str) -> Self {
+        Self(Sha256::digest(password_or_hash).into())
     }
 
     fn derive(secret: &[u8], purpose: &[u8]) -> Result<Self, EncryptionError> {
@@ -240,6 +237,7 @@ mod tests {
         for other in [
             EncryptionKey::for_mappings(&[8u8; 64]).unwrap(),
             EncryptionKey::for_authorization_sessions(&secret).unwrap(),
+            EncryptionKey::for_server_admins(&secret).unwrap(),
             EncryptionKey::from_password("password"),
         ] {
             assert!(other.decrypt(&encrypted).is_err());
@@ -252,21 +250,5 @@ mod tests {
         let saved = |value: &str| EncryptedPassword::from_raw(value.into());
         assert!(saved("a short password").is_plaintext());
         assert!(!saved("0123456789abcdef0123456789abcdef01234567").is_plaintext());
-    }
-
-    #[test]
-    fn server_admin_key_is_purpose_separated() {
-        let secret = [9u8; 64];
-        let admin_key = EncryptionKey::for_server_admins(&secret).unwrap();
-        let mapping_key = EncryptionKey::for_mappings(&secret).unwrap();
-        let session_key = EncryptionKey::for_authorization_sessions(&secret).unwrap();
-
-        let ciphertext = admin_key.encrypt(&"admin-secret".into()).unwrap();
-        assert_eq!(
-            admin_key.decrypt(&ciphertext).unwrap().as_str(),
-            "admin-secret"
-        );
-        assert!(mapping_key.decrypt(&ciphertext).is_err());
-        assert!(session_key.decrypt(&ciphertext).is_err());
     }
 }

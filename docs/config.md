@@ -27,9 +27,9 @@ The table below lists all available configuration options:
 | `port` | `3000` | `JELLYSWARRM_PORT` | Port number for the proxy server. |
 | `include_server_name_in_media` | `true` | `JELLYSWARRM_INCLUDE_SERVER_NAME_IN_MEDIA` | Append the server name to media titles in responses. |
 | `username` | `admin` | `JELLYSWARRM_USERNAME` | Default admin username. |
-| `password` | `jellyswarrm` | `JELLYSWARRM_PASSWORD` | Default admin password (⚠️ change this in production). |
-| `session_key` | *Generated 64-byte key* | `JELLYSWARRM_SESSION_KEY` | Base64-encoded session encryption key. |
-| `timeout` | `20` | `JELLYSWARRM_TIMEOUT` | Request timeout in seconds. A statistics scan page may take six times as long, between 2 and 10 minutes. |
+| `password` | `jellyswarrm` | `JELLYSWARRM_PASSWORD` | Management password or Argon2id hash. Change the default before use. |
+| `session_key` | *Generated 64-byte key* | `JELLYSWARRM_SESSION_KEY` | Persistent base64 key for sessions, account mappings and saved backend administrators. |
+| `timeout` | `20` | `JELLYSWARRM_TIMEOUT` | Request timeout in seconds. The lists of people, artists, genres, studios and years may take three times as long. A statistics scan page may take six times as long, between 2 and 10 minutes. |
 | `preconfigured_servers` | `[]` | `JELLYSWARRM_PRECONFIGURED_SERVERS` | Optional list of preconfigured Jellyfin servers (`url`, `name`, `priority`, `media_streaming_mode`). Higher `priority` numbers are preferred (1–999); see **Priority** in [ui.md](ui.md). |
 | `ui_route` | `ui` | `JELLYSWARRM_UI_ROUTE` | URL path segment for accessing the web UI (e.g., `/ui`). |
 | `url_prefix` | *(none)* | `JELLYSWARRM_URL_PREFIX` | Optional URL prefix for all routes (useful for reverse proxy setups). |
@@ -70,6 +70,16 @@ The Docker image sets `MIMALLOC_PURGE_DELAY=0` to return unused memory to the op
 - Rewritten playlists are gzip-encoded for clients that accept it (§10.1) and served as `application/vnd.apple.mpegurl`.
 - An environment variable overrides the top-level key of the same name, e.g. `JELLYSWARRM_SERVER_BACKGROUND_CHECK_INTERVAL_SECS`. A double underscore reaches a nested key, e.g. `JELLYSWARRM_DEBUG_USER__USERNAME`.
 - Configuration files are resolved from the data directory (`./data` by default), which can be overridden with `JELLYSWARRM_DATA_DIR`.
+
+### Administrator credentials
+
+Back up the database, configuration and any external session key together before upgrading. Keep the same `session_key`. Losing it makes encrypted credentials unreadable. To roll back, restore a matching backup.
+
+On first boot the generated file stores the initial administrator username and a salted Argon2id hash of the password. On upgrade, Jellyswarrm migrates readable backend credentials before replacing the file password. If a saved administrator cannot be read, startup logs the server ID and leaves the row alone. Re-enter that account in management or restart with the original administrator password to retry. Once migrated, backend accounts remain available when you change the management password.
+
+To change the management password, set `password` to a new password or an encoded Argon2id hash and restart. Environment overrides still take precedence. Removing an override restores the file value, so rotate both when retiring an old password. The first file upgrade can sign administrators out once.
+
+For a read-only configuration, supply a persistent session key and a precomputed hash. If a file upgrade cannot be written, startup warns and the old file can still contain plaintext. Restrict its permissions to the owner.
 
 Upgrading to per-login credentials signs players out once. Existing named API keys keep their values and authenticate each mapped backend on first use. For Jellyfin device allowlists, approve the integration device `jellyswarrm-key-<key id>` for password mappings. A Quick Connect mapping uses its own durable credential. Placeholder player device IDs always receive fresh upstream IDs. When a real ID is preserved, Jellyfin may retire the previous upstream token even if the proxy cannot finish saving its replacement.
 

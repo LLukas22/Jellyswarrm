@@ -120,7 +120,7 @@ impl Backend {
         UiUser {
             id: "admin".into(),
             username,
-            local_credential: self.credentials.local_credential(),
+            local_credential: self.credentials.credential.clone(),
             role: UserRole::Admin,
         }
     }
@@ -146,7 +146,7 @@ impl AuthnBackend for Backend {
         let password = creds.password.into();
         info!("Authenticating user: {}", creds.username);
         if creds.username == self.credentials.username()
-            && self.credentials.verify_password(&password).await
+            && self.credentials.credential.verify_async(&password).await?
         {
             info!("Admin authentication successful");
             return Ok(Some(self.administrator(creds.username)));

@@ -70,7 +70,6 @@ impl ManagementState {
         let admins = AdminLogins::new(
             services.server_storage.clone(),
             &startup.session_key,
-            &credentials.password(),
             services.reqwest_client.clone(),
         );
         let library_views = LibraryViews::new(services.clone());

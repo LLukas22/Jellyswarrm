@@ -12,6 +12,7 @@ pub(crate) mod json;
 mod to_backend;
 mod to_client;
 pub(crate) use to_backend::update_posted_guide;
+pub(crate) use to_client::media_ids;
 
 use std::sync::Arc;
 

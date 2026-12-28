@@ -25,11 +25,10 @@ fn is_missing_episode(kind: &str, location: Option<&serde_json::Value>) -> bool 
 }
 
 /// An item one linked account can see.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct IndexedItem {
     pub(super) id: String,
     pub(super) kind: u8,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) title: Option<Title>,
 }
 
@@ -152,6 +151,7 @@ pub(crate) fn sizes(item: &BaseItem, sources: &mut HashSet<String>) -> (u64, u64
     (bytes, missing)
 }
 
+/// What the library index has of a host, by backend ID.
 pub(crate) type Index = HashMap<String, IndexedItem>;
 
 /// Joins a host's index, if any account has one, with its last scan.
@@ -202,7 +202,7 @@ pub(super) fn combine(
     (totals, titles)
 }
 
-/// Compressed JSON. Equal items always give equal bytes.
+/// Compressed JSON.
 pub(super) fn pack<T: Serialize>(items: &[T]) -> std::io::Result<Vec<u8>> {
     let mut writer = zstd::Encoder::new(Vec::new(), 3)?;
     serde_json::to_writer(&mut writer, items)?;
@@ -248,7 +248,6 @@ mod tests {
                 indexed("Movie", "new"),
                 indexed("Series", "show"),
             ];
-            let items = unpack::<IndexedItem>(&pack(&items).unwrap()).unwrap();
             Some(items.into_iter().map(|i| (i.id.clone(), i)).collect())
         };
         let (totals, titles) = combine(1, index(), None);

@@ -62,8 +62,8 @@ mod tests {
             ..Default::default()
         };
         let b = super::super::AppConfig::default();
-        super::super::save_config(&first, &a).unwrap();
-        super::super::save_config(&second, &b).unwrap();
+        super::super::write_config(&first, &toml::to_string(&a).unwrap()).unwrap();
+        super::super::write_config(&second, &toml::to_string(&b).unwrap()).unwrap();
         let read = |p: &Paths| -> super::super::AppConfig {
             toml::from_str(&std::fs::read_to_string(&p.config).unwrap()).unwrap()
         };

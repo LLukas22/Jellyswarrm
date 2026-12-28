@@ -13,9 +13,8 @@ use jellyfin_api::{
 use jellyswarrm_media::ServerId;
 
 use crate::{
-    auth::service::CredentialFormat,
     config::MediaStreamingMode,
-    domain::security::{EncryptedPassword, EncryptionKey, HashedPassword, Password},
+    domain::security::{EncryptedPassword, EncryptionKey},
     error::ApplicationError,
     persistence::epochs::{Epoch, EpochCache, SERVERS},
     servers::url::ServerUrl,
@@ -66,34 +65,12 @@ pub(crate) fn parse_server_url_column(
     })
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, sqlx::FromRow)]
 pub(crate) struct ServerAdmin {
     pub(crate) id: i64,
     pub(crate) username: String,
     pub(crate) password: EncryptedPassword,
-    pub(crate) credential_format: CredentialFormat,
     pub(crate) updated_at: chrono::DateTime<chrono::Utc>,
-}
-
-impl<'r> sqlx::FromRow<'r, SqliteRow> for ServerAdmin {
-    fn from_row(row: &SqliteRow) -> Result<Self, sqlx::Error> {
-        let credential_format = match row.try_get::<String, _>("credential_format")?.as_str() {
-            "legacy" => CredentialFormat::Legacy,
-            "session_v1" => CredentialFormat::SessionV1,
-            other => {
-                return Err(sqlx::Error::Decode(
-                    format!("unknown server admin credential format: {other}").into(),
-                ))
-            }
-        };
-        Ok(Self {
-            id: row.try_get("id")?,
-            username: row.try_get("username")?,
-            password: row.try_get("password")?,
-            credential_format,
-            updated_at: row.try_get("updated_at")?,
-        })
-    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -369,6 +346,34 @@ impl ServerStorageService {
         Ok(servers.first().cloned())
     }
 
+    /// One account per backend. Authenticated decryption identifies already migrated rows.
+    pub(crate) async fn migrate_admins(
+        &self,
+        key: &EncryptionKey,
+        legacy: &[EncryptionKey],
+    ) -> Result<(), sqlx::Error> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let rows: Vec<(i64, EncryptedPassword)> =
+            sqlx::query_as("SELECT server_id,password FROM server_admins")
+                .fetch_all(&mut *tx)
+                .await?;
+        for (server_id, saved) in rows {
+            if key.decrypt(&saved).is_ok() {
+                continue;
+            }
+            let Some(password) = legacy.iter().find_map(|k| k.decrypt(&saved).ok()) else {
+                tracing::warn!(server_id, "Cannot read saved administrator. Re-enter this backend account or restart with the original admin password");
+                continue;
+            };
+            sqlx::query("UPDATE server_admins SET password = ? WHERE server_id = ?")
+                .bind(key.encrypt(&password)?)
+                .bind(server_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await
+    }
+
     pub(crate) async fn add_server_admin(
         &self,
         server_id: ServerId,
@@ -379,8 +384,8 @@ impl ServerStorageService {
 
         let result = sqlx::query(
             r#"
-            INSERT OR REPLACE INTO server_admins (server_id, username, password, credential_format, created_at, updated_at)
-            VALUES (?, ?, ?, 'session_v1', ?, ?)
+            INSERT OR REPLACE INTO server_admins (server_id, username, password, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?)
             "#,
         )
         .bind(server_id.as_i64())
@@ -394,30 +399,6 @@ impl ServerStorageService {
         let admin_id = result.last_insert_rowid();
         info!("Added admin for server ID: {}", server_id);
         Ok(admin_id)
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn add_legacy_server_admin(
-        &self,
-        server_id: ServerId,
-        username: &str,
-        password: &EncryptedPassword,
-    ) -> Result<i64, sqlx::Error> {
-        let now = chrono::Utc::now();
-        let result = sqlx::query(
-            r#"
-            INSERT OR REPLACE INTO server_admins (server_id, username, password, credential_format, created_at, updated_at)
-            VALUES (?, ?, ?, 'legacy', ?, ?)
-            "#,
-        )
-        .bind(server_id.as_i64())
-        .bind(username)
-        .bind(password)
-        .bind(now)
-        .bind(now)
-        .execute(&self.pool)
-        .await?;
-        Ok(result.last_insert_rowid())
     }
 
     /// Check discovery availability without loading any stored credentials.
@@ -434,7 +415,7 @@ impl ServerStorageService {
     ) -> Result<Option<ServerAdmin>, sqlx::Error> {
         let row = sqlx::query_as::<_, ServerAdmin>(
             r#"
-            SELECT id, server_id, username, password, credential_format, created_at, updated_at
+            SELECT id, server_id, username, password, created_at, updated_at
             FROM server_admins 
             WHERE server_id = ?
             "#,
@@ -444,82 +425,6 @@ impl ServerStorageService {
         .await?;
 
         Ok(row)
-    }
-
-    /// Atomically upgrade a single legacy `server_admins` row to `session_v1`
-    /// only if its ciphertext has not changed since it was read.
-    pub(crate) async fn upgrade_server_admin_credential(
-        &self,
-        admin: &ServerAdmin,
-        reencrypted: &EncryptedPassword,
-    ) -> Result<bool, sqlx::Error> {
-        let result = sqlx::query(
-            "UPDATE server_admins \
-             SET password = ?, credential_format = 'session_v1', updated_at = ? \
-             WHERE id = ? AND credential_format = 'legacy' AND password = ?",
-        )
-        .bind(reencrypted)
-        .bind(chrono::Utc::now())
-        .bind(admin.id)
-        .bind(&admin.password)
-        .execute(&self.pool)
-        .await?;
-        Ok(result.rows_affected() > 0)
-    }
-
-    /// Migrate legacy `server_admins` rows (encrypted with SHA-256 of the old
-    /// plaintext admin password) to HKDF-SHA256(`session_key`) + AES-256-GCM.
-    pub(crate) async fn upgrade_legacy_server_admins(
-        &self,
-        session_key: &[u8],
-        legacy_admin_password: &Password,
-    ) -> anyhow::Result<usize> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let legacy_rows = sqlx::query_as::<_, ServerAdmin>(
-            r#"
-            SELECT id, server_id, username, password, credential_format, created_at, updated_at
-            FROM server_admins
-            WHERE credential_format = 'legacy'
-            "#,
-        )
-        .fetch_all(&mut *tx)
-        .await?;
-
-        if legacy_rows.is_empty() {
-            tx.commit().await?;
-            return Ok(0);
-        }
-
-        anyhow::ensure!(
-            !crate::auth::credentials::is_argon2_hash(legacy_admin_password.as_str()),
-            "Cannot decrypt legacy server_admins rows after admin password was already hashed"
-        );
-
-        let new_key = EncryptionKey::for_server_admins(session_key)?;
-        let legacy_hash = HashedPassword::from(legacy_admin_password);
-        let hash_key = EncryptionKey::from_password(legacy_hash.as_str());
-        let raw_key = EncryptionKey::from_password(legacy_admin_password.as_str());
-        let now = chrono::Utc::now();
-        let mut upgraded = 0usize;
-
-        for row in legacy_rows {
-            let plaintext = hash_key
-                .decrypt(&row.password)
-                .or_else(|_| raw_key.decrypt(&row.password))?;
-            let reencrypted = new_key.encrypt(&plaintext)?;
-            sqlx::query(
-                "UPDATE server_admins SET password = ?, credential_format = 'session_v1', updated_at = ? WHERE id = ?",
-            )
-            .bind(reencrypted.as_str())
-            .bind(now)
-            .bind(row.id)
-            .execute(&mut *tx)
-            .await?;
-            upgraded += 1;
-        }
-
-        tx.commit().await?;
-        Ok(upgraded)
     }
 
     pub(crate) async fn delete_server_admin(
@@ -644,63 +549,6 @@ mod tests {
                 101,
                 MediaStreamingMode::Proxy
             )
-        );
-    }
-
-    #[tokio::test]
-    async fn upgrade_legacy_server_admins_migrates_to_session_v1_and_refuses_hashed_key() {
-        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        MIGRATOR.run(&pool).await.unwrap();
-        let service = ServerStorageService::new(pool);
-        let server_id = service
-            .add_server(
-                "Vault",
-                "http://localhost:8096",
-                100,
-                MediaStreamingMode::Proxy,
-            )
-            .await
-            .unwrap();
-
-        let legacy_pw = Password::from("old-plain-admin");
-        let legacy_hash = HashedPassword::from(&legacy_pw);
-        let encrypted = EncryptionKey::from_password(legacy_hash.as_str())
-            .encrypt(&Password::from("backend-admin-secret"))
-            .unwrap();
-        service
-            .add_legacy_server_admin(server_id, "jellyadmin", &encrypted)
-            .await
-            .unwrap();
-
-        let session_key = [42u8; 64];
-        let argon_hash = crate::auth::credentials::hash_argon2_password_async(legacy_pw.clone())
-            .await
-            .unwrap();
-        assert!(service
-            .upgrade_legacy_server_admins(&session_key, &Password::from(argon_hash))
-            .await
-            .is_err());
-
-        let upgraded = service
-            .upgrade_legacy_server_admins(&session_key, &legacy_pw)
-            .await
-            .unwrap();
-        assert_eq!(upgraded, 1);
-
-        let admin = service.get_server_admin(server_id).await.unwrap().unwrap();
-        assert_eq!(admin.credential_format, CredentialFormat::SessionV1);
-        let decrypted = EncryptionKey::for_server_admins(&session_key)
-            .unwrap()
-            .decrypt(&admin.password)
-            .unwrap();
-        assert_eq!(decrypted.as_str(), "backend-admin-secret");
-
-        assert_eq!(
-            service
-                .upgrade_legacy_server_admins(&session_key, &legacy_pw)
-                .await
-                .unwrap(),
-            0
         );
     }
 }

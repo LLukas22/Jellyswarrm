@@ -127,8 +127,14 @@ impl Translator {
 
     async fn virtual_path(&self, url: &mut url::Url, server: &Server) -> Result<(), sqlx::Error> {
         let mut virtual_ids = std::collections::HashMap::new();
+        let mut after_id = false;
         for id in url.path_segments().into_iter().flatten() {
-            if is_id_like(id) {
+            // `{item}/hls/{playlist}/{segment}`: the backend's own file names.
+            if after_id && id.eq_ignore_ascii_case("hls") {
+                break;
+            }
+            after_id = is_id_like(id);
+            if after_id {
                 let virtual_id = self.media.virtual_media_id(id, server).await?;
                 virtual_ids.insert(id.to_owned(), virtual_id);
             }
@@ -275,6 +281,34 @@ mod tests {
         ] {
             let (url, style) = parse_delivery_url(value).unwrap();
             assert_eq!(format_delivery_url(url, style), value);
+        }
+    }
+
+    #[tokio::test]
+    async fn hls_segment_translation_preserves_opaque_identifiers() {
+        let data = crate::test_support::MediaFixture::in_memory().await;
+        let original = "11111111111111111111111111111111";
+        let segment = "hls/22222222222222222222222222222222/33333333333333333333333333333333.ts";
+        // A base path of the same name does not hide the item.
+        for (name, base) in [
+            ("Root", "http://root.example"),
+            ("Hls", "http://base.example/hls"),
+        ] {
+            let server = data.add_server(name, base, 1).await;
+            let id = data.add_item(original, &server).await;
+            let expected = format!("/Videos/{id}/{segment}");
+
+            let source = format!("{base}/Videos/{original}/{segment}");
+            let url = data.translation.delivery_url(&source, &server, None).await;
+            assert_eq!(url.unwrap(), Some(format!("{base}{expected}")));
+
+            let playlist = format!("{base}/Videos/{original}/live.m3u8");
+            let playlist = url::Url::parse(&playlist).unwrap();
+            let url = data
+                .translation
+                .playlist_url(segment, &playlist, &server, None, HlsLink::Proxy)
+                .await;
+            assert_eq!(url.unwrap().trim_end_matches('?'), expected);
         }
     }
 }

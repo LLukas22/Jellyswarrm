@@ -468,8 +468,7 @@ mod tests {
         let services = MediaFixture::new(pool, AppConfig::default());
         let servers = services.server_storage.clone();
         let users = &services.user_authorization;
-        let admin_password = "proxy-admin".into();
-        let session_key = [7u8; 64];
+        let session_key = [7; 64];
         let key = AdminLogins::key(&session_key);
 
         let s1_id = servers
@@ -568,12 +567,7 @@ mod tests {
                 .mount(server)
                 .await;
         }
-        let admins = AdminLogins::new(
-            servers,
-            &session_key,
-            &admin_password,
-            reqwest::Client::new(),
-        );
+        let admins = AdminLogins::new(servers, &session_key, reqwest::Client::new());
         let discover = |id| discover_backend_users(&services, &admins, id);
         let a = discover(s1_id).await.unwrap();
         let b = discover(s2_id).await.unwrap();

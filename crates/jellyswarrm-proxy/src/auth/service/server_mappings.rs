@@ -145,6 +145,30 @@ impl UserAuthorizationService {
         Ok(id)
     }
 
+    /// Leave user-keyed and ambiguous values for the existing sign-in migration.
+    pub(crate) async fn migrate_admin_mappings(
+        &self,
+        legacy: &[EncryptionKey],
+    ) -> Result<(), sqlx::Error> {
+        if legacy.is_empty() {
+            return Ok(());
+        }
+        let rows: Vec<ServerMapping> =
+            sqlx::query_as("SELECT * FROM server_mappings WHERE credential_format = 'legacy'")
+                .fetch_all(&self.pool)
+                .await?;
+        for mapping in rows {
+            if let Some(password) = legacy
+                .iter()
+                .find_map(|k| k.decrypt(mapping.auth.secret()).ok())
+            {
+                self.upgrade_mapping(&self.pool, &mapping, &password)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Read a mapping's credential. Old installations keyed it by the user's or
     /// the administrator's password or its hash, or did not encrypt it at all.
     /// `verified` is the user's password, if the caller just proved it.
@@ -161,8 +185,7 @@ impl UserAuthorizationService {
             let hash = user.local_credential.stored_hash();
             let decrypt = |key: &str| EncryptionKey::from_password(key).decrypt(saved).ok();
             let secret = decrypt(hash.as_str()).or_else(|| {
-                let mut passwords = std::iter::once(&self.admin_password).chain(verified);
-                passwords.find_map(|password| {
+                verified.and_then(|password| {
                     decrypt(HashedPassword::from(password).as_str())
                         .or_else(|| decrypt(password.as_str()))
                 })
@@ -244,29 +267,6 @@ impl UserAuthorizationService {
             Some(mapping) => self.upgraded(mapping, None).await.map(Some),
             None => Ok(None),
         }
-    }
-
-    /// Upgrade legacy `server_mappings` rows encrypted with the old plaintext
-    /// admin password before `jellyswarrm.toml` is hashed to Argon2id.
-    pub(crate) async fn upgrade_legacy_admin_mappings(
-        &self,
-        legacy_admin_password: &Password,
-    ) -> Result<usize, sqlx::Error> {
-        if crate::auth::credentials::is_argon2_hash(legacy_admin_password.as_str()) {
-            return Ok(0);
-        }
-        let legacy: Vec<ServerMapping> =
-            sqlx::query_as("SELECT * FROM server_mappings WHERE credential_format = 'legacy'")
-                .fetch_all(&self.pool)
-                .await?;
-        let mut upgraded = 0usize;
-        for mapping in legacy {
-            let after = self.upgraded(mapping, Some(legacy_admin_password)).await?;
-            if after.credential_format == CredentialFormat::SessionV1 {
-                upgraded += 1;
-            }
-        }
-        Ok(upgraded)
     }
 
     pub(crate) async fn list_server_mappings(

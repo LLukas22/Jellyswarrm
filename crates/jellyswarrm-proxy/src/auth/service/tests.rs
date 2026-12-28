@@ -192,6 +192,11 @@ async fn old_backend_passwords_upgrade_once_they_can_be_read() {
         let id = f.map(&f.server, "remote", "").await;
         f.sign_in(&f.server).await;
         f.make_legacy(id, &stored).await;
+        f.migrate_admin_mappings(&crate::auth::credentials::legacy_admin_keys(
+            &"admin".into(),
+        ))
+        .await
+        .unwrap();
         let sign_in = async |password: &str| {
             f.get_user_by_credentials("local", &password.into())
                 .await
@@ -211,7 +216,7 @@ async fn old_backend_passwords_upgrade_once_they_can_be_read() {
         assert!(sign_in("before").await.is_some());
 
         // Another secret cannot read what this one encrypted.
-        let other = UserAuthorizationService::with_secret(f.pool.clone(), &[9; 64], "admin".into());
+        let other = UserAuthorizationService::with_secret(f.pool.clone(), &[9; 64]);
         assert!(other
             .unwrap()
             .decrypt_mapping(&user, &mapping, None)
@@ -260,6 +265,11 @@ async fn quick_connect_tokens_survive_password_changes_and_can_become_passwords(
             .unwrap();
         if let Some(hash) = stored {
             f.make_legacy(id, &encrypted(hash, "token")).await;
+            f.migrate_admin_mappings(&crate::auth::credentials::legacy_admin_keys(
+                &"admin".into(),
+            ))
+            .await
+            .unwrap();
         }
         assert!(f.change_password("before", "after").await);
         let mapping = f.mapping().await;

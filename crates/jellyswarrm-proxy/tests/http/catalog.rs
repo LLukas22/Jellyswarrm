@@ -166,7 +166,7 @@ async fn read_contract(route: &str, shape: Shape) {
         Shape::Recommendations => assert_eq!(result[0]["Items"][0]["Id"], f.items[owner]),
         Shape::ImageInfo => {
             assert_eq!(result[0]["Width"], 320);
-            assert_eq!(result[0]["ImageTag"], f.items[owner]);
+            assert_eq!(result[0]["ImageTag"], original);
         }
         Shape::Fonts => assert_eq!(result, upstream_body),
     }

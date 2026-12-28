@@ -137,19 +137,15 @@ pub(crate) const SESSION_FIELDS: &[&str] = &["SessionId", "PlaySessionId"];
 
 pub(crate) const USER_FIELDS: &[&str] = &["UserId"];
 
-/// Media IDs only responses carry, besides [`ID_FIELDS`].
+/// Media IDs only responses carry, besides [`ID_FIELDS`]. Image tags look like IDs,
+/// but clients only send them back to tell versions of an image apart.
 pub(crate) const RESPONSE_MEDIA_ID_FIELDS: &[&str] = &[
     "Etag",
     "DisplayPreferencesId",
     "ParentLogoItemId",
     "ParentBackdropItemId",
-    "ParentLogoImageTag",
     "ParentPrimaryImageItemId",
-    "ParentPrimaryImageTag",
     "ParentThumbItemId",
-    "ParentThumbImageTag",
-    "SeriesPrimaryImageTag",
-    "ImageTag",
 ];
 
 pub(crate) const DELIVERY_URL_FIELDS: &[&str] = &["DeliveryUrl", "TranscodingUrl", "StreamUrl"];
@@ -159,8 +155,6 @@ pub(crate) const DISABLED_BOOL_FIELDS: &[&str] = &["CanDelete", "CanDownload"];
 pub(crate) const SERVER_ID_FIELDS: &[&str] = &["ServerId"];
 
 pub(crate) const MEDIA_ID_ARRAY_FIELDS: &[&str] = &[
-    "BackdropImageTags",
-    "ParentBackdropImageTags",
     // KodiSyncQueue returns bare item IDs, not BaseItemDto objects.
     "ItemsAdded",
     "ItemsUpdated",
@@ -173,11 +167,7 @@ pub(crate) const MEDIA_ID_ARRAY_FIELDS: &[&str] = &[
 pub(crate) const MEDIA_ID_LIST_PARENT_FIELDS: &[&str] =
     &["Ids", "ItemIds", "EntryIds", "PlaylistItemIds"];
 
-pub(crate) const MEDIA_ID_MAP_VALUE_FIELDS: &[&str] = &["ImageTags"];
-
 pub(crate) const MEDIA_ID_MAP_KEY_FIELDS: &[&str] = &["Trickplay"];
-
-pub(crate) const MEDIA_ID_NESTED_MAP_KEY_FIELDS: &[&str] = &["ImageBlurHashes"];
 
 #[cfg(test)]
 mod tests {
