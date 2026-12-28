@@ -66,16 +66,35 @@ impl AdminLogins {
     ) -> Vec<ServerSyncResult> {
         let mut results = Vec::new();
         for server in self.all_servers().await {
-            let mut outcome = self.ensure_account(&server, username, password).await;
-            if outcome.is_ok() {
-                let mapped = users.add_server_mapping(user_id, &server, username, password);
-                if let Err(error) = mapped.await {
-                    outcome = Err(failed(format!("Failed to save local mapping: {error}")));
-                }
-            }
-            results.push(ServerSyncResult::new(server, username, outcome));
+            let result = self
+                .sync_user_to_server(users, &server, username, password, user_id, true)
+                .await;
+            results.push(result);
         }
         results
+    }
+
+    /// Syncs or links a mapped account on a specific server, supporting per-server
+    /// usernames (e.g. merging `dave` on Server 1 and `Dav` on Server 2 under one local user).
+    pub(crate) async fn sync_user_to_server(
+        &self,
+        users: &UserAuthorizationService,
+        server: &Server,
+        mapped_username: &str,
+        password: &Password,
+        user_id: &str,
+        create_if_missing: bool,
+    ) -> ServerSyncResult {
+        let mut outcome = self
+            .ensure_account_for_server(server, mapped_username, password, create_if_missing)
+            .await;
+        if outcome.is_ok() {
+            let mapped = users.add_server_mapping(user_id, server, mapped_username, password);
+            if let Err(error) = mapped.await {
+                outcome = Err(failed(format!("Failed to save local mapping: {error}")));
+            }
+        }
+        ServerSyncResult::new(server.clone(), mapped_username, outcome)
     }
 
     pub(crate) async fn delete_user_from_all_servers(
@@ -97,12 +116,26 @@ impl AdminLogins {
         })
     }
 
-    async fn ensure_account(
+    async fn ensure_account_for_server(
         &self,
         server: &Server,
         username: &str,
         password: &Password,
+        create_if_missing: bool,
     ) -> Outcome {
+        if !create_if_missing {
+            let login =
+                TemporaryLogin::open(&self.transport, server, "validation", username, password)
+                    .await
+                    .map_err(|error| {
+                        failed(format!(
+                            "Credential validation failed for '{username}': {error}"
+                        ))
+                    })?;
+            login.close().await;
+            return Ok(SyncStatus::AlreadyExists);
+        }
+
         let (admin, remote_id) = self.find_account(server, username).await?;
         let outcome = if remote_id.is_some() {
             let transport = &self.transport;

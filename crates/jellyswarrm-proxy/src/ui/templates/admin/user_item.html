@@ -89,6 +89,46 @@
     </section>
     {% endif %}
 
+    <details style="margin-top:0.75rem;">
+        <summary>Edit Username / Jellyswarrm Password</summary>
+        <form hx-post="/{{ ui_route }}/users/{{ uwm.user.id }}/account" hx-target="#user-{{ uwm.user.id }}" hx-swap="outerHTML settle:300ms" hx-disabled-elt="this" style="margin-top:0.5rem;">
+            <div class="grid" style="--pico-grid-gap:0.75rem; align-items:end;">
+                <label>Jellyswarrm Username
+                    <input type="text" name="username" value="{{ uwm.user.original_username }}" required style="margin-bottom:0;">
+                </label>
+                <label>New Password (optional)
+                    <input type="password" name="new_password" placeholder="Leave blank to keep current" autocomplete="new-password" style="margin-bottom:0;">
+                </label>
+                <label>&nbsp;
+                    <button type="submit" style="margin-bottom:0;">Save Account</button>
+                </label>
+            </div>
+        </form>
+    </details>
+
+    {% if !uwm.other_users.is_empty() %}
+    <details style="margin-top:0.5rem;">
+        <summary>Merge Another User Into {{ uwm.user.original_username }}</summary>
+        <form hx-post="/{{ ui_route }}/users/{{ uwm.user.id }}/merge-from" hx-target="#user-list" hx-swap="innerHTML" hx-disabled-elt="this"
+              hx-confirm="Move non-conflicting server mappings from the selected user into '{{ uwm.user.original_username }}' and delete the source user?"
+              style="margin-top:0.5rem;">
+            <div class="grid" style="--pico-grid-gap:0.75rem; align-items:end;">
+                <label>Source User
+                    <select name="source_user_id" required style="margin-bottom:0;">
+                        <option value="" disabled selected>Select user to merge</option>
+                        {% for other in uwm.other_users %}
+                        <option value="{{ other.id }}">{{ other.username }}</option>
+                        {% endfor %}
+                    </select>
+                </label>
+                <label>&nbsp;
+                    <button type="submit" class="secondary" style="margin-bottom:0;">Merge Into {{ uwm.user.original_username }}</button>
+                </label>
+            </div>
+        </form>
+    </details>
+    {% endif %}
+
     <footer style="display:flex; flex-wrap:wrap; gap:1rem; align-items:center; justify-content:space-between;">
         <button
             class="outline"

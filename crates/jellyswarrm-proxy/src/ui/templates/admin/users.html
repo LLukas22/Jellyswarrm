@@ -30,6 +30,59 @@
     </form>
 </section>
 
+{% if !servers.is_empty() %}
+<section id="merge-users" aria-labelledby="merge-users-heading">
+    <details id="merge-users-details" style="margin-top:0.75rem;">
+        <summary id="merge-users-heading" style="cursor:pointer;"><strong>Create &amp; Merge User Across Servers (Different Usernames)</strong></summary>
+        <form hx-post="/{{ ui_route }}/users/merge" hx-target="#user-list" hx-swap="innerHTML" hx-disabled-elt="this" hx-on::after-request="if(event.detail.successful) this.reset()" style="margin-top:0.75rem;">
+            <div class="grid" style="--pico-grid-gap:1rem;">
+                <label>Unified Jellyswarrm Username
+                    <input id="merge-local-username" type="text" name="username" placeholder="e.g. David" autocomplete="off" required>
+                </label>
+                <label>Jellyswarrm Password
+                    {% let pw_input_name = "password" %}
+                    {% let pw_input_placeholder = "••••••" %}
+                    {% let pw_input_autocomplete = "new-password" %}
+                    {% let pw_input_required = false %}
+                    {% include "components/password_input.html" %}
+                </label>
+            </div>
+            <div style="display:grid; gap:0.75rem; margin-bottom:1rem;">
+                {% for srv in servers %}
+                <article style="margin:0; padding:0.75rem 1rem;">
+                    <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:0.75rem;">
+                        <label style="margin:0; display:inline-flex; align-items:center; gap:0.5rem;">
+                            <input id="merge-include-{{ srv.id }}" type="checkbox" name="include_server_{{ srv.id }}" value="true" style="margin:0;">
+                            <strong>{{ srv.name }}</strong>
+                        </label>
+                        {% if srv.has_admin %}
+                        <label style="margin:0; display:inline-flex; align-items:center; gap:0.5rem;">
+                            <input type="checkbox" name="create_if_missing_{{ srv.id }}" value="true" style="margin:0;">
+                            <span style="font-size:0.875em;">Create on server if missing</span>
+                        </label>
+                        {% endif %}
+                    </div>
+                    <div class="grid" style="--pico-grid-gap:0.75rem; margin-top:0.5rem;">
+                        <label style="margin:0;">Server Username
+                            <input id="merge-username-{{ srv.id }}" type="text" name="mapped_username_{{ srv.id }}" placeholder="Leave blank to use unified username" autocomplete="off" style="margin-bottom:0;">
+                        </label>
+                        <label style="margin:0;">Server Password (if different)
+                            <input type="password" name="mapped_password_{{ srv.id }}" placeholder="Optional when using Jellyswarrm password" autocomplete="new-password" style="margin-bottom:0;">
+                        </label>
+                    </div>
+                    <label style="margin-top:0.5rem; margin-bottom:0; display:inline-flex; align-items:center; gap:0.5rem;">
+                        <input type="checkbox" name="use_local_password_{{ srv.id }}" value="true" checked style="margin:0;">
+                        <span style="font-size:0.875em;">Use Jellyswarrm password above</span>
+                    </label>
+                </article>
+                {% endfor %}
+            </div>
+            <button type="submit">Create &amp; Link Selected Servers</button>
+        </form>
+    </details>
+</section>
+{% endif %}
+
 <hr />
 
 <div class="account-heading server-actions">

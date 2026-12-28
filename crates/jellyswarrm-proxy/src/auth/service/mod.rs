@@ -124,7 +124,7 @@ mod api_keys;
 mod authorization_sessions;
 mod server_mappings;
 mod users;
-pub(crate) use users::LoginScreenError;
+pub(crate) use users::{AdminUpdateUserError, LoginScreenError};
 
 impl UserAuthorizationService {
     /// Jellyfin replaces an earlier token when a user authenticates again with

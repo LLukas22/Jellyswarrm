@@ -5,7 +5,7 @@ use askama::Template;
 use axum::{
     extract::{Path, State},
     http::{header::HeaderValue, StatusCode},
-    response::{IntoResponse, Response},
+    response::{Html, IntoResponse, Response},
     Form,
 };
 use jellyfin_api::error::Error as BackendError;
@@ -16,7 +16,7 @@ use tracing::{error, info};
 use crate::{
     auth::{
         federation::ServerSyncResult,
-        service::{LocalUser, LoginScreenError, ServerMapping},
+        service::{AdminUpdateUserError, LocalUser, LoginScreenError, ServerMapping},
         temporary_login::{AdminLoginError, AdminLogins},
     },
     domain::security::Password,
@@ -26,12 +26,23 @@ use crate::{
     ui::{render, server_mappings::ServerMappingError, state::ManagementState, UiError, UiResult},
 };
 
+pub(crate) struct MergeServerOption {
+    pub(crate) id: i64,
+    pub(crate) name: String,
+    pub(crate) has_admin: bool,
+}
+
 #[derive(Template)]
 #[template(path = "admin/users.html")]
 pub(crate) struct UsersPageTemplate {
-    servers: Vec<Server>,
+    servers: Vec<MergeServerOption>,
     can_browse_accounts: bool,
     pub(crate) ui_route: String,
+}
+
+pub(crate) struct MergeTargetOption {
+    pub(crate) id: String,
+    pub(crate) username: String,
 }
 
 pub(crate) struct UserWithMappings {
@@ -39,6 +50,7 @@ pub(crate) struct UserWithMappings {
     pub(crate) mappings: Vec<(ServerMapping, Server, i64)>, // per mapping session count
     pub(crate) available_servers: Vec<Server>,              // servers not yet mapped
     can_choose_account: bool,
+    pub(crate) other_users: Vec<MergeTargetOption>,
     pub(crate) total_sessions: i64,
     pub(crate) show_on_login_screen: Option<bool>,
 }
@@ -98,6 +110,7 @@ pub(crate) async fn create_user_with_mappings(
     state: &ManagementState,
     user: LocalUser,
     servers: &[Server],
+    all_users: &[LocalUser],
     discovery_servers: &[ServerId],
 ) -> UserWithMappings {
     let users = &state.user_authorization;
@@ -127,12 +140,21 @@ pub(crate) async fn create_user_with_mappings(
         .await
         .inspect_err(|error| error!("Failed to read login screen visibility: {error}"))
         .ok();
+    let other_users = all_users
+        .iter()
+        .filter(|other| other.id != user.id)
+        .map(|other| MergeTargetOption {
+            id: other.id.to_string(),
+            username: other.original_username.clone(),
+        })
+        .collect();
     UserWithMappings {
         user,
         can_choose_account: available_servers
             .iter()
             .any(|server| discovery_servers.contains(&server.id)),
         available_servers,
+        other_users,
         total_sessions: mappings.iter().map(|(_, _, count)| count).sum(),
         mappings,
         show_on_login_screen,
@@ -143,8 +165,16 @@ pub(crate) async fn create_user_with_mappings(
 pub(crate) async fn users_page(State(state): State<ManagementState>) -> UiResult {
     let servers = state.server_storage.list_servers().await?;
     let configured = discovery_servers(&state).await;
+    let servers: Vec<MergeServerOption> = servers
+        .into_iter()
+        .map(|server| MergeServerOption {
+            id: server.id.as_i64(),
+            name: server.name,
+            has_admin: configured.contains(&server.id),
+        })
+        .collect();
     Ok(render(UsersPageTemplate {
-        can_browse_accounts: servers.iter().any(|server| configured.contains(&server.id)),
+        can_browse_accounts: servers.iter().any(|server| server.has_admin),
         servers,
         ui_route: state.paths.ui_route(),
     }))
@@ -156,9 +186,10 @@ pub(crate) async fn get_user_item(state: &ManagementState, user_id: &str) -> UiR
     let servers = state.server_storage.list_servers().await?;
     let user = state.user_authorization.get_user_by_id(user_id).await?;
     let user = user.ok_or(UiError::not_found(USER_NOT_FOUND))?;
+    let all_users = state.user_authorization.list_users().await?;
     let configured = discovery_servers(state).await;
     Ok(render(UserItemTemplate {
-        uwm: create_user_with_mappings(state, user, &servers, &configured).await,
+        uwm: create_user_with_mappings(state, user, &servers, &all_users, &configured).await,
         ui_route: state.paths.ui_route(),
     }))
 }
@@ -174,21 +205,228 @@ fn with_popup(mut response: Response, message: String) -> Response {
     response
 }
 
+async fn user_item_with_popup(state: &ManagementState, user_id: &str, message: String) -> Response {
+    match get_user_item(state, user_id).await {
+        Ok(response) => with_popup(response, message),
+        Err(error) => error.into_response(),
+    }
+}
+
+fn parse_form_params(body: &str) -> HashMap<String, String> {
+    url::form_urlencoded::parse(body.as_bytes())
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect()
+}
+
 async fn user_list(
     state: &ManagementState,
     sync_report: Option<Vec<ServerSyncResult>>,
 ) -> UiResult {
     let servers = state.server_storage.list_servers().await?;
     let configured = discovery_servers(state).await;
+    let all_users = state.user_authorization.list_users().await?;
     let mut users = Vec::new();
-    for user in state.user_authorization.list_users().await? {
-        users.push(create_user_with_mappings(state, user, &servers, &configured).await);
+    for user in &all_users {
+        users.push(
+            create_user_with_mappings(state, user.clone(), &servers, &all_users, &configured).await,
+        );
     }
     Ok(render(UserListTemplate {
         users,
         ui_route: state.paths.ui_route(),
         sync_report,
     }))
+}
+
+/// Create one unified local user and map it across selected servers with
+/// per-server backend usernames and passwords (scaling to any number of servers).
+pub(crate) async fn merge_create_user(
+    State(state): State<ManagementState>,
+    body: String,
+) -> Response {
+    let params = parse_form_params(&body);
+
+    let username = params
+        .get("username")
+        .map(|s| s.trim())
+        .unwrap_or_default()
+        .to_string();
+    if username.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Html("<div class=\"alert alert-error\">Unified username is required</div>"),
+        )
+            .into_response();
+    }
+    let password = Password::from(params.get("password").cloned().unwrap_or_default());
+
+    let user = match state
+        .user_authorization
+        .create_user(&username, &password)
+        .await
+    {
+        Ok(user) => user,
+        Err(sqlx::Error::Database(db_err)) if db_err.is_unique_violation() => {
+            return (
+                StatusCode::CONFLICT,
+                Html("<div class=\"alert alert-error\">A user with that unified username already exists</div>"),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            error!("Failed to create merged user: {}", e);
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Html("<div class=\"alert alert-error\">Failed to create user</div>"),
+            )
+                .into_response();
+        }
+    };
+
+    let servers = state
+        .server_storage
+        .list_servers()
+        .await
+        .unwrap_or_default();
+    let mut report = Vec::new();
+    for server in servers {
+        let sid = server.id.as_i64();
+        let include_key = format!("include_server_{sid}");
+        if !params.contains_key(&include_key) {
+            continue;
+        }
+        let mapped_username = params
+            .get(&format!("mapped_username_{sid}"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| username.clone());
+        let use_local_pw = params.contains_key(&format!("use_local_password_{sid}"));
+        let mapped_password = if use_local_pw {
+            password.clone()
+        } else {
+            Password::from(
+                params
+                    .get(&format!("mapped_password_{sid}"))
+                    .cloned()
+                    .unwrap_or_default(),
+            )
+        };
+        let create_if_missing = params.contains_key(&format!("create_if_missing_{sid}"));
+        let res = state
+            .admins
+            .sync_user_to_server(
+                &state.user_authorization,
+                &server,
+                &mapped_username,
+                &mapped_password,
+                &user.id,
+                create_if_missing,
+            )
+            .await;
+        report.push(res);
+    }
+
+    user_list(&state, (!report.is_empty()).then_some(report))
+        .await
+        .into_response()
+}
+
+/// Rename a local user and/or update their local Jellyswarrm password.
+pub(crate) async fn update_user_account(
+    State(state): State<ManagementState>,
+    Path(user_id): Path<String>,
+    body: String,
+) -> Response {
+    let params = parse_form_params(&body);
+    let username = params.get("username").cloned().unwrap_or_default();
+    let new_password = params.get("new_password").cloned().unwrap_or_default();
+    let new_pw = (!new_password.is_empty()).then(|| Password::from(new_password));
+    match state
+        .user_authorization
+        .admin_update_user_account(&user_id, Some(&username), new_pw.as_ref())
+        .await
+    {
+        Ok(password_changed) => {
+            if password_changed {
+                let _ = state
+                    .user_authorization
+                    .delete_all_sessions_for_user(&user_id)
+                    .await;
+                end_user_sessions(&state.services, &user_id).await;
+            }
+            user_item_with_popup(
+                &state,
+                &user_id,
+                if password_changed {
+                    "Updated username and Jellyswarrm password (active sessions reset).".to_string()
+                } else {
+                    "Updated username (password kept unchanged).".to_string()
+                },
+            )
+            .await
+        }
+        Err(AdminUpdateUserError::NotFound) => (
+            StatusCode::NOT_FOUND,
+            Html("<div class=\"alert alert-error\">User not found</div>"),
+        )
+            .into_response(),
+        Err(err) => user_item_with_popup(&state, &user_id, err.to_string()).await,
+    }
+}
+
+/// Merge another local Jellyswarrm user's mappings into `target_user_id`.
+pub(crate) async fn merge_from_user(
+    State(state): State<ManagementState>,
+    Path(target_user_id): Path<String>,
+    body: String,
+) -> Response {
+    let params = parse_form_params(&body);
+    let source_user_id = params.get("source_user_id").cloned().unwrap_or_default();
+    if source_user_id.trim().is_empty() {
+        return user_item_with_popup(
+            &state,
+            &target_user_id,
+            "Select a different valid user to merge.".to_string(),
+        )
+        .await;
+    }
+
+    match state
+        .user_authorization
+        .merge_local_users(&target_user_id, &source_user_id)
+        .await
+    {
+        Ok(Some(report)) => {
+            end_user_sessions(&state.services, &source_user_id).await;
+            end_user_sessions(&state.services, &target_user_id).await;
+            state.catalog_snapshots.invalidate_all();
+            let response = user_list(&state, None).await.into_response();
+            with_popup(
+                response,
+                format!(
+                    "Merged user: moved {} server mapping(s), skipped {} duplicate server(s).",
+                    report.moved_mappings, report.skipped_conflicts
+                ),
+            )
+        }
+        Ok(None) => {
+            user_item_with_popup(
+                &state,
+                &target_user_id,
+                "Select a different valid user to merge.".to_string(),
+            )
+            .await
+        }
+        Err(e) => {
+            error!("Failed to merge users: {}", e);
+            user_item_with_popup(
+                &state,
+                &target_user_id,
+                "Failed to merge user mappings.".to_string(),
+            )
+            .await
+        }
+    }
 }
 
 /// List users with mappings
@@ -651,5 +889,113 @@ mod tests {
         assert!(page().await.contains("Browse server accounts"));
         servers.delete_server_admin(id).await.unwrap();
         assert!(!page().await.contains("Browse server accounts"));
+    }
+
+    #[tokio::test]
+    async fn merge_section_stays_outside_add_user_and_account_edits_and_merges_work() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        MIGRATOR.run(&pool).await.unwrap();
+        let state = AdapterFixture::new(pool, AppConfig::default())
+            .await
+            .management;
+
+        let s1_id = state
+            .server_storage
+            .add_server(
+                "HomeBox",
+                "http://home.test",
+                100,
+                MediaStreamingMode::Proxy,
+            )
+            .await
+            .unwrap();
+        let s2_id = state
+            .server_storage
+            .add_server(
+                "FriendVault",
+                "http://friend.test",
+                50,
+                MediaStreamingMode::Redirect,
+            )
+            .await
+            .unwrap();
+        let s1 = state
+            .server_storage
+            .get_server_by_id(s1_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let s2 = state
+            .server_storage
+            .get_server_by_id(s2_id)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let page_html = html(users_page(State(state.clone())).await).await;
+        let add_start = page_html.find("<section id=\"add-user\"").unwrap();
+        let add_end = add_start + page_html[add_start..].find("</section>").unwrap();
+        let add_section = &page_html[add_start..add_end];
+        assert_eq!(add_section.matches("name=\"username\"").count(), 1);
+        assert!(page_html.contains("<section id=\"merge-users\""));
+        assert!(!add_section.contains("merge-users"));
+
+        let dave = state
+            .user_authorization
+            .create_user("dave", &"old-pw".into())
+            .await
+            .unwrap();
+        let dav = state
+            .user_authorization
+            .create_user("Dav", &"other-pw".into())
+            .await
+            .unwrap();
+        state
+            .user_authorization
+            .add_server_mapping(&dave.id, &s1, "dave_home", &"p1".into())
+            .await
+            .unwrap();
+        state
+            .user_authorization
+            .add_server_mapping(&dav.id, &s2, "Dav_friend", &"p2".into())
+            .await
+            .unwrap();
+
+        let updated = html(
+            update_user_account(
+                State(state.clone()),
+                Path(dave.id.to_string()),
+                "username=David&new_password=new-pw".to_string(),
+            )
+            .await,
+        )
+        .await;
+        assert!(updated.contains("David"));
+        assert!(state
+            .user_authorization
+            .get_user_by_credentials("David", &"new-pw".into())
+            .await
+            .unwrap()
+            .is_some());
+
+        let merged = html(
+            merge_from_user(
+                State(state.clone()),
+                Path(dave.id.to_string()),
+                format!("source_user_id={}", dav.id),
+            )
+            .await,
+        )
+        .await;
+        assert!(merged.contains("HomeBox"));
+        assert!(merged.contains("FriendVault"));
+        assert!(merged.contains("dave_home"));
+        assert!(merged.contains("Dav_friend"));
+        assert!(state
+            .user_authorization
+            .get_user_by_id(&dav.id)
+            .await
+            .unwrap()
+            .is_none());
     }
 }
