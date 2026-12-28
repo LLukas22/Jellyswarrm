@@ -127,24 +127,17 @@ pub(crate) async fn change_password(
     Json(payload): Json<ChangePasswordRequest>,
 ) -> Result<StatusCode, ApplicationError> {
     let owner = path.map(|Path(id)| id).or(query.user_id);
-    let [current, new] = [payload.current_pw, payload.new_pw]
-        .map(|password| password.unwrap_or_else(|| Password::from("")));
     // A reset would drop the password without checking the current one.
-    if owner.is_some_and(|id| id != user.id)
-        || payload.reset_password
-        || !user.local_credential.verify_async(&current).await?
-    {
+    if owner.is_some_and(|id| id != user.id) || payload.reset_password {
         return Err(ApplicationError::AccessDenied);
     }
-    // Detached: a client that disconnects must not leave the change half done.
-    let change = tokio::spawn(async move {
-        let servers = &state.server_storage;
-        let authenticator = &state.mapping_authenticator;
-        authenticator
-            .change_password(&user, servers, &current, &new)
-            .await
-    });
-    match change.await.map_err(ApplicationError::internal)? {
+    let new = payload.new_pw.ok_or(ApplicationError::InvalidInput(
+        "the new password is missing",
+    ))?;
+    let current = payload.current_pw.unwrap_or_else(|| "".into());
+    let authenticator = &state.mapping_authenticator;
+    let changed = authenticator.change_password(&user.id, &state.server_storage, current, new);
+    match changed.await {
         Ok(true) => Ok(StatusCode::NO_CONTENT),
         Ok(false) => Err(ApplicationError::AccessDenied),
         Err(MappingAuthenticationError::Storage(error)) => Err(error.into()),

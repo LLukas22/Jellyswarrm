@@ -60,7 +60,9 @@ impl UserAuthorizationService {
         Ok(found)
     }
 
-    /// Save the password that a backend account has now.
+    /// Save the password that a backend account has now. Its sessions end, like
+    /// Jellyfin ended them. Mappings that another writer changed since they were
+    /// read stay as they are.
     pub(crate) async fn save_backend_password(
         &self,
         mappings: &[ServerMapping],
@@ -68,22 +70,6 @@ impl UserAuthorizationService {
     ) -> Result<(), sqlx::Error> {
         let changed = super::AuthChange;
         let mut tx = self.pool.begin().await?;
-        self.replace_backend_password(&mut tx, mappings, password)
-            .await?;
-        tx.commit().await?;
-        drop(changed);
-        self.announce_ended_sessions(mappings);
-        Ok(())
-    }
-
-    /// Jellyfin ended the sessions of these mappings with the old password.
-    /// Mappings that another writer changed since they were read stay as they are.
-    pub(super) async fn replace_backend_password(
-        &self,
-        tx: &mut sqlx::SqliteConnection,
-        mappings: &[ServerMapping],
-        password: &Password,
-    ) -> Result<(), sqlx::Error> {
         for mapping in mappings {
             let updated = sqlx::query(
                 "UPDATE server_mappings
@@ -103,16 +89,15 @@ impl UserAuthorizationService {
                     .await?;
             }
         }
-        Ok(())
-    }
-
-    /// Connected clients sign in again on the backends of `mappings`.
-    pub(super) fn announce_ended_sessions(&self, mappings: &[ServerMapping]) {
+        tx.commit().await?;
+        drop(changed);
         self.session_changes.send_replace(());
-        let users: std::collections::HashSet<_> = mappings.iter().map(|m| &m.user_id).collect();
-        for user in users {
-            let _ = self.library_changes.send((user.to_string(), None));
+        for mapping in mappings {
+            let _ = self
+                .library_changes
+                .send((mapping.user_id.to_string(), None));
         }
+        Ok(())
     }
 
     /// Link a backend account by name and password. Saving the same

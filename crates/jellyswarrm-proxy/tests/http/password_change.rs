@@ -1,6 +1,9 @@
 //! Password changes from Jellyfin clients, applied to every mapped server.
 use super::*;
-use crate::auth::service::{LocalUser, MappingAuth, ServerMapping};
+use crate::{
+    auth::service::{LocalUser, MappingAuth, ServerMapping},
+    domain::security::Password,
+};
 use std::{collections::HashSet, sync::Mutex, time::Duration};
 use wiremock::{matchers::path, Mock, MockServer, Request, ResponseTemplate};
 
@@ -233,78 +236,81 @@ async fn password_changes_on_every_server_and_locally() {
 }
 
 #[tokio::test]
-async fn failed_change_restores_the_password_everywhere() {
-    const REFUSED: &[Answer] = &[REFUSE];
-    const LOST_ONCE: &[Answer] = &[LOST];
-    for (fails_first, answers) in [
-        (true, REFUSED),
-        (false, REFUSED),
-        (true, LOST_ONCE),
-        (false, LOST_ONCE),
-    ] {
-        let f = Fixture::new().await;
-        f.healthy().await;
-        let first = first_changed(&f);
-        let failing = if fails_first { first } else { 1 - first };
-        let mut all = [&[] as &[Answer]; 2];
-        all[failing] = answers;
-        let backends = [
-            serve(&f.upstreams[0], all[0]).await,
-            serve(&f.upstreams[1], all[1]).await,
-        ];
-        // The restored server ends these sessions as well.
-        let phone = sign_in(&f, &f.user, "password").await.unwrap();
-        let response = status(change(&f, &f.user, "/Users/Password", "password")).await;
-        assert_eq!(response, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(passwords(&backends), ["password", "password"]);
-        // Changed and restored, or never touched.
-        let expected = if fails_first { 0 } else { 2 };
-        assert_eq!(change_requests(&f.upstreams[1 - failing]).await, expected);
-        assert_usable(&f, &backends, &phone, &[0, 1]).await;
-        let new = sign_in(&f, &f.user, "new").await;
-        assert_eq!(new.unwrap_err(), StatusCode::UNAUTHORIZED);
-        assert!(sign_in(&f, &f.user, "password").await.is_ok());
+async fn failed_change_keeps_every_server_connected_and_can_be_repeated() {
+    for fails_first in [true, false] {
+        for refusal in [&[REFUSE] as &[Answer], &[DOWN]] {
+            let f = Fixture::new().await;
+            f.healthy().await;
+            let first = first_changed(&f);
+            let failing = if fails_first { first } else { 1 - first };
+            let mut answers = [&[] as &[Answer]; 2];
+            answers[failing] = refusal;
+            let backends = [
+                serve(&f.upstreams[0], answers[0]).await,
+                serve(&f.upstreams[1], answers[1]).await,
+            ];
+            let changed = if fails_first { "password" } else { "new" };
+            let service = &f.state.user_authorization;
+            let shared = server(&f, first).await;
+            service
+                .add_server_mapping(&f.other.id, &shared, "alice", &"password".into())
+                .await
+                .unwrap();
+            let response = status(change(&f, &f.user, "/Users/Password", "password")).await;
+            assert_eq!(response, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(backends[first].lock().unwrap().password, changed);
+            assert_eq!(backends[1 - first].lock().unwrap().password, "password");
+
+            // Nobody loses a server, and the Jellyswarrm password is still the old one.
+            let new = sign_in(&f, &f.user, "new").await;
+            assert_eq!(new.unwrap_err(), StatusCode::UNAUTHORIZED);
+            let phone = sign_in(&f, &f.user, "password").await.unwrap();
+            assert_usable(&f, &backends, &phone, &[0, 1]).await;
+            let other = sign_in(&f, &f.other, "password").await.unwrap();
+            assert_usable(&f, &backends, &other, &[first]).await;
+
+            let response = status(change(&f, &f.user, "/Users/Password", "password")).await;
+            assert_eq!(response, StatusCode::NO_CONTENT);
+            assert_eq!(passwords(&backends), ["new", "new"]);
+            let phone = sign_in(&f, &f.user, "new").await.unwrap();
+            assert_usable(&f, &backends, &phone, &[0, 1]).await;
+        }
     }
 }
 
 #[tokio::test]
-async fn server_that_cannot_be_restored_stays_connected_with_the_new_password() {
+async fn change_whose_answer_was_lost_still_counts() {
     let f = Fixture::new().await;
     f.healthy().await;
-    let stuck = first_changed(&f);
-    let mut answers: [&[Answer]; 2] = [&[REFUSE]; 2];
-    answers[stuck] = &[ACCEPT, DOWN];
     let backends = [
-        serve(&f.upstreams[0], answers[0]).await,
-        serve(&f.upstreams[1], answers[1]).await,
+        serve(&f.upstreams[0], &[LOST]).await,
+        serve(&f.upstreams[1], &[LOST]).await,
     ];
-    let service = &f.state.user_authorization;
-    service
-        .add_server_mapping(
-            &f.other.id,
-            &server(&f, stuck).await,
-            "alice",
-            &"password".into(),
-        )
-        .await
-        .unwrap();
-    let response = status(change(&f, &f.user, "/Users/Password", "password")).await;
-    assert_eq!(response, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(backends[stuck].lock().unwrap().password, "new");
-    assert_eq!(backends[1 - stuck].lock().unwrap().password, "password");
-
-    // Nobody loses the server, and the Jellyswarrm password is still the old one.
-    let phone = sign_in(&f, &f.user, "password").await.unwrap();
-    assert_usable(&f, &backends, &phone, &[0, 1]).await;
-    let other = sign_in(&f, &f.other, "password").await.unwrap();
-    assert_usable(&f, &backends, &other, &[stuck]).await;
-
-    // Repeating the change brings the servers in line.
     let response = status(change(&f, &f.user, "/Users/Password", "password")).await;
     assert_eq!(response, StatusCode::NO_CONTENT);
     assert_eq!(passwords(&backends), ["new", "new"]);
-    let phone = sign_in(&f, &f.user, "new").await.unwrap();
-    assert_usable(&f, &backends, &phone, &[0, 1]).await;
+    assert_usable(&f, &backends, &f.user, &[0, 1]).await;
+}
+
+#[tokio::test]
+async fn repeating_an_interrupted_change_reconnects_the_server() {
+    for changed in [0, 1] {
+        let f = Fixture::new().await;
+        f.healthy().await;
+        let backends = [
+            serve(&f.upstreams[0], &[]).await,
+            serve(&f.upstreams[1], &[]).await,
+        ];
+        // The proxy stopped before it could save what this server has now.
+        backends[changed].lock().unwrap().password = "new".into();
+        let phone = sign_in(&f, &f.user, "password").await.unwrap();
+        assert_usable(&f, &backends, &phone, &[1 - changed]).await;
+
+        let response = status(change(&f, &f.user, "/Users/Password", "password")).await;
+        assert_eq!(response, StatusCode::NO_CONTENT);
+        assert_eq!(passwords(&backends), ["new", "new"]);
+        assert_usable(&f, &backends, &phone, &[0, 1]).await;
+    }
 }
 
 #[tokio::test]
@@ -411,25 +417,23 @@ async fn users_who_share_an_account_can_change_it_at_the_same_time() {
         tokio::time::sleep(Duration::from_millis(500)).await;
         drop(lock);
     };
-    let (current, new) = ("password".into(), "new".into());
+    let (current, new) = (Password::from("password"), Password::from("new"));
     let servers = &f.state.server_storage;
     let both = async {
         tokio::join!(
-            authenticator.change_password(&f.user, servers, &current, &new),
-            authenticator.change_password(&f.other, servers, &current, &new),
+            authenticator.change_password(&f.user.id, servers, current.clone(), new.clone()),
+            authenticator.change_password(&f.other.id, servers, current.clone(), new.clone()),
             release,
         )
     };
     let (first, second, ()) = tokio::time::timeout(Duration::from_secs(20), both)
         .await
         .expect("the changes wait for each other");
-    // By its turn, the later one has the wrong password for the backends.
-    let changed = [first, second].map(|result| matches!(result, Ok(true)));
-    assert_ne!(changed[0], changed[1]);
+    // The later one finds the servers changed already.
+    assert!(matches!((first, second), (Ok(true), Ok(true))));
     assert_eq!(passwords(&backends), ["new", "new"]);
-    for (user, changed) in [&f.user, &f.other].into_iter().zip(changed) {
-        let password = if changed { "new" } else { "password" };
-        let user = sign_in(&f, user, password).await.unwrap();
+    for user in [&f.user, &f.other] {
+        let user = sign_in(&f, user, "new").await.unwrap();
         assert_usable(&f, &backends, &user, &[0, 1]).await;
     }
 }
@@ -501,6 +505,11 @@ async fn denied_changes_never_reach_a_server() {
     ] {
         assert_eq!(status(request).await, StatusCode::FORBIDDEN);
     }
+    // Not taken for a blank one.
+    let missing = f
+        .request(reqwest::Method::POST, "/Users/Password", &f.user, "tv")
+        .json(&json!({"CurrentPw":"password"}));
+    assert_eq!(status(missing).await, StatusCode::BAD_REQUEST);
     f.no_upstream_requests().await;
 }
 

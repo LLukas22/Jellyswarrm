@@ -48,7 +48,7 @@ regressions; use `just http-test` for the complete HTTP suite.
 | `management.rs` | Management route, roles and linking a backend account with Quick Connect |
 | `client_auth.rs` | Client-specific password and Quick Connect requests, saved-token access, and logout |
 | `sign_in.rs` | Password sign-ins while a mapped server is slow or failing |
-| `password_change.rs` | Password changes from clients across all mapped servers, their rollback, and accounts shared by several users |
+| `password_change.rs` | Password changes from clients across all mapped servers, failed and interrupted changes, and accounts shared by several users |
 | `kodi.rs` | Kodi Quick Connect → sync → placeholder-device playback; token-owner isolation, expiry, and KodiSyncQueue IDs |
 | `access.rs` | Authorization, errors, identity variants |
 | `workflows.rs` | Index hits and misses with exact backend requests, denials, aliases and URL prefixes, conditional reads, other methods, bodyless and forwarded responses |

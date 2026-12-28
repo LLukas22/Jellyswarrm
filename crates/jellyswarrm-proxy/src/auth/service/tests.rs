@@ -144,13 +144,7 @@ async fn delayed_password_change_cannot_overwrite_newer_credentials_or_mappings(
     let saved = f.mapping().await;
     assert_eq!(saved.credential_format, CredentialFormat::SessionV1);
     assert!(!f
-        .replace_credential(
-            &f.user,
-            &"before".into(),
-            &"delayed".into(),
-            &delayed.unwrap(),
-            &[],
-        )
+        .replace_credential(&f.user, &"before".into(), &delayed.unwrap())
         .await
         .unwrap());
 
