@@ -82,6 +82,18 @@ pub(crate) async fn await_index(
     }
 }
 
+/// Apply the catch-all's access policy to a route with its own handler.
+pub(crate) async fn require_forwarding_access(request: Request) -> Result<Request, StatusCode> {
+    let incoming = request
+        .extensions()
+        .get::<Incoming>()
+        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+    match incoming.refusal() {
+        Some(status) => Err(status),
+        None => Ok(request),
+    }
+}
+
 impl Incoming {
     async fn of(
         method: &Method,
@@ -249,7 +261,9 @@ async fn backend_sessions(
     }
     let healthy = state.indexer.admit(healthy, reads_listing(url)).await;
     let healthy = healthy.ok_or(ApplicationError::Unavailable)?;
-    let scope = VirtualLibraryAccessScope::new(&user.id, mapped.iter().map(|server| server.id));
+    let limits = state.virtual_library_service.library_limits(&user.id);
+    let scope = VirtualLibraryAccessScope::new(&user.id, mapped.iter().map(|server| server.id))
+        .limited_to(limits.await?);
     Ok((healthy, scope))
 }
 

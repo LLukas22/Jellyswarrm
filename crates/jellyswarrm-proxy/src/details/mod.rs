@@ -16,10 +16,12 @@ use crate::{
         sources::{merge_media_detail, normalize_detail_member, DetailMergeContext},
     },
     error::ApplicationError,
-    libraries::service::{ResolvedVirtualLibrary, VirtualLibraryResolution},
+    libraries::service::{
+        ResolvedVirtualLibrary, VirtualLibraryAccessScope, VirtualLibraryResolution,
+    },
     media::storage::{Copies, MappedMember},
     protocol::url::{contains_id, ensure_query_list_values},
-    request::ClientRequest,
+    request::{caller::RequestContext, ClientRequest},
     servers::Server,
     services::Services,
 };
@@ -119,6 +121,9 @@ pub(crate) async fn get_item_list(
     let Some(scope) = context.access_scope() else {
         return Ok(list);
     };
+    if scope.is_limited() {
+        leave_out_hidden(state, &context, scope, &mut list).await?;
+    }
     let Some(items) = list.get_mut("Items").and_then(Value::as_array_mut) else {
         return Ok(list);
     };
@@ -154,6 +159,42 @@ pub(crate) async fn get_item_list(
             .await;
     }
     Ok(list)
+}
+
+/// Drop items of libraries that the viewer may not see. Jellyfin does not know of
+/// these limits.
+async fn leave_out_hidden(
+    state: &Services,
+    context: &RequestContext,
+    scope: &VirtualLibraryAccessScope,
+    list: &mut Value,
+) -> Result<(), ApplicationError> {
+    let Some(items) = list.get_mut("Items").and_then(Value::as_array_mut) else {
+        return Ok(());
+    };
+    let mut shown = Vec::with_capacity(items.len());
+    for item in std::mem::take(items) {
+        let id = item["Id"].as_str().unwrap_or_default().into();
+        let copy = state.media_storage.item(&id).await?;
+        let is_hidden = copy.is_some_and(|MappedMember { mapping, server }| {
+            let account = context
+                .session_on(server.id)
+                .and_then(|(session, server)| state.indexer.account(session, server, true));
+            let allowed = |library: &str| scope.allows_library(server.id, library);
+            account.is_some_and(|account| {
+                account.is_only_outside(mapping.original_media_id.as_str(), allowed)
+            })
+        });
+        if !is_hidden {
+            shown.push(item);
+        }
+    }
+    let count = shown.len();
+    *items = shown;
+    if let Some(total) = list.get_mut("TotalRecordCount") {
+        *total = count.into();
+    }
+    Ok(())
 }
 
 fn cloned(request: &reqwest::Request) -> Result<reqwest::Request, ApplicationError> {

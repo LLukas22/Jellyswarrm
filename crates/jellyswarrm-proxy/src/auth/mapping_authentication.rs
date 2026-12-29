@@ -6,8 +6,8 @@ use jellyfin_api::{ClientInfo, JellyfinClient};
 use crate::{
     auth::{
         service::{
-            AuthChange, AuthorizationSession, CredentialFormat, LocalUser, MappingAuth,
-            ServerMapping, SessionBinding, UserAuthorizationService,
+            AuthChange, AuthorizationSession, LocalUser, MappingAuth, ServerMapping,
+            SessionBinding, UserAuthorizationService,
         },
         temporary_login::{backend_client, TemporaryLogin},
     },
@@ -93,10 +93,10 @@ pub(crate) struct BackendLogin {
 /// the same services.
 #[derive(Clone)]
 pub(crate) struct MappingAuthenticator {
-    authorization: Arc<UserAuthorizationService>,
+    pub(super) authorization: Arc<UserAuthorizationService>,
     mapping_locks: moka::future::Cache<i64, Arc<tokio::sync::Mutex<()>>>,
     failed_bindings: moka::future::Cache<(i64, i64, chrono::DateTime<chrono::Utc>), ()>,
-    transport: reqwest::Client,
+    pub(super) transport: reqwest::Client,
 }
 
 impl MappingAuthenticator {
@@ -116,27 +116,6 @@ impl MappingAuthenticator {
         }
     }
 
-    /// Validate ambiguous legacy credentials remotely before the local password
-    /// transaction. Callers must first verify the local password.
-    pub(crate) async fn prepare_password_change(
-        &self,
-        user_id: &str,
-        servers: &ServerStorageService,
-        verified_password: &Password,
-    ) -> Result<(), MappingAuthenticationError> {
-        let users = &self.authorization;
-        let mappings = users.list_upgraded_mappings(user_id, Some(verified_password));
-        for mapping in mappings.await? {
-            if mapping.credential_format == CredentialFormat::Legacy {
-                let server = servers.get_server_by_id(mapping.server_id).await?;
-                let server = server.ok_or(MappingAuthenticationError::MissingServer)?;
-                let login = self.authenticate(&server, &mapping, Some(verified_password));
-                login.await?.close().await;
-            }
-        }
-        Ok(())
-    }
-
     /// Sign in with a name and password.
     pub(crate) async fn authenticate_password(
         &self,
@@ -147,6 +126,17 @@ impl MappingAuthenticator {
     ) -> Result<MappingLogin, MappingAuthenticationError> {
         let url = server.url.as_str();
         let client = JellyfinClient::new_with_client(url, client_info, self.transport.clone())?;
+        self.authenticate_client(&client, server, username, password)
+            .await
+    }
+
+    pub(super) async fn authenticate_client(
+        &self,
+        client: &JellyfinClient,
+        server: &Server,
+        username: &str,
+        password: &Password,
+    ) -> Result<MappingLogin, MappingAuthenticationError> {
         let response: AuthenticateResponse = client
             .authenticate_by_name_typed(username, password.as_str())
             .await?;
@@ -154,7 +144,7 @@ impl MappingAuthenticator {
         // commits, retirement survives a process exit even before binding.
         let reserved = self
             .authorization
-            .reserve_retirement(url, &response.access_token);
+            .reserve_retirement(server.url.as_str(), &response.access_token);
         let retirement_id = match reserved.await {
             Ok(id) => id,
             Err(error) => {
@@ -177,7 +167,7 @@ impl MappingAuthenticator {
     }
 
     /// The lock that serializes password attempts for one mapping.
-    async fn mapping_lock(&self, mapping_id: i64) -> Arc<tokio::sync::Mutex<()>> {
+    pub(super) async fn mapping_lock(&self, mapping_id: i64) -> Arc<tokio::sync::Mutex<()>> {
         self.mapping_locks
             .get_with(mapping_id, async { Default::default() })
             .await
@@ -585,7 +575,7 @@ impl MappingAuthenticator {
         let mapping = self.authorization.get_server_mapping(user_id, server.id);
         let mapping = mapping.await?;
         let mapping = mapping.ok_or(MappingAuthenticationError::NotMapped)?;
-        self.authenticate(server, &mapping, None).await
+        self.authenticate(server, &mapping).await
     }
 
     /// Like [`Self::sign_in`], with a mapping of `server` at hand.
@@ -593,7 +583,6 @@ impl MappingAuthenticator {
         &self,
         server: &Server,
         mapping: &ServerMapping,
-        verified_password: Option<&Password>,
     ) -> Result<TemporaryLogin, MappingAuthenticationError> {
         let users = &self.authorization;
         let user = users.get_user_by_id(&mapping.user_id).await?;
@@ -618,9 +607,7 @@ impl MappingAuthenticator {
                 });
             }
         };
-        let password = users
-            .decrypt_mapping(&user, mapping, verified_password)?
-            .secret;
+        let password = users.decrypt_mapping(&user, mapping, None)?.secret;
         let login = TemporaryLogin::open(&self.transport, server, "linked", username, &password);
         let login = login.await?;
         if let Err(error) = users.upgrade_validated_mapping(mapping, &password).await {
@@ -643,6 +630,7 @@ mod tests {
     };
 
     use crate::{
+        auth::service::CredentialFormat,
         domain::security::EncryptionKey,
         persistence::MIGRATOR,
         test_support::{viewer, MediaFixture},

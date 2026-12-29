@@ -67,9 +67,19 @@ pub(crate) async fn forward(
         let counts = index::get_item_counts(&state, request).await?;
         return Ok(Json(counts).into_response());
     }
+    if let (Some(IndexRead::Listing(listing)), true) = (read, request.can_reuse_read()) {
+        let listing = *listing;
+        let listing = index::get_named_listing(&state, request, listing).await?;
+        return Ok(listing.into_response());
+    }
     if let Some(read) = read {
         if let Some(value) = index::try_index(&state, &request, read).await? {
             return Ok(Json(value).into_response());
+        }
+    }
+    if let Some(nothing) = &request.route.without_items {
+        if index::exceeds_limits(&state, &request).await? {
+            return Ok(Json(nothing).into_response());
         }
     }
     let response = relay(&state, request).await?;

@@ -2,7 +2,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use jellyswarrm_catalog::CatalogItem;
-use jellyswarrm_media::MediaItem;
+use jellyswarrm_media::{ItemsResponseVariants, MediaItem};
 use tracing::error;
 
 use crate::{
@@ -13,7 +13,7 @@ use crate::{
         postprocessing::FederatedItems,
         request_policy::CatalogRequestPolicy,
         snapshots::{SnapshotBody, SnapshotResponse},
-        sources::{library_metadata, Sources},
+        sources::{is_library_folder, library_metadata, Sources},
     },
     indexer::scan,
     libraries::service::{
@@ -100,7 +100,13 @@ pub(super) async fn build(
     let token = JellyfinAuthorization::token_from_request(&original_request);
     for source in sources {
         let server = source.server;
-        let mut response = source.items;
+        let mut items = source.items.into_items();
+        let scope = request.context.access_scope();
+        items.retain(|item| {
+            let allowed = scope.is_none_or(|on| on.allows_library(server.id, &item.id));
+            allowed || !is_library_folder(item)
+        });
+        let mut response = ItemsResponseVariants::Bare(items);
         // Assign before translation replaces upstream IDs. Translation preserves order.
         let keys: Vec<_> = response
             .items()

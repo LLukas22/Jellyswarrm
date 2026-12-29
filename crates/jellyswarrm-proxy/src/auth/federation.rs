@@ -190,21 +190,18 @@ mod tests {
         MIGRATOR.run(&pool).await.unwrap();
         let storage = Arc::new(ServerStorageService::new(pool.clone()));
         let users = UserAuthorizationService::new(pool);
-        let credentials = AppConfig::default().startup_config().credentials;
+        let key = AppConfig::default().session_key;
         let backend = MockServer::start().await;
         let server = storage
             .add_server("media", &backend.uri(), 1, MediaStreamingMode::Proxy)
             .await
             .unwrap();
-        let password = AdminLogins::key(&credentials.password())
-            .encrypt(&"secret".into())
-            .unwrap();
+        let password = AdminLogins::key(&key).encrypt(&"secret".into()).unwrap();
         storage
             .add_server_admin(server, "admin", &password)
             .await
             .unwrap();
-        let admin_password = credentials.password();
-        let admins = AdminLogins::new(storage, &admin_password, reqwest::Client::new());
+        let admins = AdminLogins::new(storage, &key, reqwest::Client::new());
         for name in ["admin", "existing"] {
             Mock::given(path("/Users/AuthenticateByName"))
                 .and(body_partial_json(json!({"Username":name})))

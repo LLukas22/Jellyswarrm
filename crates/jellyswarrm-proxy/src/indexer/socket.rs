@@ -3,6 +3,7 @@
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
+use http::StatusCode;
 use jellyswarrm_media::UserData;
 use serde::Deserialize;
 use tokio::time::timeout;
@@ -14,12 +15,15 @@ use tokio_tungstenite::{
 use crate::{auth::service::AuthorizationSession, servers::Server};
 
 const PING: Duration = Duration::from_secs(30);
+const CONNECT_WITHIN: Duration = Duration::from_secs(5);
 
 #[derive(Debug, PartialEq)]
 pub(super) enum Event {
     Connected,
     /// Changes may have been missed from now on.
     Disconnected,
+    /// Why there is no connection, for administrators.
+    Failed(String),
     /// `None` if the message could not be read.
     Library(Option<LibraryChange>),
     /// What the account may see, or how it groups its libraries.
@@ -85,33 +89,74 @@ impl Event {
     }
 }
 
-/// Report what the backend sends until the connection ends. Returns whether it
-/// refused to open one, which can mean that the session has ended.
+/// Why a connection ended, or was never there.
+pub(super) struct Failure {
+    pub(super) reason: String,
+    /// The backend refused to open one, which can mean that the session has ended.
+    pub(super) refused: bool,
+}
+
+impl Failure {
+    fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            refused: false,
+        }
+    }
+}
+
+impl From<Error> for Failure {
+    fn from(error: Error) -> Self {
+        let Error::Http(answer) = error else {
+            return Self::new(error.to_string());
+        };
+        let status = answer.status();
+        let reason = match status {
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                format!("The server refused the WebSocket connection ({status})")
+            }
+            _ => format!(
+                "The server answered \"{status}\" instead of opening a WebSocket. \
+                 Check its reverse proxy, if it has one"
+            ),
+        };
+        Self {
+            reason,
+            refused: status.is_client_error(),
+        }
+    }
+}
+
+/// Report what the backend sends until the connection ends. Returns why it did.
 pub(super) async fn listen(
     server: &Server,
     session: &AuthorizationSession,
     mut report: impl FnMut(Event),
-) -> bool {
+) -> Failure {
     let base = server.url.as_str().trim_end_matches('/');
     let url = format!("{base}/socket").replacen("http", "ws", 1);
-    let Ok(mut request) = url.into_client_request() else {
-        return false;
+    let mut request = match url.into_client_request() {
+        Ok(request) => request,
+        Err(error) => return error.into(),
     };
     let Some(auth) = super::authorization(session) else {
-        return false;
+        return Failure::new("The login cannot be sent to the server");
     };
     request
         .headers_mut()
         .insert(http::header::AUTHORIZATION, auth);
-    let mut socket = match timeout(Duration::from_secs(5), connect_async(request)).await {
+    let mut socket = match timeout(CONNECT_WITHIN, connect_async(request)).await {
         Ok(Ok((socket, _))) => socket,
-        Ok(Err(Error::Http(answer))) => return answer.status().is_client_error(),
-        _ => return false,
+        Ok(Err(error)) => return error.into(),
+        Err(_) => {
+            let seconds = CONNECT_WITHIN.as_secs();
+            return Failure::new(format!("No WebSocket connection within {seconds} seconds"));
+        }
     };
     report(Event::Connected);
     let mut heartbeat = tokio::time::interval(PING);
     let mut pong = Instant::now();
-    loop {
+    let failure = loop {
         tokio::select! {
             _ = heartbeat.tick() => {
                 // Jellyfin drops a connection without application KeepAlive
@@ -119,7 +164,7 @@ pub(super) async fn listen(
                 if pong.elapsed() > PING * 3 ||
                     !matches!(timeout(PING, socket.send(Message::Ping(Default::default()))).await, Ok(Ok(()))) ||
                     !matches!(timeout(PING, socket.send(Message::text(KEEP_ALIVE))).await, Ok(Ok(()))) {
-                    break;
+                    break Failure::new("The server stopped answering on the WebSocket");
                 }
             }
             message = socket.next() => match message {
@@ -132,13 +177,16 @@ pub(super) async fn listen(
                     }
                 }
                 Some(Ok(Message::Pong(_))) => pong = Instant::now(),
-                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                Some(Err(error)) => break error.into(),
+                Some(Ok(Message::Close(_))) | None => {
+                    break Failure::new("The server closed the WebSocket");
+                }
                 _ => {}
             }
         }
-    }
+    };
     report(Event::Disconnected);
-    false
+    failure
 }
 
 const KEEP_ALIVE: &str = r#"{"MessageType":"KeepAlive"}"#;

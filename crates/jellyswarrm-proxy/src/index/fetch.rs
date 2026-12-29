@@ -353,7 +353,7 @@ pub(super) async fn address(
                     *url = renamed;
                 }
             } else {
-                *url = replace_aggregate_parent_id(url, &parent.requested, &parent.member);
+                *url = replace_aggregate_parent_id(url, parent.requested.as_ref(), &parent.member);
             }
         }
         requests.push(SourceRequest {
@@ -640,7 +640,7 @@ mod tests {
                 parent: Some(crate::index::sources::ResolvedCatalogParent {
                     backend: parent.original_media_id,
                     member: parent.virtual_media_id,
-                    requested: "aggregate".into(),
+                    requested: Some("aggregate".into()),
                 }),
             },
             season,

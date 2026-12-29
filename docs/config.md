@@ -27,8 +27,8 @@ The table below lists all available configuration options:
 | `port` | `3000` | `JELLYSWARRM_PORT` | Port number for the proxy server. |
 | `include_server_name_in_media` | `true` | `JELLYSWARRM_INCLUDE_SERVER_NAME_IN_MEDIA` | Append the server name to media titles in responses. |
 | `username` | `admin` | `JELLYSWARRM_USERNAME` | Default admin username. |
-| `password` | `jellyswarrm` | `JELLYSWARRM_PASSWORD` | Default admin password (⚠️ change this in production). |
-| `session_key` | *Generated 64-byte key* | `JELLYSWARRM_SESSION_KEY` | Base64-encoded session encryption key. |
+| `password` | `jellyswarrm` | `JELLYSWARRM_PASSWORD` | Management password or Argon2id hash. Change the default before use. |
+| `session_key` | *Generated 64-byte key* | `JELLYSWARRM_SESSION_KEY` | Persistent base64 key for sessions, account mappings and saved backend administrators. |
 | `timeout` | `20` | `JELLYSWARRM_TIMEOUT` | Request timeout in seconds. The lists of people, artists, genres, studios and years may take three times as long. A statistics scan page may take six times as long, between 2 and 10 minutes. |
 | `preconfigured_servers` | `[]` | `JELLYSWARRM_PRECONFIGURED_SERVERS` | Optional list of preconfigured Jellyfin servers (`url`, `name`, `priority`, `media_streaming_mode`). Higher `priority` numbers are preferred (1–999); see **Priority** in [ui.md](ui.md). |
 | `ui_route` | `ui` | `JELLYSWARRM_UI_ROUTE` | URL path segment for accessing the web UI (e.g., `/ui`). |
@@ -71,6 +71,16 @@ The Docker image sets `MIMALLOC_PURGE_DELAY=0` to return unused memory to the op
 - An environment variable overrides the top-level key of the same name, e.g. `JELLYSWARRM_SERVER_BACKGROUND_CHECK_INTERVAL_SECS`. A double underscore reaches a nested key, e.g. `JELLYSWARRM_DEBUG_USER__USERNAME`.
 - Configuration files are resolved from the data directory (`./data` by default), which can be overridden with `JELLYSWARRM_DATA_DIR`.
 
+### Administrator credentials
+
+Back up the database, configuration and any external session key together before upgrading. Keep the same `session_key`. Losing it makes encrypted credentials unreadable. To roll back, restore a matching backup.
+
+On first boot the generated file stores the initial administrator username and a salted Argon2id hash of the password. On upgrade, Jellyswarrm migrates readable backend credentials before replacing the file password. If a saved administrator cannot be read, startup logs the server ID and leaves the row alone. Re-enter that account in management or restart with the original administrator password to retry. Once migrated, backend accounts remain available when you change the management password.
+
+To change the management password, set `password` to a new password or an encoded Argon2id hash and restart. Environment overrides still take precedence. Removing an override restores the file value, so rotate both when retiring an old password. The first file upgrade can sign administrators out once.
+
+For a read-only configuration, supply a persistent session key and a precomputed hash. If a file upgrade cannot be written, startup warns and the old file can still contain plaintext. Restrict its permissions to the owner.
+
 Upgrading to per-login credentials signs players out once. Existing named API keys keep their values and authenticate each mapped backend on first use. For Jellyfin device allowlists, approve the integration device `jellyswarrm-key-<key id>` for password mappings. A Quick Connect mapping uses its own durable credential. Placeholder player device IDs always receive fresh upstream IDs. When a real ID is preserved, Jellyfin may retire the previous upstream token even if the proxy cannot finish saving its replacement.
 
 After registering a server, link it to each user who should have access. Signed-in players can use the new mapping without signing in again. The new server shows up once its libraries were read. The bundled web client then refreshes Home, if it is connected over WebSocket. Other clients can request their library list again. The server must be healthy before Jellyswarrm connects.
@@ -82,6 +92,8 @@ If Jellyfin rejects a saved password, automatic sign-in for that mapping pauses 
 ### Unauthenticated requests
 
 Requests that have no dedicated route in Jellyswarrm go to the catch-all and are forwarded to a backend server. Requests that carry a valid Jellyswarrm access token (a login token or API key issued by the proxy) are forwarded for any path. The token can be in `Authorization` or `X-Emby-Authorization` with `Token=`, in `X-Emby-Token` or `X-MediaBrowser-Token`, or in the `api_key` query parameter. A token the proxy does not recognise gets a local `401`, the same answer Jellyfin gives for an invalid token, so clients with a stale session are sent back to the login screen. Requests **without** a token are forwarded only when the path is one of the endpoints Jellyfin serves anonymously. Every other unauthenticated request gets a local `404` and never reaches a backend. This stops internet scanners from probing backends through the proxy. Without it, backend admins can see the proxy's IP as the attacker, and fail2ban can ban it.
+
+Legacy audio HLS segment requests follow the same token rules when they reach the streaming handler.
 
 Default public routes (case-insensitive):
 

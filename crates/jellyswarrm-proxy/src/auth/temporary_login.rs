@@ -7,7 +7,7 @@ use jellyfin_api::{error::Error as BackendError, models::User, ClientInfo, Jelly
 use jellyswarrm_media::ServerId;
 
 use crate::{
-    domain::security::{EncryptionError, EncryptionKey, HashedPassword, Password},
+    domain::security::{EncryptionError, EncryptionKey, Password},
     servers::{Server, ServerStorageService},
 };
 
@@ -102,19 +102,19 @@ pub(crate) struct AdminLogins {
 impl AdminLogins {
     pub(crate) fn new(
         servers: Arc<ServerStorageService>,
-        admin_password: &Password,
+        session_key: &[u8],
         transport: reqwest::Client,
     ) -> Self {
         Self {
             servers,
-            key: Self::key(admin_password),
+            key: Self::key(session_key),
             transport,
         }
     }
 
     /// Encrypts the saved accounts.
-    pub(crate) fn key(admin_password: &Password) -> EncryptionKey {
-        EncryptionKey::from_password(HashedPassword::from(admin_password).as_str())
+    pub(crate) fn key(session_key: &[u8]) -> EncryptionKey {
+        EncryptionKey::for_server_admins(session_key).expect("validated session key")
     }
 
     pub(crate) async fn open(
@@ -196,7 +196,7 @@ mod tests {
             .add_server("Backend", &upstream.uri(), 100, MediaStreamingMode::Proxy)
             .await
             .unwrap();
-        let master = "master-password".into();
+        let master = [17; 64];
         let operation = AdminLogins::new(registry.clone(), &master, reqwest::Client::new());
         Mock::given(method("POST")).and(path("/Users/AuthenticateByName"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -278,7 +278,7 @@ mod tests {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         MIGRATOR.run(&pool).await.unwrap();
         let registry = Arc::new(ServerStorageService::new(pool));
-        let operation = AdminLogins::new(registry, &"master".into(), reqwest::Client::new());
+        let operation = AdminLogins::new(registry, &[17; 64], reqwest::Client::new());
         assert!(matches!(
             operation
                 .save(ServerId::new(999), "admin", &"password".into())

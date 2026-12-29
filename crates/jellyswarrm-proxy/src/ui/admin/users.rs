@@ -468,8 +468,8 @@ mod tests {
         let services = MediaFixture::new(pool, AppConfig::default());
         let servers = services.server_storage.clone();
         let users = &services.user_authorization;
-        let admin_password = "proxy-admin".into();
-        let key = AdminLogins::key(&admin_password);
+        let session_key = [7; 64];
+        let key = AdminLogins::key(&session_key);
 
         let s1_id = servers
             .add_server(
@@ -567,7 +567,7 @@ mod tests {
                 .mount(server)
                 .await;
         }
-        let admins = AdminLogins::new(servers, &admin_password, reqwest::Client::new());
+        let admins = AdminLogins::new(servers, &session_key, reqwest::Client::new());
         let discover = |id| discover_backend_users(&services, &admins, id);
         let a = discover(s1_id).await.unwrap();
         let b = discover(s2_id).await.unwrap();
@@ -601,7 +601,7 @@ mod tests {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         MIGRATOR.run(&pool).await.unwrap();
         let config = AppConfig::default();
-        let password = AdminLogins::key(&config.password)
+        let password = AdminLogins::key(&config.session_key)
             .encrypt(&"secret".into())
             .unwrap();
         let state = AdapterFixture::new(pool, config).await.management;

@@ -83,10 +83,16 @@ impl RequestedItems {
                 }
             };
             let scope = request.context.access_scope();
-            let visible = scope.is_some_and(|scope| {
+            let mut visible = scope.is_some_and(|scope| {
                 let mut copies = copies.iter();
                 copies.any(|copy| scope.allows(copy.server.id))
             });
+            // A library under its own ID is a single copy.
+            if let (Some(scope), [copy]) = (scope, &*copies) {
+                let libraries = &state.virtual_library_service;
+                let id = copy.mapping.original_media_id.as_str();
+                visible &= !libraries.hides_library(scope, copy.server.id, id).await?;
+            }
             let group = media.get_media_version_group(&id.as_str().into()).await?;
             entries.push(RequestedItem {
                 aggregate: library_name.is_none() && group.is_some(),

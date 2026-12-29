@@ -1,0 +1,4 @@
+<nav aria-label="Library views" class="stats-nav">
+    <button type="button" class="outline" hx-get="/{{ ui_route }}/libraries" hx-target="#main-content" {% if !access_view %}aria-current="page"{% endif %}>Virtual libraries</button>
+    <button type="button" class="outline" hx-get="/{{ ui_route }}/libraries/access" hx-target="#main-content" {% if access_view %}aria-current="page"{% endif %}>User access</button>
+</nav>

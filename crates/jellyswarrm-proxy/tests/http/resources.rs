@@ -24,6 +24,7 @@ contracts! {
     audio_mp3: "/Audio/{item}/stream.mp3";
     audio_master: "/Audio/{item}/master.m3u8";
     audio_variant: "/Audio/{item}/main.m3u8";
+    legacy_audio_segment: "/Audio/{item}/hls/playlist/stream.mp3";
     audio_segment: "/Audio/{item}/hls1/main/0.ts";
     subtitle: "/Videos/{item}/{item}/Subtitles/2/Stream.vtt";
     attachment: "/Videos/{item}/{item}/Attachments/0";
@@ -184,9 +185,9 @@ async fn proxied_media_preserves_head_validators_and_range_errors() {
     }
 }
 
-/// A redirect names the backend copy and its credential, without contacting it.
+/// Redirect mode sends players to the backend for progressive media and refuses stale segments.
 #[tokio::test]
-async fn progressive_redirects_are_empty_and_name_the_backend_resource() {
+async fn redirect_mode_redirects_progressive_media_and_refuses_legacy_audio_segments() {
     let f = Fixture::for_scenario(Scenario::NormalServers).await;
     f.healthy().await;
     f.set_streaming_mode(1, MediaStreamingMode::Redirect).await;
@@ -233,6 +234,19 @@ async fn progressive_redirects_are_empty_and_name_the_backend_resource() {
             assert!(response.bytes().await.unwrap().is_empty());
         }
     }
+
+    let response = client
+        .get(format!(
+            "{}/Audio/{}/hls/playlist/stream.mp3",
+            f.url, f.items[1]
+        ))
+        .header("Authorization", auth(&f.user, "tv"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert!(response.headers().get("Location").is_none());
+    assert!(response.bytes().await.unwrap().is_empty());
     f.no_upstream_requests().await;
 }
 
@@ -246,7 +260,7 @@ async fn catch_all_never_relays_media_in_redirect_mode() {
         .respond_with(ResponseTemplate::new(200).set_body_raw("media", "audio/mpeg"))
         .mount(&f.upstreams[1])
         .await;
-    let segment = format!("/Audio/{}/hls/playlist/stream.mp3", f.items[1]);
+    let segment = format!("/Audio/{}/init.mp4", f.items[1]);
     let unknown = format!("/Plugin/Clip?ItemId={}", f.items[1]);
     let get = |route: &str| f.request(reqwest::Method::GET, route, &f.user, "tv").send();
     for route in [&segment, &unknown] {

@@ -782,3 +782,64 @@ async fn upgrading_automatic_routes_respects_complete_and_missing_inventories() 
         .unwrap();
     assert_eq!(restored, 3);
 }
+
+#[tokio::test]
+async fn limits_hide_members_of_a_group_and_skip_libraries_that_are_gone() {
+    let f = Fixture::new(&[(1, 100), (2, 50)]).await;
+    sqlx::query("INSERT INTO users(id, virtual_key, original_username, original_password_hash) VALUES ('dave', 'vk', 'dave', 'h')")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let [one, two] = [1, 2].map(ServerId::new);
+    let library = |server_id, id: &str| DiscoveredLibrary {
+        server_id,
+        original_library_id: id.into(),
+        name: id.into(),
+        collection_type: "movies".into(),
+    };
+    let found = [
+        library(one, "anime"),
+        library(one, "films"),
+        library(two, "anime"),
+    ];
+    f.service.track_discovered_libraries(&found).await.unwrap();
+    let group = f.service.create_group("Anime").await.unwrap().virtual_id;
+    for server in [one, two] {
+        let member = f
+            .service
+            .add_member(&group, server, "anime", "Anime", "movies");
+        member.await.unwrap();
+    }
+    let servers = async || {
+        let limits = f.service.library_limits("dave").await.unwrap();
+        let scope = scope("dave", &[1, 2]).limited_to(limits);
+        match f.service.resolve(&group, Some(&scope)).await.unwrap() {
+            VirtualLibraryResolution::Resolved(library) => {
+                library.members.iter().map(|on| on.server.id).collect()
+            }
+            _ => Vec::new(),
+        }
+    };
+    assert_eq!(servers().await, [one, two]);
+
+    let only = |ids: &[&str]| Some(ids.iter().map(|id| id.to_string()).collect());
+    let limits = [(one, only(&["films", "gone"]))].into();
+    f.service.set_library_limits("dave", &limits).await.unwrap();
+    assert_eq!(servers().await, [two]);
+    let scope = scope("dave", &[1, 2]).limited_to(f.service.library_limits("dave").await.unwrap());
+    // Jellyfin would answer with everything if it were asked for this one.
+    assert!(!scope.allows_library(one, "gone"));
+    assert!(scope.allows_library(one, "films") && scope.allows_library(two, "films"));
+    assert!(f.service.hides_library(&scope, one, "anime").await.unwrap());
+    assert!(!f
+        .service
+        .hides_library(&scope, one, "a film")
+        .await
+        .unwrap());
+    // It is allowed again once it is back.
+    assert_eq!(f.service.configured_limits("dave").await.unwrap(), limits);
+
+    let limits = [(one, None), (two, only(&[]))].into();
+    f.service.set_library_limits("dave", &limits).await.unwrap();
+    assert_eq!(servers().await, [one]);
+}

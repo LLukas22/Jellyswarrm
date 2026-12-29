@@ -20,8 +20,6 @@ pub enum Projection {
     Seasons,
     Episodes,
     NextUp,
-    Upcoming,
-    Trailers,
 }
 
 /// The item listing that answers a [`Projection`], to be run as a query of its
@@ -91,9 +89,6 @@ impl Projection {
                     }
                     continue;
                 }
-                "includeitemtypes" if matches!(projection, Trailers | Upcoming) => return None,
-                _ if projection == Trailers => {}
-                "mediatypes" | "isplayed" if projection == Upcoming => return None,
                 _ if projection == Counts => return None,
                 "parentid" if projection == Tracks && series.is_none() => {
                     series = Some(normalize_media_id(value));
@@ -265,11 +260,6 @@ impl Projection {
                     number,
                     anchor,
                 });
-            }
-            Trailers => select("IncludeItemTypes", "Trailer"),
-            Upcoming => {
-                select("IncludeItemTypes", "Episode");
-                select("SortBy", "PremiereDate,SortName");
             }
             NextUp => {
                 select("IncludeItemTypes", "Episode");

@@ -165,6 +165,8 @@ pub(super) struct Account {
     /// The number of its latest change to the library, see [`super::sync`].
     write: AtomicU64,
     connected: watch::Sender<bool>,
+    /// Why the last attempt to connect failed, or the last connection ended.
+    connection_failure: Mutex<Option<String>>,
     /// Tokens of sessions that the backend refused, with those before this one:
     /// another login may still be good, but these never are again.
     refused: Mutex<HashSet<String>>,
@@ -263,6 +265,7 @@ impl Account {
             revisions: Default::default(),
             write: AtomicU64::default(),
             connected: watch::channel(false).0,
+            connection_failure: Mutex::default(),
             refused: Mutex::default(),
             watched: Mutex::default(),
             loading: tokio::sync::Mutex::default(),
@@ -406,6 +409,10 @@ impl Account {
         matches!(connected, Ok(Ok(_)))
     }
 
+    pub(super) fn connection_failure(&self) -> Option<String> {
+        lock(&self.connection_failure).clone()
+    }
+
     pub(super) fn wrote(&self, write: u64) {
         self.write.store(write, Ordering::Release);
     }
@@ -438,6 +445,7 @@ impl Account {
             // What happened before the connection was not announced.
             Event::Connected | Event::Disconnected => {
                 self.mark_stale();
+                *lock(&self.connection_failure) = None;
                 self.connected
                     .send_replace(matches!(event, Event::Connected));
                 false
@@ -460,6 +468,10 @@ impl Account {
                 self.mark_stale();
                 self.changed(Topic::Access);
                 true
+            }
+            Event::Failed(reason) => {
+                *lock(&self.connection_failure) = Some(reason.clone());
+                false
             }
             Event::Library(_) => false,
         }

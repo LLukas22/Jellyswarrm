@@ -730,17 +730,56 @@ async fn global_inventory_answers_media_routes_without_requerying_the_backends()
 async fn backend_defined_pages_reuse_only_the_current_viewers_revision() {
     let f = Fixture::new().await;
     healthy(&f).await;
-    Mock::given(path("/Shows/Upcoming"))
-        .respond_with(list(vec![
-            json!({"Id":"upcoming","Type":"Episode","Name":"Next week"}),
-        ]))
+    let next = json!({"Id":"next","Type":"Movie","Name":"Next"});
+    let category = json!([{"RecommendationType":"SimilarToLikedItem","Items":[next]}]);
+    Mock::given(path("/Movies/Recommendations"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(category))
         .expect(2)
         .mount(&f.upstreams[0])
         .await;
-    let first = catalog(&f, "/Shows/Upcoming?Limit=4").await;
-    assert_eq!(catalog(&f, "/Shows/Upcoming?Limit=4").await, first);
+    let route = "/Movies/Recommendations?ItemLimit=4";
+    let first = catalog(&f, route).await;
+    assert_eq!(catalog(&f, route).await, first);
     f.state.catalog_snapshots.user_data_changed(&f.user.id);
-    assert_eq!(catalog(&f, "/Shows/Upcoming?Limit=4").await, first);
+    assert_eq!(catalog(&f, route).await, first);
+}
+
+/// Without the index, every server is asked for its part of them.
+#[tokio::test]
+async fn trailers_and_upcoming_episodes_come_from_all_servers() {
+    use wiremock::matchers::query_param;
+    let f = Fixture::new().await;
+    healthy(&f).await;
+    let day = chrono::Utc::now().date_naive();
+    let yesterday = format!("{}T00:00:00Z", day - chrono::Days::new(1));
+    for (i, server) in f.upstreams.iter().enumerate() {
+        for (kind, name) in [("Trailer", "Preview"), ("Episode", "Next")] {
+            let date = format!("{}T00:00:00Z", day + chrono::Days::new(2 - i as u64));
+            let mut mock = Mock::given(path("/Items"))
+                .and(query_param("IncludeItemTypes", kind))
+                .and(query_param("Recursive", "true"));
+            if kind == "Episode" {
+                mock = mock.and(query_param("MinPremiereDate", yesterday.as_str()));
+            }
+            mock.respond_with(list(vec![json!({"Id": format!("{kind}{i}"), "Type": kind,
+                "Name": format!("{name} {i}"), "SortName": format!("{name} {i}"),
+                "PremiereDate": date})]))
+                .expect(1)
+                .mount(server)
+                .await;
+        }
+    }
+    let names = |page: Value| -> Vec<String> {
+        let items = page["Items"].as_array().unwrap().iter();
+        let names = items.map(|item| item["Name"].as_str().unwrap()[..].to_owned());
+        let names = names.map(|name| name.split(" [").next().unwrap().to_owned());
+        names.collect()
+    };
+    let mut trailers = names(catalog(&f, "/Trailers").await);
+    trailers.sort();
+    assert_eq!(trailers, ["Preview 0", "Preview 1"]);
+    let upcoming = catalog(&f, "/Shows/Upcoming?Limit=48&Fields=AirTime").await;
+    assert_eq!(names(upcoming), ["Next 1", "Next 0"], "the next one first");
 }
 
 #[tokio::test]

@@ -5,7 +5,18 @@ use argon2::{
 };
 use rand::RngCore;
 
-use crate::domain::security::{HashedPassword, Password};
+use crate::domain::security::{EncryptionKey, HashedPassword, Password};
+
+/// Earlier versions used either the password or its SHA-256 digest.
+pub(crate) fn legacy_admin_keys(password: &Password) -> Vec<EncryptionKey> {
+    if password.as_str().starts_with("$argon2id$") {
+        return Vec::new();
+    }
+    vec![
+        EncryptionKey::from_password(HashedPassword::from(password).as_str()),
+        EncryptionKey::from_password(password.as_str()),
+    ]
+}
 
 // Bound both CPU and memory use (Argon2id uses ~19 MiB per operation).
 // The permit stays in the blocking task even if its request is cancelled.
@@ -41,6 +52,14 @@ impl LocalCredential {
     const PASSWORDLESS_KIND: &'static str = "passwordless";
     const EMPTY_PASSWORD_HASH: &'static str =
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    pub(crate) fn admin(password: &Password) -> Self {
+        if password.as_str().starts_with("$argon2id$") {
+            Self::Argon2(HashedPassword::from_hashed(password.as_str().to_owned()))
+        } else {
+            Self::Password(password.into())
+        }
+    }
 
     pub(crate) async fn from_password(password: &Password) -> Result<Self, sqlx::Error> {
         let password = password.clone();

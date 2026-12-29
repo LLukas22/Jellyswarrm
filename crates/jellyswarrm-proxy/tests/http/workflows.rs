@@ -725,14 +725,14 @@ async fn alias_contract(prefix: Option<&str>) {
     assert_eq!(hit(&f, &groups[5][0]).await["Items"][0]["Id"], *id);
 
     // The same spellings also miss alike: one request to one backend. Only
-    // counts are those of all.
+    // counts and listings, such as trailers, are those of all.
     Mock::given(wiremock::matchers::any())
         .respond_with(document(json!({"MovieCount": 7})))
         .with_priority(9)
         .mount(&f.upstreams[0])
         .await;
     f.state.catalog_snapshots.invalidate_viewer(&f.user.id);
-    for alias in groups[..5].iter().flatten() {
+    for alias in groups[..4].iter().flatten() {
         let (reply, requests) = send(&f, get(&f, alias)).await;
         assert_eq!(reply.json()["MovieCount"], 7, "{alias}");
         let asked = if groups[0].contains(alias) { 2 } else { 1 };

@@ -113,6 +113,22 @@ pub(crate) struct Indexer {
     ready: AtomicBool,
 }
 
+/// How the proxy learns of changes on a server.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Announcements {
+    /// It is about to connect.
+    Connecting,
+    /// The server announces them over WebSockets.
+    Heard,
+    /// It has to look for them, because there is no WebSocket.
+    Polled {
+        reason: String,
+        every: Duration,
+        /// How long ago it last did.
+        checked: Option<Duration>,
+    },
+}
+
 /// What the admin statistics count, by server.
 pub(crate) struct Libraries(HashMap<ServerId, Vec<Arc<SourceCopy>>>);
 
@@ -502,6 +518,28 @@ impl Indexer {
         Some(Followed { backend, account })
     }
 
+    /// `None` if nobody uses `server`, so that there is nothing to hear.
+    pub(crate) fn announcements(&self, server: ServerId) -> Option<Announcements> {
+        let backends = self.backends.read().unwrap_or_else(PoisonError::into_inner);
+        let backend = backends.get(&server).filter(|b| !b.is_retired())?;
+        let mut deaf = backend.listeners();
+        if deaf.is_empty() {
+            return None;
+        }
+        // One that is missing is enough to look for changes.
+        deaf.retain(|account| !account.is_connected());
+        if deaf.is_empty() {
+            return Some(Announcements::Heard);
+        }
+        let polled = |reason| Announcements::Polled {
+            reason,
+            every: backend.fresh_for,
+            checked: lock(&backend.checked).map(|checked| checked.elapsed()),
+        };
+        let failure = deaf.iter().find_map(|account| account.connection_failure());
+        Some(failure.map_or(Announcements::Connecting, polled))
+    }
+
     /// Changes with the libraries of `server`, whoever can see them.
     pub(crate) fn library_revision(&self, server: ServerId) -> u64 {
         let backends = self.backends.read().unwrap_or_else(PoisonError::into_inner);
@@ -630,6 +668,13 @@ impl Backend {
     fn is_in_use(&self) -> bool {
         let accounts = self.accounts.read().unwrap_or_else(PoisonError::into_inner);
         accounts.values().any(|account| account.is_active())
+    }
+
+    /// Why an account that should hear of changes does not.
+    fn connection_failure(&self) -> Option<String> {
+        let listeners = self.listeners().into_iter();
+        let mut deaf = listeners.filter(|account| !account.is_connected());
+        deaf.find_map(|account| account.connection_failure())
     }
 
     fn plan(&self) -> Arc<Plan> {

@@ -14,7 +14,7 @@ use crate::{
         service::{MappingAuth, ServerMapping},
         temporary_login::TemporaryLogin,
     },
-    libraries::service::{normalize_library_id, DiscoveredLibrary},
+    libraries::service::{normalize_library_id, DiscoveredLibrary, VirtualLibraryAccessScope},
     servers::Server,
     services::Services,
 };
@@ -148,6 +148,13 @@ impl LibraryViews {
         Ok((self.key(server, &mapping), mapping))
     }
 
+    /// What an administrator lets `user` see.
+    async fn scope(&self, user: &str) -> Result<VirtualLibraryAccessScope, ViewError> {
+        let limits = self.services.virtual_library_service.library_limits(user);
+        let limits = limits.await.map_err(|_| ViewError::Storage)?;
+        Ok(VirtualLibraryAccessScope::new(user, []).limited_to(limits))
+    }
+
     pub(crate) fn revision(&self, server: ServerId) -> u64 {
         self.services.indexer.library_revision(server)
     }
@@ -201,6 +208,9 @@ impl LibraryViews {
             .iter()
             .map(|s| (s.id, s))
             .collect::<std::collections::HashMap<_, _>>();
+        let Ok(scope) = self.scope(user).await else {
+            return cached;
+        };
         for mapping in mappings {
             let Some(server) = by_id.get(&mapping.server_id) else {
                 continue;
@@ -214,7 +224,11 @@ impl LibraryViews {
                 if !folders.iter().any(Folder::needs_count) {
                     cached.insert(
                         server.id,
-                        folders.iter().filter(|f| f.visible()).cloned().collect(),
+                        folders
+                            .iter()
+                            .filter(|f| f.visible() && scope.allows_library(server.id, &f.media.id))
+                            .cloned()
+                            .collect(),
                     );
                 }
             }
@@ -238,7 +252,8 @@ impl LibraryViews {
         server: &Server,
     ) -> Result<Vec<Folder>, ViewError> {
         let mut folders = self.read(user, server, Read::MyMedia).await?;
-        folders.retain(Folder::visible);
+        let scope = self.scope(user).await?;
+        folders.retain(|f| f.visible() && scope.allows_library(server.id, &f.media.id));
         Ok(folders)
     }
 
@@ -327,7 +342,7 @@ impl LibraryViews {
     ) -> Result<TemporaryLogin, ViewError> {
         self.services
             .mapping_authenticator
-            .authenticate(server, mapping, None)
+            .authenticate(server, mapping)
             .await
             .map_err(|error| {
                 let user = mapping.auth.username();
@@ -344,6 +359,9 @@ impl LibraryViews {
         offset: i32,
     ) -> Result<Page, ViewError> {
         let (key, mapping) = self.authorize(user, server).await?;
+        if !self.scope(user).await?.allows_library(server.id, library) {
+            return Err(ViewError::Access);
+        }
         self.pages
             .try_get_with((key, library.to_owned(), offset), async {
                 let login = self.login(server, &mapping).await?;

@@ -36,6 +36,7 @@
 //! | Counts, hints, Next Up and other non-listing endpoints | `projection` |
 //! | Filters, search and coverage rules | `search` |
 //! | Genre and language options, home rows, seasons and episodes | `search/{facets,home,relations}` |
+//! | Movie recommendations, and the names they need | `search/similar`, `credits` |
 //! | Sort fields and default orders | `sort` |
 //! | Collecting items | `item_list` |
 //! | The rows everybody shares, alternate orders | `rows` |
@@ -44,6 +45,7 @@
 //! | How records are shared, compressed and counted | `item_store` |
 //! | Labels that tell copies on different servers apart | `presentation` |
 //! | The format of an item list on disk | `saved` |
+mod credits;
 mod error;
 mod item_list;
 mod item_store;
@@ -58,6 +60,7 @@ mod saved;
 mod search;
 mod sort;
 
+pub use credits::{shorten_credits, CREDITS, CREDITS_SOURCES};
 pub use error::CatalogError;
 pub use item_list::ItemList;
 pub use item_store::{ItemStore, PreparedItems, StoreStats};
@@ -69,5 +72,8 @@ pub use query::{
     asks_only_for_lists, has_only_presentation_parameters, CatalogEndpoint, CatalogQuery,
 };
 pub use saved::SavedItems;
-pub use search::{Index, ScopeKeys, SearchRequest, SearchScope, Selection, MAX_BOUNDED_ROW_LIMIT};
+pub use search::{
+    no_item_counts, Index, Reason, Recommendation, ScopeKeys, SearchRequest, SearchScope,
+    Selection, MAX_BOUNDED_ROW_LIMIT,
+};
 pub use sort::{SortKey, SortPolicy};
