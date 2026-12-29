@@ -250,7 +250,7 @@ impl Follow {
             return;
         }
         self.poll().await;
-        let due = self.reload.is_some() && self.reload_at <= Instant::now();
+        let due = self.is_reload_due();
         if !due && self.rules.is_none() {
             // The last attempt failed. Nobody should wait for the next one.
             self.give_up();
@@ -259,6 +259,7 @@ impl Follow {
             let what = self.reload.take();
             self.asked = Some(Instant::now());
             let known = self.rules.take();
+            let refusals = self.refusals();
             match self.load_rules(known, what == Some(Reload::All)).await {
                 Ok(rules) => self.rules = rules,
                 Err(error) => {
@@ -268,10 +269,7 @@ impl Follow {
                         "Could not find out who sees which library"
                     );
                     // Another login may still be good.
-                    let accounts = self.backend.accounts();
-                    let refusals: usize = accounts.iter().map(|account| account.refusals()).sum();
-                    let rejected = self.known.is_some_and(|(_, before)| refusals > before);
-                    let pause = if rejected {
+                    let pause = if self.refusals() > refusals {
                         Duration::ZERO
                     } else {
                         RETRY_AFTER
@@ -290,9 +288,30 @@ impl Follow {
             let idle = accounts.iter().filter(|account| !account.is_active());
             idle.for_each(|account| account.forget_watched());
         }
+        if self.is_reload_due() {
+            // Another login is tried next, so it is too early to tell.
+            return;
+        }
+        if self.rules.is_none() {
+            // Nobody took over from a reader whose login ended.
+            let is_lost = |planned: &Planned| planned.reader.is_rejected();
+            if self.backend.give_up_unread(is_lost) {
+                self.tell();
+            }
+        }
         if due && !self.backend.attempted.swap(true, Ordering::AcqRel) {
             self.tell();
         }
+    }
+
+    /// How many sessions of the known accounts were refused.
+    fn refusals(&self) -> usize {
+        let accounts = self.backend.accounts();
+        accounts.iter().map(|account| account.refusals()).sum()
+    }
+
+    fn is_reload_due(&self) -> bool {
+        self.reload.is_some() && self.reload_at <= Instant::now()
     }
 
     /// Whoever waits for something should look again.
@@ -384,9 +403,7 @@ impl Follow {
 
     /// Take in who is signed in, and which accounts are linked.
     async fn update_accounts(&mut self) -> Result<(), sqlx::Error> {
-        let known = self.backend.accounts();
-        let refusals = known.iter().map(|account| account.refusals()).sum();
-        let known = (epochs::stamp(&[&epochs::AUTH]), refusals);
+        let known = (epochs::stamp(&[&epochs::AUTH]), self.refusals());
         if self.known == Some(known) {
             return Ok(());
         }
@@ -395,7 +412,6 @@ impl Follow {
         let auth = &self.state.user_authorization;
         let sessions = auth.sessions_on(server.id).await?;
         let links = auth.mappings_on(server.id).await?;
-        self.known = Some(known);
         let is_linked = |link: &ServerMapping, links: &[ServerMapping]| {
             let mut links = links.iter();
             links.any(|other| other.id == link.id && other.auth == link.auth)
@@ -451,6 +467,8 @@ impl Follow {
             }
         }
         drop(accounts);
+        // Without those of the accounts that are gone.
+        self.known = Some((known.0, self.refusals()));
         if gone {
             self.tell();
         }

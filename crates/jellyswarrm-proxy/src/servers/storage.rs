@@ -100,7 +100,9 @@ impl ServerStorageService {
                 "Jellyswarrm API Client/",
                 env!("CARGO_PKG_VERSION")
             ))
-            .timeout(std::time::Duration::from_secs(10))
+            // Whoever is connected but busy, maybe with our own scan, is not offline.
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(30))
             .build()
             .unwrap_or_else(|e| {
                 error!(

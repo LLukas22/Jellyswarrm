@@ -30,9 +30,11 @@ use crate::{
 pub(crate) const PAGE_SIZE: usize = 500;
 /// Pages of one scan that may be in flight against one backend at a time.
 const CONCURRENT_PAGES: usize = 4;
+/// The same for the indexer's own copies, which can take their time.
+const CONCURRENT_COPIED_PAGES: usize = 2;
 /// Pages that may be in flight against one backend across every running scan.
-/// Two scans can overlap, and further ones queue instead of flooding it.
-pub(super) const PAGES_PER_BACKEND: usize = 2 * CONCURRENT_PAGES;
+/// The indexer reads one library at a time, which leaves room for clients.
+pub(super) const PAGES_PER_BACKEND: usize = CONCURRENT_PAGES;
 
 /// Items whose new IDs are written together. Backend IDs are random, so every write
 /// touches most of their index, however few it adds.
@@ -121,10 +123,10 @@ impl Scan<'_> {
             let offset = progress.offset();
             let mut next = in_flight.back().map_or(offset, |(end, _)| *end);
             // Probe the next page alone after a short one.
-            let ahead = if paged && known_total.is_some() && short_page.is_none() {
-                CONCURRENT_PAGES
-            } else {
-                1
+            let ahead = match self.pages {
+                _ if !paged || known_total.is_none() || short_page.is_some() => 1,
+                Pages::Copied => CONCURRENT_COPIED_PAGES,
+                _ => CONCURRENT_PAGES,
             };
             while in_flight.len() < ahead
                 && (in_flight.is_empty() || known_total.is_some_and(|total| next < total))

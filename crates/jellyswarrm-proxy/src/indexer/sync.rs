@@ -13,12 +13,15 @@
 //! in the same way before anybody reads it.
 use std::{
     collections::{HashMap, HashSet},
-    sync::{atomic::Ordering, Arc, PoisonError},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, PoisonError,
+    },
     time::{Duration, Instant},
 };
 
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
-use futures_util::StreamExt;
+use futures_util::{stream, StreamExt};
 use jellyswarrm_catalog::CREDITS_SOURCES;
 use jellyswarrm_index::{
     access::{CopyKey, Source, View, DIRECTORIES},
@@ -30,7 +33,7 @@ use super::{
     blocking,
     copy::{ScanBatch, SourceCopy},
     disk::Disk,
-    get, lock,
+    get, lock, patient_timeout,
     plan::{self, Planned},
     scan::counts_rows,
     socket::LibraryChange,
@@ -47,10 +50,6 @@ const SETTLE: Duration = wait(1);
 const SETTLE_IDLE: Duration = Duration::from_secs(300);
 /// Reading a list of people or genres again is only worth it now and then.
 const DIRECTORY_INTERVAL: Duration = Duration::from_secs(30 * 60);
-/// Jellyfin searches the whole library for these lists, at the same time as it is
-/// read, and looks up each person in a movie. Both get this many times the
-/// configured timeout.
-const PATIENCE: u32 = 3;
 /// A library scan of the backend can be half way through. Count again after it.
 const RECOUNT_AFTER: Duration = wait(60);
 const RETRY_AFTER: Duration = wait(60);
@@ -63,8 +62,13 @@ const CLOCK_INTERVAL: Duration = Duration::from_secs(3600);
 /// the library again after a restart, and the backend is then asked for what
 /// it lacks.
 const SAVE_INTERVAL: Duration = Duration::from_secs(24 * 3600);
-/// Copies that are read at the same time.
-const CONCURRENT_COPIES: usize = 3;
+/// After this many reads in a row took too long, nobody waits for the rest.
+const MAX_TIMEOUTS: u32 = 2;
+/// How long to leave the backend alone after one. It still works on what nobody waits
+/// for any more.
+const REST: Duration = wait(60);
+/// Accounts whose own items are read at the same time. Libraries are read one by one.
+const CONCURRENT_ACCOUNTS: usize = 3;
 
 /// What has to be looked at next.
 #[derive(Default)]
@@ -271,6 +275,8 @@ pub(super) async fn run(state: Services, backend: Arc<Backend>, disk: Option<Arc
         disk,
         tracks: HashMap::new(),
         clock: None,
+        timeouts: 0,
+        rests_until: None,
     };
     loop {
         sync.wait().await;
@@ -285,6 +291,10 @@ struct Sync {
     tracks: HashMap<CopyKey, Track>,
     /// How far the backend's clock is ahead, and when that was measured.
     clock: Option<(TimeDelta, Instant)>,
+    /// How many reads in a row took too long.
+    timeouts: u32,
+    /// Nothing is read for everybody until then.
+    rests_until: Option<Instant>,
 }
 
 /// What is known about the state of one copy.
@@ -338,6 +348,19 @@ impl Track {
 }
 
 impl Sync {
+    /// When to look at a copy. `None` also while its reader has no login, because there
+    /// is nothing to do until the next plan.
+    fn due(&self, planned: &Planned) -> Option<Instant> {
+        let due = self.tracks.get(&planned.key)?.due;
+        let due = due.filter(|_| !planned.reader.is_rejected())?;
+        let rests = planned.key.source != Source::Own;
+        Some(
+            self.rests_until
+                .filter(|_| rests)
+                .map_or(due, |rests| due.max(rests)),
+        )
+    }
+
     async fn wait(&mut self) {
         loop {
             let plan = self.backend.plan();
@@ -345,7 +368,7 @@ impl Sync {
             self.tracks.retain(|key, _| planned(key));
             for Planned { key, reader, .. } in plan.iter() {
                 let track = self.tracks.entry(key.clone()).or_default();
-                if matches!(self.backend.copies().get(key), Some(CopyState::Reading)) {
+                if self.backend.copy(key).is_none() {
                     // It was dropped meanwhile, and is planned again.
                     track.due.get_or_insert_with(Instant::now);
                 }
@@ -368,11 +391,9 @@ impl Sync {
                 };
                 pending.since.map(|since| since + settle)
             };
-            let tracks = self.tracks.values();
-            let due = tracks
-                .flat_map(|track| [track.due, track.saves_at()])
-                .flatten();
-            let due = due.chain(settled).min();
+            let due = plan.iter().filter_map(|planned| self.due(planned));
+            let saves = self.tracks.values().filter_map(Track::saves_at);
+            let due = due.chain(saves).chain(settled).min();
             if due.is_some_and(|due| due <= Instant::now()) {
                 return;
             }
@@ -409,25 +430,38 @@ impl Sync {
                 track.due = Some(now);
             }
         }
-        let is_due = |key: &CopyKey| {
-            let track = self.tracks.get(key);
-            track.is_some_and(|track| track.due.is_some_and(|due| due <= now))
-        };
         let plan = self.backend.plan();
-        let due = plan.iter().filter(|planned| is_due(&planned.key));
+        let due = plan.iter();
+        let due = due.filter(|planned| self.due(planned).is_some_and(|due| due <= now));
         let mut due: Vec<_> = due.cloned().collect();
-        if !due.is_empty() {
+        // What failed before waits until everything else had its turn, unless there
+        // is news.
+        let is_retry = |planned: &Planned| {
+            self.tracks[&planned.key].failures > 0 && !pending.copies.contains(&planned.key)
+        };
+        if !due.iter().all(is_retry) {
+            due.retain(|planned| !is_retry(planned));
+        }
+        due.sort_by_key(|planned| self.tracks[&planned.key].due);
+        // Clients wait for the libraries. Each directory is as much work for the backend
+        // as a library, so they follow one by one, each in its own pass.
+        let is_directory = |planned: &Planned| matches!(planned.key.source, Source::Directory(_));
+        if due.iter().all(is_directory) {
+            due.truncate(1);
+        } else {
+            due.retain(|planned| !is_directory(planned));
             self.set_clock(&due[0].reader).await;
         }
-        // Libraries first: clients wait for them.
-        due.sort_by_key(|planned| matches!(planned.key.source, Source::Directory(_)));
+        let (mut timeouts, mut rests_until) = (self.timeouts, self.rests_until);
         let mut requests = 0;
         let (mut changed, mut restored) = (Vec::new(), Vec::new());
         let mut tracks = Vec::new();
+        let mut current = HashSet::new();
         {
             let this = &*self;
             let removed = &pending.removed;
-            let looks = due.into_iter().map(|planned: Planned| async move {
+            let timed_out = AtomicBool::new(false);
+            let look = |planned: Planned| async move {
                 let session = planned.reader.session();
                 let look = this.look(&planned, removed).await;
                 let look = match look {
@@ -435,15 +469,34 @@ impl Sync {
                     failed => failed,
                 };
                 (planned, session, look)
-            });
-            let looks = futures_util::stream::iter(looks).buffer_unordered(CONCURRENT_COPIES);
-            let mut looks = std::pin::pin!(looks);
+            };
+            let (own, shared): (Vec<_>, Vec<_>) = due
+                .into_iter()
+                .partition(|planned| planned.key.source == Source::Own);
+            let own = stream::iter(own.into_iter().map(look)).buffer_unordered(CONCURRENT_ACCOUNTS);
+            let goes_on = |_: &Planned| std::future::ready(!timed_out.load(Ordering::Acquire));
+            let shared = stream::iter(shared).take_while(goes_on).then(look);
+            let mut looks = std::pin::pin!(stream::select(shared, own));
             while let Some((planned, session, look)) = looks.next().await {
                 let lost = look.as_ref().is_err_and(ApplicationError::is_unreachable);
                 this.backend.unreachable.store(lost, Ordering::Release);
+                // An account's own items tell nothing about the libraries.
+                if planned.key.source != Source::Own {
+                    let is_timeout = look.as_ref().is_err_and(ApplicationError::is_timeout);
+                    timeouts = if is_timeout { timeouts + 1 } else { 0 };
+                    if is_timeout {
+                        timed_out.store(true, Ordering::Release);
+                        rests_until = Some(Instant::now() + REST);
+                    }
+                    if is_timeout && timeouts >= MAX_TIMEOUTS {
+                        let is_shared = |planned: &Planned| planned.key.source != Source::Own;
+                        this.backend.give_up_unread(is_shared);
+                    }
+                }
                 let track = match look {
                     Ok(mut look) => {
                         requests += look.requests;
+                        current.insert(planned.key.clone());
                         if let Some(copy) = look.copy {
                             if look.restored {
                                 restored.push(format!("{} ({})", planned.name, copy.data.len()));
@@ -464,16 +517,31 @@ impl Sync {
                     }
                     Err(error) => {
                         planned.reader.note_failure(session, &error);
+                        let is_refused = error.is_rejected_login();
                         let write = pending
                             .copies
                             .contains(&planned.key)
                             .then_some(pending.write);
-                        this.failed(&planned, &error, removed, write)
+                        this.failed(&planned, &error, is_refused, removed, write)
                     }
                 };
                 tracks.push((planned.key, track));
                 this.backend.progress.send_replace(());
                 this.state.indexer.changed.send_replace(());
+            }
+        }
+        self.timeouts = timeouts;
+        self.rests_until = rests_until;
+        // What has no login, or did not get its turn, is looked at later.
+        let reflected = self.backend.reflected.load(Ordering::Acquire);
+        let is_looked_at = |key: &CopyKey| tracks.iter().any(|(looked, _)| looked == key);
+        for key in pending.copies.iter().filter(|key| !is_looked_at(key)) {
+            if let Some(track) = self.tracks.get_mut(key) {
+                track.removed.extend(&pending.removed);
+            }
+            if pending.write > reflected {
+                let copy = self.backend.copy(key);
+                copy.inspect(|copy| copy.missed(reflected + 1));
             }
         }
         self.tracks.extend(tracks);
@@ -508,11 +576,14 @@ impl Sync {
         } else if requests > 0 {
             tracing::debug!(server = %self.backend.server.name, requests, "The library index is up to date");
         }
-        let foreign = pending.unknown.into_iter();
-        let foreign: Vec<_> = foreign
-            .filter(|id| !self.backend.copies_know(*id))
-            .collect();
-        lock(&self.backend.pending).foreign.extend(foreign);
+        // What was not looked at may still turn out to hold them.
+        if pending.copies.is_subset(&current) {
+            let foreign = pending.unknown.into_iter();
+            let foreign: Vec<_> = foreign
+                .filter(|id| !self.backend.copies_know(*id))
+                .collect();
+            lock(&self.backend.pending).foreign.extend(foreign);
+        }
         self.backend
             .reflected
             .store(pending.write, Ordering::Release);
@@ -537,12 +608,13 @@ impl Sync {
         let Planned { key, reader, .. } = planned;
         let mut track = self.tracks.get(key).cloned().unwrap_or_default();
         // Listen before reading, so that no change falls between the two. If
-        // that takes too long, look once more afterwards. Whoever comes back
-        // waits for their own items, so do not try what fails for others.
-        let hopeless = key.source == Source::Own
-            && !reader.is_connected()
-            && self.backend.connection_failure().is_some();
-        let missed = track.read.is_none() && (hopeless || !reader.await_connection().await);
+        // that takes too long, look once more afterwards. Do not try what fails
+        // for others.
+        let hopeless = !reader.is_connected() && self.backend.connection_failure().is_some();
+        // Directories are never announced.
+        let missed = track.read.is_none()
+            && !matches!(key.source, Source::Directory(_))
+            && (hopeless || !reader.await_connection().await);
         let mut copy = self.backend.copy(key);
         let restored = match track.read {
             None if key.source != Source::Own => self.restore(key).await,
@@ -575,7 +647,7 @@ impl Sync {
             (Source::Directory(path), copy) => {
                 let parameter = DIRECTORIES.iter().find(|(name, _)| name == path);
                 let parameter = parameter.and_then(|(_, parameter)| *parameter);
-                let timeout = self.patient_timeout().await;
+                let timeout = patient_timeout(&self.state).await;
                 let request = || {
                     let mut query = vec![("Fields", DIRECTORY_FIELDS), ("SortBy", "SortName")];
                     query.extend(parameter);
@@ -601,7 +673,8 @@ impl Sync {
                     ("Fields", FIELDS),
                     ("SortBy", "SortName"),
                 ];
-                let request = get(&reader.session(), &self.backend.server, "Items", &query);
+                let mut request = get(&reader.session(), &self.backend.server, "Items", &query);
+                *request.timeout_mut() = Some(patient_timeout(&self.state).await);
                 self.read(request, track).await?
             }
         };
@@ -647,13 +720,19 @@ impl Sync {
                 "a shared library contains account-specific items",
             ));
         }
-        let server = &self.backend.server;
-        if !plan::may_read(&self.state, server, planned).await? {
-            self.backend.replan.notify_one();
-            return Err(ApplicationError::Conflict("the reader has another access"));
-        }
+        self.check_reader(planned).await?;
         look.requests += 1;
         Ok(look)
+    }
+
+    /// Fails if the reader cannot sign in any more, or sees something else than
+    /// those it reads for. Another plan is on its way then.
+    async fn check_reader(&self, planned: &Planned) -> Result<(), ApplicationError> {
+        if plan::may_read(&self.state, &self.backend.server, planned).await? {
+            return Ok(());
+        }
+        self.backend.replan.notify_one();
+        Err(ApplicationError::Conflict("the reader has another access"))
     }
 
     async fn read(
@@ -675,11 +754,6 @@ impl Sync {
         })
     }
 
-    async fn patient_timeout(&self) -> Duration {
-        let timeout = self.state.config.read().await.timeout.clamp(1, 300);
-        Duration::from_secs(timeout) * PATIENCE
-    }
-
     async fn library(&self, planned: &Planned, id: &str) -> reqwest::Request {
         let mut fields = FIELDS.to_owned();
         if planned.has_movies {
@@ -695,9 +769,7 @@ impl Sync {
         ];
         let session = planned.reader.session();
         let mut request = get(&session, &self.backend.server, "Items", &query);
-        if planned.has_movies {
-            *request.timeout_mut() = Some(self.patient_timeout().await);
-        }
+        *request.timeout_mut() = Some(patient_timeout(&self.state).await);
         request
     }
 
@@ -707,13 +779,15 @@ impl Sync {
         id: &str,
         track: Track,
     ) -> Result<Look, ApplicationError> {
+        // Reading everything for nothing would be a lot of work for the backend.
+        self.check_reader(planned).await?;
         let until = self.now();
         let request = self.library(planned, id).await;
         let batch = ScanBatch::read(&self.state, &self.backend.server, request).await?;
         let mut grouped = self.library(planned, id).await;
         remove_query(grouped.url_mut(), &["CollapseBoxSetItems"]);
         let grouped = self.count(grouped).await?;
-        let requests = batch.requests + 1;
+        let requests = batch.requests + 2;
         let copy = blocking(move || batch.finish(Some(grouped)));
         Ok(Look {
             copy: Some(copy.await?),
@@ -794,6 +868,8 @@ impl Sync {
             ("EnableImages", "false"),
             ("EnableUserData", "false"),
         ]);
+        let permits = self.state.indexer.scan_permits(self.backend.server.id);
+        let _permit = permits.acquire().await;
         let counted: Counted = execute_json_request(&self.state.reqwest_client, request).await?;
         Ok(counted.total)
     }
@@ -822,24 +898,27 @@ impl Sync {
     }
 
     /// `removed` and the client writes up to `write` are still to be looked at.
+    /// The login that was used has ended if it `is_refused`.
     fn failed(
         &self,
         planned: &Planned,
         error: &ApplicationError,
+        is_refused: bool,
         removed: &HashSet<ItemId>,
         write: Option<u64>,
     ) -> Track {
-        let Planned {
-            key, name, reader, ..
-        } = planned;
-        if reader.is_rejected() {
-            self.backend.replan.notify_one();
-        }
+        let Planned { key, name, .. } = planned;
         let mut track = self.tracks.get(key).cloned().unwrap_or_default();
-        track.failures += 1;
         track.removed.extend(removed);
-        let pause = RETRY_AFTER * 2u32.saturating_pow(track.failures - 1);
-        track.due = Some(Instant::now() + pause.min(MAX_RETRY_AFTER));
+        if is_refused {
+            // The backend is fine. Go on as soon as there is another login.
+            self.backend.replan.notify_one();
+            track.due = Some(Instant::now());
+        } else {
+            track.failures += 1;
+            let pause = RETRY_AFTER * 2u32.saturating_pow(track.failures - 1);
+            track.due = Some(Instant::now() + pause.min(MAX_RETRY_AFTER));
+        }
         tracing::warn!(
             error = error as &dyn std::error::Error,
             server = %self.backend.server.name,
@@ -852,6 +931,8 @@ impl Sync {
                 copy.missed(reflected + 1);
             }
             Some(_) => {}
+            // Clients wait for the other login, too, unless there is none.
+            None if is_refused => {}
             None => self.backend.publish(key, CopyState::Failed),
         }
         track

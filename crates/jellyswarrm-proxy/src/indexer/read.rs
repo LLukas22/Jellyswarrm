@@ -7,7 +7,9 @@ use jellyswarrm_index::{
 };
 use jellyswarrm_media::{normalize_media_id, ItemId, PersonalData};
 
-use super::{blocking, copy::SourceCopy, shape, CopyState, Followed, Indexer};
+use super::{
+    account::ANNOUNCED_WITHIN, blocking, copy::SourceCopy, shape, CopyState, Followed, Indexer,
+};
 use crate::{
     auth::service::AuthorizationSession,
     error::ApplicationError,
@@ -172,6 +174,7 @@ impl Followed {
 
     async fn find(self, question: Arc<Question>) -> Option<Found> {
         let since = self.account.access_since();
+        let until = tokio::time::Instant::now() + ANNOUNCED_WITHIN;
         let mut progress = self.backend.progress.subscribe();
         loop {
             progress.borrow_and_update();
@@ -218,7 +221,9 @@ impl Followed {
                     Err(Missing::Reading) => {}
                 }
             }
-            progress.changed().await.ok()?;
+            // The backend can be busy with a library for long. It answers itself then.
+            let changed = tokio::time::timeout_at(until, progress.changed());
+            changed.await.ok()?.ok()?;
         }
     }
 }

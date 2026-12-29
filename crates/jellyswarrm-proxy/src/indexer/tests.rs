@@ -38,7 +38,7 @@ use crate::{
     services::Services,
     test_support::{memory_pool, MediaFixture},
 };
-use jellyswarrm_index::access::Source;
+use jellyswarrm_index::access::{Source, DIRECTORIES};
 
 const MOVIES: u128 = 1;
 const SHOWS: u128 = 2;
@@ -81,6 +81,19 @@ struct Jellyfin {
     held: Option<u128>,
     /// How long it takes to list the years.
     years_take: Duration,
+    /// How long it takes to tell what is in the shows.
+    shows_take: Duration,
+    /// Never answer a listing.
+    hang_listings: bool,
+    fail_directories: bool,
+    /// Never tell which playlists an account has.
+    hang_own: bool,
+    /// How long it takes to tell who may see what.
+    users_take: Duration,
+    /// End the login that asks for a second page.
+    ends_on_second_page: bool,
+    /// Lists of people, genres and so on that are being read, and the most so far.
+    directories: (usize, usize),
     /// Whether everybody wants Latest without what they played.
     hides_played: bool,
 }
@@ -150,7 +163,7 @@ impl Jellyfin {
                 return Json(users).into_response();
             }
             "/Users" => return StatusCode::FORBIDDEN.into_response(),
-            _ if path == format!("/Users/{account}") => {
+            _ if path.replace("%20", " ") == format!("/Users/{account}") => {
                 let policy = &self.accounts[account];
                 let user = json!({"Id": account, "Name": account, "Policy": policy});
                 return Json(user).into_response();
@@ -316,11 +329,32 @@ async fn answer(State(jellyfin): State<Shared>, request: Request) -> Response {
     while jellyfin.lock().unwrap().held.is_some_and(is_held) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    if request.uri().path() == "/Years" {
-        let years_take = jellyfin.lock().unwrap().years_take;
-        tokio::time::sleep(years_take).await;
+    let path = request.uri().path().trim_start_matches('/');
+    let is_directory = DIRECTORIES.iter().any(|(name, _)| *name == path);
+    let mut takes = Duration::ZERO;
+    {
+        let mut jellyfin = jellyfin.lock().unwrap();
+        if is_directory {
+            let (now, most) = jellyfin.directories;
+            jellyfin.directories = (now + 1, most.max(now + 1));
+            takes = Duration::from_millis(if jellyfin.fail_directories { 400 } else { 5 });
+        }
+        if path == "Users" || path == "UserViews" {
+            takes += jellyfin.users_take;
+        }
+        if path == "Years" {
+            takes += jellyfin.years_take;
+        }
+        if url.contains(&format!("ParentId={}", id(SHOWS))) {
+            takes += jellyfin.shows_take;
+        }
     }
-    let answer = answer_now(&mut jellyfin.lock().unwrap(), &request);
+    tokio::time::sleep(takes).await;
+    let answer = {
+        let mut jellyfin = jellyfin.lock().unwrap();
+        jellyfin.directories.0 -= usize::from(is_directory);
+        answer_now(&mut jellyfin, &request)
+    };
     // The request itself cannot be kept while this waits.
     drop(request);
     match answer {
@@ -335,13 +369,27 @@ fn answer_now(jellyfin: &mut Jellyfin, request: &Request) -> Option<Response> {
     let query = query.map(|(key, value)| (key.to_lowercase(), value.into_owned()));
     let query: HashMap<_, _> = query.collect();
     let public = url.path() == "/System/Info/Public";
+    let is_directory = |(name, _): &(&str, _)| url.path()[1..] == **name;
+    let is_directory = DIRECTORIES.iter().any(is_directory);
+    if query.get("startindex").is_some_and(|start| start != "0") && jellyfin.ends_on_second_page {
+        jellyfin.ends_on_second_page = false;
+        jellyfin.ended.push(token(request));
+    }
     if !public {
         jellyfin.requests.push(format!("{account} {url}"));
     }
     if !public && !jellyfin.knows(request) {
         return Some(StatusCode::UNAUTHORIZED.into_response());
     }
-    let hangs = jellyfin.hang_watched && query.contains_key("filters");
+    if is_directory && jellyfin.fail_directories {
+        return Some(StatusCode::SERVICE_UNAVAILABLE.into_response());
+    }
+    let hangs = jellyfin.hang_watched && query.contains_key("filters")
+        || jellyfin.hang_own
+            && url
+                .query()
+                .is_some_and(|q| q.contains("IncludeItemTypes=Playlist"))
+        || jellyfin.hang_listings && (is_directory || url.path() == "/Items");
     (!hangs).then(|| jellyfin.answer(&account, url.path(), &query))
 }
 
@@ -2019,6 +2067,266 @@ async fn logins_that_ended_are_each_tried_once() {
 }
 
 #[tokio::test]
+async fn the_start_waits_for_another_login_if_the_one_that_reads_ends() {
+    let accounts = [("alice", everything()), ("bob", everything())];
+    let hold = |jellyfin: &mut Jellyfin| jellyfin.held = Some(SHOWS);
+    let world = world_with(&accounts, CatalogCacheSettings::default(), hold).await;
+    let indexer = &world.state.indexer;
+    eventually("the films", || !indexer.copies().is_empty()).await;
+    let requests = world.take_requests();
+    let reader = scans(&requests, MOVIES)[0].to_owned();
+    {
+        let mut jellyfin = world.jellyfin();
+        jellyfin.ended.push(reader.clone());
+        jellyfin.held = None;
+    }
+    let end = Instant::now() + Duration::from_secs(10);
+    while !indexer.is_ready() {
+        assert!(Instant::now() < end, "still waiting for the index");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert_eq!(indexer.copies().len(), COPIES);
+    let requests = world.take_requests();
+    assert!(scans(&requests, SHOWS).iter().any(|by| *by != reader));
+}
+
+#[tokio::test]
+async fn another_login_takes_over_from_one_that_ends_between_two_pages() {
+    let accounts = [("alice", everything()), ("bob", everything())];
+    let arrange = |jellyfin: &mut Jellyfin| {
+        for n in 3000..3600 {
+            jellyfin.save(MOVIES, n, "Movie", &format!("Film {n}"), json!({}));
+        }
+        jellyfin.ends_on_second_page = true;
+    };
+    let world = world_with(&accounts, CatalogCacheSettings::default(), arrange).await;
+    let indexer = &world.state.indexer;
+    eventually("the server", || world.account("alice").is_some()).await;
+    let backend = world.account("alice").unwrap().backend;
+    let end = Instant::now() + Duration::from_secs(10);
+    while !indexer.is_ready() {
+        assert!(Instant::now() < end, "still waiting for the index");
+        let gave_up = |copy: &CopyState| matches!(copy, CopyState::Failed);
+        assert!(!backend.copies().values().any(gave_up));
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let copies = indexer.copies();
+    assert_eq!(copies.len(), COPIES);
+    assert!(copies.iter().any(|copy| copy.data.len() == 602));
+}
+
+#[tokio::test]
+async fn a_server_that_hangs_does_not_hold_up_the_start_for_each_list() {
+    let accounts = [("alice", everything())];
+    let mut world = world(&accounts).await;
+    world.indexed().await;
+    world.state.config.write().await.timeout = 1;
+    world.dir = tempfile::tempdir().unwrap();
+    let restart = world.restart(async |world| world.jellyfin().hang_listings = true);
+    restart.await;
+    let lists = || {
+        let jellyfin = world.jellyfin();
+        let requests = jellyfin.requests.iter();
+        requests.filter(|r| r.contains("Fields=")).count()
+    };
+    eventually("the first library", || lists() > 0).await;
+    let first = Instant::now();
+    eventually("the second library", || lists() > 1).await;
+    // It gives up after three seconds, and lets the server rest for more than one.
+    assert!(first.elapsed() > Duration::from_secs(4));
+    eventually("the end of the start", || world.state.indexer.is_ready()).await;
+    let asked = world.take_requests();
+    let lists = asked.iter().filter(|r| r.contains("Fields="));
+    // The next one may be on its way already.
+    assert!(lists.count() <= 3, "{asked:#?}");
+}
+
+#[tokio::test]
+async fn playlists_that_hang_do_not_make_the_start_give_up_on_the_libraries() {
+    let accounts = [("alice", everything()), ("bob", everything())];
+    let mut world = world(&accounts).await;
+    world.indexed().await;
+    world.state.config.write().await.timeout = 1;
+    world.dir = tempfile::tempdir().unwrap();
+    let restart = world.restart(async |world| {
+        let mut jellyfin = world.jellyfin();
+        jellyfin.hang_own = true;
+        // It is still being read when both accounts' playlists took too long.
+        jellyfin.shows_take = Duration::from_millis(1800);
+    });
+    restart.await;
+    let in_use = || {
+        accounts
+            .iter()
+            .all(|(name, _)| world.account(name).is_some())
+    };
+    eventually("both accounts", in_use).await;
+    eventually("the end of the start", || world.state.indexer.is_ready()).await;
+    assert_eq!(world.state.indexer.copies().len(), COPIES);
+}
+
+#[tokio::test]
+async fn a_server_without_a_login_is_left_alone() {
+    let world = world(&[]).await;
+    eventually("the end of the start", || world.state.indexer.is_ready()).await;
+    let servers = world.state.server_storage.list_servers().await.unwrap();
+    let backend = world.state.indexer.known(&servers[0]).unwrap();
+    let mut progress = backend.progress.subscribe();
+    let end = tokio::time::Instant::now() + Duration::from_millis(300);
+    let mut changes = 0;
+    while let Ok(Ok(())) = tokio::time::timeout_at(end, progress.changed()).await {
+        changes += 1;
+    }
+    assert!(changes < 5, "{changes} changes of nothing");
+}
+
+#[tokio::test]
+async fn nobody_waits_long_for_a_library_that_is_being_read() {
+    let world = world(&[("alice", everything())]).await;
+    world.indexed().await;
+    assert_eq!(world.films_and_shows("alice").await, ALL);
+    {
+        let mut jellyfin = world.jellyfin();
+        // Another access has other copies.
+        jellyfin.accounts.insert("alice".into(), blocked());
+        jellyfin.held = Some(MOVIES);
+        jellyfin.announce("alice", "UserUpdated", json!({}));
+    }
+    let is_reading = || {
+        let followed = world.account("alice").unwrap();
+        let copies = followed.backend.copies();
+        let mut states = copies.values();
+        states.any(|state| matches!(state, CopyState::Reading))
+    };
+    eventually("another plan", is_reading).await;
+    let answer = world.films_and_shows("alice");
+    let answer = tokio::time::timeout(Duration::from_secs(8), answer).await;
+    assert_eq!(answer.expect("an answer of the server"), ["Film", "Show"]);
+}
+
+#[tokio::test]
+async fn a_server_may_take_long_to_tell_who_sees_what() {
+    let mut world = world(&[("alice", everything())]).await;
+    world.indexed().await;
+    world.state.config.write().await.timeout = 1;
+    let users_take = Duration::from_millis(1500);
+    let restart = world.restart(async |world| world.jellyfin().users_take = users_take);
+    restart.await;
+    eventually("the end of the start", || world.state.indexer.is_ready()).await;
+    assert_eq!(world.state.indexer.copies().len(), COPIES);
+}
+
+#[tokio::test]
+async fn every_list_gets_its_turn_before_one_that_failed_is_tried_again() {
+    let accounts = [("alice", everything())];
+    let fail = |jellyfin: &mut Jellyfin| jellyfin.fail_directories = true;
+    let world = world_with(&accounts, CatalogCacheSettings::default(), fail).await;
+    eventually("the end of the start", || world.state.indexer.is_ready()).await;
+    let requests = world.take_requests();
+    let mut asked: Vec<_> = requests
+        .iter()
+        .filter_map(|request| {
+            let path = request.split_once(" /")?.1.split('?').next();
+            path.filter(|path| DIRECTORIES.iter().any(|(name, _)| name == path))
+        })
+        .take(DIRECTORIES.len())
+        .collect();
+    asked.sort_unstable();
+    asked.dedup();
+    assert_eq!(asked.len(), DIRECTORIES.len(), "{requests:#?}");
+}
+
+#[tokio::test]
+async fn nobody_asks_with_a_login_that_ended_while_there_is_no_other_plan() {
+    let accounts = [("kid", blocked()), ("alice", everything())];
+    let hold = |jellyfin: &mut Jellyfin| jellyfin.held = Some(SHOWS);
+    let world = world_with(&accounts, CatalogCacheSettings::default(), hold).await;
+    eventually("the films", || !world.state.indexer.copies().is_empty()).await;
+    {
+        let mut jellyfin = world.jellyfin();
+        jellyfin.ended.push("kid".into());
+        jellyfin.fail_users = true;
+        jellyfin.held = None;
+    }
+    world.take_requests();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let requests = world.take_requests();
+    let kid = requests.iter().filter(|r| r.starts_with("kid "));
+    assert!(kid.count() <= 4, "{requests:#?}");
+}
+
+#[tokio::test]
+async fn the_start_does_not_wait_if_no_login_is_left() {
+    let hold = |jellyfin: &mut Jellyfin| jellyfin.held = Some(SHOWS);
+    let accounts = [("alice", everything())];
+    let world = world_with(&accounts, CatalogCacheSettings::default(), hold).await;
+    let indexer = &world.state.indexer;
+    eventually("the films", || !indexer.copies().is_empty()).await;
+    assert!(!indexer.is_ready());
+    {
+        let mut jellyfin = world.jellyfin();
+        jellyfin.ended.push("alice".into());
+        jellyfin.held = None;
+    }
+    eventually("the end of the start", || indexer.is_ready()).await;
+    world.settled().await;
+    world.take_requests();
+    tokio::time::sleep(TICK * 5).await;
+    assert_eq!(world.take_requests(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn logins_that_ended_before_the_start_do_not_open_it() {
+    // The link signs in anew where the saved login is refused.
+    let accounts = [("alice", everything()), ("bob", everything())];
+    let mut world = world(&accounts).await;
+    world.indexed().await;
+    world.proxy.shutdown().await;
+    let dir = std::mem::replace(&mut world.dir, tempfile::tempdir().unwrap());
+    drop(dir);
+    let restart = world.restart(async |world| {
+        world.also_signs_in("alice", "alice#2").await;
+        world.also_signs_in("bob", "bob#2").await;
+        let ended = ["alice#2", "bob#2"].map(String::from);
+        world.jellyfin().ended.extend(ended);
+    });
+    restart.await;
+    let indexer = &world.state.indexer;
+    let end = Instant::now() + Duration::from_secs(10);
+    while !indexer.is_ready() {
+        assert!(Instant::now() < end, "still waiting for the index");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert_eq!(indexer.copies().len(), COPIES);
+    world.settled().await;
+    let requests = world.take_requests();
+    assert_eq!(scans(&requests, MOVIES).len(), 1, "{requests:#?}");
+    assert_eq!(scans(&requests, SHOWS).len(), 1, "{requests:#?}");
+}
+
+#[tokio::test]
+async fn a_slow_library_is_read_once_and_directories_follow_one_by_one() {
+    let mut world = world(&[("alice", everything())]).await;
+    world.indexed().await;
+    world.state.config.write().await.timeout = 1;
+    world.dir = tempfile::tempdir().unwrap();
+    let restart = world.restart(async |world| {
+        let mut jellyfin = world.jellyfin();
+        jellyfin.shows_take = Duration::from_millis(1500);
+        jellyfin.directories = (0, 0);
+    });
+    restart.await;
+    eventually("the index", || world.state.indexer.is_ready()).await;
+    assert_eq!(world.state.indexer.copies().len(), COPIES);
+    let requests = world.take_requests();
+    assert_eq!(scans(&requests, SHOWS), ["alice"], "{requests:#?}");
+    assert_eq!(world.jellyfin().directories, (0, 1));
+    let first = |path: &str| requests.iter().position(|r| r.contains(path)).unwrap();
+    let last_library = requests.iter().rposition(|r| r.contains("ParentId="));
+    assert!(last_library.unwrap() < first(" /Persons?"), "{requests:#?}");
+}
+
+#[tokio::test]
 async fn a_library_is_browsed_without_asking_the_backend() {
     let accounts = [("alice", everything())];
     let folder = |jellyfin: &mut Jellyfin| {
@@ -2303,6 +2611,11 @@ async fn home_rows_ask_the_backend_until_the_history_is_loaded_behind_them() {
 
     for viewer in ["idle", "alice"] {
         let views = world.get(viewer, "UserViews").await;
+        // Cached answers do not outlive the arrival of its playlists.
+        eventually("its playlists", || {
+            world.account(viewer).unwrap().has_items()
+        })
+        .await;
         let library = views["Items"][1]["Id"].as_str().unwrap();
         let latest = format!("Items/Latest?ParentId={library}&Limit=2");
         let rows = [
