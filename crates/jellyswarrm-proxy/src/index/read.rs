@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use futures_util::future::join_all;
 use jellyswarrm_catalog::{
-    CatalogEndpoint, CatalogQuery, Projection, ResponseShape, MAX_BOUNDED_ROW_LIMIT,
+    no_item_counts, CatalogEndpoint, CatalogQuery, Projection, ResponseShape, MAX_BOUNDED_ROW_LIMIT,
 };
 use jellyswarrm_index::FIELDS;
 use serde_json::{Map, Value};
@@ -32,8 +32,13 @@ use crate::{
         sources::{merged_item, resolve_plan, CatalogPlan, Sources},
         CatalogResponse,
     },
-    protocol::url::{contains_id, has_query_key, matches_case_insensitive, rewrite_query},
-    request::{route::IndexRead, ClientRequest},
+    protocol::url::{
+        contains_id, has_query_key, matches_case_insensitive, remove_query, rewrite_query,
+    },
+    request::{
+        route::{IndexRead, NamedListing},
+        ClientRequest,
+    },
     services::Services,
     upstream::execute_json_request,
 };
@@ -61,6 +66,9 @@ pub(crate) async fn try_index(
         IndexRead::Projection(projection) => {
             read_projection(state, request, &query, *projection).await
         }
+        IndexRead::Recommendations => index::recommendations(state, request, &query).await,
+        // It has a fallback of its own.
+        IndexRead::Listing(_) => None,
         IndexRead::Named { directory, name } => {
             index::named_entry(state, request, &query, scope.user_id(), directory, name).await
         }
@@ -68,6 +76,73 @@ pub(crate) async fn try_index(
             index::user_data(state, request, &query, scope.user_id(), item).await
         }
     })
+}
+
+/// `/Trailers` and `/Shows/Upcoming`, which Jellyfin answers like `/Items` with these
+/// parameters.
+pub(crate) async fn get_named_listing(
+    state: &Services,
+    mut request: ClientRequest,
+    listing: NamedListing,
+) -> Result<CatalogResponse, ApplicationError> {
+    let url = request.http.url_mut();
+    url.set_path(&index::listing_path(state, "Items"));
+    remove_query(url, &["Recursive", "IncludeItemTypes"]);
+    url.query_pairs_mut().append_pair("Recursive", "true");
+    match listing {
+        NamedListing::Trailers => {
+            url.query_pairs_mut()
+                .append_pair("IncludeItemTypes", "Trailer");
+        }
+        NamedListing::Upcoming => {
+            remove_query(url, &["SortBy", "SortOrder", "MinPremiereDate"]);
+            // Jellyfin Web asks for it, but only shows have it, and always.
+            rewrite_query(url, |key, value| {
+                if !key.eq_ignore_ascii_case("Fields") {
+                    return Some(value);
+                }
+                let fields = value.split(',');
+                let fields = fields.filter(|field| !field.trim().eq_ignore_ascii_case("AirTime"));
+                let fields = fields.collect::<Vec<_>>().join(",");
+                (!fields.is_empty()).then_some(fields)
+            });
+            let yesterday = chrono::Utc::now().date_naive() - chrono::Days::new(1);
+            url.query_pairs_mut()
+                .append_pair("IncludeItemTypes", "Episode")
+                .append_pair("SortBy", "PremiereDate,SortName")
+                .append_pair("MinPremiereDate", &format!("{yesterday}T00:00:00Z"));
+        }
+    }
+    request.validate_catalog(state).await?;
+    get_catalog(state, request).await
+}
+
+/// Whether the answer of the server that gets `request` can hold more than the
+/// caller may see. It does not know that they are limited to some of its libraries.
+pub(crate) async fn exceeds_limits(
+    state: &Services,
+    request: &ClientRequest,
+) -> Result<bool, ApplicationError> {
+    let scope = request.context.access_scope();
+    if !scope.is_some_and(|scope| scope.is_limited()) {
+        return Ok(false);
+    }
+    let server = request.select_backend(state).await?.server;
+    if scope.is_none_or(|scope| scope.limit_on(server.id).is_none()) {
+        return Ok(false);
+    }
+    // Jellyfin answers only these from the library that is named.
+    let is_limitable = matches!(
+        request.route.index,
+        Some(IndexRead::Projection(_) | IndexRead::Listing(_))
+    );
+    let query = request.catalog_query();
+    Ok(!is_limitable
+        || query.parent_id().is_none()
+        || matches!(
+            resolve_plan(state, request, &query, false).await?,
+            CatalogPlan::Empty
+        ))
 }
 
 /// `/Items/Counts`: how many items of each kind the viewer has. Copies of a
@@ -93,31 +168,16 @@ async fn count_on_servers(
     state: &Services,
     request: &ClientRequest,
 ) -> Result<Value, ApplicationError> {
-    let sessions = request.context.some_sessions()?;
-    let policies = if let Some(scope) = request.context.access_scope() {
-        state
-            .virtual_library_service
-            .list_user_library_policies(scope.user_id())
-            .await?
-    } else {
-        std::collections::HashMap::new()
-    };
-    let counts = sessions.iter().map(|(session, server)| {
-        let policies = &policies;
-        async move {
-            let restricted = policies
-                .get(&server.id)
-                .filter(|policy| !policy.allow_all_libraries);
-            let Some(policy) = restricted else {
-                let target = request.context.target(server.id)?;
-                let req = state.translation.to_backend(&target, &request.http).await?;
-                return execute_json_request::<Map<String, Value>>(&state.reqwest_client, req)
-                    .await;
-            };
-            let mut allowed: Vec<&String> = policy.allowed_library_ids.iter().collect();
-            allowed.sort();
-            count_allowed_libraries(state, request, session, server, &allowed).await
-        }
+    // Limited servers would count what the viewer may not see as well.
+    let scope = request.context.access_scope();
+    let limited = |id| scope.is_some_and(|scope| scope.limit_on(id).is_some());
+    let servers = request.context.some_sessions()?.iter();
+    let servers = servers.filter(|(_, server)| !limited(server.id));
+    let counts = servers.map(|(_, server)| async move {
+        let target = request.context.target(server.id)?;
+        let request = state.translation.to_backend(&target, &request.http).await?;
+        let counts = execute_json_request::<Map<String, Value>>(&state.reqwest_client, request);
+        counts.await
     });
     let mut total = Map::new();
     let mut failures = Vec::new();
@@ -135,76 +195,13 @@ async fn count_on_servers(
             Err(error) => failures.push(error),
         }
     }
-    if all > 0 && failures.len() == all {
+    if all == 0 {
+        return Ok(no_item_counts());
+    }
+    if failures.len() == all {
         return Err(ApplicationError::SourcesFailed(failures));
     }
     Ok(Value::Object(total))
-}
-
-async fn count_allowed_libraries(
-    state: &Services,
-    request: &ClientRequest,
-    session: &crate::auth::service::AuthorizationSession,
-    server: &crate::servers::Server,
-    allowed_ids: &[&String],
-) -> Result<Map<String, Value>, ApplicationError> {
-    const COUNT_FIELDS: [(&str, &str); 11] = [
-        ("MovieCount", "Movie"),
-        ("SeriesCount", "Series"),
-        ("EpisodeCount", "Episode"),
-        ("ArtistCount", "MusicArtist"),
-        ("ProgramCount", "LiveTvProgram"),
-        ("TrailerCount", "Trailer"),
-        ("SongCount", "Audio"),
-        ("AlbumCount", "MusicAlbum"),
-        ("MusicVideoCount", "MusicVideo"),
-        ("BoxSetCount", "BoxSet"),
-        ("BookCount", "Book"),
-    ];
-    let mut totals = Map::new();
-    if allowed_ids.is_empty() {
-        for (field, _) in COUNT_FIELDS {
-            totals.insert(field.to_owned(), 0.into());
-        }
-        totals.insert("ItemCount".to_owned(), 0.into());
-        return Ok(totals);
-    }
-    let target = request.context.target(server.id)?;
-    let mut item_total = 0u64;
-    for lib_id in allowed_ids {
-        for (field, item_type) in COUNT_FIELDS {
-            let mut url = request.http.url().clone();
-            url.set_path(&format!(
-                "{}/Users/{}/Items",
-                state
-                    .url_prefix()
-                    .map(|p| format!("/{p}"))
-                    .unwrap_or_default(),
-                session.original_user_id
-            ));
-            url.set_query(None);
-            let sub_req = reqwest::Request::new(reqwest::Method::GET, url);
-            let mut sub_req = state.translation.to_backend(&target, &sub_req).await?;
-            sub_req
-                .url_mut()
-                .query_pairs_mut()
-                .append_pair("ParentId", lib_id)
-                .append_pair("Recursive", "true")
-                .append_pair("IncludeItemTypes", item_type)
-                .append_pair("Limit", "0")
-                .append_pair("EnableTotalRecordCount", "true");
-            let page: Value = execute_json_request(&state.reqwest_client, sub_req).await?;
-            let count = page["TotalRecordCount"].as_u64().unwrap_or_default();
-            let cur = totals
-                .get(field)
-                .and_then(Value::as_u64)
-                .unwrap_or_default();
-            totals.insert(field.to_owned(), (cur + count).into());
-            item_total = item_total.saturating_add(count);
-        }
-    }
-    totals.insert("ItemCount".to_owned(), item_total.into());
-    Ok(totals)
 }
 
 /// `/Items/Filters` and `/Items/Filters2`: the options of the covered

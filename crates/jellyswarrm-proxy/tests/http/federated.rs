@@ -730,6 +730,21 @@ async fn management_library_views_share_reads_and_recheck_mapping_access() {
     let board = html(libraries_page(State(state.clone())).await).await;
     assert!(board.contains("My Films") && board.contains("libraries/check"));
     assert_eq!(upstream.received_requests().await.unwrap().len(), reads);
+    // What the viewer may no longer see is gone at once, also from the caches.
+    let libraries = &state.virtual_library_service;
+    let limits = [(server.id, Some([].into()))].into();
+    let limited = libraries.set_library_limits(&local.id, &limits);
+    limited.await.unwrap();
+    let cached = html(get_user_media(State(state.clone()), viewer()).await).await;
+    assert!(!cached.contains("My Films") && !html(folders().await).await.contains("My Films"));
+    assert_eq!(
+        items().await.into_response().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let limits = [(server.id, None)].into();
+    let unlimited = libraries.set_library_limits(&local.id, &limits);
+    unlimited.await.unwrap();
+    assert_eq!(html(items().await).await, page);
     state
         .user_authorization
         .delete_server_mapping(mapping)

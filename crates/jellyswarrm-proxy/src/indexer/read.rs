@@ -113,6 +113,29 @@ impl Followed {
         held.await.ok()
     }
 
+    /// Whether `item`, which is the backend's ID, is in none of the libraries that
+    /// are `allowed`, but in another one.
+    pub(crate) fn is_only_outside(&self, item: &str, allowed: impl Fn(&str) -> bool) -> bool {
+        let item = ItemId::new(item);
+        let Some(view) = self.account.view() else {
+            return false;
+        };
+        let mut is_outside = false;
+        for key in view.shared() {
+            let Source::Library(library) = &key.source else {
+                continue;
+            };
+            let copy = self.backend.copy(&key);
+            if copy.is_some_and(|copy| copy.data.lists(item)) {
+                if allowed(library) {
+                    return false;
+                }
+                is_outside = true;
+            }
+        }
+        is_outside
+    }
+
     /// What the account has of the `shows` and seasons, by the number that each
     /// has there.
     pub(crate) async fn contents(

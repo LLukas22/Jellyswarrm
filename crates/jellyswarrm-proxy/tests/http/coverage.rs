@@ -66,6 +66,11 @@ const WORKFLOWS: &[(&str, &str, &str)] = &[
         "counts_use_covered_inventory_and_otherwise_ask_every_backend_once",
     ),
     (
+        "GET",
+        "/Shows/Upcoming",
+        "trailers_and_upcoming_episodes_come_from_all_servers",
+    ),
+    (
         "DELETE",
         "/Videos/ActiveEncodings",
         "stop_transcoding_uses_play_session_backend",
@@ -207,6 +212,7 @@ fn workflow_references_point_to_executable_tests() {
         include_str!("kodi.rs"),
         include_str!("workflows.rs"),
         include_str!("pipeline/mod.rs"),
+        include_str!("pipeline/virtual_libraries.rs"),
         include_str!("pipeline/regressions/streaming_routing.rs"),
         include_str!("pipeline/regressions/web_client/mod.rs"),
         include_str!("pipeline/regressions/web_client/lifecycle.rs"),

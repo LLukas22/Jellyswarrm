@@ -74,12 +74,18 @@ pub(super) async fn listing(
     }
     // Taken before the scan, so a scan that started later wins.
     let generation = state.media_storage.begin_media_reconciliation().await?;
+    // Every listing is planned for whole servers, so that it can answer the same reads.
+    let sources = sources
+        .by_library(state, &request, &request.catalog_query())
+        .await?;
+    let split = sources.is_split();
     let mut requests = address(state, &request.http, &policy, sources).await?;
     requests.find(&policy.sort).await;
     let reader = RowReader {
         policy: Arc::new(policy),
         names,
         merging,
+        split,
         for_everybody: false,
     };
     if let Some(shared) = shared::listing(state, &request, &requests, &reader, generation).await? {

@@ -1,8 +1,8 @@
 //! Where a listing comes from: the backends it reads, the library or show it
 //! reads on each, and how their rows become one listing.
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
-use jellyswarrm_catalog::{CatalogEndpoint, CatalogQuery};
+use jellyswarrm_catalog::{asks_only_for_lists, CatalogEndpoint, CatalogQuery};
 use jellyswarrm_media::{BaseItemKind, CollectionType, MediaItem, VirtualItemId};
 
 use crate::{
@@ -79,6 +79,47 @@ impl Sources {
         }
     }
 
+    /// Ask servers that limit the viewer to some libraries for each of these.
+    pub(super) async fn by_library(
+        mut self,
+        state: &Services,
+        request: &ClientRequest,
+        query: &CatalogQuery,
+    ) -> Result<Self, sqlx::Error> {
+        let mut targets = Vec::with_capacity(self.targets.len());
+        for target in self.targets {
+            let limit = limit_on(request, &target).filter(|_| target.parent.is_none());
+            let Some(libraries) = limit.and_then(|limit| libraries_to_ask(query, limit)) else {
+                targets.push(target);
+                continue;
+            };
+            for library in libraries {
+                let media = &state.media_storage;
+                let library = library.as_str().into();
+                let mapping = media.get_or_create_media_mapping(&library, &target.server);
+                let mapping = mapping.await?;
+                targets.push(CatalogFetchTarget {
+                    session: target.session.clone(),
+                    server: target.server.clone(),
+                    parent: Some(ResolvedCatalogParent {
+                        requested: None,
+                        member: mapping.virtual_media_id,
+                        backend: mapping.original_media_id,
+                    }),
+                });
+            }
+        }
+        self.targets = targets;
+        Ok(self)
+    }
+
+    /// Whether a server is asked for several libraries, which can share items.
+    pub(super) fn is_split(&self) -> bool {
+        let mut servers = HashSet::new();
+        let mut targets = self.targets.iter();
+        !targets.all(|target| servers.insert(target.server.id))
+    }
+
     /// Names the listing in cache keys, besides its query and targets.
     pub(super) fn scope(&self) -> &str {
         match &self.combine {
@@ -101,9 +142,74 @@ pub(crate) struct CatalogFetchTarget {
 /// optional. Only virtual identities enter the request builder.
 #[derive(Debug)]
 pub(crate) struct ResolvedCatalogParent {
-    pub(crate) requested: VirtualItemId,
+    /// `None` if a whole server was asked for.
+    pub(crate) requested: Option<VirtualItemId>,
     pub(crate) member: VirtualItemId,
     pub(crate) backend: BackendItemId,
+}
+
+fn limit_on<'a>(
+    request: &'a ClientRequest,
+    target: &CatalogFetchTarget,
+) -> Option<&'a BTreeMap<String, String>> {
+    request.context.access_scope()?.limit_on(target.server.id)
+}
+
+/// Whether Jellyfin answers `query` from all libraries, also if it is asked for one,
+/// so that nothing can be shown to a viewer who may only see `libraries`.
+fn ignores_libraries(query: &CatalogQuery, libraries: &BTreeMap<String, String>) -> bool {
+    let kinds = included_kinds(query);
+    if asks_only_for_lists(&kinds) {
+        let has = |kind: &str| libraries.values().any(|of| of.eq_ignore_ascii_case(kind));
+        return !kinds.iter().all(|kind| match *kind {
+            kind if kind.eq_ignore_ascii_case("Playlist") => has("playlists"),
+            _ => has("boxsets"),
+        });
+    }
+    let path = query.path().trim_end_matches('/').to_ascii_lowercase();
+    query.endpoint() == CatalogEndpoint::Suggestions || path.ends_with("/persons")
+}
+
+fn included_kinds(query: &CatalogQuery) -> Vec<&str> {
+    let parameters = query.parameters().iter();
+    parameters
+        .filter(|(key, _)| key.eq_ignore_ascii_case("IncludeItemTypes"))
+        .flat_map(|(_, kinds)| kinds.split(',').map(str::trim))
+        .collect()
+}
+
+/// List `query` from the `sources` that have something the viewer may see.
+fn listing(request: &ClientRequest, query: &CatalogQuery, mut sources: Sources) -> CatalogPlan {
+    let count = sources.targets.len();
+    sources.targets.retain(|target| {
+        limit_on(request, target).is_none_or(|limit| {
+            let is_empty = || libraries_to_ask(query, limit).is_some_and(|ids| ids.is_empty());
+            !ignores_libraries(query, limit) && (target.parent.is_some() || !is_empty())
+        })
+    });
+    if sources.targets.is_empty() && count > 0 {
+        return CatalogPlan::Empty;
+    }
+    CatalogPlan::Listing(sources)
+}
+
+/// Which of the only `libraries` a viewer may see to ask for `query`. `None` if the
+/// whole server can be asked, because its answer is not from any other library.
+fn libraries_to_ask<'a>(
+    query: &CatalogQuery,
+    libraries: &'a BTreeMap<String, String>,
+) -> Option<Vec<&'a String>> {
+    // The library root is filtered later, and tells which libraries there are.
+    if query.endpoint().is_library_root() || asks_only_for_lists(&included_kinds(query)) {
+        return None;
+    }
+    let path = query.path().to_ascii_lowercase();
+    if path.split('/').any(|segment| segment == "livetv") {
+        return None;
+    }
+    let libraries = libraries.iter();
+    let libraries = libraries.filter(|(_, kind)| !kind.eq_ignore_ascii_case("playlists"));
+    Some(libraries.map(|(id, _)| id).collect())
 }
 
 /// Exclude inaccessible members and count unavailable sessions as missing.
@@ -128,7 +234,7 @@ fn request_targets(
             session: session.clone(),
             server: server.clone(),
             parent: Some(ResolvedCatalogParent {
-                requested: requested.into(),
+                requested: Some(requested.into()),
                 member: mapping.virtual_media_id.clone(),
                 backend: mapping.original_media_id.clone(),
             }),
@@ -152,7 +258,7 @@ pub(super) async fn resolve_plan(
         match state.virtual_library_service.resolve(id, scope).await? {
             VirtualLibraryResolution::Resolved(library) => {
                 let (targets, skipped) = request_targets(request, id, &library.members)?;
-                return Ok(CatalogPlan::Listing(Sources {
+                let sources = Sources {
                     targets,
                     skipped,
                     combine: Combine::Copies {
@@ -160,7 +266,8 @@ pub(super) async fn resolve_plan(
                         show: None,
                         home: None,
                     },
-                }));
+                };
+                return Ok(listing(request, query, sources));
             }
             VirtualLibraryResolution::Empty => {
                 request.context.signed_in()?;
@@ -171,7 +278,7 @@ pub(super) async fn resolve_plan(
     }
     if let Some(id) = parent.or_else(|| query.series_parent_id()) {
         if let Some(sources) = merged_item(state, request, id, false).await? {
-            return Ok(CatalogPlan::Listing(sources));
+            return Ok(listing(request, query, sources));
         }
     }
     if let Some(id) = parent {
@@ -184,7 +291,14 @@ pub(super) async fn resolve_plan(
     if let Some(id) = parent {
         let copies = state.media_storage.named_entry(&id.into()).await?;
         if !copies.is_empty() {
-            entry = Some(request_targets(request, id, &best_per_server(&copies))?);
+            let (mut targets, skipped) = request_targets(request, id, &best_per_server(&copies))?;
+            // Jellyfin cannot list what a genre or person has in some libraries only.
+            let count = targets.len();
+            targets.retain(|target| limit_on(request, target).is_none());
+            if targets.is_empty() && count > 0 {
+                return Ok(CatalogPlan::Empty);
+            }
+            entry = Some((targets, skipped));
         }
     }
 
@@ -237,95 +351,15 @@ pub(super) async fn resolve_plan(
             None => Combine::Interleave,
         }
     };
-    Ok(CatalogPlan::Listing(match entry {
+    let sources = match entry {
         Some((targets, skipped)) => Sources {
             targets,
             skipped,
             combine,
         },
-        None if matches!(combine, Combine::Root { .. }) => Sources::all(request, combine),
-        None => {
-            let (targets, skipped, restricted_empty) =
-                scoped_targets(state, request, endpoint).await?;
-            if restricted_empty && targets.is_empty() && skipped == 0 {
-                return Ok(CatalogPlan::Empty);
-            }
-            Sources {
-                targets,
-                skipped,
-                combine,
-            }
-        }
-    }))
-}
-
-async fn scoped_targets(
-    state: &Services,
-    request: &ClientRequest,
-    endpoint: CatalogEndpoint,
-) -> Result<(Vec<CatalogFetchTarget>, usize, bool), ApplicationError> {
-    let base = unique_targets(request.context.sessions()).collect::<Vec<_>>();
-    let missing = |id: &&_| !base.iter().any(|target| target.server.id == **id);
-    let skipped = request
-        .context
-        .access_scope()
-        .map_or(0, |scope| scope.server_ids().iter().filter(missing).count());
-    let Some(scope) = request.context.access_scope() else {
-        return Ok((base, skipped, false));
+        None => Sources::all(request, combine),
     };
-    let policies = state
-        .virtual_library_service
-        .list_user_library_policies(scope.user_id())
-        .await?;
-
-    let supports_parent = matches!(
-        endpoint,
-        CatalogEndpoint::Items
-            | CatalogEndpoint::Latest
-            | CatalogEndpoint::Resume
-            | CatalogEndpoint::NextUp
-            | CatalogEndpoint::Suggestions
-    );
-
-    let mut targets = Vec::with_capacity(base.len());
-    let mut had_restricted = false;
-    for target in base {
-        let Some(policy) = policies.get(&target.server.id) else {
-            targets.push(target);
-            continue;
-        };
-        if policy.allow_all_libraries {
-            targets.push(target);
-            continue;
-        }
-        had_restricted = true;
-        if policy.allowed_library_ids.is_empty() {
-            continue;
-        }
-        if !supports_parent {
-            targets.push(target);
-            continue;
-        }
-        let mut allowed_ids: Vec<&String> = policy.allowed_library_ids.iter().collect();
-        allowed_ids.sort();
-        for lib_id in allowed_ids {
-            let mapping = state
-                .media_storage
-                .get_or_create_media_mapping(&lib_id.as_str().into(), &target.server)
-                .await?;
-            targets.push(CatalogFetchTarget {
-                session: target.session.clone(),
-                server: target.server.clone(),
-                parent: Some(ResolvedCatalogParent {
-                    requested: "".into(),
-                    member: mapping.virtual_media_id,
-                    backend: mapping.original_media_id,
-                }),
-            });
-        }
-    }
-
-    Ok((targets, skipped, had_restricted))
+    Ok(listing(request, query, sources))
 }
 
 /// Keep session order stable for both index identity and backend fetches.
@@ -387,26 +421,21 @@ async fn owner_plan(
         return Ok(CatalogPlan::SingleServer);
     };
     let library = mapping.original_media_id.as_str();
-    let viewer_library = state
-        .virtual_library_service
-        .is_viewer_library(scope.user_id(), mapping.server_id, library)
-        .await?;
-    let is_library = viewer_library
-        || state
-            .virtual_library_service
-            .is_known_library(mapping.server_id, library)
-            .await?;
-    if is_library
-        && !state
-            .virtual_library_service
-            .is_library_allowed_for_user(scope.user_id(), mapping.server_id, library)
+    let libraries = &state.virtual_library_service;
+    let limit = scope.limit_on(mapping.server_id);
+    if limit.is_some_and(|limit| ignores_libraries(query, limit))
+        || libraries
+            .hides_library(scope, mapping.server_id, library)
             .await?
     {
         return Ok(CatalogPlan::Empty);
     }
     if !scope.allows(mapping.server_id)
         || !(query.endpoint() == CatalogEndpoint::Items || query.is_search_directory())
-        || !viewer_library
+        || !state
+            .virtual_library_service
+            .is_viewer_library(scope.user_id(), mapping.server_id, library)
+            .await?
     {
         return Ok(CatalogPlan::SingleServer);
     }
@@ -419,7 +448,7 @@ async fn owner_plan(
             server: server.clone(),
             session: session.clone(),
             parent: Some(ResolvedCatalogParent {
-                requested: mapping.virtual_media_id.clone(),
+                requested: Some(mapping.virtual_media_id.clone()),
                 member: mapping.virtual_media_id,
                 backend: mapping.original_media_id,
             }),

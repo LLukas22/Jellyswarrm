@@ -2,7 +2,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use jellyswarrm_catalog::CatalogItem;
-use jellyswarrm_media::MediaItem;
+use jellyswarrm_media::{ItemsResponseVariants, MediaItem};
 use tracing::error;
 
 use crate::{
@@ -86,14 +86,6 @@ pub(super) async fn build(
     } else {
         None
     };
-    let viewer_policies = if let Some(scope) = request.context.access_scope() {
-        state
-            .virtual_library_service
-            .list_user_library_policies(scope.user_id())
-            .await?
-    } else {
-        HashMap::new()
-    };
     let Fetched {
         sources,
         shape,
@@ -108,54 +100,39 @@ pub(super) async fn build(
     let token = JellyfinAuthorization::token_from_request(&original_request);
     for source in sources {
         let server = source.server;
-        let mut response = source.items;
+        let mut items = source.items.into_items();
+        let scope = request.context.access_scope();
+        items.retain(|item| {
+            let allowed = scope.is_none_or(|on| on.allows_library(server.id, &item.id));
+            allowed || !is_library_folder(item)
+        });
+        let mut response = ItemsResponseVariants::Bare(items);
         // Assign before translation replaces upstream IDs. Translation preserves order.
-        let policy_for_server = viewer_policies.get(&server.id);
         let keys: Vec<_> = response
             .items()
             .iter()
             .map(|item| {
-                let meta = library_metadata(item);
-                let is_mixed_folder = meta.is_none()
-                    && item.collection_type.is_none()
-                    && is_library_folder(item)
-                    && !item.id.trim().is_empty();
-                if let Some(policy) = policy_for_server {
-                    if !policy.allow_all_libraries
-                        && (meta.is_some() || is_mixed_folder)
-                        && !policy
-                            .allowed_library_ids
-                            .contains(&normalize_library_id(&item.id))
-                    {
-                        return (false, None);
-                    }
-                }
                 if !grouped {
-                    return (true, None);
+                    return None;
                 }
-                let Some((kind, name)) = meta else {
-                    return (true, None);
-                };
+                let (kind, name) = library_metadata(item)?;
                 if let Some(position) = index.position(server.id, &item.id) {
-                    return (true, Some(FolderGroup::Configured(position)));
+                    return Some(FolderGroup::Configured(position));
                 }
                 if kind.is_empty() {
-                    return (true, None);
+                    return None;
                 }
                 let key = if automatic {
                     automatic_library_key(kind, name)
                 } else {
                     format!("{}:{}", server.id, normalize_library_id(&item.id))
                 };
-                (true, Some(FolderGroup::Unassigned(key)))
+                Some(FolderGroup::Unassigned(key))
             })
             .collect();
         scan::translate(&mut response, state, &server, token.as_deref()).await?;
         let mut other = Vec::new();
-        for ((allowed, key), item) in keys.into_iter().zip(response.into_items()) {
-            if !allowed {
-                continue;
-            }
+        for (key, item) in keys.into_iter().zip(response.into_items()) {
             if let Some(key) = key {
                 groups.entry(key).or_default().push(ServerMediaItem {
                     item,

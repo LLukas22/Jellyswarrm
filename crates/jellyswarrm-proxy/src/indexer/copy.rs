@@ -102,7 +102,7 @@ impl ScanBatch {
             request,
             // Listings hold no delivery URLs, which would need one.
             token: None,
-            pages: Pages::Translated,
+            pages: Pages::Copied,
         };
         let store = Arc::clone(store);
         let prepare =

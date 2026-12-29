@@ -19,6 +19,7 @@ use std::{
 
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use futures_util::StreamExt;
+use jellyswarrm_catalog::CREDITS_SOURCES;
 use jellyswarrm_index::{
     access::{CopyKey, Source, View, DIRECTORIES},
     LibraryCopy, Reach, DIRECTORY_FIELDS, FIELDS, PRIVATE_TYPES,
@@ -47,8 +48,9 @@ const SETTLE_IDLE: Duration = Duration::from_secs(300);
 /// Reading a list of people or genres again is only worth it now and then.
 const DIRECTORY_INTERVAL: Duration = Duration::from_secs(30 * 60);
 /// Jellyfin searches the whole library for these lists, at the same time as it is
-/// read. They get this many times the configured timeout.
-const DIRECTORY_PATIENCE: u32 = 3;
+/// read, and looks up each person in a movie. Both get this many times the
+/// configured timeout.
+const PATIENCE: u32 = 3;
 /// A library scan of the backend can be half way through. Count again after it.
 const RECOUNT_AFTER: Duration = wait(60);
 const RETRY_AFTER: Duration = wait(60);
@@ -427,7 +429,7 @@ impl Sync {
             let removed = &pending.removed;
             let looks = due.into_iter().map(|planned: Planned| async move {
                 let session = planned.reader.session();
-                let look = this.look(&planned.key, &planned.reader, removed).await;
+                let look = this.look(&planned, removed).await;
                 let look = match look {
                     Ok(look) => this.confirm(&planned, look).await,
                     failed => failed,
@@ -529,10 +531,10 @@ impl Sync {
     /// Compare one copy with the backend, or read it for the first time.
     async fn look(
         &self,
-        key: &CopyKey,
-        reader: &Arc<Account>,
+        planned: &Planned,
         removed: &HashSet<ItemId>,
     ) -> Result<Look, ApplicationError> {
+        let Planned { key, reader, .. } = planned;
         let mut track = self.tracks.get(key).cloned().unwrap_or_default();
         // Listen before reading, so that no change falls between the two. If
         // that takes too long, look once more afterwards.
@@ -562,15 +564,14 @@ impl Sync {
         let mut look = match (&key.source, current) {
             (Source::Library(id), Some(copy)) => {
                 let restored = restored.is_some();
-                self.update(reader, id, &copy, removed, track, restored)
+                self.update(planned, id, &copy, removed, track, restored)
                     .await?
             }
-            (Source::Library(id), None) => self.read_library(reader, id, track).await?,
+            (Source::Library(id), None) => self.read_library(planned, id, track).await?,
             (Source::Directory(path), copy) => {
                 let parameter = DIRECTORIES.iter().find(|(name, _)| name == path);
                 let parameter = parameter.and_then(|(_, parameter)| *parameter);
-                let timeout = self.state.config.read().await.timeout.clamp(1, 300);
-                let timeout = Duration::from_secs(timeout) * DIRECTORY_PATIENCE;
+                let timeout = self.patient_timeout().await;
                 let request = || {
                     let mut query = vec![("Fields", DIRECTORY_FIELDS), ("SortBy", "SortName")];
                     query.extend(parameter);
@@ -670,28 +671,42 @@ impl Sync {
         })
     }
 
-    fn library(&self, reader: &Account, id: &str) -> reqwest::Request {
+    async fn patient_timeout(&self) -> Duration {
+        let timeout = self.state.config.read().await.timeout.clamp(1, 300);
+        Duration::from_secs(timeout) * PATIENCE
+    }
+
+    async fn library(&self, planned: &Planned, id: &str) -> reqwest::Request {
+        let mut fields = FIELDS.to_owned();
+        if planned.has_movies {
+            fields = format!("{FIELDS},{CREDITS_SOURCES}");
+        }
         let query = [
             ("ParentId", id),
             ("ExcludeItemTypes", PRIVATE_TYPES),
             ("Recursive", "true"),
             ("CollapseBoxSetItems", "false"),
-            ("Fields", FIELDS),
+            ("Fields", &fields),
             ("SortBy", "SortName"),
         ];
-        get(&reader.session(), &self.backend.server, "Items", &query)
+        let session = planned.reader.session();
+        let mut request = get(&session, &self.backend.server, "Items", &query);
+        if planned.has_movies {
+            *request.timeout_mut() = Some(self.patient_timeout().await);
+        }
+        request
     }
 
     async fn read_library(
         &self,
-        reader: &Account,
+        planned: &Planned,
         id: &str,
         track: Track,
     ) -> Result<Look, ApplicationError> {
         let until = self.now();
-        let request = self.library(reader, id);
+        let request = self.library(planned, id).await;
         let batch = ScanBatch::read(&self.state, &self.backend.server, request).await?;
-        let mut grouped = self.library(reader, id);
+        let mut grouped = self.library(planned, id).await;
         remove_query(grouped.url_mut(), &["CollapseBoxSetItems"]);
         let grouped = self.count(grouped).await?;
         let requests = batch.requests + 1;
@@ -714,7 +729,7 @@ impl Sync {
     /// run before if it is `restored`.
     async fn update(
         &self,
-        reader: &Account,
+        planned: &Planned,
         id: &str,
         copy: &Arc<SourceCopy>,
         removed: &HashSet<ItemId>,
@@ -723,13 +738,13 @@ impl Sync {
     ) -> Result<Look, ApplicationError> {
         let until = self.now();
         let since = (track.until - OVERLAP).to_rfc3339_opts(SecondsFormat::Millis, true);
-        let mut changed = self.library(reader, id);
+        let mut changed = self.library(planned, id).await;
         changed
             .url_mut()
             .query_pairs_mut()
             .append_pair("MinDateLastSaved", &since);
         let batch = ScanBatch::read(&self.state, &self.backend.server, changed).await?;
-        let count = self.count(self.library(reader, id)).await?;
+        let count = self.count(self.library(planned, id).await).await?;
         let requests = batch.requests + 1;
         let as_of = batch.as_of;
         let (old, removed) = (Arc::clone(copy), removed.clone());
@@ -743,7 +758,7 @@ impl Sync {
                 missing,
                 "The library index misses changes. Reading the library again"
             );
-            let mut look = self.read_library(reader, id, track).await?;
+            let mut look = self.read_library(planned, id, track).await?;
             look.requests += requests;
             return Ok(look);
         }

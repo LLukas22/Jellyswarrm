@@ -203,30 +203,30 @@ impl CatalogRequestPolicy {
     }
 }
 
-/// Leave other parent references for the per-server request processor.
+/// Leave other parent references for the per-server request processor. Without a
+/// `resolved_id`, the request named no parent.
 pub(super) fn replace_aggregate_parent_id(
     url: &url::Url,
-    resolved_id: &jellyswarrm_media::VirtualItemId,
+    resolved_id: Option<&jellyswarrm_media::VirtualItemId>,
     new_id: &jellyswarrm_media::VirtualItemId,
 ) -> url::Url {
     let mut new_url = url.clone();
-    let mut replaced = false;
-    rewrite_query(&mut new_url, |key, value| {
-        let names_parent = !resolved_id.as_str().is_empty()
-            && value == resolved_id.as_str()
-            && matches_case_insensitive(key, &["ParentId", "SeriesId", "SeasonId"]);
-        if names_parent {
-            replaced = true;
-            Some(new_id.as_str().to_owned())
-        } else {
-            Some(value)
-        }
-    });
-    if resolved_id.as_str().is_empty() && !replaced && !has_query_key(&new_url, &["ParentId"]) {
+    let Some(resolved_id) = resolved_id else {
+        remove_query(&mut new_url, &["ParentId"]);
         new_url
             .query_pairs_mut()
             .append_pair("ParentId", new_id.as_str());
-    }
+        return new_url;
+    };
+    rewrite_query(&mut new_url, |key, value| {
+        let names_parent = value == resolved_id.as_str()
+            && matches_case_insensitive(key, &["ParentId", "SeriesId", "SeasonId"]);
+        Some(if names_parent {
+            new_id.as_str().to_owned()
+        } else {
+            value
+        })
+    });
     new_url
 }
 
@@ -570,7 +570,8 @@ mod tests {
             "http://localhost/Items?parentid=show&SeriesId=show&SeasonId=season&Other=show",
         )
         .unwrap();
-        let replaced = replace_aggregate_parent_id(&url, &"show".into(), &"member-show".into());
+        let replaced =
+            replace_aggregate_parent_id(&url, Some(&"show".into()), &"member-show".into());
         assert_eq!(
             query_pairs(&replaced),
             vec![
@@ -580,7 +581,8 @@ mod tests {
                 ("Other".into(), "show".into()),
             ]
         );
-        let replaced = replace_aggregate_parent_id(&url, &"season".into(), &"member-season".into());
+        let replaced =
+            replace_aggregate_parent_id(&url, Some(&"season".into()), &"member-season".into());
         assert_eq!(
             replaced
                 .query_pairs()
@@ -596,19 +598,6 @@ mod tests {
                 .unwrap()
                 .1,
             "member-season"
-        );
-    }
-
-    #[test]
-    fn replace_aggregate_parent_id_appends_parent_when_empty_requested() {
-        let url = url::Url::parse("http://localhost/Items?Recursive=true").unwrap();
-        let replaced = replace_aggregate_parent_id(&url, &"".into(), &"lib-1".into());
-        assert_eq!(
-            query_pairs(&replaced),
-            vec![
-                ("Recursive".into(), "true".into()),
-                ("ParentId".into(), "lib-1".into()),
-            ]
         );
     }
 

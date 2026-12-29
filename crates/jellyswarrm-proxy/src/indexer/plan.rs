@@ -14,7 +14,7 @@ use std::{
 };
 
 use http::StatusCode;
-use jellyswarrm_index::access::{Access, CopyKey, Libraries, Settings, User, View};
+use jellyswarrm_index::access::{Access, CopyKey, Libraries, Library, Settings, User, View};
 use jellyswarrm_media::normalize_media_id;
 
 use super::{account::Account, get};
@@ -35,6 +35,8 @@ pub(super) struct Planned {
     pub(super) key: CopyKey,
     /// For the log.
     pub(super) name: String,
+    /// It is a library that can have movies in it.
+    pub(super) has_movies: bool,
     /// The account that reads it for everyone.
     pub(super) reader: Arc<Account>,
     /// What the reader may see, which is what the copy is for.
@@ -132,11 +134,12 @@ impl Rules {
     pub(super) fn assign(&self, accounts: &[Arc<Account>]) -> (Plan, HashMap<String, Arc<View>>) {
         let mut plan = Plan::new();
         let mut views = HashMap::new();
-        let mut add = |key: CopyKey, name: &str, reader: &Arc<Account>, access| {
+        let mut add = |key: CopyKey, name: &str, has_movies, reader: &Arc<Account>, access| {
             if !plan.iter().any(|planned| planned.key == key) {
                 plan.push(Planned {
                     key,
                     name: name.to_owned(),
+                    has_movies,
                     reader: Arc::clone(reader),
                     access,
                 });
@@ -146,8 +149,16 @@ impl Rules {
             let Some(libraries) = self.libraries.get(&access) else {
                 continue;
             };
-            for (key, name) in libraries.shared() {
-                add(key, name, &members[0], access);
+            for Library {
+                key,
+                name,
+                has_movies,
+            } in libraries.libraries()
+            {
+                add(key.clone(), name, *has_movies, &members[0], access);
+            }
+            for (key, name) in libraries.directories() {
+                add(key, name, false, &members[0], access);
             }
             for account in members {
                 let Some(settings) = self.known.settings(&account.id) else {
@@ -160,6 +171,7 @@ impl Rules {
                     add(
                         view.own().clone(),
                         "Playlists and channels",
+                        false,
                         &account,
                         access,
                     );

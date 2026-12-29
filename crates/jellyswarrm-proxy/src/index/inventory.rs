@@ -5,6 +5,7 @@
 use std::{sync::Arc, time::Duration};
 
 use futures_util::future::BoxFuture;
+use jellyswarrm_catalog::CREDITS;
 use jellyswarrm_index::FIELDS;
 use jellyswarrm_media::ServerId;
 
@@ -89,7 +90,7 @@ pub(super) fn inventory<'a>(
     let mut url = request.http.url().clone();
     let (path, query) = path.split_once('?').unwrap_or((path, ""));
     url.set_path(path);
-    url.set_query(Some(&format!("{query}&Fields={FIELDS}")));
+    url.set_query(Some(&format!("{query}&Fields={}", inventory_fields())));
     let http = reqwest::Request::new(reqwest::Method::GET, url);
     let client = &request.context;
     let context = RequestContext::new(
@@ -104,6 +105,11 @@ pub(super) fn inventory<'a>(
     Box::pin(get_inventory(state, request, separate_copies, current))
 }
 
+/// Everything that the library copies keep of an item.
+fn inventory_fields() -> String {
+    format!("{FIELDS},{CREDITS}")
+}
+
 /// Find out which items of the caller's servers are the same title, unless that
 /// is known. Seasons and episodes are identified by their show, so a listing of
 /// them is built after this. It would depend on what else was opened before
@@ -113,7 +119,8 @@ pub(super) async fn match_titles(state: &Services, request: &ClientRequest) {
         return;
     }
     // This is part of a build. It must not wait for itself.
-    let everything = [("recursive", "true"), ("Fields", FIELDS)];
+    let fields = inventory_fields();
+    let everything = [("recursive", "true"), ("Fields", &fields)];
     let pairs = request.http.url().query_pairs();
     if pairs.eq(everything.map(|(key, value)| (key.into(), value.into()))) {
         return;

@@ -47,6 +47,8 @@ pub(super) struct RowReader {
     pub(super) names: ItemNamePolicy,
     /// `None` for listings that show their sources side by side.
     pub(super) merging: Option<Merging>,
+    /// Items are listed once, although several libraries of a server can have them.
+    pub(super) split: bool,
     /// The items are as nobody touched them, and stay complete. Otherwise the
     /// viewer's watched state is kept apart from them.
     pub(super) for_everybody: bool,
@@ -90,7 +92,7 @@ impl RowReader {
             })
             .collect();
         let entries = items.iter().enumerate();
-        let entries = entries.filter(|(_, item)| is_named_entry(item));
+        let entries = entries.filter(|(_, item)| self.split || is_named_entry(item));
         let entries = entries.map(|(position, item)| (position, ItemId::new(&item.id)));
         let entries = entries.collect();
         let facts = self
@@ -277,7 +279,7 @@ fn is_named_entry(item: &MediaItem) -> bool {
 }
 
 /// The rows of each source to leave out, because a preferred server shows the same
-/// genre, studio, person or year, or the same server did before.
+/// genre, studio, person or year, or the same server showed the item before.
 pub(super) fn repeated_entries(sources: &[FetchedSource<Rows>]) -> Vec<HashSet<usize>> {
     let mut repeated = vec![HashSet::new(); sources.len()];
     let mut shown = HashMap::<ItemId, (usize, usize)>::new();

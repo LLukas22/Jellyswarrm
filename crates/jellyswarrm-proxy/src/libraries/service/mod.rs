@@ -27,8 +27,8 @@ pub(crate) fn normalize_library_id(id: &str) -> String {
 
 pub(crate) use super::models::{
     collection_types_compatible, AssignLibraryError, AutomaticVirtualLibrary, DiscoveredLibrary,
-    LibraryGroup, LibraryGroupMemberRecord, ResolvedVirtualLibrary, UserServerLibraryPolicy,
-    VirtualLibraryAccessScope, VirtualLibraryResolution,
+    LibraryGroup, LibraryGroupMemberRecord, ResolvedVirtualLibrary, VirtualLibraryAccessScope,
+    VirtualLibraryResolution,
 };
 
 pub(crate) fn automatic_library_key(kind: &str, name: &str) -> String {
@@ -57,9 +57,12 @@ pub(crate) struct VirtualLibraryService {
     /// Every routed request with a library or unknown ID resolves it.
     resolutions: EpochCache<ResolutionKey, VirtualLibraryResolution>,
     index: EpochCache<(), Arc<LibraryIndex>>,
+    /// By user. Every request needs them.
+    limits: EpochCache<String, Arc<super::models::LibraryLimits>>,
 }
 
 mod access;
+pub(crate) use access::LimitsByServer;
 mod discovery;
 mod membership;
 mod resolution;
@@ -82,6 +85,11 @@ impl VirtualLibraryService {
                 std::time::Duration::from_secs(30 * 60),
             ),
             index: EpochCache::new(LIBRARY_DOMAINS, 1, std::time::Duration::from_secs(3600)),
+            limits: EpochCache::new(
+                LIBRARY_DOMAINS,
+                10_000,
+                std::time::Duration::from_secs(3600),
+            ),
         }
     }
 

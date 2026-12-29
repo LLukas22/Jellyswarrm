@@ -1,89 +1,65 @@
-//! Manage per-user, per-server library allowlists and runtime access checks.
-use std::collections::{HashMap, HashSet};
+//! Limit users to some of the libraries of a server.
+use std::collections::{BTreeSet, HashSet};
 
 use super::*;
-use crate::domain::user_id::UserId;
+use crate::{domain::user_id::UserId, libraries::models::LibraryLimits};
+
+/// The libraries a user may see on each server, `None` for all of them.
+pub(crate) type LimitsByServer = HashMap<ServerId, Option<BTreeSet<String>>>;
 
 impl VirtualLibraryService {
-    pub(crate) async fn get_user_server_library_policy(
+    /// What `user_id` is limited to, as far as their servers have these libraries
+    /// now: asked for one that is gone, Jellyfin lists everything instead.
+    pub(crate) async fn library_limits(
         &self,
         user_id: &str,
-        server_id: ServerId,
-    ) -> Result<UserServerLibraryPolicy, sqlx::Error> {
-        let user_id = UserId::new(user_id);
-        let allow_all: Option<bool> = sqlx::query_scalar(
-            "SELECT allow_all_libraries FROM user_server_library_policies \
-             WHERE user_id = ? AND server_id = ?",
-        )
-        .bind(&user_id)
-        .bind(server_id.as_i64())
-        .fetch_optional(&self.pool)
-        .await?;
-
-        let Some(allow_all_libraries) = allow_all else {
-            return Ok(UserServerLibraryPolicy::default());
+    ) -> Result<Arc<LibraryLimits>, sqlx::Error> {
+        let load = async {
+            let rows: Vec<(i64, Option<String>, String)> = sqlx::query_as(
+                "SELECT l.server_id,
+                        CASE WHEN v.user_id IS NOT NULL
+                               OR (coalesce(i.generation, 0) = 0 AND d.server_id IS NOT NULL)
+                             THEN allowed.value END,
+                        coalesce(v.collection_type, d.collection_type, '')
+                 FROM user_library_limits l
+                 LEFT JOIN json_each(l.library_ids) allowed
+                 LEFT JOIN library_viewer_inventories i ON i.user_id = l.user_id AND i.server_id = l.server_id
+                 LEFT JOIN library_viewer_members v ON v.user_id = l.user_id AND v.server_id = l.server_id
+                    AND v.original_library_id = allowed.value
+                 LEFT JOIN discovered_libraries d ON d.server_id = l.server_id
+                    AND d.original_library_id = allowed.value
+                 WHERE l.user_id = ?",
+            )
+            .bind(user_id)
+            .fetch_all(&self.pool)
+            .await?;
+            let mut limits = LibraryLimits::new();
+            for (server, library, kind) in rows {
+                let libraries = limits.entry(ServerId::new(server)).or_default();
+                libraries.extend(library.map(|library| (library, kind)));
+            }
+            Ok(Arc::new(limits))
         };
-
-        let rows: Vec<(String,)> = sqlx::query_as(
-            "SELECT original_library_id FROM user_server_allowed_libraries \
-             WHERE user_id = ? AND server_id = ?",
-        )
-        .bind(&user_id)
-        .bind(server_id.as_i64())
-        .fetch_all(&self.pool)
-        .await?;
-
-        let allowed_library_ids = rows
-            .into_iter()
-            .map(|(id,)| normalize_library_id(&id))
-            .collect();
-
-        Ok(UserServerLibraryPolicy {
-            allow_all_libraries,
-            allowed_library_ids,
-        })
+        self.limits.get_or_load(user_id.to_owned(), load).await
     }
 
-    pub(crate) async fn list_user_library_policies(
+    /// Every limit of `user_id` as it was set, also of libraries that are gone.
+    pub(crate) async fn configured_limits(
         &self,
         user_id: &str,
-    ) -> Result<HashMap<ServerId, UserServerLibraryPolicy>, sqlx::Error> {
-        let user_id = UserId::new(user_id);
-        let policy_rows: Vec<(i64, bool)> = sqlx::query_as(
-            "SELECT server_id, allow_all_libraries FROM user_server_library_policies WHERE user_id = ?",
+    ) -> Result<LimitsByServer, sqlx::Error> {
+        let rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT server_id, library_ids FROM user_library_limits WHERE user_id = ?",
         )
-        .bind(&user_id)
+        .bind(user_id)
         .fetch_all(&self.pool)
         .await?;
-
-        let mut policies: HashMap<ServerId, UserServerLibraryPolicy> = policy_rows
-            .into_iter()
-            .map(|(server_id, allow_all_libraries)| {
-                (
-                    ServerId::new(server_id),
-                    UserServerLibraryPolicy {
-                        allow_all_libraries,
-                        allowed_library_ids: HashSet::new(),
-                    },
-                )
-            })
-            .collect();
-
-        let allowed_rows: Vec<(i64, String)> = sqlx::query_as(
-            "SELECT server_id, original_library_id FROM user_server_allowed_libraries WHERE user_id = ?",
-        )
-        .bind(&user_id)
-        .fetch_all(&self.pool)
-        .await?;
-
-        for (server_id, original_library_id) in allowed_rows {
-            let entry = policies.entry(ServerId::new(server_id)).or_default();
-            entry
-                .allowed_library_ids
-                .insert(normalize_library_id(&original_library_id));
-        }
-
-        Ok(policies)
+        let limits = rows.into_iter().map(|(server, libraries)| {
+            let libraries = serde_json::from_str(&libraries);
+            let libraries = libraries.map_err(|error| sqlx::Error::Decode(error.into()))?;
+            Ok((ServerId::new(server), Some(libraries)))
+        });
+        limits.collect()
     }
 
     /// The mapped servers on which users do not see every library.
@@ -91,122 +67,67 @@ impl VirtualLibraryService {
         &self,
     ) -> Result<HashMap<UserId, HashSet<ServerId>>, sqlx::Error> {
         let rows: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT user_id, server_id FROM user_server_library_policies \
-             JOIN server_mappings USING (user_id, server_id) \
-             WHERE allow_all_libraries = FALSE",
+            "SELECT user_id, server_id FROM user_library_limits \
+             JOIN server_mappings USING (user_id, server_id)",
         )
         .fetch_all(&self.pool)
         .await?;
         let mut restricted: HashMap<UserId, HashSet<ServerId>> = HashMap::new();
         for (user_id, server_id) in rows {
-            restricted
-                .entry(UserId::new(user_id))
-                .or_default()
-                .insert(ServerId::new(server_id));
+            let servers = restricted.entry(UserId::new(user_id)).or_default();
+            servers.insert(ServerId::new(server_id));
         }
         Ok(restricted)
     }
 
-    /// Replaces the policies of the given servers together; other servers keep theirs.
-    pub(crate) async fn set_user_library_policies(
+    /// Replaces the limits on the given servers together; other servers keep theirs.
+    pub(crate) async fn set_library_limits(
         &self,
         user_id: &str,
-        policies: &HashMap<ServerId, UserServerLibraryPolicy>,
+        limits: &LimitsByServer,
     ) -> Result<(), sqlx::Error> {
-        let user_id = UserId::new(user_id);
         let mut tx = self.pool.begin().await?;
-
-        for (server_id, policy) in policies {
-            // Also removes the libraries allowed so far.
-            sqlx::query(
-                "DELETE FROM user_server_library_policies WHERE user_id = ? AND server_id = ?",
-            )
-            .bind(&user_id)
-            .bind(server_id.as_i64())
-            .execute(&mut *tx)
-            .await?;
-            if policy.allow_all_libraries {
-                continue;
-            }
-
-            sqlx::query(
-                "INSERT INTO user_server_library_policies (user_id, server_id, allow_all_libraries) \
-                 VALUES (?, ?, FALSE)",
-            )
-            .bind(&user_id)
-            .bind(server_id.as_i64())
-            .execute(&mut *tx)
-            .await?;
-            for library_id in &policy.allowed_library_ids {
-                sqlx::query(
-                    "INSERT OR IGNORE INTO user_server_allowed_libraries (user_id, server_id, original_library_id) \
-                     VALUES (?, ?, ?)",
-                )
-                .bind(&user_id)
+        for (server_id, libraries) in limits {
+            sqlx::query("DELETE FROM user_library_limits WHERE user_id = ? AND server_id = ?")
+                .bind(user_id)
                 .bind(server_id.as_i64())
-                .bind(normalize_library_id(library_id))
                 .execute(&mut *tx)
                 .await?;
-            }
+            let Some(libraries) = libraries else { continue };
+            let libraries = libraries.iter().map(|id| normalize_library_id(id));
+            sqlx::query(
+                "INSERT INTO user_library_limits (user_id, server_id, library_ids) VALUES (?, ?, ?)",
+            )
+            .bind(user_id)
+            .bind(server_id.as_i64())
+            .bind(serde_json::json!(libraries.collect::<BTreeSet<_>>()).to_string())
+            .execute(&mut *tx)
+            .await?;
         }
-
         tx.commit().await?;
-        self.assignments_changed();
+        crate::persistence::epochs::LIBRARIES.bump();
         Ok(())
     }
 
-    pub(crate) async fn is_library_allowed_for_user(
+    /// Whether the backend's item `id` is a library that `scope` leaves out.
+    pub(crate) async fn hides_library(
         &self,
-        user_id: &str,
+        scope: &VirtualLibraryAccessScope,
         server_id: ServerId,
-        original_library_id: &str,
+        id: &str,
     ) -> Result<bool, sqlx::Error> {
-        let policy = self
-            .get_user_server_library_policy(user_id, server_id)
-            .await?;
-        if policy.allow_all_libraries {
-            return Ok(true);
+        if scope.allows_library(server_id, id) {
+            return Ok(false);
         }
-        let normalized = normalize_library_id(original_library_id);
-        Ok(policy.allowed_library_ids.contains(&normalized))
-    }
-
-    /// Returns `None` when all libraries on `server_id` are allowed, or `Some(ids)`
-    /// when an explicit allowlist is active.
-    #[cfg(test)]
-    pub(crate) async fn allowed_library_ids_for_user_server(
-        &self,
-        user_id: &str,
-        server_id: ServerId,
-    ) -> Result<Option<Vec<String>>, sqlx::Error> {
-        let policy = self
-            .get_user_server_library_policy(user_id, server_id)
-            .await?;
-        if policy.allow_all_libraries {
-            return Ok(None);
-        }
-        let mut ids: Vec<String> = policy.allowed_library_ids.into_iter().collect();
-        ids.sort();
-        Ok(Some(ids))
-    }
-
-    pub(crate) async fn is_known_library(
-        &self,
-        server_id: ServerId,
-        original_id: &str,
-    ) -> Result<bool, sqlx::Error> {
-        let normalized = normalize_library_id(original_id);
         sqlx::query_scalar(
-            "SELECT EXISTS( \
-                 SELECT 1 FROM discovered_libraries WHERE server_id = ? AND original_library_id = ? \
-                 UNION ALL \
-                 SELECT 1 FROM library_viewer_members WHERE server_id = ? AND original_library_id = ? \
+            "SELECT EXISTS(
+                 SELECT 1 FROM discovered_libraries WHERE server_id = ?1 AND original_library_id = ?2
+                 UNION ALL
+                 SELECT 1 FROM library_viewer_members WHERE server_id = ?1 AND original_library_id = ?2
              )",
         )
         .bind(server_id.as_i64())
-        .bind(&normalized)
-        .bind(server_id.as_i64())
-        .bind(&normalized)
+        .bind(normalize_library_id(id))
         .fetch_one(&self.pool)
         .await
     }

@@ -649,7 +649,7 @@ async fn numbered_episode_versions_keep_ranges_distinct_and_route_same_server_co
             parent: Some(crate::index::sources::ResolvedCatalogParent {
                 backend: "series".into(),
                 member: member_parent_ids[&server.id].clone().into(),
-                requested: aggregate.into(),
+                requested: Some(aggregate.into()),
             }),
         })
         .collect();

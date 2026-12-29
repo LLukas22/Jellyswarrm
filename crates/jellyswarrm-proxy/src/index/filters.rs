@@ -76,7 +76,10 @@ pub(super) async fn fetch_filters(
                 parent: None,
             }]
         }
-        CatalogPlan::Listing(sources) => sources.targets,
+        CatalogPlan::Listing(sources) => {
+            let sources = sources.by_library(state, &preprocessed, query);
+            sources.await?.targets
+        }
     };
     let token = preprocessed.context.token();
     let timeout = std::time::Duration::from_secs(state.config.read().await.timeout.clamp(1, 300));
@@ -88,8 +91,11 @@ pub(super) async fn fetch_filters(
                 .try_clone()
                 .ok_or(ApplicationError::MissingIdentity("cloneable facet request"))?;
             if let Some(parent) = &target.parent {
-                *request.url_mut() =
-                    replace_aggregate_parent_id(request.url(), &parent.requested, &parent.member);
+                *request.url_mut() = replace_aggregate_parent_id(
+                    request.url(),
+                    parent.requested.as_ref(),
+                    &parent.member,
+                );
             }
             let authorized = preprocessed.context.target(target.server.id)?;
             let request = state.translation.to_backend(&authorized, &request).await?;

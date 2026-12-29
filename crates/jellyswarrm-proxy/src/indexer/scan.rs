@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use jellyswarrm_catalog::ResponseShape;
+use jellyswarrm_catalog::{shorten_credits, ResponseShape};
 use jellyswarrm_index::BackendIds;
 use jellyswarrm_media::{ItemsResponseVariants, MediaItem};
 use tokio::{sync::Semaphore, task::JoinHandle};
@@ -47,6 +47,8 @@ const MAX_SCAN_PAGES: usize = 10_000;
 pub(crate) enum Pages {
     /// Give the items the proxy's own IDs and URLs.
     Translated,
+    /// Like `Translated`, for a copy, which has only the names of people.
+    Copied,
     /// Keep the backend's IDs.
     Raw,
     /// Like `Raw`, but ask for everything at once first. An uncounted answer
@@ -96,7 +98,8 @@ impl Scan<'_> {
             token: self.token,
             permits: state.indexer.scan_permits(self.server.id),
             page_timeout,
-            translate: self.pages == Pages::Translated,
+            translate: matches!(self.pages, Pages::Translated | Pages::Copied),
+            shorten: self.pages == Pages::Copied,
             prepare,
         });
         let mut progress = ScanProgress::default();
@@ -222,6 +225,7 @@ struct PageJob<F> {
     permits: Arc<Semaphore>,
     page_timeout: Duration,
     translate: bool,
+    shorten: bool,
     prepare: F,
 }
 
@@ -231,12 +235,16 @@ impl<F> PageJob<F> {
         request: reqwest::Request,
     ) -> Result<ScannedPage, ApplicationError> {
         let url = request.url().clone();
-        let items = {
+        let mut items = {
             // Waiting for a backend slot does not consume the request timeout.
             let _permit = self.permits.acquire().await;
             let page = fetch_items(&self.state, request, &self.server);
             tokio::time::timeout(self.page_timeout, page).await??
         };
+        if self.shorten {
+            // Before the people get IDs.
+            items.items_mut().iter_mut().for_each(shorten_credits);
+        }
         let meta = PageMeta::of_listing(&items, &url);
         let mut page_ids = NamedIds::new();
         if self.translate && meta.total().is_some_and(|total| total > items.len()) {
@@ -340,10 +348,7 @@ pub(crate) async fn translate(
     server: &Server,
     token: Option<&str>,
 ) -> Result<(), ApplicationError> {
-    let translated = match response {
-        ItemsResponseVariants::WithCount(counted) => &mut counted.items,
-        ItemsResponseVariants::Bare(items) => items,
-    };
+    let translated = response.items_mut();
     let mut items = std::mem::take(translated).into_iter();
     loop {
         let page = items.by_ref().take(PAGE_SIZE).collect::<Vec<_>>();

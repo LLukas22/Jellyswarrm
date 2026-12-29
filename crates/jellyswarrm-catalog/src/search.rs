@@ -4,9 +4,13 @@
 mod facets;
 mod home;
 mod relations;
+mod similar;
 use crate::{
-    personal::Personal, query::asks_only_for_lists, rows::Rows, CatalogEndpoint, CatalogQuery,
-    Pagination, Projection, SortPolicy,
+    credits::{Credits, CREDITS},
+    personal::Personal,
+    query::asks_only_for_lists,
+    rows::Rows,
+    CatalogEndpoint, CatalogQuery, Pagination, Projection, SortPolicy,
 };
 pub use home::MAX_BOUNDED_ROW_LIMIT;
 use jellyswarrm_media::{
@@ -14,6 +18,7 @@ use jellyswarrm_media::{
 };
 pub(crate) use relations::NextEpisode;
 pub use relations::Selection;
+pub use similar::{Reason, Recommendation};
 use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 
 /// For whom an inventory was built, and from which sources. Viewers can share
@@ -138,7 +143,7 @@ pub struct SearchRequest {
     /// The search term has to be the whole name.
     pub exact_name: bool,
     /// Only items that premiere at or after this Unix time in seconds.
-    pub upcoming_since: Option<i64>,
+    premieres_since: Option<i64>,
     pub excluded_kinds: Vec<String>,
     /// Nothing that is missing, and folders only if their kind is asked for.
     only_files: bool,
@@ -193,6 +198,7 @@ impl SearchRequest {
         let mut image_limit = None;
         let mut image_types = Vec::new();
         let mut missing = None;
+        let mut premieres_since = None;
         if !matches!(
             sort,
             SortPolicy::Fields(_) | SortPolicy::Random | SortPolicy::ShowsPlayed(_)
@@ -303,6 +309,11 @@ impl SearchRequest {
                     missing = Some(value.to_ascii_lowercase().parse().ok()?);
                     continue;
                 }
+                "minpremieredate" if !directory && premieres_since.is_none() => {
+                    let date = chrono::DateTime::parse_from_rfc3339(value).ok()?;
+                    premieres_since = Some(date.timestamp());
+                    continue;
+                }
                 // Only episodes that are missing are virtual.
                 "excludelocationtypes"
                     if !directory && missing.is_none() && value.eq_ignore_ascii_case("virtual") =>
@@ -369,7 +380,7 @@ impl SearchRequest {
             is_home: false,
             selection: None,
             exact_name: false,
-            upcoming_since: None,
+            premieres_since,
             excluded_kinds: Vec::new(),
             only_files: false,
             hides_played: false,
@@ -385,6 +396,7 @@ impl SearchRequest {
     /// which fetched listings also carry unasked, to be merged and sorted by.
     pub fn project_item(&self, value: &mut serde_json::Value, inventory: &SearchScope) {
         if let Some(item) = value.as_object_mut() {
+            item.remove(CREDITS);
             for field in ["Path", "Overview", "MediaStreams"] {
                 if inventory
                     .fields
@@ -420,6 +432,7 @@ impl SearchRequest {
         inventory.fields.iter().any(|f| {
             matches!(f.as_str(), "path" | "overview" | "mediastreams")
                 && !self.scope.fields.contains(f)
+                || f.eq_ignore_ascii_case(CREDITS)
         }) || !self.scope.image_types.is_empty()
             || self.scope.image_limit.is_some()
     }
@@ -437,7 +450,7 @@ impl SearchRequest {
 
     /// Lists everything in its scope, so its result can itself be indexed.
     pub fn is_inventory(&self) -> bool {
-        self.upcoming_since.is_none()
+        self.premieres_since.is_none()
             && self.excluded_kinds.is_empty()
             && !self.only_files
             && self.term.is_none()
@@ -476,6 +489,7 @@ impl SearchRequest {
                             | "mediastreams"
                             | "providerids"
                             | "sortname"
+                            | "credits"
                     )
             })
             && (inventory.image_types.is_empty() || self.scope.image_types == inventory.image_types)
@@ -572,12 +586,25 @@ const ITEM_COUNTS: [(&str, BaseItemKind); 11] = [
     ("BookCount", BaseItemKind::Book),
 ];
 
+fn item_counts(counts: [usize; ITEM_COUNTS.len()], total: usize) -> serde_json::Value {
+    let fields = ITEM_COUNTS.iter().map(|(field, _)| *field).zip(counts);
+    let fields = fields.chain([("ItemCount", total)]);
+    let fields = fields.map(|(field, count)| (field.to_owned(), count.into()));
+    serde_json::Value::Object(fields.collect())
+}
+
+/// `/Items/Counts` of somebody who has nothing.
+pub fn no_item_counts() -> serde_json::Value {
+    item_counts([0; ITEM_COUNTS.len()], 0)
+}
+
 /// What the index knows of an item. The same for every viewer, so it is kept
 /// once, with the item.
 #[derive(PartialEq, Eq)]
 pub(crate) struct Title {
     pub(crate) id: ItemId,
     facets: Option<Box<facets::Facets>>,
+    credits: Option<Box<Credits>>,
     pub(crate) link: Option<Box<relations::Link>>,
     created: Option<i64>,
     premiere: Option<i64>,
@@ -611,6 +638,7 @@ impl Title {
         let labels = self.genres.iter().chain(&self.tags);
         std::mem::size_of::<Self>()
             + self.facets.as_ref().map_or(0, |facets| facets.bytes())
+            + self.credits.as_ref().map_or(0, |credits| credits.bytes())
             + self.link.as_deref().map_or(0, std::mem::size_of_val)
             + text(&self.media_type)
             + text(&self.rating)
@@ -675,6 +703,7 @@ impl Title {
             id: ItemId::new(&item.id),
             state: item.user_data.as_ref().map(State::from),
             facets: facets::Facets::new(item, aliases.is_some()),
+            credits: Credits::new(item),
             link: relations::Link::new(item),
             premiere: item
                 .premiere_date
@@ -788,11 +817,7 @@ impl Index<'_> {
                     counts[field] += 1;
                 }
             }
-            let fields = ITEM_COUNTS.iter().map(|(field, _)| *field).zip(counts);
-            let fields = fields.chain([("ItemCount", total)]);
-            let counts = fields.map(|(field, count)| (field.to_owned(), count.into()));
-            let counts = serde_json::Value::Object(counts.collect());
-            return Some(counts);
+            return Some(item_counts(counts, total));
         }
         let (mut genres, mut tags, mut ratings, mut years) = (
             BTreeSet::new(),
@@ -893,8 +918,8 @@ impl Index<'_> {
             {
                 continue;
             }
-            if let Some(start) = request.upcoming_since {
-                if title.premiere? < start {
+            if let Some(start) = request.premieres_since {
+                if title.premiere.is_none_or(|date| date < start) {
                     continue;
                 }
             }

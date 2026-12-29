@@ -784,154 +784,62 @@ async fn upgrading_automatic_routes_respects_complete_and_missing_inventories() 
 }
 
 #[tokio::test]
-async fn per_user_per_server_library_access_scales_across_three_servers() {
-    let f = Fixture::new(&[(1, 100), (2, 50), (3, 10)]).await;
+async fn limits_hide_members_of_a_group_and_skip_libraries_that_are_gone() {
+    let f = Fixture::new(&[(1, 100), (2, 50)]).await;
     sqlx::query("INSERT INTO users(id, virtual_key, original_username, original_password_hash) VALUES ('dave', 'vk', 'dave', 'h')")
         .execute(&f.pool)
         .await
         .unwrap();
-
-    f.service
-        .track_discovered_libraries(&[
-            DiscoveredLibrary {
-                server_id: ServerId::new(1),
-                original_library_id: "anime-s1".into(),
-                name: "Anime".into(),
-                collection_type: "mixed".into(),
-            },
-            DiscoveredLibrary {
-                server_id: ServerId::new(1),
-                original_library_id: "music-s1".into(),
-                name: "Music".into(),
-                collection_type: "music".into(),
-            },
-            DiscoveredLibrary {
-                server_id: ServerId::new(2),
-                original_library_id: "anime-s2".into(),
-                name: "Anime".into(),
-                collection_type: "mixed".into(),
-            },
-            DiscoveredLibrary {
-                server_id: ServerId::new(2),
-                original_library_id: "music-s2".into(),
-                name: "Music".into(),
-                collection_type: "music".into(),
-            },
-            DiscoveredLibrary {
-                server_id: ServerId::new(3),
-                original_library_id: "movies-s3".into(),
-                name: "Movies".into(),
-                collection_type: "movies".into(),
-            },
-        ])
-        .await
-        .unwrap();
-
-    let anime_group = f.service.create_group("Anime").await.unwrap();
-    f.service
-        .add_member(
-            &anime_group.virtual_id,
-            ServerId::new(1),
-            "anime-s1",
-            "Anime",
-            "mixed",
-        )
-        .await
-        .unwrap();
-    f.service
-        .add_member(
-            &anime_group.virtual_id,
-            ServerId::new(2),
-            "anime-s2",
-            "Anime",
-            "mixed",
-        )
-        .await
-        .unwrap();
-
-    assert!(f
-        .service
-        .is_library_allowed_for_user("dave", ServerId::new(1), "anime-s1")
-        .await
-        .unwrap());
-    assert!(f
-        .service
-        .is_library_allowed_for_user("dave", ServerId::new(2), "music-s2")
-        .await
-        .unwrap());
-
-    let only = |library: &str| UserServerLibraryPolicy {
-        allow_all_libraries: false,
-        allowed_library_ids: [library.to_string()].into(),
+    let [one, two] = [1, 2].map(ServerId::new);
+    let library = |server_id, id: &str| DiscoveredLibrary {
+        server_id,
+        original_library_id: id.into(),
+        name: id.into(),
+        collection_type: "movies".into(),
     };
-    f.service
-        .set_user_library_policies(
-            "dave",
-            &[
-                (ServerId::new(1), only("music-s1")),
-                (ServerId::new(2), only("anime-s2")),
-            ]
-            .into(),
-        )
-        .await
-        .unwrap();
-
-    assert!(!f
-        .service
-        .is_library_allowed_for_user("dave", ServerId::new(1), "anime-s1")
-        .await
-        .unwrap());
-    assert!(f
-        .service
-        .is_library_allowed_for_user("dave", ServerId::new(1), "music-s1")
-        .await
-        .unwrap());
-    assert!(f
-        .service
-        .is_library_allowed_for_user("dave", ServerId::new(2), "anime-s2")
-        .await
-        .unwrap());
-    assert!(!f
-        .service
-        .is_library_allowed_for_user("dave", ServerId::new(2), "music-s2")
-        .await
-        .unwrap());
-    assert!(f
-        .service
-        .is_library_allowed_for_user("dave", ServerId::new(3), "movies-s3")
-        .await
-        .unwrap());
-
-    let viewer = scope("dave", &[1, 2, 3]);
-    let resolved = f
-        .service
-        .resolve(&anime_group.virtual_id, Some(&viewer))
-        .await
-        .unwrap();
-    match resolved {
-        VirtualLibraryResolution::Resolved(res) => {
-            assert_eq!(res.members.len(), 1);
-            assert_eq!(res.members[0].server.id, ServerId::new(2));
-            assert_eq!(
-                res.members[0].mapping.original_media_id.as_str(),
-                "anime-s2"
-            );
-        }
-        other => panic!("expected resolved Anime group, got {other:?}"),
+    let found = [
+        library(one, "anime"),
+        library(one, "films"),
+        library(two, "anime"),
+    ];
+    f.service.track_discovered_libraries(&found).await.unwrap();
+    let group = f.service.create_group("Anime").await.unwrap().virtual_id;
+    for server in [one, two] {
+        let member = f
+            .service
+            .add_member(&group, server, "anime", "Anime", "movies");
+        member.await.unwrap();
     }
+    let servers = async || {
+        let limits = f.service.library_limits("dave").await.unwrap();
+        let scope = scope("dave", &[1, 2]).limited_to(limits);
+        match f.service.resolve(&group, Some(&scope)).await.unwrap() {
+            VirtualLibraryResolution::Resolved(library) => {
+                library.members.iter().map(|on| on.server.id).collect()
+            }
+            _ => Vec::new(),
+        }
+    };
+    assert_eq!(servers().await, [one, two]);
 
-    assert_eq!(
-        f.service
-            .allowed_library_ids_for_user_server("dave", ServerId::new(1))
-            .await
-            .unwrap(),
-        Some(vec!["music-s1".to_string()])
-    );
-    assert_eq!(
-        f.service
-            .allowed_library_ids_for_user_server("dave", ServerId::new(3))
-            .await
-            .unwrap(),
-        None
-    );
+    let only = |ids: &[&str]| Some(ids.iter().map(|id| id.to_string()).collect());
+    let limits = [(one, only(&["films", "gone"]))].into();
+    f.service.set_library_limits("dave", &limits).await.unwrap();
+    assert_eq!(servers().await, [two]);
+    let scope = scope("dave", &[1, 2]).limited_to(f.service.library_limits("dave").await.unwrap());
+    // Jellyfin would answer with everything if it were asked for this one.
+    assert!(!scope.allows_library(one, "gone"));
+    assert!(scope.allows_library(one, "films") && scope.allows_library(two, "films"));
+    assert!(f.service.hides_library(&scope, one, "anime").await.unwrap());
+    assert!(!f
+        .service
+        .hides_library(&scope, one, "a film")
+        .await
+        .unwrap());
+    // It is allowed again once it is back.
+    assert_eq!(f.service.configured_limits("dave").await.unwrap(), limits);
+
+    let limits = [(one, None), (two, only(&[]))].into();
+    f.service.set_library_limits("dave", &limits).await.unwrap();
+    assert_eq!(servers().await, [one]);
 }
