@@ -2,9 +2,10 @@
 //! index does not cover the request.
 use std::{collections::HashMap, sync::Arc};
 
-use jellyswarrm_catalog::{CatalogQuery, Pagination, Projection, Selection};
+use jellyswarrm_catalog::{CatalogQuery, Pagination, Projection, Reason, Selection, CREDITS};
 use jellyswarrm_media::normalize_media_id;
-use serde_json::Value;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::{
     error::diagnostic,
@@ -121,13 +122,16 @@ async fn search_hints(
     parameters: &[(String, String)],
     page: Pagination,
 ) -> Option<Value> {
+    // The index knows the people and genres of a whole server only.
+    let limited = request.context.access_scope()?.is_limited();
     let enabled = HINT_SOURCES
         .into_iter()
+        .filter(|(_, directory)| *directory == "Items" || !limited)
         .filter(|(flag, _)| directories.get(*flag) != Some(&false))
         .map(|(_, directory)| directory)
         .collect::<Vec<_>>();
     let Some(first) = enabled.first() else {
-        return Some(serde_json::json!({"Items": [], "TotalRecordCount": 0}));
+        return Some(json!({"Items": [], "TotalRecordCount": 0}));
     };
     // A global search reads every directory from the same servers.
     let query = directory_query(state, first, parameters, page);
@@ -242,6 +246,85 @@ pub(super) async fn user_data(
     Some(data)
 }
 
+/// `/Movies/Recommendations`
+pub(super) async fn recommendations(
+    state: &Services,
+    request: &ClientRequest,
+    query: &CatalogQuery,
+) -> Option<Value> {
+    if query.pagination != Pagination::unbounded() {
+        return None;
+    }
+    let (mut categories, mut limit) = (5, 8);
+    let mut parameters = vec![
+        ("IncludeItemTypes".into(), "Movie".into()),
+        // What makes movies similar.
+        ("Fields".into(), format!("Genres,Tags,{CREDITS}")),
+    ];
+    for (key, value) in query.parameters() {
+        match key.to_ascii_lowercase().as_str() {
+            "categorylimit" => categories = value.parse().ok()?,
+            "itemlimit" => limit = value.parse().ok()?,
+            "api_key" | "apikey" => {}
+            "userid" | "parentid" | "fields" => parameters.push((key.clone(), value.clone())),
+            _ => return None,
+        }
+    }
+    let listing = directory_query(state, "Items", &parameters, Pagination::unbounded());
+    let sources = complete_sources(state, request, &listing).await?;
+    let planner = Planner::new(state, request, &sources, query).await;
+    let mut index = planner.index(listing, sources.scope());
+    let snapshot = index.listing(state, request).await?;
+    let View { listing, .. } = index.view(state, &snapshot, true).await?;
+    let search = index.search.take()?;
+    let selected = tokio::task::spawn_blocking(move || {
+        let found = listing
+            .index()?
+            .recommendations(&search, categories, limit)?;
+        let rows = found.iter().flat_map(|found| {
+            let source = match found.reason {
+                Reason::Played(source) | Reason::Liked(source) => Some(source),
+                Reason::Director(_) | Reason::Actor(_) => None,
+            };
+            source.into_iter().chain(found.movies.iter().copied())
+        });
+        let rows: Vec<_> = rows.collect();
+        let count = rows.len();
+        Some((found, listing.render_search_page(&search, rows, count)?))
+    });
+    let (found, raw) = selected.await.ok()??;
+    if snapshot.may_lack_user_data() && !raw.missing_user_data().is_empty() {
+        return None;
+    }
+    let page = ServedPage::new(raw).deliver(state, index.token.as_deref());
+    let mut page = page.await.ok()?.into_json().ok()?;
+    let mut items = std::mem::take(page["Items"].as_array_mut()?).into_iter();
+    let found = found.into_iter().map(|found| {
+        let mut movie = || {
+            let mut movie = items.next()?;
+            Some((movie["Name"].take(), movie["Id"].take()))
+        };
+        let person = |name: String| {
+            let id = hex::encode(&Sha256::digest(&name)[..16]);
+            Some((name.into(), id.into()))
+        };
+        let (kind, (name, id)) = match found.reason {
+            Reason::Played(_) => ("SimilarToRecentlyPlayed", movie()?),
+            Reason::Liked(_) => ("SimilarToLikedItem", movie()?),
+            Reason::Director(name) => ("HasDirectorFromRecentlyPlayed", person(name)?),
+            Reason::Actor(name) => ("HasActorFromRecentlyPlayed", person(name)?),
+        };
+        let movies: Vec<_> = items.by_ref().take(found.movies.len()).collect();
+        Some(json!({
+            "RecommendationType": kind,
+            "BaselineItemName": name,
+            "CategoryId": id,
+            "Items": movies,
+        }))
+    });
+    found.collect::<Option<Vec<_>>>().map(Value::Array)
+}
+
 /// An entry lookup takes no options, only who is asking.
 fn is_plain_lookup(query: &CatalogQuery, viewer: &str) -> bool {
     query.pagination == Pagination::unbounded()
@@ -301,17 +384,6 @@ impl IndexQuery {
         let search = self.search.as_mut()?;
         search.selection = selection;
         search.excluded_kinds = excluded;
-        if projection == Projection::Upcoming {
-            // Jellyfin starts the window at midnight UTC yesterday.
-            search.upcoming_since = Some(
-                chrono::Utc::now()
-                    .date_naive()
-                    .pred_opt()?
-                    .and_hms_opt(0, 0, 0)?
-                    .and_utc()
-                    .timestamp(),
-            );
-        }
         if matches!(
             projection,
             Projection::Counts | Projection::Filters | Projection::Filters2

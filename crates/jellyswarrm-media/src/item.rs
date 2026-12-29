@@ -65,6 +65,13 @@ impl ItemsResponseVariants {
         }
     }
 
+    pub fn items_mut(&mut self) -> &mut Vec<MediaItem> {
+        match self {
+            ItemsResponseVariants::WithCount(response) => &mut response.items,
+            ItemsResponseVariants::Bare(items) => items,
+        }
+    }
+
     /// Return number of items contained in either variant.
     #[expect(
         clippy::len_without_is_empty,

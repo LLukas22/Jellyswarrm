@@ -3,6 +3,8 @@
     <p>Group real Jellyfin libraries into the folders shown to users.</p>
 </header>
 
+{% let access_view = false %}{% include "admin/libraries_nav.html" %}
+
 {{ merge_control|safe }}
 
 <section class="library-group-create" aria-labelledby="create-group-heading">

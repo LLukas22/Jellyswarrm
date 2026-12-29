@@ -261,7 +261,9 @@ async fn backend_sessions(
     }
     let healthy = state.indexer.admit(healthy, reads_listing(url)).await;
     let healthy = healthy.ok_or(ApplicationError::Unavailable)?;
-    let scope = VirtualLibraryAccessScope::new(&user.id, mapped.iter().map(|server| server.id));
+    let limits = state.virtual_library_service.library_limits(&user.id);
+    let scope = VirtualLibraryAccessScope::new(&user.id, mapped.iter().map(|server| server.id))
+        .limited_to(limits.await?);
     Ok((healthy, scope))
 }
 

@@ -9,6 +9,7 @@ use std::sync::LazyLock;
 use http::Method;
 use jellyswarrm_catalog::Projection;
 use percent_encoding::percent_decode_str;
+use serde_json::{json, Value};
 use tracing::{info, warn};
 
 use crate::playback::PlaybackSessionAction;
@@ -23,6 +24,9 @@ pub(crate) struct Route {
     /// The backend's page can be reused for the same viewer.
     pub(crate) reusable: bool,
     pub(crate) writes: WriteEffect,
+    /// The answer without any items, if it lists what is in all libraries of a
+    /// server.
+    pub(crate) without_items: Option<Value>,
 }
 
 /// How forwarding treats a path.
@@ -50,6 +54,9 @@ pub(crate) enum RouteKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum IndexRead {
     Projection(Projection),
+    Listing(NamedListing),
+    /// `/Movies/Recommendations`
+    Recommendations,
     /// `/Genres/{name}` and the other directories: one entry by exact name.
     Named {
         directory: &'static str,
@@ -59,6 +66,13 @@ pub(crate) enum IndexRead {
     UserData {
         item: String,
     },
+}
+
+/// A listing of `/Items` that has a path of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NamedListing {
+    Trailers,
+    Upcoming,
 }
 
 /// What a write can change in the caller's cached listings.
@@ -101,13 +115,20 @@ impl Route {
             reusable: matches!(
                 names,
                 ["movies", "recommendations"]
-                    | ["shows", "upcoming"]
                     | ["search", "hints"]
                     | ["userviews", "groupingoptions"]
                     | ["playlists", _, "items"]
                     | ["items", _, "collections" | "ancestors"]
             ),
             writes: WriteEffect::of(names),
+            without_items: match names {
+                ["trailers"] | ["shows", "upcoming"] | ["users", _, "suggestions"] => {
+                    Some(json!({"Items": [], "TotalRecordCount": 0, "StartIndex": 0}))
+                }
+                ["search", "hints"] => Some(json!({"SearchHints": [], "TotalRecordCount": 0})),
+                ["movies", "recommendations"] => Some(json!([])),
+                _ => None,
+            },
             segments,
         }
     }
@@ -183,9 +204,10 @@ impl IndexRead {
             name: segments[1].clone(),
         };
         Some(match names {
-            ["trailers"] => Self::Projection(Projection::Trailers),
+            ["trailers"] => Self::Listing(NamedListing::Trailers),
             ["search", "hints"] => Self::Projection(Projection::Hints),
-            ["shows", "upcoming"] => Self::Projection(Projection::Upcoming),
+            ["shows", "upcoming"] => Self::Listing(NamedListing::Upcoming),
+            ["movies", "recommendations"] => Self::Recommendations,
             ["items", "counts"] => Self::Projection(Projection::Counts),
             ["genres", _] => named("Genres"),
             ["musicgenres", _] => named("MusicGenres"),
@@ -474,8 +496,15 @@ mod tests {
             ("/Items/Counts", projection(Projection::Counts)),
             ("/iTeMs/cOuNtS/", projection(Projection::Counts)),
             ("/search/hints", projection(Projection::Hints)),
-            ("/Shows/UPCOMING", projection(Projection::Upcoming)),
-            ("/Trailers/", projection(Projection::Trailers)),
+            (
+                "/Shows/UPCOMING",
+                Some(IndexRead::Listing(NamedListing::Upcoming)),
+            ),
+            (
+                "/Trailers/",
+                Some(IndexRead::Listing(NamedListing::Trailers)),
+            ),
+            ("/Movies/Recommendations", Some(IndexRead::Recommendations)),
             ("/GENRES/Film%20Noir", named("Genres", "Film Noir")),
             ("/Genres/Rock%2FPop", named("Genres", "Rock/Pop")),
             ("/musicgenres/Rock", named("MusicGenres", "Rock")),

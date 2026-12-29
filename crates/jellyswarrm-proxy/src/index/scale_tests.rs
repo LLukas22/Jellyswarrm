@@ -624,6 +624,59 @@ async fn scale_home_rows() {
         .unwrap();
 }
 
+/// What the names of the people in movies add to a copy.
+#[test]
+#[ignore = "process-wide heap measurement, run alone"]
+fn scale_movie_credits() {
+    use jellyswarrm_index::{BackendIds, Batch, LibraryCopy, PreparedPage, Reach};
+    const MOVIES: usize = 20_000;
+    let name = |n: usize| {
+        let (first, last) = (n * 7919 % 9973, n * 104_729 % 49_999);
+        format!("Name{first:x} Family{last:x}")
+    };
+    let movie = |i: usize, credited: bool| {
+        let actors = (0..30).map(|n| (name(i * 31 % 40_000 + n * n), "Actor"));
+        let people = actors.chain([(name(i % 9000), "Director")]);
+        let people = people.map(|(name, kind)| json!({"Name": name, "Type": kind}));
+        let plot = format!("{} meets {} and {}. ", name(i), name(i * 3), name(i * 5));
+        let mut item = json!({
+            "Id": hex_id(1, 1, i), "Name": format!("Movie {}", i * 7919), "Type": "Movie",
+            "MediaType": "Video", "ProductionYear": 1950 + i % 75, "Overview": plot.repeat(4),
+            "Genres": ["Drama", "Crime"], "ImageTags": {"Primary": hex_id(5, 1, i)},
+            "ProviderIds": {"Tmdb": i.to_string()}
+        });
+        if credited {
+            item["People"] = people.collect();
+            item["Studios"] = json!([{"Name": name(i % 500)}]);
+        }
+        item
+    };
+    for credited in [false, true] {
+        let before = alloc::live_bytes();
+        let store = std::sync::Arc::<jellyswarrm_catalog::ItemStore>::default();
+        let mut batch = Batch::new(store.clone());
+        for start in (0..MOVIES).step_by(500) {
+            let items = (start..start + 500).map(|i| {
+                let mut item = serde_json::from_value(movie(i, credited)).unwrap();
+                jellyswarrm_catalog::shorten_credits(&mut item);
+                item
+            });
+            let items: Vec<_> = items.collect();
+            let ids = items.iter().map(BackendIds::of).collect();
+            batch.append(ids, PreparedPage::new(&store, items).unwrap());
+        }
+        let copy = LibraryCopy::new(batch, None);
+        let retained = alloc::live_bytes() - before;
+        let (read, until) = Default::default();
+        let file = copy.save(Reach { read, until }, Vec::new()).unwrap();
+        eprintln!(
+            "{MOVIES} movies, credits: {credited}, in memory {}, on disk {}",
+            mib(retained),
+            mib(file.len() as isize)
+        );
+    }
+}
+
 /// Measure the shared copy separately from HTTP, ID translation and fixture creation.
 #[test]
 #[ignore = "process-wide heap measurement, run alone"]

@@ -178,6 +178,13 @@ With **Automatic grouping**, libraries whose names and types match appear as one
 To combine others, create a virtual library on the admin **Libraries** page and
 drag real libraries into it.
 
+Everyone sees all libraries of their mapped servers. To hide some from a user,
+open **User access** on the **Libraries** page, choose the user, click the
+libraries they should not see and press **Save**. With **All libraries**, ones
+added to that server later are visible too; with **Selected only** they stay
+hidden until you select them. Users only see their own playlists if **Playlists**
+is selected too. Only limited users are listed.
+
 **My Media** shows each mapped server separately. Recently viewed folders and
 counts appear when the page opens. Uncached servers load independently, and
 opening a folder loads its first 20 items. An unavailable count is omitted.

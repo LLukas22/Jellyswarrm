@@ -1,6 +1,8 @@
 //! Decide which requests the available library copies can answer, and select
 //! only the items and fields the client asked for.
-use jellyswarrm_catalog::{asks_only_for_lists, CatalogEndpoint, CatalogError, CatalogQuery};
+use jellyswarrm_catalog::{
+    asks_only_for_lists, CatalogEndpoint, CatalogError, CatalogQuery, CREDITS,
+};
 use jellyswarrm_media::{ItemId, MediaItem, PersonalData};
 use std::{
     collections::{HashMap, HashSet},
@@ -303,6 +305,8 @@ struct Fields {
     /// Known for shows and seasons only.
     child_count: bool,
     recursive_item_count: bool,
+    /// Only listings that the proxy builds for itself have them.
+    credits: bool,
     without_user_data: bool,
     image_types: Vec<String>,
     image_limit: Option<usize>,
@@ -367,6 +371,10 @@ impl Question {
                         }
                         if held("RecursiveItemCount") {
                             question.fields.recursive_item_count = true;
+                            continue;
+                        }
+                        if held(CREDITS) {
+                            question.fields.credits = true;
                             continue;
                         }
                         held_fields.split(',').any(held).then_some(())?;
@@ -484,6 +492,9 @@ impl Fields {
     fn apply(&self, item: &mut MediaItem) {
         if !self.path {
             item.path = None;
+        }
+        if !self.credits {
+            item.extra.remove(CREDITS);
         }
         if !self.overview {
             item.extra.remove("Overview");

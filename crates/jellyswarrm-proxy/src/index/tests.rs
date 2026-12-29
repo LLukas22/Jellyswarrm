@@ -974,7 +974,7 @@ async fn client_pages_are_applied_after_scanning_capped_catalogs() {
                         parent: if matches!(kind, "episodes" | "seasons") {
                             Some(ResolvedCatalogParent {
                                 backend: "show".into(),
-                                requested: "show".into(),
+                                requested: Some("show".into()),
                                 member: member_parent_ids[&server.id].clone().into(),
                             })
                         } else {
@@ -1462,7 +1462,7 @@ async fn numbered_seasons_with_same_server_duplicates_are_not_hidden() {
             parent: Some(ResolvedCatalogParent {
                 backend: "series".into(),
                 member: member_parent_ids[&server.id].clone().into(),
-                requested: aggregate.into(),
+                requested: Some(aggregate.into()),
             }),
         })
         .collect();
@@ -1553,7 +1553,7 @@ async fn check_show_season_navigation(with_provider_ids: bool) {
                 parent: Some(ResolvedCatalogParent {
                     backend: "series".into(),
                     member: member_parent_ids[&server.id].clone().into(),
-                    requested: aggregate.into(),
+                    requested: Some(aggregate.into()),
                 }),
             })
             .collect()

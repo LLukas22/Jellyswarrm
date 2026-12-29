@@ -28,10 +28,20 @@ pub struct CopyKey {
     pub audience: u64,
 }
 
+/// One shared copy to scan.
+#[derive(Debug, PartialEq)]
+pub struct Library {
+    pub key: CopyKey,
+    /// For display.
+    pub name: String,
+    /// It is for movies, or for anything.
+    pub has_movies: bool,
+}
+
 /// The library keys and display names for one set of permissions.
 #[derive(Debug, PartialEq)]
 pub struct Libraries {
-    entries: Vec<(CopyKey, String)>,
+    entries: Vec<Library>,
     /// The folder that holds all of them.
     root: Option<ItemId>,
     access: u64,
@@ -41,17 +51,14 @@ pub struct Libraries {
 }
 
 impl Libraries {
-    /// Each shared copy to scan, with its display name.
-    pub fn shared(&self) -> impl Iterator<Item = (CopyKey, &str)> {
-        let libraries = self
-            .entries
-            .iter()
-            .map(|(key, name)| (key.clone(), name.as_str()));
-        libraries.chain(
-            DIRECTORIES
-                .into_iter()
-                .map(|(name, _)| (self.directory(name), name)),
-        )
+    pub fn libraries(&self) -> &[Library] {
+        &self.entries
+    }
+
+    /// Each shared copy to scan besides the libraries, with its display name.
+    pub fn directories(&self) -> impl Iterator<Item = (CopyKey, &'static str)> + '_ {
+        let names = DIRECTORIES.into_iter().map(|(name, _)| name);
+        names.map(|name| (self.directory(name), name))
     }
 
     fn directory(&self, name: &'static str) -> CopyKey {
@@ -62,7 +69,7 @@ impl Libraries {
     }
 
     fn keys(&self) -> impl Iterator<Item = &CopyKey> {
-        self.entries.iter().map(|(key, _)| key)
+        self.entries.iter().map(|library| &library.key)
     }
 
     /// Bind private items and home screen settings to a member of this group.
@@ -102,7 +109,8 @@ impl View {
 
     /// The copies that everybody with the same access uses.
     pub fn shared(&self) -> impl Iterator<Item = CopyKey> + '_ {
-        self.libraries.shared().map(|(key, _)| key)
+        let directories = self.libraries.directories().map(|(key, _)| key);
+        self.libraries.keys().cloned().chain(directories)
     }
 
     /// Whether Latest leaves out what the account has played.
@@ -317,7 +325,11 @@ impl Access {
                     self.restrictions
                 },
             };
-            entries.push((key, library.name.unwrap_or_else(|| "?".into())));
+            entries.push(Library {
+                key,
+                name: library.name.unwrap_or_else(|| "?".into()),
+                has_movies: matches!(kind, None | Some(CollectionType::Movies)),
+            });
         }
         Arc::new(Libraries {
             entries,

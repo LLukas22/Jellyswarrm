@@ -65,7 +65,7 @@ impl Index<'_> {
     ) -> Option<(Vec<usize>, usize)> {
         if !request.is_home
             || !request.excluded_kinds.is_empty()
-            || request.upcoming_since.is_some()
+            || request.premieres_since.is_some()
             || request.exact_name
             || request.term.is_some()
             || request.scope.missing != self.scope.missing

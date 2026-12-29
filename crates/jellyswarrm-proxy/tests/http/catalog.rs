@@ -54,7 +54,6 @@ contracts! {
     seasons: "/Shows/{item}/Seasons?UserId={user}&Fields=MediaSources", List;
     episodes: "/Shows/{item}/Episodes?UserId={user}&StartIndex=0&Limit=50", List;
     next_up: "/Shows/NextUp?SeriesId={item}&UserId={user}&Limit=1", List;
-    upcoming: "/Shows/Upcoming?ParentId={item}&UserId={user}", List;
     genres: "/Genres?ParentId={item}&UserId={user}&IncludeItemTypes=Movie", List;
     named_genre: "/Genres/Drama%20%26%20Mystery?UserId={user}", Detail;
     named_music_genre: "/MusicGenres/Rock?UserId={user}", Detail;

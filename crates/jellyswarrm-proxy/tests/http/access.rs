@@ -914,3 +914,69 @@ async fn catch_all_accepts_every_credential_form_and_prefers_headers_over_the_qu
     }
     assert!(f.upstreams[1].received_requests().await.unwrap().is_empty());
 }
+
+/// Lists of everything that one server has come from there if the index does not
+/// know the answer. The server does not know what the proxy hides.
+#[tokio::test]
+async fn limited_viewers_get_no_server_wide_lists() {
+    let f = Fixture::for_scenario(Scenario::NormalServers).await;
+    f.healthy().await;
+    for upstream in &f.upstreams {
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "Items": [{"Id": "secret", "Type": "Movie", "Name": "Secret film"}],
+                "SearchHints": [{"Id": "secret", "Name": "Secret film"}],
+                "TotalRecordCount": 1, "StartIndex": 0,
+            })))
+            .mount(upstream)
+            .await;
+    }
+    let routes = [
+        "/Search/Hints?SearchTerm=secret",
+        "/Shows/Upcoming",
+        "/Trailers",
+        "/Movies/Recommendations",
+        "/Items?Recursive=true",
+        "/Items/Latest",
+        "/Items/Suggestions",
+        "/Users/me/Suggestions",
+        "/Items/Counts",
+        "/Items/Filters",
+        "/Persons",
+        "/Genres",
+    ];
+    let get = async |route: &str| {
+        let response = f.request(reqwest::Method::GET, route, &f.user, "tv");
+        let response = response.send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{route}");
+        response.text().await.unwrap()
+    };
+    assert!(get(routes[0]).await.contains("Secret film"));
+
+    let servers = f.state.server_storage.list_servers().await.unwrap();
+    let nothing = servers.iter().map(|server| (server.id, Some([].into())));
+    let libraries = &f.state.virtual_library_service;
+    let nothing = nothing.collect();
+    let limited = libraries.set_library_limits(&f.user.id, &nothing);
+    limited.await.unwrap();
+    for route in routes {
+        let answer = get(route).await;
+        assert!(!answer.contains("Secret film"), "{route}: {answer}");
+    }
+
+    // The server that is asked first is not limited, only another one.
+    let one = servers.iter().enumerate();
+    let one = one.map(|(n, server)| (server.id, (n > 0).then(|| [].into())));
+    let one = one.collect();
+    libraries
+        .set_library_limits(&f.user.id, &one)
+        .await
+        .unwrap();
+    assert!(get("/Movies/Recommendations").await.contains("Secret film"));
+
+    let everything = servers.iter().map(|server| (server.id, None));
+    let everything = everything.collect();
+    let limited = libraries.set_library_limits(&f.user.id, &everything);
+    limited.await.unwrap();
+    assert!(get(routes[0]).await.contains("Secret film"));
+}

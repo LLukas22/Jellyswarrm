@@ -63,6 +63,7 @@ impl VirtualLibraryService {
         for (server_id, original, collection_type) in records {
             let server_id = ServerId::new(server_id);
             if !VirtualLibraryAccessScope::permits(server_id, access_scope, None)
+                || access_scope.is_some_and(|scope| !scope.allows_library(server_id, &original))
                 || (automatic && index.position(server_id, &original).is_some())
             {
                 continue;

@@ -88,8 +88,21 @@ title, listings from before are built again.
 A token gives the user and their backend accounts. Knowing an item's ID never
 grants access.
 
+An administrator can limit a user to some libraries of a server. Jellyfin does not know
+of that, so the proxy only ever asks for these libraries, in the copies as well as on
+the servers. What cannot be limited to a library is left out for that server: people,
+suggestions, what a genre or person has when opened as a folder, and counts that the
+index cannot answer. A search for hints then finds no people or genres on any server.
+This decides what is listed. It is no permission: whoever knows the ID of a hidden item
+can still open it.
+
 A listing can answer more than the request it was built for. A complete TV library
 also answers its seasons, episodes, search, filters, counts, Latest and Next Up.
+`/Trailers` and `/Shows/Upcoming` are ordinary listings. Movie recommendations are
+worked out like in Jellyfin, from what was watched or is a favorite and what other movies
+have in common with it. For that, the copies keep the names of the directors, the first
+ten actors and the studios of each movie, but nothing else about them. A client that asks
+for people gets them from the servers.
 
 | Not answered from listings | Instead |
 |---|---|
@@ -98,7 +111,8 @@ also answers its seasons, episodes, search, filters, counts, Latest and Next Up.
 | Item details | Always ask the owner, because Jellyfin returns more than a listing has |
 | Continue Watching or Next Up without current progress | Ask for the servers' own lists, only as much as needed. For Next Up, only shows that were started. |
 | Item counts while a server fails that the index needs | Add up what the servers count themselves |
-| Recommendations, playlist order, collections | Ask Jellyfin, which decides these |
+| Playlist order, collections | Ask Jellyfin, which decides these |
+| Movie recommendations while the index cannot answer | Ask one server, unless it is limited |
 | Everything else | Pass it to the one server it belongs to |
 
 Two rules keep this correct:

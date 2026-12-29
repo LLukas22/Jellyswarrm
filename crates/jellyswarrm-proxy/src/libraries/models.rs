@@ -1,7 +1,13 @@
 //! Virtual library records, assignment errors, grouping modes, and access-scoped resolution results.
 
-use crate::media::storage::Copies;
+use std::{collections::BTreeMap, sync::Arc};
+
+use crate::{libraries::service::normalize_library_id, media::storage::Copies};
 use jellyswarrm_media::ServerId;
+
+/// The libraries that a user is limited to, with their types. There is no limit on
+/// other servers. Ordered, as it is part of the key of every listing.
+pub(crate) type LibraryLimits = BTreeMap<ServerId, BTreeMap<String, String>>;
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub(crate) struct AutomaticVirtualLibrary {
@@ -14,6 +20,7 @@ pub(crate) struct AutomaticVirtualLibrary {
 pub(crate) struct VirtualLibraryAccessScope {
     user_id: crate::domain::user_id::UserId,
     server_ids: Vec<ServerId>,
+    limits: Arc<LibraryLimits>,
 }
 
 impl VirtualLibraryAccessScope {
@@ -27,7 +34,27 @@ impl VirtualLibraryAccessScope {
         Self {
             user_id: user_id.into(),
             server_ids,
+            limits: Arc::default(),
         }
+    }
+
+    pub(crate) fn limited_to(self, limits: Arc<LibraryLimits>) -> Self {
+        Self { limits, ..self }
+    }
+
+    pub(crate) fn is_limited(&self) -> bool {
+        !self.limits.is_empty()
+    }
+
+    /// The only libraries to show of a server, with their types. `None` if there is
+    /// no limit.
+    pub(crate) fn limit_on(&self, server_id: ServerId) -> Option<&BTreeMap<String, String>> {
+        self.limits.get(&server_id)
+    }
+
+    pub(crate) fn allows_library(&self, server_id: ServerId, id: &str) -> bool {
+        self.limit_on(server_id)
+            .is_none_or(|libraries| libraries.contains_key(&normalize_library_id(id)))
     }
 
     pub(crate) fn user_id(&self) -> &str {

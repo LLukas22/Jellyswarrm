@@ -313,7 +313,8 @@ pub(crate) async fn may_play(
     let users = &state.user_authorization;
     let sessions = users.sessions(user_id, None).await?;
     let libraries = &state.virtual_library_service;
-    let scope = VirtualLibraryAccessScope::new(user_id, sessions.iter().map(|(_, s)| s.id));
+    let scope = VirtualLibraryAccessScope::new(user_id, sessions.iter().map(|(_, s)| s.id))
+        .limited_to(libraries.library_limits(user_id).await?);
     for item in items {
         let copies = libraries
             .copies(&item.as_str().into(), Some(&scope))

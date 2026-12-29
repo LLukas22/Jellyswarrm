@@ -1314,12 +1314,14 @@ i.danger {
 
 /* Assignment changes refresh the board, not the page. Avoid fading and
    highlighting the entire workspace for a single library change. Statistics
-   refresh in place as well, every second while a scan runs. */
+   refresh in place as well, every second while a scan runs, and so does the
+   library access of a user. */
 #library-groups-list.htmx-swapping,
 #library-groups-list .htmx-added,
 .inventory-stats.htmx-added,
 .inventory-stats .htmx-added,
-.inventory-stats .htmx-swapping {
+.inventory-stats .htmx-swapping,
+.library-access.htmx-added {
   animation: none;
 }
 
@@ -1460,3 +1462,45 @@ i.danger {
 #title-results :is(td, th) { vertical-align: baseline; }
 #title-results summary { white-space: normal; }
 #title-results details p { margin: .35rem 0 0; color: var(--pico-muted-color); font-size: inherit; }
+
+.library-access { display: grid; grid-template-columns: minmax(13rem, 16rem) minmax(0, 1fr); gap: clamp(1.25rem, 3vw, 2.25rem); align-items: start; }
+.library-access > * { min-width: 0; }
+.library-access h2 { overflow: hidden; margin: 0; font-size: clamp(1.3rem, 2.3vw, 1.55rem); letter-spacing: -.025em; text-overflow: ellipsis; }
+.library-access small { color: var(--pico-muted-color); }
+.library-access .library-panel-heading { align-items: center; min-height: 2.7rem; }
+
+.access-users { display: grid; gap: .5rem; margin: .75rem 0 1.25rem; padding: 0; }
+.access-users li { margin: 0; list-style: none; }
+.access-users button { width: 100%; margin: 0; padding: .65rem .85rem; border: 1px solid var(--pico-muted-border-color); border-radius: .45rem; background: var(--pico-card-background-color); color: inherit; text-align: left; }
+.access-users button:hover { border-color: var(--pico-primary); }
+.access-users button[aria-current] { border-color: var(--pico-primary); background: color-mix(in srgb, var(--pico-primary-background) 16%, var(--pico-card-background-color)); }
+.access-users :is(strong, small) { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.access-form { display: grid; gap: 1rem; margin: 1rem 0 0; }
+.access-server { margin: 0; padding: 1rem; border: 1px solid var(--pico-muted-border-color); border-radius: .45rem; background: var(--pico-card-background-color); }
+.access-server > header { display: flex; flex-wrap: wrap; gap: .75rem 1rem; align-items: center; justify-content: space-between; margin: 0 0 .9rem; padding: 0; background: none; }
+.access-server h3 { margin: 0; font-size: 1.15rem; }
+
+.access-mode { display: flex; gap: .25rem; margin: 0; padding: .25rem; border: 1px solid var(--pico-muted-border-color); border-radius: .45rem; }
+.access-mode label { position: relative; width: auto; margin: 0; padding: .4rem .85rem; border-radius: .3rem; color: var(--pico-muted-color); font-size: .88rem; font-weight: 600; cursor: pointer; }
+.access-mode label:hover { color: var(--pico-color); }
+.access-mode label:has(:checked) { background: var(--pico-primary-background); color: var(--pico-primary-inverse); }
+
+.access-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 14rem), 1fr)); gap: .6rem; }
+.access-tiles .access-tile { position: relative; display: flex; width: 100%; gap: .75rem; align-items: center; min-height: 3rem; margin: 0; padding: .6rem .85rem; border: 1px dashed color-mix(in srgb, var(--pico-muted-color) 55%, transparent); border-radius: .45rem; color: var(--pico-muted-color); cursor: pointer; transition: border-color 160ms ease, background-color 160ms ease; }
+.access-tile strong { flex: 1; min-width: 0; overflow: hidden; color: inherit; text-overflow: ellipsis; white-space: nowrap; }
+.access-tiles .access-tile:hover { border-color: var(--pico-primary); }
+.access-tiles .access-tile:has(:checked) { border-style: solid; border-color: color-mix(in srgb, var(--pico-primary) 60%, var(--pico-muted-border-color)); background: color-mix(in srgb, var(--pico-primary-background) 14%, transparent); color: var(--pico-color); }
+.access-tile:has(:checked) i { color: var(--pico-primary); }
+.access-tile:has(:checked) .fa-eye-slash, .access-tile:not(:has(:checked)) .fa-eye { display: none; }
+.access-mode label:has(:focus-visible), .access-tile:has(:focus-visible) { outline: 2px solid var(--pico-primary); outline-offset: 2px; }
+
+.access-save { position: sticky; bottom: 0; padding-block: .75rem; background: var(--pico-background-color); }
+.access-save button { width: 100%; margin: 0; font-weight: 700; }
+.access-save p { margin: 0 0 .5rem; color: var(--pico-ins-color); text-align: center; }
+.access-form.is-changed .access-save p { display: none; }
+
+@media (max-width: 760px) {
+  .library-access { grid-template-columns: minmax(0, 1fr); }
+}
+@media (prefers-reduced-motion: reduce) { .access-tiles .access-tile { transition: none; } }
