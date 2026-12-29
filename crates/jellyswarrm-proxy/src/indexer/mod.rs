@@ -78,6 +78,12 @@ use sync::Pending;
 /// How often to look for new servers, logins and accounts that went idle.
 /// This asks no backend.
 const TICK: Duration = wait(2);
+/// Jellyfin sorts the whole library for each page, and searches all of it for a list
+/// of people or genres. It goes on with that if nobody waits any more, so asking again
+/// only adds to its work. Give it this many times the configured timeout.
+const PATIENCE: u32 = 3;
+/// How long a new user waits until it is known what they may see.
+const ADMIT_WITHIN: Duration = Duration::from_secs(20);
 /// How long to leave a backend alone after one of its tasks broke down, which
 /// can happen again.
 const RESTART_AFTER: Duration = wait(60);
@@ -418,6 +424,7 @@ impl Indexer {
             return Admission::Unread;
         };
         let mut progress = backend.progress.subscribe();
+        let until = tokio::time::Instant::now() + ADMIT_WITHIN;
         loop {
             progress.borrow_and_update();
             // Another one, if everybody signed out in between.
@@ -441,7 +448,8 @@ impl Indexer {
                 };
             }
             backend.replan.notify_one();
-            if progress.changed().await.is_err() {
+            let changed = tokio::time::timeout_at(until, progress.changed()).await;
+            if !matches!(changed, Ok(Ok(()))) {
                 return Admission::Unread;
             }
         }
@@ -698,6 +706,21 @@ impl Backend {
         shared.any(|key| matches!(copies.get(&key), Some(CopyState::Reading)))
     }
 
+    /// Nobody waits any more for the first read of what `is_lost`. It can still
+    /// come later. Returns whether there was any.
+    fn give_up_unread(&self, is_lost: impl Fn(&plan::Planned) -> bool) -> bool {
+        let plan = self.plan();
+        let mut copies = self.copies.write().unwrap_or_else(PoisonError::into_inner);
+        let mut gave_up = false;
+        for planned in plan.iter().filter(|planned| is_lost(planned)) {
+            if let Some(state @ CopyState::Reading) = copies.get_mut(&planned.key) {
+                *state = CopyState::Failed;
+                gave_up = true;
+            }
+        }
+        gave_up
+    }
+
     /// Whether every library was read, or could not be.
     fn has_read_all(&self) -> bool {
         let copies = self.copies();
@@ -832,6 +855,12 @@ fn get(
         request.headers_mut().insert(header::AUTHORIZATION, value);
     }
     request
+}
+
+/// How long the indexer waits for an answer.
+async fn patient_timeout(state: &Services) -> Duration {
+    let timeout = state.config.read().await.timeout.clamp(1, 300);
+    Duration::from_secs(timeout) * PATIENCE
 }
 
 fn authorization(session: &AuthorizationSession) -> Option<HeaderValue> {

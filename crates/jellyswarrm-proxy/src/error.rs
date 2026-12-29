@@ -39,7 +39,7 @@ pub(crate) enum ApplicationError {
     NotIndexed,
     #[error("upstream transport failure")]
     UpstreamTransport(#[source] reqwest::Error),
-    #[error("upstream response failure")]
+    #[error("upstream answered {0}")]
     UpstreamStatus(StatusCode),
     #[error("invalid upstream JSON")]
     InvalidUpstreamJson(#[source] serde_json::Error),
@@ -98,6 +98,16 @@ impl ApplicationError {
     pub(crate) fn is_unreachable(&self) -> bool {
         match self {
             Self::UpstreamTransport(error) => error.is_connect() || !error.is_timeout(),
+            _ => false,
+        }
+    }
+
+    /// Whether the server took too long, also for a part of the result.
+    pub(crate) fn is_timeout(&self) -> bool {
+        match self {
+            Self::Deadline(_) => true,
+            Self::UpstreamTransport(error) => error.is_timeout(),
+            Self::IncompleteCatalog { cause, .. } => cause.as_deref().is_some_and(Self::is_timeout),
             _ => false,
         }
     }

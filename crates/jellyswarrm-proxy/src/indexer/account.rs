@@ -13,7 +13,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use http::StatusCode;
 use jellyswarrm_index::{access::View, WatchedItems};
 use jellyswarrm_media::{PersonalData, UserData};
 use tokio::sync::watch;
@@ -49,7 +48,7 @@ const STARTED_EPISODES: &[(&str, &str)] = &[
 const IDS_PER_BATCH: usize = 100;
 const MAX_BATCHES: usize = 3;
 /// Jellyfin announces a change of the watched state within half a second.
-const ANNOUNCED_WITHIN: Duration = Duration::from_secs(3);
+pub(super) const ANNOUNCED_WITHIN: Duration = Duration::from_secs(3);
 
 /// What an account did with the items of its backend.
 #[derive(Clone)]
@@ -300,10 +299,7 @@ impl Account {
 
     /// Note a request that failed as `session`, which can mean that this ended.
     pub(super) fn note_failure(&self, session: AuthorizationSession, error: &ApplicationError) {
-        if matches!(
-            error,
-            ApplicationError::UpstreamStatus(StatusCode::UNAUTHORIZED)
-        ) {
+        if error.is_rejected_login() {
             lock(&self.refused).insert(session.jellyfin_token);
         }
     }
@@ -743,8 +739,7 @@ impl Account {
             ("EnableTotalRecordCount", "false"),
         ]);
         let request = super::get(&self.session(), server, "Items", &query);
-        let permits = state.indexer.scan_permits(server.id);
-        let _permit = permits.acquire().await;
+        // A client waits for these few items, so they do not queue behind a scan.
         let timeout = Duration::from_secs(state.config.read().await.timeout.clamp(1, 300));
         let fetch = crate::upstream::execute_json_request(&state.reqwest_client, request);
         let page: Page = tokio::time::timeout(timeout, fetch).await??;

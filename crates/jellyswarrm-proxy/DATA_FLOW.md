@@ -26,9 +26,14 @@ flowchart TD
 1. **Who sees what?** `GET /Users` returns all permissions. Accounts with the same
    restrictions form a group. Settings the proxy does not know count as
    restrictions too, so that nobody sees too much.
-2. **Read.** One account of the group reads its libraries, and the lists of people,
-   artists, genres, studios and years. Playlists and channels are private: they are
-   read for each active account, never shared and never saved to disk.
+2. **Read.** One account of the group reads its libraries, and then the lists of people,
+   artists, genres, studios and years, one after the other. Before it reads a whole
+   library, one small request makes sure that its login works and that it still sees the
+   same as the group. Libraries are read one by one, two pages at a time, and a server
+   gets three times the configured timeout for each answer: Jellyfin goes on with a
+   request that nobody waits for any more, so giving up early only adds to its work.
+   Playlists and channels are private: they are read for each active account, never
+   shared and never saved to disk.
 3. **Keep a copy** in memory and on disk, with virtual IDs and without anything a user
    watched. Only complete copies are saved to disk: once a library was read, and after
    that at most once a day, because that writes all of it. New virtual IDs are
@@ -36,8 +41,14 @@ flowchart TD
    most of their index.
 
 **This happens at startup, before anybody signs in.** Every group is read with the saved
-login of one of its linked accounts. If that login ends, another one takes over. A group
-without a usable login is read once one of its users signs in.
+login of one of its linked accounts. If that login ends, another one takes over, and the
+start waits for that. A group without a usable login is read once one of its users signs
+in.
+
+What failed is tried again after everything else had its turn. After a read that took too
+long, the server gets a minute to finish its work. If two reads in a row take too long,
+the start does not wait for the rest of that server. Its listings are asked for until the
+index has them.
 
 **Until the servers that are online were read, clients get "503 Service Unavailable".**
 The management pages and health checks already work. An offline server does not hold up
@@ -146,7 +157,7 @@ nothing unless it hears of a change. Permissions are the exception.
 | Libraries added, renamed or removed | Ask for the list of libraries again, and read the new ones. |
 | Permissions | Ask for them again and stop using the user's old listings. Jellyfin before 12.1 does not announce this, so the proxy checks regularly while the server is in use. |
 | People, artists, genres, studios, years | Never announced. Checked after a library changed, at most every 30 minutes. Years are read again instead, because Jellyfin does not tell how many there are. |
-| A change made through the proxy | That account's next read waits briefly for it. If it does not arrive, the read goes to the server. |
+| A change made through the proxy | That account's next read waits up to three seconds for it. If it does not arrive, the read goes to the server. |
 | Connection lost | Check regularly while the server is in use, and once when it is back, also which libraries there are. |
 | Restart | Load the shared copies from disk and ask only for changes. |
 

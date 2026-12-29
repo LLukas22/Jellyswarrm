@@ -29,7 +29,7 @@ The table below lists all available configuration options:
 | `username` | `admin` | `JELLYSWARRM_USERNAME` | Default admin username. |
 | `password` | `jellyswarrm` | `JELLYSWARRM_PASSWORD` | Management password or Argon2id hash. Change the default before use. |
 | `session_key` | *Generated 64-byte key* | `JELLYSWARRM_SESSION_KEY` | Persistent base64 key for sessions, account mappings and saved backend administrators. |
-| `timeout` | `20` | `JELLYSWARRM_TIMEOUT` | Request timeout in seconds. The lists of people, artists, genres, studios and years may take three times as long. A statistics scan page may take six times as long, between 2 and 10 minutes. |
+| `timeout` | `20` | `JELLYSWARRM_TIMEOUT` | Request timeout in seconds. Requests that build the library index may take three times as long. A statistics scan page may take six times as long, between 2 and 10 minutes. |
 | `preconfigured_servers` | `[]` | `JELLYSWARRM_PRECONFIGURED_SERVERS` | Optional list of preconfigured Jellyfin servers (`url`, `name`, `priority`, `media_streaming_mode`). Higher `priority` numbers are preferred (1–999); see **Priority** in [ui.md](ui.md). |
 | `ui_route` | `ui` | `JELLYSWARRM_UI_ROUTE` | URL path segment for accessing the web UI (e.g., `/ui`). |
 | `url_prefix` | *(none)* | `JELLYSWARRM_URL_PREFIX` | Optional URL prefix for all routes (useful for reverse proxy setups). |

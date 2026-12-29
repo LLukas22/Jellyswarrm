@@ -17,7 +17,7 @@ use http::StatusCode;
 use jellyswarrm_index::access::{Access, CopyKey, Libraries, Library, Settings, User, View};
 use jellyswarrm_media::normalize_media_id;
 
-use super::{account::Account, get};
+use super::{account::Account, get, patient_timeout};
 use crate::{
     auth::service::{AuthorizationSession, MappingAuth},
     error::ApplicationError,
@@ -98,6 +98,7 @@ impl Rules {
             as_of: state.media_storage.begin_media_reconciliation().await?,
         };
         let groups = rules.groups(accounts);
+        let timeout = patient_timeout(state).await;
         let current = |access: &Access, _: &mut _| groups.iter().any(|(group, _)| group == access);
         rules.libraries.retain(current);
         for (access, members) in groups {
@@ -105,7 +106,8 @@ impl Rules {
                 // Hidden libraries are only left out of the home screen.
                 let hidden = [("includeHidden", "true")];
                 let libraries = first(&members, |session| {
-                    let request = get(session, server, "UserViews", &hidden);
+                    let mut request = get(session, server, "UserViews", &hidden);
+                    *request.timeout_mut() = Some(timeout);
                     execute_json_request(&state.reqwest_client, request)
                 });
                 entry.insert(access.libraries(libraries.await?));
@@ -193,8 +195,10 @@ pub(super) async fn known_accounts(
     accounts: &[Arc<Account>],
     before: Option<&Rules>,
 ) -> Result<Known, ApplicationError> {
+    let timeout = patient_timeout(state).await;
     let users = first(accounts, |session| {
-        let request = get(session, server, "Users", &[]);
+        let mut request = get(session, server, "Users", &[]);
+        *request.timeout_mut() = Some(timeout);
         execute_json_request::<Vec<User>>(&state.reqwest_client, request)
     });
     match users.await {
@@ -247,7 +251,8 @@ pub(super) async fn own_settings(
 ) -> Result<Option<(String, Settings)>, ApplicationError> {
     let path = format!("Users/{}", account.id);
     let session = account.session();
-    let request = get(&session, server, &path, &[]);
+    let mut request = get(&session, server, &path, &[]);
+    *request.timeout_mut() = Some(patient_timeout(state).await);
     let user = execute_json_request::<User>(&state.reqwest_client, request).await;
     let user = user.inspect_err(|error| account.note_failure(session, error))?;
     if user.is_locked_out() {
