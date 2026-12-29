@@ -178,3 +178,4 @@ The times and cache sizes are [settings](../../docs/config.md).
 | `Read a listing from the backend that the library index does not hold` | The copies could not answer a request |
 | `The library index broke down. Starting it again soon` | A bug, with its panic message above. Reads go to the servers meanwhile. |
 | `Served page from catalog index` (debug) | A listing answered another request than its own |
+| `No WebSocket connection. Looking for changes regularly instead` | Why a server cannot announce changes. The admin's server list shows it, too. |

@@ -20,7 +20,7 @@ use tokio::{sync::mpsc, task::AbortHandle};
 use super::{
     account::Account,
     plan::{known_accounts, own_settings, Plan, Planned, Rules},
-    socket::{listen, Event},
+    socket::{listen, Event, Failure},
     wait, Backend, CopyState, TICK,
 };
 use crate::{
@@ -169,6 +169,18 @@ impl Backend {
         });
         accounts
     }
+
+    /// The accounts that have to hear of changes: those that read for everybody,
+    /// and those in use.
+    pub(super) fn listeners(&self) -> Vec<Arc<Account>> {
+        let plan = self.plan();
+        let mut accounts = self.participants();
+        accounts.retain(|account| {
+            let reads = plan.iter().any(|planned| planned.reader.id == account.id);
+            reads || account.is_active()
+        });
+        accounts
+    }
 }
 
 impl Follow {
@@ -198,7 +210,7 @@ impl Follow {
                     self.reload_soon(Reload::All, SETTLE);
                 }
             }
-            Event::Disconnected | Event::UserData(_) => {}
+            Event::Disconnected | Event::Failed(_) | Event::UserData(_) => {}
         }
         if changed {
             self.state.indexer.changed.send_replace(());
@@ -469,11 +481,9 @@ impl Follow {
         let fresh_for = self.state.indexer.settings.fresh_for;
         let accounts = self.backend.accounts();
         if self.polled.elapsed() >= fresh_for {
-            let plan = self.backend.plan();
-            let mut active = accounts.iter().filter(|account| account.is_active());
-            let deaf = plan.iter().any(|planned| !planned.reader.is_connected())
-                || active.any(|account| !account.is_connected());
-            if !plan.is_empty() && deaf && self.backend.is_in_use() {
+            let listeners = self.backend.listeners();
+            let deaf = listeners.iter().any(|account| !account.is_connected());
+            if !self.backend.plan().is_empty() && deaf && self.backend.is_in_use() {
                 self.polled = Instant::now();
                 self.reload_soon(Reload::All, Duration::ZERO);
                 self.backend.announcements_missed(None);
@@ -548,7 +558,7 @@ impl Follow {
         self.drop_unused_copies();
         self.tell();
         self.backend.resync.notify_one();
-        self.connect(&accounts);
+        self.connect();
     }
 
     fn show_new_libraries(&mut self) {
@@ -634,13 +644,8 @@ impl Follow {
     }
 
     /// Connect as the readers and as the accounts in use.
-    fn connect(&mut self, accounts: &[Arc<Account>]) {
-        let plan = self.backend.plan();
-        let listens = |account: &&Arc<Account>| {
-            let reads = plan.iter().any(|planned| planned.reader.id == account.id);
-            reads || account.is_active()
-        };
-        let wanted: Vec<_> = accounts.iter().filter(listens).collect();
+    fn connect(&mut self) {
+        let wanted = self.backend.listeners();
         self.connections.retain(|_, connection| {
             let mut wanted = wanted.iter();
             wanted.any(|account| Arc::ptr_eq(account, &connection.account))
@@ -649,7 +654,7 @@ impl Follow {
             let connection = self.connections.entry(account.id.clone());
             connection.or_insert_with(|| {
                 let (backend, report) = (Arc::clone(&self.backend), self.report.clone());
-                let (state, account) = (self.state.clone(), Arc::clone(account));
+                let (state, account) = (self.state.clone(), Arc::clone(&account));
                 let listener = keep_listening(state, backend, account.clone(), report.clone());
                 Connection {
                     account,
@@ -669,22 +674,35 @@ async fn keep_listening(
     report: mpsc::UnboundedSender<(Arc<Account>, Event)>,
 ) {
     let mut pause = RECONNECT_AFTER;
+    let mut logged = None;
     loop {
         let began = Instant::now();
         let session = account.session();
-        let refused = listen(&backend.server, &session, |event| {
+        let failure = listen(&backend.server, &session, |event| {
             let _ = report.send((Arc::clone(&account), event));
         });
-        if refused.await {
+        let Failure { reason, refused } = failure.await;
+        if began.elapsed() > MAX_RECONNECT_AFTER {
+            pause = RECONNECT_AFTER;
+            logged = None;
+        }
+        if refused {
             // Something in between may just not know WebSockets.
             let _ = own_settings(&state, &backend.server, &account).await;
             if account.is_rejected() {
                 return;
             }
         }
-        if began.elapsed() > MAX_RECONNECT_AFTER {
-            pause = RECONNECT_AFTER;
+        // Every attempt can fail for the same reason.
+        if logged.as_ref() != Some(&reason) {
+            tracing::warn!(
+                server = %backend.server.name,
+                reason,
+                "No WebSocket connection. Looking for changes regularly instead"
+            );
+            logged = Some(reason.clone());
         }
+        let _ = report.send((Arc::clone(&account), Event::Failed(reason)));
         tokio::time::sleep(pause).await;
         pause = (pause * 2).min(MAX_RECONNECT_AFTER);
     }
