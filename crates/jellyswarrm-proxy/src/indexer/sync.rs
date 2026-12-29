@@ -537,8 +537,12 @@ impl Sync {
         let Planned { key, reader, .. } = planned;
         let mut track = self.tracks.get(key).cloned().unwrap_or_default();
         // Listen before reading, so that no change falls between the two. If
-        // that takes too long, look once more afterwards.
-        let missed = track.read.is_none() && !reader.await_connection().await;
+        // that takes too long, look once more afterwards. Whoever comes back
+        // waits for their own items, so do not try what fails for others.
+        let hopeless = key.source == Source::Own
+            && !reader.is_connected()
+            && self.backend.connection_failure().is_some();
+        let missed = track.read.is_none() && (hopeless || !reader.await_connection().await);
         let mut copy = self.backend.copy(key);
         let restored = match track.read {
             None if key.source != Source::Own => self.restore(key).await,

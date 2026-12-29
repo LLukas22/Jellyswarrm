@@ -22,7 +22,7 @@ use axum::{
 use serde_json::{json, Value};
 use tokio::{sync::mpsc, task::JoinSet};
 
-use super::{socket::Event, CopyState, Followed, TICK};
+use super::{socket::Event, Announcements, CopyState, Followed, TICK};
 use crate::{
     auth::service::{AuthorizationSession, LocalUser},
     config::{AppConfig, CatalogCacheSettings},
@@ -66,6 +66,8 @@ struct Jellyfin {
     requests: Vec<String>,
     sockets: Vec<(String, mpsc::UnboundedSender<Message>)>,
     lists_accounts: bool,
+    /// Something in between does not know WebSockets.
+    blocks_sockets: bool,
     version: &'static str,
     /// Tokens of logins that have ended.
     ended: Vec<String>,
@@ -348,6 +350,9 @@ async fn connect(
     upgrade: WebSocketUpgrade,
     request: Request,
 ) -> Response {
+    if jellyfin.lock().unwrap().blocks_sockets {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     if !jellyfin.lock().unwrap().knows(&request) {
         return StatusCode::FORBIDDEN.into_response();
     }
@@ -2005,6 +2010,12 @@ async fn logins_that_ended_are_each_tried_once() {
     tokio::time::sleep(TICK * 5).await;
     assert_eq!(world.take_requests(), Vec::<String>::new());
     assert!(world.account("bob").unwrap().has_items());
+    // Nor is there anybody left to connect.
+    let announcements = world
+        .state
+        .indexer
+        .announcements(world.viewers["bob"].server.id);
+    assert_eq!(announcements, Some(Announcements::Heard));
 }
 
 #[tokio::test]
@@ -2080,6 +2091,42 @@ async fn an_idle_account_costs_nothing_but_shares_its_view() {
     assert_eq!(world.films_and_shows("idle").await, ALL);
     let requests = world.take_requests();
     assert!(scans(&requests, MOVIES).is_empty(), "{requests:#?}");
+}
+
+#[tokio::test]
+async fn whoever_comes_back_does_not_wait_for_a_websocket() {
+    let world = world(&[("alice", everything()), ("idle", everything())]).await;
+    eventually("an index", || {
+        let account = world.account("alice");
+        account.is_some_and(|account| account.has_items())
+    })
+    .await;
+    world.settled().await;
+    let server = world.viewers["idle"].server.id;
+    let announcements = || world.state.indexer.announcements(server);
+    assert_eq!(announcements(), Some(Announcements::Heard));
+
+    {
+        let mut jellyfin = world.jellyfin();
+        jellyfin.blocks_sockets = true;
+        jellyfin.sockets.clear();
+    }
+    eventually("the reason", || match announcements() {
+        Some(Announcements::Polled { reason, .. }) => reason.contains("404 Not Found"),
+        _ => false,
+    })
+    .await;
+    let began = Instant::now();
+    // Everything, so also their playlists.
+    let everything = world.get("idle", "Items?Recursive=true").await;
+    assert!(names(&everything).contains(&"Film".to_owned()));
+    assert!(began.elapsed() < Duration::from_secs(2));
+
+    world.jellyfin().blocks_sockets = false;
+    eventually("a connection", || {
+        announcements() == Some(Announcements::Heard)
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

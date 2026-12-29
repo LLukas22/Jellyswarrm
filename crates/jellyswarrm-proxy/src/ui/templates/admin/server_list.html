@@ -48,14 +48,15 @@
             <td style="vertical-align: middle;">
                 <div class="status-container">
                     <span hx-get="/{{ ui_route }}/servers/{{ item.server.id }}/status" 
-                          hx-trigger="load, every 5s" 
-                          hx-swap="outerHTML"
-                          style="min-width: 80px; display: inline-block;">
-                        <span style="color: #666;">Checking...</span>
+                          hx-trigger="load, every 5s [!this.matches(':hover, :focus-within')]" 
+                          hx-swap="innerHTML"
+                          class="server-status">
+                        <span class="server-state">Checking…</span>
                     </span>
                     {% if item.has_admin %}
-                    <span class="badge success">
-                        <i class="fas fa-shield-alt" style="margin-right: 0.3rem; font-size: 0.7rem;"></i> Federated
+                    <span class="status-icon has-tip good" tabindex="0">
+                        <i class="fas fa-shield-alt" aria-hidden="true"></i>
+                        <span class="status-tip" role="tooltip"><strong>Federated</strong>Jellyswarrm can manage the users of this server.</span>
                     </span>
                     {% endif %}
                 </div>

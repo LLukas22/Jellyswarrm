@@ -1,12 +1,35 @@
-{% if let Some(error) =  error_message%}
-    <span class="status-chip" style="background: rgba(220, 53, 69, 0.15); color: #dc3545; font-weight: bold; padding: 0.25rem 0.75rem; border-radius: 1rem; font-size: 0.85rem; display: inline-flex; align-items: center; gap: 0.25rem;" title="Error: {{ error }}">
-        <i class="fas fa-times-circle"></i> Offline
-    </span>
+{% if !is_admin %}
+    {% if online %}
+    <span class="server-state online" title="{{ detail }}"><i class="fas fa-circle" aria-hidden="true"></i> Online</span>
+    {% else %}
+    <span class="server-state offline" title="Server is not responding"><i class="fas fa-circle" aria-hidden="true"></i> Offline</span>
+    {% endif %}
 {% else %}
-    <span class="status-chip" style="background: rgba(40, 167, 69, 0.15); color: #28a745; font-weight: bold; padding: 0.25rem 0.75rem; border-radius: 1rem; font-size: 0.85rem; display: inline-flex; align-items: center; gap: 0.25rem;" title="Server is responding">
-        <i class="fas fa-check-circle"></i> Online
-        {% if let Some(ver) = server_version %}
-            <span style="font-weight: normal; opacity: 0.8; font-size: 0.75em;">({{ ver }})</span>
-        {% endif %}
+    <span class="server-state has-tip {% if online %}online{% else %}offline{% endif %}" tabindex="0">
+        <i class="fas fa-circle" aria-hidden="true"></i> {% if online %}Online{% else %}Offline{% endif %}
+        <span class="status-tip" role="tooltip">{{ detail }}</span>
     </span>
+    {% match announcements %}
+    {% when Some(Announcements::Heard) %}
+    <span class="status-icon has-tip good" tabindex="0">
+        <i class="fas fa-bolt" aria-hidden="true"></i>
+        <span class="status-tip" role="tooltip"><strong>WebSocket connected</strong>The server announces changes right away.</span>
+    </span>
+    {% when Some(Announcements::Polled { reason, every, checked }) %}
+    <span class="status-icon has-tip warn" tabindex="0">
+        <i class="fas fa-rotate" aria-hidden="true"></i>
+        <span class="status-tip" role="tooltip"><strong>No WebSocket</strong>{{ reason }}.
+            <span>Checking for changes every {{ self::interval(every) }} while in use.{% if let Some(checked) = checked %} Last check: {{ self::interval(checked) }} ago.{% endif %}</span></span>
+    </span>
+    {% when Some(Announcements::Connecting) %}
+    <span class="status-icon has-tip" tabindex="0">
+        <i class="fas fa-plug" aria-hidden="true"></i>
+        <span class="status-tip" role="tooltip"><strong>Connecting</strong>Opening a WebSocket to the server.</span>
+    </span>
+    {% when None %}
+    <span class="status-icon has-tip" tabindex="0">
+        <i class="fas fa-plug" aria-hidden="true"></i>
+        <span class="status-tip" role="tooltip"><strong>No WebSocket</strong>{% if online %}Nobody uses this server yet.{% else %}Connects once the server is back.{% endif %}</span>
+    </span>
+    {% endmatch %}
 {% endif %}
