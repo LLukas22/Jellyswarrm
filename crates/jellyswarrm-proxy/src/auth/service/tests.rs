@@ -485,28 +485,3 @@ async fn only_changed_credentials_end_the_sessions_of_a_mapping() {
         assert_eq!(f.sessions().await.len(), kept, "{username} {password}");
     }
 }
-
-#[tokio::test]
-async fn view_preferences_refresh_on_save_and_account_deletion() {
-    let f = setup().await;
-    let reader = UserAuthorizationService::new(f.pool.clone());
-    let id = &f.user.id;
-    assert!(reader.view_preferences(id).await.unwrap().is_none());
-
-    let save = async |order: &str| {
-        let update = ViewPreferences {
-            ordered_views: Some(vec![order.into()]),
-            ..Default::default()
-        };
-        f.save_view_preferences(id, update).await.unwrap();
-    };
-    for first in ["movies", "tv"] {
-        save(first).await;
-        let prefs = reader.view_preferences(id).await.unwrap().unwrap();
-        assert_eq!(prefs.ordered_views.as_ref().unwrap(), &[first]);
-        assert!(prefs.my_media_excludes.is_none());
-    }
-
-    f.delete_user(id).await.unwrap();
-    assert!(reader.view_preferences(id).await.unwrap().is_none());
-}

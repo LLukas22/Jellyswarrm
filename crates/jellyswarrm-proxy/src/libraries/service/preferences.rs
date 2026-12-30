@@ -5,9 +5,9 @@ use sqlx::types::Json;
 
 use crate::protocol::models::User;
 
-use super::{epochs, UserAuthorizationService, UserId, ViewPreferences};
+use super::{epochs, UserId, ViewPreferences, VirtualLibraryService};
 
-impl UserAuthorizationService {
+impl VirtualLibraryService {
     pub(crate) async fn personalize_profile(
         &self,
         user_id: &UserId,
@@ -23,8 +23,7 @@ impl UserAuthorizationService {
         &self,
         user_id: &UserId,
     ) -> Result<Option<Arc<ViewPreferences>>, sqlx::Error> {
-        self.caches
-            .view_preferences
+        self.view_preferences
             .get_or_load(user_id.clone(), async {
                 sqlx::query_as(
                     "SELECT ordered_views, my_media_excludes

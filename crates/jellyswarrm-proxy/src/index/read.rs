@@ -419,7 +419,11 @@ pub(crate) async fn get_user_views(
     let Some(user) = request.context.user() else {
         return get_catalog(state, request).await;
     };
-    let Some(preferences) = state.user_authorization.view_preferences(&user.id).await? else {
+    let Some(preferences) = state
+        .virtual_library_service
+        .view_preferences(&user.id)
+        .await?
+    else {
         return get_catalog(state, request).await;
     };
     let pagination = request.catalog_query().pagination;

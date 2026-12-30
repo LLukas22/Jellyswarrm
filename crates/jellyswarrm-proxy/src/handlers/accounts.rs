@@ -109,7 +109,7 @@ async fn caller_profile(
     profile.policy.is_administrator = false;
     profile.server_id = state.config.read().await.server_id;
     state
-        .user_authorization
+        .virtual_library_service
         .personalize_profile(&user.id, &mut profile)
         .await?;
     Ok(Json(profile))
@@ -160,7 +160,7 @@ pub(crate) async fn update_configuration(
     };
     if response.status().is_success() {
         state
-            .user_authorization
+            .virtual_library_service
             .save_view_preferences(&user_id, preferences)
             .await?;
     }
@@ -364,7 +364,7 @@ pub(crate) async fn present_login(
     token: String,
 ) -> Result<AuthenticateResponse, ApplicationError> {
     state
-        .user_authorization
+        .virtual_library_service
         .personalize_profile(&user.id, &mut response.user)
         .await?;
     let server_id = state.config.read().await.server_id;

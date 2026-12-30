@@ -11,9 +11,11 @@ use sqlx::{Sqlite, SqlitePool, Transaction};
 use tracing::debug;
 use uuid::Uuid;
 
-use crate::persistence::epochs::EpochCache;
+use super::view_preferences::ViewPreferences;
 use crate::{
+    domain::user_id::UserId,
     media::storage::{Copies, MappedMember, MediaStorageService},
+    persistence::epochs::{self, EpochCache},
     servers::storage::ServerStorageService,
 };
 use jellyswarrm_media::ServerId;
@@ -39,10 +41,9 @@ pub(crate) fn automatic_library_key(kind: &str, name: &str) -> String {
     )
 }
 
-const LIBRARY_DOMAINS: &[&crate::persistence::epochs::Epoch] = &[
-    &crate::persistence::epochs::LIBRARIES,
-    &crate::persistence::epochs::SERVERS,
-];
+const LIBRARY_DOMAINS: &[&epochs::Epoch] = &[&epochs::LIBRARIES, &epochs::SERVERS];
+// Deleting an account cascades to its preferences.
+const PREFERENCE_DOMAINS: &[&epochs::Epoch] = &[&epochs::VIEW_PREFERENCES, &epochs::AUTH];
 
 type ResolutionKey = (String, Option<VirtualLibraryAccessScope>);
 
@@ -59,12 +60,14 @@ pub(crate) struct VirtualLibraryService {
     index: EpochCache<(), Arc<LibraryIndex>>,
     /// By user. Every request needs them.
     limits: EpochCache<String, Arc<super::models::LibraryLimits>>,
+    view_preferences: EpochCache<UserId, Option<Arc<ViewPreferences>>>,
 }
 
 mod access;
 pub(crate) use access::LimitsByServer;
 mod discovery;
 mod membership;
+mod preferences;
 mod resolution;
 pub(crate) use membership::LibraryIndex;
 
@@ -85,6 +88,11 @@ impl VirtualLibraryService {
                 std::time::Duration::from_secs(30 * 60),
             ),
             index: EpochCache::new(LIBRARY_DOMAINS, 1, std::time::Duration::from_secs(3600)),
+            view_preferences: EpochCache::new(
+                PREFERENCE_DOMAINS,
+                10_000,
+                std::time::Duration::from_secs(30 * 60),
+            ),
             limits: EpochCache::new(
                 LIBRARY_DOMAINS,
                 10_000,

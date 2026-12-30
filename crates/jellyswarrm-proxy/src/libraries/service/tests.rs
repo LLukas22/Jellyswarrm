@@ -843,3 +843,30 @@ async fn limits_hide_members_of_a_group_and_skip_libraries_that_are_gone() {
     f.service.set_library_limits("dave", &limits).await.unwrap();
     assert_eq!(servers().await, [one]);
 }
+
+#[tokio::test]
+async fn view_preferences_refresh_on_save_and_account_deletion() {
+    let f = Fixture::new(&[]).await;
+    let users = crate::auth::UserAuthorizationService::new(f.pool.clone());
+    let user = users.create_user("local", &"before".into()).await.unwrap();
+    let id = &user.id;
+    let reader = f.reloaded_service();
+    assert!(reader.view_preferences(id).await.unwrap().is_none());
+
+    let save = async |order: &str| {
+        let update = ViewPreferences {
+            ordered_views: Some(vec![order.into()]),
+            ..Default::default()
+        };
+        f.service.save_view_preferences(id, update).await.unwrap();
+    };
+    for first in ["movies", "tv"] {
+        save(first).await;
+        let prefs = reader.view_preferences(id).await.unwrap().unwrap();
+        assert_eq!(prefs.ordered_views.as_ref().unwrap(), &[first]);
+        assert!(prefs.my_media_excludes.is_none());
+    }
+
+    users.delete_user(id).await.unwrap();
+    assert!(reader.view_preferences(id).await.unwrap().is_none());
+}
