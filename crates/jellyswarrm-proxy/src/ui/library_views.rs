@@ -297,7 +297,13 @@ impl LibraryViews {
                     .collect();
                 self.services
                     .virtual_library_service
-                    .record_viewer_libraries(user, server.id, generation, true, &observed)
+                    .record_viewer_libraries(
+                        user,
+                        server.id,
+                        generation,
+                        crate::libraries::service::Inventory::Complete,
+                        &observed,
+                    )
                     .await
                     .map_err(|_| ViewError::Storage)?;
                 *local = Some(

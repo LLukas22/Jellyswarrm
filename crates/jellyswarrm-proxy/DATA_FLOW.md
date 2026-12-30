@@ -7,10 +7,19 @@ Most browsing therefore needs no request to a Jellyfin server.
 Jellyfin owns the media files, playback and media edits. Jellyswarrm saves each
 viewer's library order and My Media exclusions using the IDs of the combined
 libraries. All devices on an account share the cached preferences. Saving them
-invalidates the cache so the next read sees the change. The proxy applies the
-preferences after each backend checks visibility and before pagination.
-`IncludeHidden=true` includes hidden libraries for editing. On an existing
-installation, save Home settings again to set the combined order and visibility.
+invalidates the cache so the next read sees the change.
+
+Until the viewer saves My Media exclusions, each backend decides which libraries
+to show on Home. Saving only the order keeps that behavior. Once the viewer saves
+an exclusion list, even an empty one, Jellyswarrm asks for all permitted libraries,
+applies the administrator's limits, then orders and filters the combined views
+before paging. `IncludeHidden=true` lets the viewer edit hidden entries. The
+backends keep their own Home settings.
+
+When a default Home listing omits a known library, Jellyswarrm checks again
+with hidden libraries included before removing its route. The first listing
+also checks for missing assignments and allowed libraries. If the check fails,
+Home still works and existing routes stay until a complete refresh.
 
 For the modules named here, see [ARCHITECTURE.md](ARCHITECTURE.md).
 

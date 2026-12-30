@@ -31,6 +31,7 @@ use crate::{
     protocol::{
         authorization::Authorization,
         body::{payload_from_request, set_json_body},
+        caller::JellyfinAuthorization,
         models::{
             AuthenticateRequest, AuthenticateResponse, ChangePasswordRequest, PublicUser,
             SyncPlayUserAccessType, User,
@@ -91,7 +92,7 @@ pub(crate) async fn user_by_id(
     let target = input.resolve_target(&state).await?;
     let user = input.context.user().ok_or_else(unauthenticated)?;
     target.session().ok_or_else(unauthenticated)?;
-    normalize_user_path(&mut input.http, &user.id);
+    normalize_user_path(&mut input.http, &user.id, input.context.authorization());
     caller_profile(&state, &input, &target).await
 }
 
@@ -115,9 +116,18 @@ async fn caller_profile(
     Ok(Json(profile))
 }
 
-fn normalize_user_path(request: &mut reqwest::Request, user_id: &str) {
-    request.url_mut().set_path(&format!("/Users/{user_id}"));
-    request.url_mut().set_query(None);
+fn normalize_user_path(
+    request: &mut reqwest::Request,
+    user_id: &str,
+    auth: Option<&JellyfinAuthorization>,
+) {
+    let url = request.url_mut();
+    url.set_path(&format!("/Users/{user_id}"));
+    url.set_query(None);
+    // Keep only the selected credential for the target-bound translation.
+    if let Some(JellyfinAuthorization::ApiKey(token)) = auth {
+        url.query_pairs_mut().append_pair("api_key", token);
+    }
 }
 
 /// Keep cross-server view preferences local. Other settings still belong to Jellyfin.
@@ -151,7 +161,7 @@ pub(crate) async fn update_configuration(
     } else {
         let target = input.resolve_target(&state).await?;
         let mut profile = reqwest::Request::new(Method::GET, url.clone());
-        normalize_user_path(&mut profile, &user.id);
+        normalize_user_path(&mut profile, &user.id, input.context.authorization());
         let profile = state.translation.to_backend(&target, &profile).await?;
         let profile = execute_json_request(&state.reqwest_client, profile).await?;
         ViewPreferences::preserve_upstream(&mut configuration, profile);
@@ -661,7 +671,8 @@ mod tests {
             "x-emby-token",
             hyper::header::HeaderValue::from_static("virtual"),
         );
-        normalize_user_path(&mut request, "caller");
+        let auth = super::JellyfinAuthorization::from_headers_url(request.headers(), request.url());
+        normalize_user_path(&mut request, "caller", auth.as_ref());
         assert_eq!(request.url().path(), "/Users/caller");
         assert_eq!(request.url().query(), None);
         // Credentials stay untouched until the single target-bound build.

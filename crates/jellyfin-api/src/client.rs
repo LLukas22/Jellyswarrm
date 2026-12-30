@@ -300,10 +300,10 @@ impl JellyfinClient {
         &self,
         user_id: Option<&str>,
     ) -> Result<Vec<crate::models::MediaFolder>, Error> {
-        let path = if let Some(uid) = user_id {
-            format!("Users/{}/Views", uid)
-        } else {
-            "Library/MediaFolders".to_string()
+        // Discovery needs every accessible library, even those hidden on Home.
+        let (path, separator) = match user_id {
+            Some(uid) => (format!("Users/{uid}/Views?IncludeHidden=true"), '&'),
+            None => ("Library/MediaFolders".to_string(), '?'),
         };
 
         const PAGE_SIZE: usize = 100;
@@ -316,7 +316,7 @@ impl JellyfinClient {
             let page_path = if user_id.is_some() && start_index == 0 {
                 path.clone()
             } else {
-                format!("{path}?StartIndex={start_index}&Limit={PAGE_SIZE}")
+                format!("{path}{separator}StartIndex={start_index}&Limit={PAGE_SIZE}")
             };
             let response: MediaFoldersResponse =
                 self.request(reqwest::Method::GET, &page_path, None).await?;
@@ -684,10 +684,10 @@ mod tests {
                 .len(),
             1
         );
-        assert!(server.received_requests().await.unwrap()[0]
-            .url
-            .query()
-            .is_none());
+        assert_eq!(
+            server.received_requests().await.unwrap()[0].url.query(),
+            Some("IncludeHidden=true")
+        );
     }
 
     #[tokio::test]
@@ -700,6 +700,7 @@ mod tests {
                 "TotalRecordCount": 25
             }))).with_priority(10).expect(1).mount(&server).await;
         Mock::given(method("GET")).and(path("/Users/user-id/Views"))
+            .and(query_param("IncludeHidden", "true"))
             .and(query_param("StartIndex", "20")).and(query_param("Limit", "100"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "Items": (20..25).map(|id| json!({"Id":format!("library-{id}"),"Name":"Movies"})).collect::<Vec<_>>(),

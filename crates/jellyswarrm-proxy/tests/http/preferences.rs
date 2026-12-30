@@ -72,6 +72,7 @@ async fn home_preferences_contract(scenario: Scenario) {
                "Type": "CollectionFolder", "CollectionType": kind})
     };
     let movies = library(1, "Movies", "movies");
+    let movies_id = movies["Id"].as_str().unwrap().to_owned();
     let playlists = library(2, "Playlists", "playlists");
     let shows = library(3, "TV", "tvshows");
     let movies_archive = library(4, "Movies_Archive", "movies");
@@ -81,15 +82,17 @@ async fn home_preferences_contract(scenario: Scenario) {
         tv_archive,
         library(7, "Upstream hidden", "boxsets"),
     ];
+    let second_tv = library(6, "TV", "tvshows");
     if scenario.merged() {
-        // The saved order must work for a virtual library with two members.
-        archive.push(library(6, "TV", "tvshows"));
+        archive.push(second_tv.clone());
     }
+    let servers = f.state.server_storage.list_servers().await.unwrap();
     for (upstream, items) in f
         .upstreams
         .iter()
         .zip([vec![movies, playlists, shows], archive])
     {
+        let second_tv = second_tv.clone();
         Mock::given(method("GET"))
             .and(path_regex("(?i)/(UserViews|Users/[^/]+/Views)$"))
             .respond_with(move |request: &wiremock::Request| {
@@ -98,7 +101,10 @@ async fn home_preferences_contract(scenario: Scenario) {
                 });
                 let items: Vec<_> = items
                     .iter()
-                    .filter(|item| include_hidden || item["Name"] != "Upstream hidden")
+                    .filter(|item| {
+                        include_hidden
+                            || (item["Name"] != "Upstream hidden" && item["Id"] != second_tv["Id"])
+                    })
                     .collect();
                 ResponseTemplate::new(200).set_body_json(
                     json!({"TotalRecordCount": items.len(), "StartIndex": 0, "Items": items}),
@@ -134,7 +140,18 @@ async fn home_preferences_contract(scenario: Scenario) {
             .unwrap()
             .to_owned()
     };
+    let view_ids = |value: &Value| {
+        value["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["Id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+
     let ids = ["TV", "Movies", "TV_Archive", "Movies_Archive", "Playlists"].map(id_for);
+    let upstream_hidden = id_for("Upstream hidden");
+    assert!(!view_ids(&read_views("/UserViews").await).contains(&upstream_hidden));
 
     let get = reqwest::Method::GET;
     let post = reqwest::Method::POST;
@@ -160,6 +177,35 @@ async fn home_preferences_contract(scenario: Scenario) {
         .await;
 
     let configuration = format!("/Users/{}/Configuration", f.user.id);
+    // Order alone leaves the backend's My Media exclusions in force.
+    f.request(post.clone(), &configuration, &f.user, "web")
+        .json(&json!({"OrderedViews":ids}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(view_ids(&read_views("/UserViews").await), ids);
+
+    if scenario.merged() {
+        // Reopening the editor after a normal Home read must still resolve both TV sources.
+        use crate::libraries::service::{VirtualLibraryAccessScope, VirtualLibraryResolution};
+        let editor = read_views("/UserViews?includeHidden=true").await;
+        assert_eq!(editor["Items"][0]["Id"], ids[0]);
+        let scope = VirtualLibraryAccessScope::new(&f.user.id, servers.iter().map(|s| s.id));
+        let tv = f
+            .state
+            .virtual_library_service
+            .resolve(&ids[0], Some(&scope))
+            .await
+            .unwrap();
+        assert!(
+            matches!(tv, VirtualLibraryResolution::Resolved(group) if group.members.len() == 2)
+        );
+    }
+
+    // Once saved here, only the proxy's exclusions apply to the combined list.
+    let visible = [&ids[..4], std::slice::from_ref(&upstream_hidden)].concat();
     let save = f
         .request(post.clone(), &configuration, &f.user, "web")
         .json(&json!({"OrderedViews":ids, "MyMediaExcludes":[ids[4]],
@@ -185,30 +231,22 @@ async fn home_preferences_contract(scenario: Scenario) {
         assert_eq!(viewer["Configuration"]["RememberAudioSelections"], false);
     }
 
-    let view_ids = |value: &Value| {
-        value["Items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|item| item["Id"].as_str().unwrap().to_owned())
-            .collect::<Vec<_>>()
-    };
     for path in [
         "/UserViews?IncludeHidden=false".to_owned(),
         format!("/Users/{}/Views", f.user.id),
     ] {
-        let visible = read_views(&path).await;
-        assert_eq!(view_ids(&visible), &ids[..4]);
-        assert_eq!(visible["TotalRecordCount"], 4);
+        let home = read_views(&path).await;
+        assert_eq!(view_ids(&home), visible);
+        assert_eq!(home["TotalRecordCount"], visible.len());
     }
-    let all = read_views("/UserViews?includeHidden=true").await;
+    let all = [&ids[..], &[upstream_hidden]].concat();
     assert_eq!(
-        view_ids(&all),
-        [&ids[..], &[id_for("Upstream hidden")]].concat()
+        view_ids(&read_views("/UserViews?includeHidden=true").await),
+        all
     );
     let page = read_views("/UserViews?StartIndex=2&Limit=1").await;
     assert_eq!(view_ids(&page), &ids[2..3]);
-    assert_eq!(page["TotalRecordCount"], 4);
+    assert_eq!(page["TotalRecordCount"], visible.len());
     assert_eq!(page["StartIndex"], 2);
 
     for (index, upstream) in f.upstreams.iter().enumerate() {
@@ -264,7 +302,7 @@ async fn home_preferences_contract(scenario: Scenario) {
             .await
             .unwrap()
     };
-    assert_eq!(view_ids(&tv_views().await), &ids[..4]);
+    assert_eq!(view_ids(&tv_views().await), visible);
 
     let save = f
         .request(post.clone(), "/Users/Configuration", &f.user, "web")
@@ -273,10 +311,10 @@ async fn home_preferences_contract(scenario: Scenario) {
         .await
         .unwrap();
     assert_eq!(save.status(), StatusCode::NO_CONTENT);
-    assert_eq!(view_ids(&read_views("/UserViews").await), ids);
+    assert_eq!(view_ids(&read_views("/UserViews").await), all);
 
     // The already signed-in TV must see the web save on its very next request.
-    assert_eq!(view_ids(&tv_views().await), ids);
+    assert_eq!(view_ids(&tv_views().await), all);
 
     let denied = f
         .request(post, &configuration, &f.other, "other")
@@ -285,5 +323,53 @@ async fn home_preferences_contract(scenario: Scenario) {
         .await
         .unwrap();
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
-    assert_eq!(view_ids(&read_views("/UserViews").await), ids);
+    assert_eq!(view_ids(&read_views("/UserViews").await), all);
+
+    // Neither saved visibility nor editing can override an administrator's limits.
+    let limits = servers
+        .iter()
+        .map(|s| (s.id, Some([movies_id.clone()].into())))
+        .collect();
+    f.state
+        .virtual_library_service
+        .set_library_limits(&f.user.id, &limits)
+        .await
+        .unwrap();
+    for path in ["/UserViews", "/UserViews?IncludeHidden=true"] {
+        assert_eq!(view_ids(&read_views(path).await), &ids[1..2]);
+    }
+}
+
+#[tokio::test]
+async fn mixed_home_save_keeps_query_auth_for_the_backend_profile() {
+    let f = Fixture::new().await;
+    f.healthy().await;
+    let backend = &f.upstreams[0];
+    Mock::given(method("GET"))
+        .and(path("/Users/backend-user-0"))
+        .and(query_param("api_key", "backend-token-0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "Configuration":{"MyMediaExcludes":["backend-hidden"]}
+        })))
+        .expect(1)
+        .mount(backend)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/Users/backend-user-0/Configuration"))
+        .and(query_param("api_key", "backend-token-0"))
+        .and(body_json(
+            json!({"MyMediaExcludes":["backend-hidden"],"RememberAudioSelections":true}),
+        ))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(backend)
+        .await;
+    let response = reqwest::Client::new()
+        .post(format!("{}/Users/{}/Configuration", f.url, f.user.id))
+        .query(&[("api_key", &f.user.fixture_token)])
+        .json(&json!({"MyMediaExcludes":[], "RememberAudioSelections":true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
 }

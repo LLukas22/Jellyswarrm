@@ -684,7 +684,7 @@ async fn management_library_views_share_reads_and_recheck_mapping_access() {
         .expect(2)
         .mount(upstream)
         .await;
-    Mock::given(path("/Users/backend/Views")).respond_with(ResponseTemplate::new(200).set_body_json(json!({
+    Mock::given(path("/Users/backend/Views")).and(query_param("IncludeHidden", "true")).respond_with(ResponseTemplate::new(200).set_body_json(json!({
         "Items":[{"Id":"movies","Name":"My Films","CollectionType":"movies"},{"Id":"lists","Name":"Playlists","CollectionType":"playlists"}],"TotalRecordCount":2
     }))).expect(1).mount(upstream).await;
     for (limit, offset) in [("1", None), ("20", Some("0"))] {

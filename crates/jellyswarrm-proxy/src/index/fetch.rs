@@ -29,7 +29,7 @@ use crate::{
         scan::{self, Pages, PartialReason, Scan},
         Found,
     },
-    libraries::service::DiscoveredLibrary,
+    libraries::service::{DiscoveredLibrary, Inventory, InventoryUpdate},
     protocol::{
         caller::JellyfinAuthorization,
         url::{query_values, replace_path_id, rewrite_query},
@@ -503,20 +503,47 @@ async fn fetch_library_inventory(
     let CatalogFetchTarget {
         session, server, ..
     } = &source.target;
-    let found = discovered_libraries(server.id, &response);
     if let Some(generation) = generation {
-        // A folder without a usable name was skipped by discovery.
-        // Its absence from the list cannot justify removing a route.
-        let folders = response
-            .items()
-            .iter()
-            .filter(|item| is_library_folder(item));
-        let complete = unfiltered && folders.count() == found.len();
-        libraries
-            .record_viewer_libraries(&session.user_id, server.id, generation, complete, &found)
-            .await?;
+        let record = async |items: &ItemsResponseVariants, kind: Inventory| {
+            let found = discovered_libraries(server.id, items);
+            // A folder without a usable name was skipped by discovery.
+            let folders = items.items().iter().filter(|item| is_library_folder(item));
+            let kind = if unfiltered && folders.count() == found.len() {
+                kind
+            } else {
+                Inventory::Filtered
+            };
+            libraries
+                .record_viewer_libraries(&session.user_id, server.id, generation, kind, &found)
+                .await
+        };
+        let kind = if query_values(source.request.url(), "IncludeHidden")
+            .any(|v| v.eq_ignore_ascii_case("true"))
+        {
+            Inventory::Complete
+        } else {
+            Inventory::Home
+        };
+        if record(&response, kind).await? == InventoryUpdate::CheckHidden {
+            source
+                .request
+                .url_mut()
+                .query_pairs_mut()
+                .append_pair("IncludeHidden", "true");
+            // A failed confirmation cannot invalidate either the Home response
+            // or the routes missing from it.
+            match source.scan_items(Pages::Unpaged).await {
+                Ok(all) => record(&all, Inventory::Complete).await?,
+                Err(_) => record(&response, Inventory::Filtered).await?,
+            };
+        }
     } else {
-        track_libraries(&source.state, server, &found).await;
+        track_libraries(
+            &source.state,
+            server,
+            &discovered_libraries(server.id, &response),
+        )
+        .await;
     }
     Ok(response)
 }

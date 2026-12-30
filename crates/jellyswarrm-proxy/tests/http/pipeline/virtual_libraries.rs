@@ -119,6 +119,64 @@ async fn configured_and_automatic_libraries_survive_batch_lookup() {
 }
 
 #[tokio::test]
+async fn home_first_keeps_hidden_assignments_and_allowed_libraries_for_editing() {
+    use crate::libraries::service::{
+        DiscoveredLibrary, VirtualLibraryAccessScope, VirtualLibraryResolution,
+    };
+    let f = Fixture::new().await;
+    f.healthy().await;
+    let servers = f.state.server_storage.list_servers().await.unwrap();
+    let libraries = &f.state.virtual_library_service;
+    let group = libraries.create_group("My Movies").await.unwrap();
+    libraries
+        .add_member(
+            &group.virtual_id,
+            servers[0].id,
+            LIBRARY,
+            "Movies",
+            "movies",
+        )
+        .await
+        .unwrap();
+    let allowed = servers[1].id;
+    libraries
+        .track_discovered_libraries(&[DiscoveredLibrary {
+            server_id: allowed,
+            original_library_id: LIBRARY.into(),
+            name: "Movies".into(),
+            collection_type: "movies".into(),
+        }])
+        .await
+        .unwrap();
+    let limits = [(allowed, Some([LIBRARY.to_owned()].into()))].into();
+    libraries
+        .set_library_limits(&f.user.id, &limits)
+        .await
+        .unwrap();
+    for upstream in &f.upstreams {
+        Mock::given(path("/UserViews"))
+            .and(wiremock::matchers::query_param("IncludeHidden", "true"))
+            .respond_with(list(vec![library("movies")]))
+            .mount(upstream)
+            .await;
+        Mock::given(path("/UserViews"))
+            .respond_with(list(vec![]))
+            .with_priority(10)
+            .mount(upstream)
+            .await;
+    }
+    assert_eq!(catalog(&f, "/UserViews").await["TotalRecordCount"], 0);
+    let scope = VirtualLibraryAccessScope::new(&f.user.id, servers.iter().map(|s| s.id));
+    let assigned = libraries
+        .resolve(&group.virtual_id, Some(&scope))
+        .await
+        .unwrap();
+    let editor = catalog(&f, "/UserViews?IncludeHidden=true").await;
+    assert_eq!(editor["TotalRecordCount"], 2, "{editor}");
+    assert!(matches!(assigned, VirtualLibraryResolution::Resolved(g) if g.members.len() == 1));
+}
+
+#[tokio::test]
 async fn configured_detail_uses_visible_member_and_falls_back_before_discovery() {
     for (discover_first, status) in [
         (true, 404),

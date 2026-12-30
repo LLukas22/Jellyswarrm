@@ -245,7 +245,7 @@ async fn filtered_views_add_routes_and_incomplete_metadata_preserves_them() {
     let first = views("/UserViews", library_items(1)).await;
     let original = first["Items"][0]["Id"].as_str().unwrap();
     let filtered = views(
-        "/UserViews?SearchTerm=1",
+        "/UserViews?IncludeHidden=true&SearchTerm=1",
         vec![library_items(2).pop().unwrap()],
     )
     .await;
@@ -254,6 +254,36 @@ async fn filtered_views_add_routes_and_incomplete_metadata_preserves_them() {
     assert_ne!(original, added);
     check_routes(original).await;
     check_routes(added).await;
+    // A failed confirmation must preserve both the successful Home response
+    // and the routes of the libraries missing from it.
+    for upstream in &upstreams {
+        upstream.reset().await;
+        Mock::given(path("/UserViews"))
+            .and(query_param("IncludeHidden", "true"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(upstream)
+            .await;
+        Mock::given(path("/UserViews"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "Items":library_items(1), "TotalRecordCount":1, "StartIndex":0
+            })))
+            .with_priority(10)
+            .mount(upstream)
+            .await;
+    }
+    let home = get_catalog(
+        &state,
+        request("/UserViews?EnableUserData=false", &sessions),
+    )
+    .await
+    .unwrap();
+    assert_eq!(home["Items"][0]["Id"], original);
+    check_routes(added).await;
+    for upstream in &upstreams {
+        upstream.verify().await;
+    }
+
     let mut incomplete = library_items(2);
     incomplete[1]
         .as_object_mut()
@@ -261,7 +291,11 @@ async fn filtered_views_add_routes_and_incomplete_metadata_preserves_them() {
         .remove("CollectionType");
     views("/UserViews?EnableImages=false", incomplete).await;
     check_routes(added).await;
-    views("/UserViews?EnableImageTypes=Primary", library_items(1)).await;
+    views(
+        "/UserViews?IncludeHidden=true&EnableImageTypes=Primary",
+        library_items(1),
+    )
+    .await;
     assert!(matches!(
         state
             .virtual_library_service

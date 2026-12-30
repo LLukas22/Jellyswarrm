@@ -431,7 +431,14 @@ pub(crate) async fn get_user_views(
     let include_hidden = query_values(url, "IncludeHidden")
         .next()
         .is_some_and(|value| value.eq_ignore_ascii_case("true"));
-    remove_query(url, &["StartIndex", "Limit"]);
+    // An explicit exclusion list, even an empty one, replaces Jellyfin's Home
+    // filter. Ask for all permitted views before applying the viewer's choice.
+    if preferences.my_media_excludes.is_some() {
+        remove_query(url, &["StartIndex", "Limit", "IncludeHidden"]);
+        url.query_pairs_mut().append_pair("IncludeHidden", "true");
+    } else {
+        remove_query(url, &["StartIndex", "Limit"]);
+    }
     let mut result = get_catalog(state, request).await?.into_json()?;
     let items = match &mut result {
         Value::Array(items) => Some(items),

@@ -66,6 +66,7 @@ pub(crate) struct VirtualLibraryService {
 mod access;
 pub(crate) use access::LimitsByServer;
 mod discovery;
+pub(crate) use discovery::{Inventory, InventoryUpdate};
 mod membership;
 mod preferences;
 mod resolution;
