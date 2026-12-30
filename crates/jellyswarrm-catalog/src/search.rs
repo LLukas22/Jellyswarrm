@@ -342,6 +342,11 @@ impl SearchRequest {
                     continue;
                 }
                 "mediatypes" if !directory => {}
+                // An inventory without it can list collections in place of movies.
+                "collapseboxsetitems" if !directory && value.eq_ignore_ascii_case("false") => {
+                    params.append_pair(&key, "false");
+                    continue;
+                }
                 "enableimagetypes" => {
                     image_types.extend(value.split(',').map(|s| s.trim().to_ascii_lowercase()));
                     continue;

@@ -655,18 +655,23 @@ impl Sync {
                     *request.timeout_mut() = Some(timeout);
                     request
                 };
-                match copy.filter(|_| counts_rows(request().url())) {
-                    Some(copy) if self.count(request()).await? == copy.data.len() => Look {
-                        copy: None,
-                        restored: false,
-                        current: None,
-                        track,
-                        requests: 1,
-                    },
-                    _ => self.read(request(), track).await?,
+                match copy {
+                    Some(copy)
+                        if counts_rows(request().url())
+                            && self.count(request()).await? == copy.data.len() =>
+                    {
+                        Look {
+                            copy: None,
+                            restored: false,
+                            current: None,
+                            track,
+                            requests: 1,
+                        }
+                    }
+                    copy => self.read(request(), copy, track).await?,
                 }
             }
-            (Source::Own, _) => {
+            (Source::Own, copy) => {
                 let query = [
                     ("Recursive", "true"),
                     ("IncludeItemTypes", PRIVATE_TYPES),
@@ -675,7 +680,7 @@ impl Sync {
                 ];
                 let mut request = get(&reader.session(), &self.backend.server, "Items", &query);
                 *request.timeout_mut() = Some(patient_timeout(&self.state).await);
-                self.read(request, track).await?
+                self.read(request, copy, track).await?
             }
         };
         if let Some((reach, restored)) = restored {
@@ -735,15 +740,33 @@ impl Sync {
         Err(ApplicationError::Conflict("the reader has another access"))
     }
 
+    /// Read a short list from start to end, and compare it with the copy so far.
     async fn read(
         &self,
         request: reqwest::Request,
+        before: Option<Arc<SourceCopy>>,
         track: Track,
     ) -> Result<Look, ApplicationError> {
         let batch = ScanBatch::read(&self.state, &self.backend.server, request).await?;
         let requests = batch.requests;
+        let as_of = batch.as_of;
+        let (copy, is_same) = blocking(move || {
+            let copy = batch.finish(None);
+            let is_same = before.is_some_and(|before| before.data.is_same(&copy.data));
+            (copy, is_same)
+        })
+        .await?;
+        if is_same {
+            return Ok(Look {
+                copy: None,
+                restored: false,
+                current: Some(as_of),
+                track,
+                requests,
+            });
+        }
         Ok(Look {
-            copy: Some(blocking(move || batch.finish(None)).await?),
+            copy: Some(copy),
             restored: false,
             current: None,
             track: Track {

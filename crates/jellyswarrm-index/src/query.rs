@@ -72,7 +72,17 @@ impl Resolved {
 
     /// The same for everybody who gets this listing from the same copies.
     pub fn identity(&self) -> impl std::fmt::Debug + '_ {
-        (self.audience, self.everything, &*self.question)
+        let Question {
+            scope,
+            kinds,
+            excluded,
+            media,
+            // Copies that make a difference here are not resolved.
+            may_group: _,
+            fields,
+        } = &*self.question;
+        let listed = (scope, kinds, excluded, media, fields);
+        (self.audience, self.everything, listed)
     }
 
     pub fn select(&self) -> Answer {

@@ -157,6 +157,7 @@ nothing unless it hears of a change. Permissions are the exception.
 | Libraries added, renamed or removed | Ask for the list of libraries again, and read the new ones. |
 | Permissions | Ask for them again and stop using the user's old listings. Jellyfin before 12.1 does not announce this, so the proxy checks regularly while the server is in use. |
 | People, artists, genres, studios, years | Never announced. Checked after a library changed, at most every 30 minutes. Years are read again instead, because Jellyfin does not tell how many there are. |
+| Playlists, channels | Read again as a whole with every look at the libraries. As with years, listings stay as they are if nothing is different. |
 | A change made through the proxy | That account's next read waits up to three seconds for it. If it does not arrive, the read goes to the server. |
 | Connection lost | Check regularly while the server is in use, and once when it is back, also which libraries there are. |
 | Restart | Load the shared copies from disk and ask only for changes. |
