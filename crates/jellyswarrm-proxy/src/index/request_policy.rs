@@ -262,6 +262,8 @@ fn authoritative_inventory_types(query: &CatalogQuery) -> BTreeSet<MediaKind> {
             recursive = value.eq_ignore_ascii_case("true");
         } else if key.eq_ignore_ascii_case("includeitemtypes") {
             typed = true;
+        } else if key.eq_ignore_ascii_case(UNGROUPED.0) {
+            return value.eq_ignore_ascii_case(UNGROUPED.1);
         }
         SAFE_KEYS.iter().any(|safe| key.eq_ignore_ascii_case(safe))
     });
@@ -501,6 +503,7 @@ mod tests {
     fn only_recursive_media_catalogs_are_authoritative_inventories() {
         for query in [
             "ParentId=library&Recursive=true&Limit=100",
+            "ParentId=library&Recursive=true&CollapseBoxSetItems=false",
             "ParentId=library&Recursive=true&IncludeItemTypes=Movie,Series,Season,Episode,Audio,MusicAlbum,MusicArtist",
         ] {
             let url = url::Url::parse(&format!("http://localhost/Items?{query}")).unwrap();
@@ -508,6 +511,7 @@ mod tests {
         }
 
         for query in [
+            "ParentId=library&Recursive=true&CollapseBoxSetItems=true",
             "ParentId=library&Recursive=true&IncludeItemTypes=Movie&Limit=100",
             "ParentId=library&Recursive=true&IncludeItemTypes=Series",
             "ParentId=library&Recursive=true&IncludeItemTypes=Season",

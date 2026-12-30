@@ -22,7 +22,7 @@ use axum::{
 use serde_json::{json, Value};
 use tokio::{sync::mpsc, task::JoinSet};
 
-use super::{socket::Event, Announcements, CopyState, Followed, TICK};
+use super::{socket::Event, Announcements, CopyState, Followed, Topic, TICK};
 use crate::{
     auth::service::{AuthorizationSession, LocalUser},
     config::{AppConfig, CatalogCacheSettings},
@@ -2794,6 +2794,97 @@ async fn nobody_is_served_before_the_servers_that_are_online_were_read() {
     for viewers in [[alice, &new], carol] {
         let served = indexer.admit(sessions(viewers), true).await;
         assert_eq!(served.unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn looking_at_playlists_that_did_not_change_changes_nothing() {
+    let settings = CatalogCacheSettings {
+        fresh_for: Duration::from_millis(300),
+        ..CatalogCacheSettings::default()
+    };
+    let playlist = |jellyfin: &mut Jellyfin| {
+        jellyfin.blocks_sockets = true;
+        jellyfin.save(MOVIES, 30, "Playlist", "Old", json!({"Owner": "alice"}));
+    };
+    let world = world_with(&[("alice", everything())], settings, playlist).await;
+    let playlists = "Items?Recursive=true&IncludeItemTypes=Playlist&SortBy=SortName";
+    eventually("an index", || {
+        let account = world.account("alice");
+        account.is_some_and(|account| account.has_items())
+    })
+    .await;
+    assert_eq!(names(&world.get("alice", playlists).await), ["Old"]);
+
+    let account = world.account("alice").unwrap();
+    let looks = || {
+        let requests = &world.jellyfin().requests;
+        let own = requests
+            .iter()
+            .filter(|r| r.contains("=Playlist%2CTvChannel&F"));
+        own.count()
+    };
+    let (before, looked) = (account.revision(Topic::Items), looks());
+    eventually("more looks", || looks() >= looked + 3).await;
+    assert_eq!(account.revision(Topic::Items), before);
+
+    let new = json!({"Owner": "alice"});
+    world.jellyfin().save(MOVIES, 31, "Playlist", "New", new);
+    eventually("a change", || account.revision(Topic::Items) > before).await;
+    assert_eq!(names(&world.get("alice", playlists).await), ["New", "Old"]);
+}
+
+#[tokio::test]
+async fn years_that_did_not_change_are_not_written_to_disk_again() {
+    let mut world = world(&[("alice", everything())]).await;
+    world.indexed().await;
+    world.saved(COPIES).await;
+    let written = |world: &World| {
+        let files = std::fs::read_dir(world.dir.path()).unwrap();
+        let files = files.map(|file| file.unwrap());
+        files
+            .map(|file| {
+                (
+                    file.file_name(),
+                    file.metadata().unwrap().modified().unwrap(),
+                )
+            })
+            .collect::<HashMap<_, _>>()
+    };
+    let before = written(&world);
+    world.restart(async |_| {}).await;
+    world.indexed().await;
+    eventually("the years", || {
+        let requests = &world.jellyfin().requests;
+        requests.iter().any(|request| request.contains(" /Years?"))
+    })
+    .await;
+    world.settled().await;
+    assert_eq!(written(&world), before);
+}
+
+#[tokio::test]
+async fn rows_of_the_web_client_that_name_their_grouping_come_from_the_index() {
+    let world = world(&[("alice", everything())]).await;
+    let favorite = json!({"Key": "10", "ItemId": id(10), "PlaybackPositionTicks": 0,
+        "PlayCount": 0, "IsFavorite": true, "Played": false});
+    let film = ("alice".into(), id(10));
+    world.jellyfin().watched.insert(film, favorite);
+    world.indexed().await;
+    let account = world.account("alice").unwrap();
+    account.watched(&world.state).await.unwrap();
+    world.settled().await;
+    world.take_requests();
+    let row = "Items?Recursive=true&IncludeItemTypes=Movie&Fields=PrimaryImageAspectRatio\
+        &CollapseBoxSetItems=false&EnableTotalRecordCount=false";
+    for (more, expected) in [
+        ("&SortBy=SeriesSortName,SortName&Filters=IsFavorite&ExcludeLocationTypes=Virtual&Limit=20", &["Film"][..]),
+        ("&SortBy=DatePlayed&SortOrder=Descending&Filters=IsResumable&Limit=5", &[]),
+        ("&SortBy=SortName", &["Film", "Hidden film"]),
+    ] {
+        let page = world.get("alice", &format!("{row}{more}")).await;
+        assert_eq!(names(&page), expected, "{more}");
+        assert_eq!(world.take_requests(), Vec::<String>::new(), "{more}");
     }
 }
 

@@ -440,6 +440,11 @@ impl LibraryCopy {
             .collect()
     }
 
+    /// Whether `other`, from the same store, holds the same in the same order.
+    pub fn is_same(&self, other: &Self) -> bool {
+        self.digest() == other.digest()
+    }
+
     /// Digest of everything the copy holds. Copies with another one differ, for
     /// as long as they exist.
     pub(super) fn digest(&self) -> u64 {
