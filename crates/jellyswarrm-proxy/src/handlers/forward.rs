@@ -373,6 +373,10 @@ async fn translate_response(
     }
     let server = prepared.target.server();
     let token = prepared.request.context.token();
+    // Grouped libraries are recognised by their backend IDs.
+    let backend_ancestors = (status.is_success()
+        && prepared.request.route.kind == RouteKind::Ancestors)
+        .then(|| value.clone());
     if shares {
         let translation = &state.translation;
         translation.playlist_users(&mut value, server).await?;
@@ -383,7 +387,13 @@ async fn translate_response(
         let sessions = &state.client_sessions;
         sessions.cache_media_response(token, &value).await;
     }
-    if translated.modified || shares {
+    let mut modified = translated.modified || shares;
+    // After the session cache, which needs the IDs of the backend's own items.
+    if let Some(backend) = backend_ancestors {
+        let scope = prepared.request.context.access_scope();
+        modified |= index::publish_ancestors(state, server.id, scope, &backend, &mut value).await?;
+    }
+    if modified {
         let json = serde_json::to_vec(&value).map_err(ApplicationError::Serialization)?;
         let length = HeaderValue::from(json.len());
         response

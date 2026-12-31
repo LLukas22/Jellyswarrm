@@ -1425,3 +1425,110 @@ async fn kodi_library_union_shows_only_virtual_libraries() {
     let modern = catalog(&f, &format!("/Items?userId={}", f.user.id)).await;
     assert_eq!(ids(&modern), vec![group], "Items?userId: {modern}");
 }
+
+/// jellyfin-kodi (`find_library`) assigns an item to a synced library by the
+/// first ancestor whose ID is one of `/Users/{id}/Views`. Returns those view
+/// IDs and the Ancestors route of a movie on the first server.
+async fn kodi_ancestors(f: &Fixture) -> (Vec<String>, String) {
+    use wiremock::matchers::path_regex;
+    for (i, upstream) in f.upstreams.iter().enumerate() {
+        Mock::given(path_regex("^/Users/[^/]+/Views$"))
+            .respond_with(list(vec![library("movies")]))
+            .mount(upstream)
+            .await;
+        let movies = if i == 0 {
+            vec![json!({"Id":"movie","Type":"Movie","Name":"Film","ParentId":"folder"})]
+        } else {
+            vec![]
+        };
+        Mock::given(path("/Items"))
+            .respond_with(list(movies))
+            .mount(upstream)
+            .await;
+    }
+    Mock::given(path("/Items/movie/Ancestors"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"Id":"folder","Type":"Folder","Name":"Movies","ParentId":LIBRARY},
+            library("movies"),
+            {"Id":"root","Type":"AggregateFolder","Name":"Media Folders"}
+        ])))
+        .expect(1)
+        .mount(&f.upstreams[0])
+        .await;
+    let views = catalog(f, &format!("/Users/{}/Views", f.user.id)).await;
+    let views = views["Items"].as_array().unwrap().iter();
+    let views = views
+        .map(|v| v["Id"].as_str().unwrap().to_string())
+        .collect();
+    let listing = catalog(f, "/Items?Recursive=true&IncludeItemTypes=Movie").await;
+    let id = listing["Items"][0]["Id"].as_str().unwrap();
+    let route = format!("/Items/{id}/Ancestors?UserId={}", f.user.id);
+    (views, route)
+}
+
+fn first_view<'a>(ancestors: &'a Value, views: &[String]) -> Option<&'a Value> {
+    let mut ancestors = ancestors.as_array().unwrap().iter();
+    ancestors.find(|a| views.iter().any(|view| a["Id"] == view.as_str()))
+}
+
+#[tokio::test]
+async fn ancestors_name_the_virtual_library_kodi_synced() {
+    for automatic in [false, true] {
+        let f = Fixture::new().await;
+        f.state.config.write().await.deduplicate_media = false;
+        let (group, name) = if automatic {
+            f.state.config.write().await.merge_libraries = true;
+            f.healthy().await;
+            (None, "Movies")
+        } else {
+            (Some(configured(&f).await), "My Movies")
+        };
+        let (views, route) = kodi_ancestors(&f).await;
+        // The second answer comes from the cached backend page.
+        for _ in 0..2 {
+            let ancestors = catalog(&f, &route).await;
+            let found = first_view(&ancestors, &views)
+                .unwrap_or_else(|| panic!("no ancestor in {views:?}: {ancestors}"));
+            assert_eq!(found["Type"], "CollectionFolder", "automatic={automatic}");
+            assert_eq!(found["Name"], name);
+            if let Some(group) = &group {
+                assert_eq!(found["Id"], group.as_str());
+            }
+            // The folder below points at the same library, the rest is kept.
+            assert_eq!(ancestors[0]["ParentId"], found["Id"]);
+            assert_eq!(ancestors[2]["Type"], "AggregateFolder");
+        }
+        f.upstreams[0].verify().await;
+    }
+}
+
+#[tokio::test]
+async fn ancestors_hide_a_virtual_library_the_viewer_may_not_see() {
+    let f = Fixture::new().await;
+    f.state.config.write().await.deduplicate_media = false;
+    let group = configured(&f).await;
+    let (_, route) = kodi_ancestors(&f).await;
+    let servers = f.state.server_storage.list_servers().await.unwrap();
+    let nothing = servers.iter().map(|s| (s.id, Some(Default::default())));
+    f.state
+        .virtual_library_service
+        .set_library_limits(f.user.id.as_str(), &nothing.collect())
+        .await
+        .unwrap();
+    let ancestors = catalog(&f, &route).await;
+    assert_eq!(first_view(&ancestors, &[group]), None, "{ancestors}");
+    assert_eq!(ancestors[1]["Name"], "Movies");
+}
+
+#[tokio::test]
+async fn ancestors_of_an_ungrouped_library_keep_the_server_library_id() {
+    let f = Fixture::new().await;
+    f.state.config.write().await.deduplicate_media = false;
+    f.state.config.write().await.merge_libraries = false;
+    f.healthy().await;
+    let (views, route) = kodi_ancestors(&f).await;
+    let ancestors = catalog(&f, &route).await;
+    let found = first_view(&ancestors, &views).unwrap();
+    assert_eq!(found, &ancestors[1]);
+    assert_eq!(found["Name"], "Movies");
+}
