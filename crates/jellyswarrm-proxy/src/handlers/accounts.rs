@@ -4,16 +4,18 @@
 //! the accepted logins under one new token ([`store_login`]) and answers with one
 //! backend's response in the proxy's name ([`present_login`]). `quick_connect.rs`
 //! shares these steps.
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use axum::{
+    body::Body,
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{Method, StatusCode},
+    response::{IntoResponse, Response},
     Json,
 };
 use hyper::HeaderMap;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use tokio::{task::JoinSet, time::Instant};
 use tracing::{debug, error, info, warn};
 
@@ -25,14 +27,19 @@ use crate::{
     },
     domain::{security::Password, user_id::UserId},
     error::ApplicationError,
+    index,
+    libraries::view_preferences::ViewPreferences,
     protocol::{
         authorization::Authorization,
+        body::{payload_from_request, set_json_body},
+        caller::JellyfinAuthorization,
         models::{
             AuthenticateRequest, AuthenticateResponse, ChangePasswordRequest, PublicUser,
             SyncPlayUserAccessType, User,
         },
+        url::query_values,
     },
-    request::{caller::AuthorizedTarget, ClientRequest, LoginUser},
+    request::{caller::AuthorizedTarget, ClientRequest, LoginUser, SignedIn},
     response::{authentication_response, AuthenticationResponse},
     servers::Server,
     services::Services,
@@ -86,7 +93,7 @@ pub(crate) async fn user_by_id(
     let target = input.resolve_target(&state).await?;
     let user = input.context.user().ok_or_else(unauthenticated)?;
     target.session().ok_or_else(unauthenticated)?;
-    normalize_user_path(&mut input.http, &user.id);
+    normalize_user_path(&mut input.http, &user.id, input.context.authorization());
     caller_profile(&state, &input, &target).await
 }
 
@@ -103,12 +110,101 @@ async fn caller_profile(
     profile.name = user.original_username.clone();
     profile.policy.is_administrator = false;
     profile.server_id = state.config.read().await.server_id;
+    let libraries = &state.virtual_library_service;
+    libraries
+        .personalize_profile(&user.id, &mut profile)
+        .await?;
+    let saved = libraries.view_preferences(&user.id).await?;
+    if saved.is_none_or(|saved| saved.my_media_excludes.is_none()) {
+        // One backend's own list says nothing about the combined views. Clients
+        // tick the boxes in the Home settings by this one.
+        if let Some(hidden) = index::hidden_views(state, input).await {
+            let defaults = ViewPreferences {
+                my_media_excludes: Some(hidden),
+                ..Default::default()
+            };
+            defaults.apply_to_profile(&mut profile);
+        }
+    }
     Ok(Json(profile))
 }
 
-fn normalize_user_path(request: &mut reqwest::Request, user_id: &str) {
-    request.url_mut().set_path(&format!("/Users/{user_id}"));
-    request.url_mut().set_query(None);
+fn normalize_user_path(
+    request: &mut reqwest::Request,
+    user_id: &str,
+    auth: Option<&JellyfinAuthorization>,
+) {
+    let url = request.url_mut();
+    url.set_path(&format!("/Users/{user_id}"));
+    url.set_query(None);
+    // Keep only the selected credential for the target-bound translation.
+    if let Some(JellyfinAuthorization::ApiKey(token)) = auth {
+        url.query_pairs_mut().append_pair("api_key", token);
+    }
+}
+
+/// The caller's profile on the backend that gets their other settings.
+async fn backend_profile(
+    state: &Services,
+    input: &ClientRequest,
+    user_id: &UserId,
+) -> Result<HashMap<String, Value>, ApplicationError> {
+    let target = input.resolve_target(state).await?;
+    let mut request = reqwest::Request::new(Method::GET, input.http.url().clone());
+    normalize_user_path(&mut request, user_id, input.context.authorization());
+    let request = state.translation.to_backend(&target, &request).await?;
+    execute_json_request(&state.reqwest_client, request).await
+}
+
+/// Keep cross-server view preferences local. Other settings still belong to Jellyfin.
+pub(crate) async fn update_configuration(
+    State(state): State<Services>,
+    path: Option<Path<UserId>>,
+    SignedIn(mut input): SignedIn,
+) -> Result<Response, ApplicationError> {
+    let user = input.context.user().ok_or_else(unauthenticated)?;
+    let user_id = user.id.clone();
+    let in_query = query_values(input.http.url(), "UserId").map(UserId::new);
+    let named: Vec<_> = path
+        .map(|Path(id)| id)
+        .into_iter()
+        .chain(in_query)
+        .collect();
+    if named.iter().any(|id| *id != user_id) {
+        return Err(ApplicationError::AccessDenied);
+    }
+    let mut configuration: Map<String, Value> = payload_from_request(&input.http)?;
+    let mut preferences = ViewPreferences::take_update(&mut configuration)
+        .map_err(ApplicationError::InvalidRequestJson)?;
+    if preferences.is_empty() {
+        return super::forward::relay(&state, input)
+            .await
+            .map(|response| response.map(Body::from));
+    }
+
+    let response = if configuration.is_empty() {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        let profile = backend_profile(&state, &input, &user_id).await?;
+        let upstream = ViewPreferences::preserve_upstream(&mut configuration, profile)
+            .map_err(ApplicationError::Serialization)?;
+        let libraries = &state.virtual_library_service;
+        let saved = libraries.view_preferences(&user_id).await?;
+        let hidden = match &saved {
+            Some(saved) if saved.my_media_excludes.is_some() => None,
+            _ => index::hidden_views(&state, &input).await,
+        };
+        preferences.drop_defaults(saved.as_deref(), &upstream, hidden.as_deref());
+        set_json_body(&mut input.http, &configuration)?;
+        super::forward::relay(&state, input).await?.map(Body::from)
+    };
+    if response.status().is_success() && !preferences.is_empty() {
+        state
+            .virtual_library_service
+            .save_view_preferences(&user_id, preferences)
+            .await?;
+    }
+    Ok(response)
 }
 
 #[derive(Deserialize)]
@@ -224,7 +320,7 @@ pub(crate) async fn authenticate_by_name(
     }
 
     let response = accepted[first].login.response.clone();
-    let mut response = present_login(&state, &user, &username, &client, response, token).await;
+    let mut response = present_login(&state, &user, &username, &client, response, token).await?;
     // Seerr requires this flag to finish setup. Authorization remains enforced by
     // Jellyswarrm and the user's real upstream sessions.
     response.user.policy.is_administrator = is_seerr_client(&client);
@@ -306,7 +402,11 @@ pub(crate) async fn present_login(
     client: &Authorization,
     mut response: AuthenticateResponse,
     token: String,
-) -> AuthenticateResponse {
+) -> Result<AuthenticateResponse, ApplicationError> {
+    state
+        .virtual_library_service
+        .personalize_profile(&user.id, &mut response.user)
+        .await?;
     let server_id = state.config.read().await.server_id;
     response.access_token = token;
     response.server_id = server_id.clone();
@@ -326,7 +426,7 @@ pub(crate) async fn present_login(
         let session = session.dto(&server_id, &sessions.connections);
         response.session_info = serde_json::from_value(session).expect("local SessionInfo DTO");
     }
-    response
+    Ok(response)
 }
 
 /// Whom to sign in on a server.
@@ -601,7 +701,8 @@ mod tests {
             "x-emby-token",
             hyper::header::HeaderValue::from_static("virtual"),
         );
-        normalize_user_path(&mut request, "caller");
+        let auth = super::JellyfinAuthorization::from_headers_url(request.headers(), request.url());
+        normalize_user_path(&mut request, "caller", auth.as_ref());
         assert_eq!(request.url().path(), "/Users/caller");
         assert_eq!(request.url().query(), None);
         // Credentials stay untouched until the single target-bound build.

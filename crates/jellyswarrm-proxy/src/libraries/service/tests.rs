@@ -3,6 +3,8 @@ use super::*;
 use crate::{
     media::storage::MediaMapping, persistence::MIGRATOR, servers::storage::ServerStorageService,
 };
+use Inventory::{Complete, Filtered};
+use InventoryUpdate::{Applied, Stale};
 
 #[tokio::test]
 async fn viewer_inventories_are_isolated_and_fence_delayed_refreshes() {
@@ -12,11 +14,11 @@ async fn viewer_inventories_are_isolated_and_fence_delayed_refreshes() {
     let new = f.service.begin_viewer_inventory().await.unwrap();
     let libraries = [discovered_library(1, "movies", "Movies")];
     f.service
-        .record_viewer_libraries("alice", ServerId::new(1), new, true, &[])
+        .record_viewer_libraries("alice", ServerId::new(1), new, Complete, &[])
         .await
         .unwrap();
     f.service
-        .record_viewer_libraries("alice", ServerId::new(1), old, true, &libraries)
+        .record_viewer_libraries("alice", ServerId::new(1), old, Complete, &libraries)
         .await
         .unwrap();
     // Another server completing an older request still commits independently.
@@ -25,7 +27,7 @@ async fn viewer_inventories_are_isolated_and_fence_delayed_refreshes() {
             "alice",
             ServerId::new(2),
             old,
-            true,
+            Complete,
             &[DiscoveredLibrary {
                 server_id: ServerId::new(2),
                 ..libraries[0].clone()
@@ -34,7 +36,7 @@ async fn viewer_inventories_are_isolated_and_fence_delayed_refreshes() {
         .await
         .unwrap();
     f.service
-        .record_viewer_libraries("bob", ServerId::new(1), old, true, &libraries)
+        .record_viewer_libraries("bob", ServerId::new(1), old, Complete, &libraries)
         .await
         .unwrap();
     // The global discovery cache is additive and not generation-fenced.
@@ -200,11 +202,19 @@ impl Fixture {
             .iter()
             .map(|id| discovered_library(server, id, "Anime"))
             .collect();
-        assert!(self
-            .service
-            .record_viewer_libraries(user, ServerId::new(server), generation, true, &folders)
-            .await
-            .unwrap());
+        assert_eq!(
+            self.service
+                .record_viewer_libraries(
+                    user,
+                    ServerId::new(server),
+                    generation,
+                    Complete,
+                    &folders
+                )
+                .await
+                .unwrap(),
+            Applied
+        );
     }
 
     async fn assigned_group_id(&self, server_id: i64, original_id: &str) -> String {
@@ -397,7 +407,7 @@ async fn configured_access_follows_the_viewer_inventory_and_not_the_type() {
     for (inventory, expected) in [(vec![untyped], &[(1, "library")][..]), (vec![], &[][..])] {
         let generation = f.service.begin_viewer_inventory().await.unwrap();
         f.service
-            .record_viewer_libraries("alice", ServerId::new(1), generation, true, &inventory)
+            .record_viewer_libraries("alice", ServerId::new(1), generation, Complete, &inventory)
             .await
             .unwrap();
         assert_members(&f.service, &group.virtual_id, &viewer, expected).await;
@@ -585,11 +595,14 @@ async fn unchanged_home_refresh_keeps_members_and_fences_older_results() {
     .await
     .unwrap();
     fixture.inventory("user", 1, &["shows", "movies"]).await;
-    assert!(!fixture
-        .service
-        .record_viewer_libraries(scope.user_id(), ServerId::new(1), old, true, &[])
-        .await
-        .unwrap());
+    assert_eq!(
+        fixture
+            .service
+            .record_viewer_libraries(scope.user_id(), ServerId::new(1), old, Complete, &[])
+            .await
+            .unwrap(),
+        Stale
+    );
     assert_members(
         &fixture.service,
         &library.virtual_id,
@@ -628,13 +641,13 @@ async fn only_successful_refreshes_supersede_older_generations() {
     let stale = service.begin_viewer_inventory().await.unwrap();
     let current = service.begin_viewer_inventory().await.unwrap();
     let _failed = service.begin_viewer_inventory().await.unwrap();
-    for (generation, id, applied) in [(current, "current", true), (stale, "stale", false)] {
+    for (generation, id, applied) in [(current, "current", Applied), (stale, "stale", Stale)] {
         let result = service
             .record_viewer_libraries(
                 "user",
                 ServerId::new(1),
                 generation,
-                true,
+                Complete,
                 &[discovered_library(1, id, "Anime")],
             )
             .await
@@ -705,23 +718,25 @@ async fn renamed_folder_moves_between_published_ids_without_another_merge() {
             "user",
             member.0,
             generation,
-            true,
+            Complete,
             &[discovered_library(1, "same-id", "Films")],
         )
         .await
         .unwrap();
     // A delayed filtered response must not restore the old name.
-    assert!(!f
-        .service
-        .record_viewer_libraries(
-            "user",
-            member.0,
-            delayed,
-            false,
-            &[discovered_library(1, "same-id", "Anime")]
-        )
-        .await
-        .unwrap());
+    assert_eq!(
+        f.service
+            .record_viewer_libraries(
+                "user",
+                member.0,
+                delayed,
+                Filtered,
+                &[discovered_library(1, "same-id", "Anime")]
+            )
+            .await
+            .unwrap(),
+        Stale
+    );
     assert_members(&f.service, &anime.virtual_id, &viewer, &[]).await;
     assert_virtual_ids(
         f.service
@@ -842,4 +857,31 @@ async fn limits_hide_members_of_a_group_and_skip_libraries_that_are_gone() {
     let limits = [(one, None), (two, only(&[]))].into();
     f.service.set_library_limits("dave", &limits).await.unwrap();
     assert_eq!(servers().await, [one]);
+}
+
+#[tokio::test]
+async fn view_preferences_refresh_on_save_and_account_deletion() {
+    let f = Fixture::new(&[]).await;
+    let users = crate::auth::UserAuthorizationService::new(f.pool.clone());
+    let user = users.create_user("local", &"before".into()).await.unwrap();
+    let id = &user.id;
+    let reader = f.reloaded_service();
+    assert!(reader.view_preferences(id).await.unwrap().is_none());
+
+    let save = async |order: &str| {
+        let update = ViewPreferences {
+            ordered_views: Some(vec![order.into()]),
+            ..Default::default()
+        };
+        f.service.save_view_preferences(id, update).await.unwrap();
+    };
+    for first in ["movies", "tv"] {
+        save(first).await;
+        let prefs = reader.view_preferences(id).await.unwrap().unwrap();
+        assert_eq!(prefs.ordered_views.as_ref().unwrap(), &[first]);
+        assert!(prefs.my_media_excludes.is_none());
+    }
+
+    users.delete_user(id).await.unwrap();
+    assert!(reader.view_preferences(id).await.unwrap().is_none());
 }

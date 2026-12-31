@@ -459,7 +459,8 @@ async fn identity_reconnect_revocation_and_authentication_dto_are_consistent() {
         response,
         token,
     )
-    .await;
+    .await
+    .unwrap();
     let id = response.session_info.extra["Id"]
         .as_str()
         .unwrap()

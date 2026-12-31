@@ -42,7 +42,7 @@ the IDs both ways and passes the rest through.
 | `services.rs` | Builds the services below once. Handlers get them as `State<Services>`. |
 | `auth/` | Users, API keys, Quick Connect, and their accounts and logins on the backends. |
 | `servers/` | The backends: address, health and order of preference. |
-| `libraries/` | Virtual libraries and the backend libraries in them. |
+| `libraries/` | Virtual libraries, their backend members and each user's Home preferences. |
 | `media/` | Virtual IDs, and which items are copies of the same title. |
 | `playback.rs` | Which backend plays what, so that later requests reach the same one. |
 | `client_sessions/`, `syncplay/` | Connected clients, remote control and group playback. |

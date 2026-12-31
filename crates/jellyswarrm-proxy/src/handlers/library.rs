@@ -26,6 +26,10 @@ pub(crate) async fn listing(State(state): Media, request: CatalogRequest) -> Lis
     index::get_catalog(&state, request.0).await
 }
 
+pub(crate) async fn user_views(State(state): Media, request: CatalogRequest) -> Listing {
+    index::get_user_views(&state, request.0).await
+}
+
 pub(crate) async fn show_children(State(state): Media, request: CatalogRequest) -> Listing {
     index::get_show_children(&state, request.0).await
 }

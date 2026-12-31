@@ -4,8 +4,29 @@ Jellyswarrm keeps **one copy of every library** and builds listings from the cop
 Users with the same access share both. What each user watched is a thin layer on top.
 Most browsing therefore needs no request to a Jellyfin server.
 
-Jellyfin still owns the media files, playback and every saved change. For the
-modules named here, see [ARCHITECTURE.md](ARCHITECTURE.md).
+Jellyfin owns the media files, playback and media edits. Jellyswarrm saves each
+viewer's library order and My Media exclusions using the IDs of the combined
+libraries. All devices on an account share the cached preferences. Saving them
+invalidates the cache so the next read sees the change.
+
+Until the viewer saves My Media exclusions, each backend decides which libraries
+to show on Home. Saving only the order keeps that behavior. Once the viewer saves
+an exclusion list, even an empty one, Jellyswarrm asks for all permitted libraries,
+applies the administrator's limits, then orders and filters the combined views
+before paging. `IncludeHidden=true` lets the viewer edit hidden entries. The
+backends keep their own Home settings.
+
+Clients send the whole configuration back when any setting changes. Until the
+exclusions are saved, a profile therefore lists the combined views that Home
+leaves out, and a save that only repeats these defaults is not stored. If a
+server does not answer, the profile keeps the list of its own backend.
+
+When a default Home listing omits a known library, Jellyswarrm checks again
+with hidden libraries included before removing its route. The first listing
+also checks for missing assignments and allowed libraries. If the check fails,
+Home still works and existing routes stay until a complete refresh.
+
+For the modules named here, see [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ```mermaid
 flowchart TD

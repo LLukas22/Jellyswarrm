@@ -215,7 +215,7 @@ async fn sign_in(
     hooks.after_registration().await;
     let response = accepted[first].login.response.clone();
     let name = &user.original_username;
-    Ok(present_login(state, &user, name, &client, response, token).await)
+    present_login(state, &user, name, &client, response, token).await
 }
 
 /// Test-only scheduling points around the real registration call. Production

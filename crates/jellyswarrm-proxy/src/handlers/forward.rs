@@ -125,7 +125,7 @@ struct Prepared {
     report: Option<PlaybackReport>,
 }
 
-async fn relay(
+pub(super) async fn relay(
     state: &Services,
     request: ClientRequest,
 ) -> Result<Response<Bytes>, ApplicationError> {

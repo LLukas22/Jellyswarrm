@@ -147,7 +147,12 @@ pub fn asks_only_for_lists(kinds: &[impl AsRef<str>]) -> bool {
 
 /// Only display and paging parameters: no ParentId, Recursive or filters.
 pub fn has_only_presentation_parameters(url: &url::Url) -> bool {
-    url.query_pairs().all(|(key, _)| {
+    url.query_pairs().all(|(key, value)| {
+        // Including hidden views still yields a complete library inventory.
+        if key.eq_ignore_ascii_case("IncludeHidden") {
+            return value.eq_ignore_ascii_case("true")
+                && CatalogEndpoint::from_url(url) == CatalogEndpoint::UserViews;
+        }
         matches!(
             key.to_ascii_lowercase().as_str(),
             "userid"
@@ -752,6 +757,7 @@ mod tests {
             ),
             ("/Users/x/Items?ParentId=p", None),
             ("/Users/x/Items?Recursive=true", None),
+            ("/Users/x/Items?IncludeHidden=true", None),
             ("/Items?IncludeItemTypes=Movie", None),
             ("/Items?Ids=a,b", None),
             ("/Users/x/Items/Latest", None),

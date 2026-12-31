@@ -16,7 +16,8 @@ use std::sync::Arc;
 
 use futures_util::future::join_all;
 use jellyswarrm_catalog::{
-    no_item_counts, CatalogEndpoint, CatalogQuery, Projection, ResponseShape, MAX_BOUNDED_ROW_LIMIT,
+    no_item_counts, CatalogEndpoint, CatalogQuery, Pagination, Projection, ResponseShape,
+    MAX_BOUNDED_ROW_LIMIT,
 };
 use jellyswarrm_index::FIELDS;
 use serde_json::{Map, Value};
@@ -33,7 +34,8 @@ use crate::{
         CatalogResponse,
     },
     protocol::url::{
-        contains_id, has_query_key, matches_case_insensitive, remove_query, rewrite_query,
+        contains_id, has_query_key, matches_case_insensitive, query_values, remove_query,
+        rewrite_query,
     },
     request::{
         route::{IndexRead, NamedListing},
@@ -408,6 +410,82 @@ pub(crate) async fn get_media_folders(
     preprocessed.http.url_mut().set_path(&path);
 
     get_catalog(state, preprocessed).await
+}
+
+/// Present the full authorized view before slicing it into the requested page.
+pub(crate) async fn get_user_views(
+    state: &Services,
+    mut request: ClientRequest,
+) -> Result<CatalogResponse, ApplicationError> {
+    let Some(user) = request.context.user() else {
+        return get_catalog(state, request).await;
+    };
+    let Some(preferences) = state
+        .virtual_library_service
+        .view_preferences(&user.id)
+        .await?
+    else {
+        return get_catalog(state, request).await;
+    };
+    let pagination = request.catalog_query().pagination;
+    let url = request.http.url_mut();
+    let include_hidden = query_values(url, "IncludeHidden")
+        .next()
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+    // An explicit exclusion list, even an empty one, replaces Jellyfin's Home
+    // filter. Ask for all permitted views before applying the viewer's choice.
+    if preferences.my_media_excludes.is_some() {
+        remove_query(url, &["StartIndex", "Limit", "IncludeHidden"]);
+        url.query_pairs_mut().append_pair("IncludeHidden", "true");
+    } else {
+        remove_query(url, &["StartIndex", "Limit"]);
+    }
+    let mut result = get_catalog(state, request).await?.into_json()?;
+    let items = match &mut result {
+        Value::Array(items) => Some(items),
+        object => object.get_mut("Items").and_then(Value::as_array_mut),
+    };
+    if let Some(items) = items {
+        preferences.apply(items, include_hidden);
+        let count = items.len();
+        *items = pagination.apply(std::mem::take(items));
+        if result.is_object() {
+            result["TotalRecordCount"] = count.into();
+            result["StartIndex"] = pagination.start_index.into();
+        }
+    }
+    Ok(result.into())
+}
+
+/// The views that the backends leave out of Home. `None` if that is not known:
+/// a view of a server that did not answer must not look hidden.
+pub(crate) async fn hidden_views(state: &Services, request: &ClientRequest) -> Option<Vec<String>> {
+    let user = request.context.user()?;
+    let views = async |include_hidden: bool| {
+        let mut url = request.http.url().clone();
+        url.set_path(&listing_path(state, "UserViews"));
+        url.set_query(None);
+        url.query_pairs_mut().append_pair("UserId", &user.id);
+        if include_hidden {
+            url.query_pairs_mut().append_pair("IncludeHidden", "true");
+        }
+        let http = reqwest::Request::new(reqwest::Method::GET, url);
+        let request = ClientRequest::new(http, request.context.clone());
+        let snapshot = get_inventory(state, request, true, false).await.ok()?;
+        if !snapshot.report.can_cache_window() {
+            return None;
+        }
+        let listing = snapshot.built().listing.page(Pagination::unbounded());
+        let ids = listing["Items"].as_array()?.iter();
+        let ids = ids.filter_map(|view| view["Id"].as_str().map(str::to_owned));
+        Some(ids.collect::<Vec<_>>())
+    };
+    let both = async { tokio::join!(views(true), views(false)) };
+    // A profile does not wait longer for a slow server than a Home row does.
+    let (all, home) = tokio::time::timeout(FEED_WAIT, both).await.ok()?;
+    let (mut hidden, home) = (all?, home?);
+    hidden.retain(|id| !home.contains(id));
+    Some(hidden)
 }
 
 /// Cause-preserving catalog service boundary. Only HTTP adapters reduce errors

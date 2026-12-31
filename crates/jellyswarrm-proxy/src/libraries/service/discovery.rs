@@ -1,6 +1,20 @@
 //! Discover backend libraries and reconcile generation-fenced automatic and viewer inventories.
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Inventory {
+    Filtered,
+    Home,
+    Complete,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum InventoryUpdate {
+    Applied,
+    Stale,
+    CheckHidden,
+}
+
 impl VirtualLibraryService {
     pub(crate) async fn get_or_create_automatic_library(
         &self,
@@ -78,9 +92,9 @@ impl VirtualLibraryService {
         user: &str,
         server: ServerId,
         generation: crate::media::storage::ReconciliationGeneration,
-        unfiltered: bool,
+        inventory: Inventory,
         observed: &[DiscoveredLibrary],
-    ) -> Result<bool, sqlx::Error> {
+    ) -> Result<InventoryUpdate, sqlx::Error> {
         let libraries: Vec<_> = observed
             .iter()
             .filter(|l| {
@@ -90,7 +104,7 @@ impl VirtualLibraryService {
             })
             .cloned()
             .collect();
-        let complete = unfiltered && libraries.len() == observed.len();
+        let complete = inventory != Inventory::Filtered && libraries.len() == observed.len();
         let data = libraries
             .iter()
             .map(|l| {
@@ -130,11 +144,39 @@ impl VirtualLibraryService {
             .execute(&mut *tx)
             .await?;
             if advanced.rows_affected() == 0 {
-                return Ok(false);
+                return Ok(InventoryUpdate::Stale);
+            }
+        }
+        if complete && inventory == Inventory::Home {
+            // Home can omit hidden libraries. On the first read, assignments and
+            // limits are the fallback until we have a full viewer inventory.
+            let missing: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
+                    SELECT original_library_id FROM library_viewer_members
+                    WHERE user_id = ?1 AND server_id = ?2
+                    UNION ALL
+                    SELECT original_library_id FROM library_group_members
+                    WHERE ?3 AND server_id = ?2
+                    UNION ALL
+                    SELECT allowed.value FROM user_library_limits l, json_each(l.library_ids) allowed
+                    WHERE ?3 AND l.user_id = ?1 AND l.server_id = ?2
+                    EXCEPT SELECT json_extract(value, '$[0]') FROM json_each(?4)
+                 )",
+            )
+            .bind(user)
+            .bind(server.as_i64())
+            .bind(initial)
+            .bind(&data)
+            .fetch_one(&mut *tx)
+            .await?;
+            if missing {
+                // Release SQLite before asking the backend to confirm.
+                tx.rollback().await?;
+                return Ok(InventoryUpdate::CheckHidden);
             }
         }
         let mut changed = upsert_discovered_libraries(&mut tx, &libraries).await?;
-        if complete {
+        if complete && inventory == Inventory::Complete {
             let removed = sqlx::query(
                 "DELETE FROM library_viewer_members WHERE user_id = ? AND server_id = ?
                  AND original_library_id NOT IN (SELECT json_extract(value, '$[0]') FROM json_each(?))",
@@ -155,7 +197,7 @@ impl VirtualLibraryService {
         if changed || upsert.rows_affected() > 0 || (initial && complete) {
             crate::persistence::epochs::LIBRARIES.bump();
         }
-        Ok(true)
+        Ok(InventoryUpdate::Applied)
     }
 
     pub(crate) async fn replace_discovered_libraries(

@@ -5,3 +5,5 @@ pub(crate) mod service;
 pub(crate) use service::VirtualLibraryService;
 
 pub(crate) mod models;
+
+pub(crate) mod view_preferences;

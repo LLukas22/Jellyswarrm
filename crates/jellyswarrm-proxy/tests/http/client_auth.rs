@@ -151,13 +151,19 @@ async fn mount_backends(f: &Fixture, app: App) {
             .await;
         let authorized = || header_regex("Authorization", &format!("Token=\"{token}\""));
         // Only the backend token issued above can satisfy a library request.
-        // The second login is served the viewer's cached library root.
+        // The profile also reads the hidden views. It shares the visible ones with
+        // clients that ask at the same path. The second login is served from the cache.
         let views = app.views_path(&user);
+        let reads = if matches!(app, Finamp | Kodi | MpvShim) {
+            1
+        } else {
+            2
+        };
         Mock::given(method("GET")).and(path(views.split('?').next().unwrap()))
             .and(authorized()).respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "Items":[{"Id":f.original(index).await,"Name":"Movies","Type":"CollectionFolder","CollectionType":"movies"}],
                 "TotalRecordCount":1,"StartIndex":0
-            }))).expect(1).mount(backend).await;
+            }))).expect(reads).mount(backend).await;
         if matches!(app, Kodi | MpvShim) {
             Mock::given(method("GET"))
                 .and(path("/system/info"))
