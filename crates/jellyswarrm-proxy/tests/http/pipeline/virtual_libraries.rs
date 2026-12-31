@@ -194,6 +194,10 @@ async fn configured_members_of_different_types_present_one_mixed_library() {
                 .respond_with(ResponseTemplate::new(200).set_body_json(&folder))
                 .mount(upstream)
                 .await;
+            Mock::given(path(format!("/Items/{:032x}/Ancestors", index + 2)))
+                .respond_with(ResponseTemplate::new(200).set_body_json([&folder]))
+                .mount(upstream)
+                .await;
             Mock::given(path("/Items"))
                 .and(wiremock::matchers::query_param("Ids", LIBRARY))
                 .respond_with(list(vec![folder]))
@@ -214,6 +218,19 @@ async fn configured_members_of_different_types_present_one_mixed_library() {
         }
         let browse = catalog(&f, &format!("/Items?ParentId={id}&Recursive=true")).await;
         assert_eq!(browse["TotalRecordCount"], 2);
+        let mut items = browse["Items"].as_array().unwrap().iter();
+        let movie = items.find(|item| item["Name"] == "Content 0").unwrap();
+        let movie = movie["Id"].as_str().unwrap();
+        let ancestors = catalog(&f, &format!("/Items/{movie}/Ancestors")).await;
+        for field in [
+            "Id",
+            "Name",
+            "SortName",
+            "DisplayPreferencesId",
+            "CollectionType",
+        ] {
+            assert_eq!(ancestors[0].get(field), detail.get(field), "{field}");
+        }
     }
 }
 
@@ -1503,21 +1520,23 @@ async fn ancestors_name_the_virtual_library_kodi_synced() {
 }
 
 #[tokio::test]
-async fn ancestors_hide_a_virtual_library_the_viewer_may_not_see() {
+async fn ancestors_keep_a_library_the_viewer_may_not_see_out_of_its_group() {
     let f = Fixture::new().await;
     f.state.config.write().await.deduplicate_media = false;
     let group = configured(&f).await;
     let (_, route) = kodi_ancestors(&f).await;
     let servers = f.state.server_storage.list_servers().await.unwrap();
-    let nothing = servers.iter().map(|s| (s.id, Some(Default::default())));
+    // The movie is on the first server. The group still has the second one.
+    let hidden = [(servers[0].id, Some(Default::default()))].into();
     f.state
         .virtual_library_service
-        .set_library_limits(f.user.id.as_str(), &nothing.collect())
+        .set_library_limits(f.user.id.as_str(), &hidden)
         .await
         .unwrap();
+    let views = catalog(&f, &format!("/Users/{}/Views", f.user.id)).await;
+    assert_eq!(views["Items"][0]["Id"], group.as_str());
     let ancestors = catalog(&f, &route).await;
     assert_eq!(first_view(&ancestors, &[group]), None, "{ancestors}");
-    assert_eq!(ancestors[1]["Name"], "Movies");
 }
 
 #[tokio::test]

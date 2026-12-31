@@ -243,12 +243,7 @@ pub(crate) async fn publish_ancestors(
             continue;
         }
         let own_id = Value::from(own_id);
-        let item = &mut ancestors[position];
-        item["Id"] = virtual_id.as_str().into();
-        item["Name"] = library.name.into();
-        if item.get("DisplayPreferencesId").is_some() {
-            item["DisplayPreferencesId"] = virtual_id.as_str().into();
-        }
+        library.relabel(virtual_id, &mut ancestors[position]);
         for child in ancestors.iter_mut() {
             if child.get("ParentId") == Some(&own_id) {
                 child["ParentId"] = virtual_id.as_str().into();

@@ -93,14 +93,7 @@ pub(crate) async fn get_item_detail(
 
     // Visibility can change during the request, so look the library up again.
     if let Some(library) = resolve_library(state, &input, library_id).await? {
-        let id = library_id.unwrap_or_default();
-        response["Id"] = id.into();
-        response["DisplayPreferencesId"] = id.into();
-        response["SortName"] = library.name.to_lowercase().into();
-        response["Name"] = library.name.into();
-        if let (true, Some(detail)) = (library.mixed, response.as_object_mut()) {
-            detail.remove("CollectionType");
-        }
+        library.relabel(library_id.unwrap_or_default(), &mut response);
     }
 
     if let Some(token) = token {

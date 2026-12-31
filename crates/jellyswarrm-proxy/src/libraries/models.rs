@@ -4,6 +4,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use crate::{libraries::service::normalize_library_id, media::storage::Copies};
 use jellyswarrm_media::ServerId;
+use serde_json::Value;
 
 /// The libraries that a user is limited to, with their types. There is no limit on
 /// other servers. Ordered, as it is part of the key of every listing.
@@ -131,6 +132,19 @@ pub(crate) struct ResolvedVirtualLibrary {
     pub(crate) mixed: bool,
     pub(crate) members: Copies,
     pub(crate) catalog_scope_key: String,
+}
+
+impl ResolvedVirtualLibrary {
+    /// Show the document of a member as this library, which clients know as `id`.
+    pub(crate) fn relabel(&self, id: &str, member: &mut Value) {
+        member["Id"] = id.into();
+        member["DisplayPreferencesId"] = id.into();
+        member["Name"] = self.name.as_str().into();
+        member["SortName"] = self.name.to_lowercase().into();
+        if let (true, Some(member)) = (self.mixed, member.as_object_mut()) {
+            member.remove("CollectionType");
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
