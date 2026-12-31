@@ -47,6 +47,8 @@ pub(crate) enum RouteKind {
     },
     /// Reads who a playlist is shared with.
     PlaylistPermissions,
+    /// Reads the folders above an item, up to its library.
+    Ancestors,
     Other,
 }
 
@@ -189,6 +191,7 @@ impl RouteKind {
             ["playlists", _] | ["playlists", _, "users"] | ["playlists", _, "users", _] if get => {
                 Self::PlaylistPermissions
             }
+            ["items", _, "ancestors"] if get => Self::Ancestors,
             _ => Self::Other,
         }
     }

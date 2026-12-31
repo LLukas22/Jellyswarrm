@@ -2,7 +2,9 @@
 use std::collections::{BTreeMap, HashMap};
 
 use jellyswarrm_catalog::CatalogItem;
-use jellyswarrm_media::{ItemsResponseVariants, MediaItem};
+use jellyswarrm_media::{ItemsResponseVariants, MediaItem, ServerId};
+use serde::Deserialize;
+use serde_json::Value;
 use tracing::error;
 
 use crate::{
@@ -193,6 +195,63 @@ pub(super) async fn build(
         report,
         matches: None,
     })
+}
+
+/// Jellyfin for Kodi assigns an item to a synced library by finding one of the
+/// view IDs among its ancestors, so a grouped library has to appear there under
+/// its virtual ID too. `backend` holds the same ancestors before translation.
+pub(crate) async fn publish_ancestors(
+    state: &Services,
+    server: ServerId,
+    scope: Option<&VirtualLibraryAccessScope>,
+    backend: &Value,
+    ancestors: &mut Value,
+) -> Result<bool, ApplicationError> {
+    let (Some(backend), Some(ancestors)) = (backend.as_array(), ancestors.as_array_mut()) else {
+        return Ok(false);
+    };
+    let libraries = &state.virtual_library_service;
+    let index = libraries.index().await?;
+    let automatic = state.merge_libraries_enabled().await;
+    let mut changed = false;
+    for (position, source) in backend.iter().enumerate() {
+        let Ok(source) = MediaItem::deserialize(source) else {
+            continue;
+        };
+        let Some((kind, name)) = library_metadata(&source) else {
+            continue;
+        };
+        let virtual_id = match index.assignment(server, &source.id) {
+            Some(group) => &group.virtual_id,
+            None => match index.automatic_group(&automatic_library_key(kind, name)) {
+                Some(library) if automatic => &library.virtual_id,
+                _ => continue,
+            },
+        };
+        // Only a library that is part of this viewer's views.
+        let VirtualLibraryResolution::Resolved(library) =
+            libraries.resolve(virtual_id, scope).await?
+        else {
+            continue;
+        };
+        let Some(own_id) = ancestors.get(position).and_then(|item| item["Id"].as_str()) else {
+            continue;
+        };
+        if !library.members.iter().any(|member| {
+            member.server.id == server && member.mapping.virtual_media_id.as_str() == own_id
+        }) {
+            continue;
+        }
+        let own_id = Value::from(own_id);
+        library.relabel(virtual_id, &mut ancestors[position]);
+        for child in ancestors.iter_mut() {
+            if child.get("ParentId") == Some(&own_id) {
+                child["ParentId"] = virtual_id.as_str().into();
+            }
+        }
+        changed = true;
+    }
+    Ok(changed)
 }
 
 /// Shared presentation for roots and explicit ID lookups. Members have already

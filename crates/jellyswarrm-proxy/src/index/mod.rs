@@ -33,6 +33,7 @@ mod sources;
 mod tests;
 use crate::error::ApplicationError;
 
+pub(crate) use library_root::publish_ancestors;
 pub(crate) use read::{
     exceeds_limits, get_catalog, get_filters, get_item_counts, get_live_tv_programs,
     get_media_folders, get_named_listing, get_show_children, get_user_views, hidden_views,
