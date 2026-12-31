@@ -16,7 +16,8 @@ use std::sync::Arc;
 
 use futures_util::future::join_all;
 use jellyswarrm_catalog::{
-    no_item_counts, CatalogEndpoint, CatalogQuery, Projection, ResponseShape, MAX_BOUNDED_ROW_LIMIT,
+    no_item_counts, CatalogEndpoint, CatalogQuery, Pagination, Projection, ResponseShape,
+    MAX_BOUNDED_ROW_LIMIT,
 };
 use jellyswarrm_index::FIELDS;
 use serde_json::{Map, Value};
@@ -454,6 +455,37 @@ pub(crate) async fn get_user_views(
         }
     }
     Ok(result.into())
+}
+
+/// The views that the backends leave out of Home. `None` if that is not known:
+/// a view of a server that did not answer must not look hidden.
+pub(crate) async fn hidden_views(state: &Services, request: &ClientRequest) -> Option<Vec<String>> {
+    let user = request.context.user()?;
+    let views = async |include_hidden: bool| {
+        let mut url = request.http.url().clone();
+        url.set_path(&listing_path(state, "UserViews"));
+        url.set_query(None);
+        url.query_pairs_mut().append_pair("UserId", &user.id);
+        if include_hidden {
+            url.query_pairs_mut().append_pair("IncludeHidden", "true");
+        }
+        let http = reqwest::Request::new(reqwest::Method::GET, url);
+        let request = ClientRequest::new(http, request.context.clone());
+        let snapshot = get_inventory(state, request, true, false).await.ok()?;
+        if !snapshot.report.can_cache_window() {
+            return None;
+        }
+        let listing = snapshot.built().listing.page(Pagination::unbounded());
+        let ids = listing["Items"].as_array()?.iter();
+        let ids = ids.filter_map(|view| view["Id"].as_str().map(str::to_owned));
+        Some(ids.collect::<Vec<_>>())
+    };
+    let both = async { tokio::join!(views(true), views(false)) };
+    // A profile does not wait longer for a slow server than a Home row does.
+    let (all, home) = tokio::time::timeout(FEED_WAIT, both).await.ok()?;
+    let (mut hidden, home) = (all?, home?);
+    hidden.retain(|id| !home.contains(id));
+    Some(hidden)
 }
 
 /// Cause-preserving catalog service boundary. Only HTTP adapters reduce errors

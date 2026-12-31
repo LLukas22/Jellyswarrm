@@ -16,6 +16,11 @@ applies the administrator's limits, then orders and filters the combined views
 before paging. `IncludeHidden=true` lets the viewer edit hidden entries. The
 backends keep their own Home settings.
 
+Clients send the whole configuration back when any setting changes. Until the
+exclusions are saved, a profile therefore lists the combined views that Home
+leaves out, and a save that only repeats these defaults is not stored. If a
+server does not answer, the profile keeps the list of its own backend.
+
 When a default Home listing omits a known library, Jellyswarrm checks again
 with hidden libraries included before removing its route. The first listing
 also checks for missing assignments and allowed libraries. If the check fails,

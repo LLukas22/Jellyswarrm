@@ -373,3 +373,128 @@ async fn mixed_home_save_keeps_query_auth_for_the_backend_profile() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
 }
+
+/// Two backends that each hide one of their two views on Home.
+async fn hiding_backends(second_status: u16) -> Fixture {
+    let f = Fixture::new().await;
+    f.healthy().await;
+    let view = |id: u8, name: &str, kind: &str| {
+        json!({"Id": format!("{id:032x}"), "Name": name, "Type": "CollectionFolder",
+               "CollectionType": kind})
+    };
+    let servers = [
+        (
+            200,
+            view(1, "Movies", "movies"),
+            view(2, "Playlists", "playlists"),
+        ),
+        (
+            second_status,
+            view(3, "TV", "tvshows"),
+            view(4, "Collections", "boxsets"),
+        ),
+    ];
+    for (upstream, (status, shown, hidden)) in f.upstreams.iter().zip(servers) {
+        let views = |items: &[&Value]| {
+            ResponseTemplate::new(status).set_body_json(
+                json!({"Items": items, "TotalRecordCount": items.len(), "StartIndex": 0}),
+            )
+        };
+        let all = path_regex("(?i)/(UserViews|Users/[^/]+/Views)$");
+        Mock::given(all)
+            .and(query_param("IncludeHidden", "true"))
+            .respond_with(views(&[&shown, &hidden]))
+            .mount(upstream)
+            .await;
+        Mock::given(path_regex("(?i)/(UserViews|Users/[^/]+/Views)$"))
+            .respond_with(views(&[&shown]))
+            .with_priority(10)
+            .mount(upstream)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path_regex("(?i)/Users/(Me|backend-user-0)$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "Id":"backend-user-0", "Name":"alice", "ServerId":"one",
+            "Policy":{"IsAdministrator":false,"SyncPlayAccess":"None"},
+            "Configuration":backend_home()
+        })))
+        .mount(&f.upstreams[0])
+        .await;
+    f
+}
+
+fn backend_home() -> Value {
+    json!({"OrderedViews":[], "MyMediaExcludes":[format!("{:032x}", 2)],
+           "SubtitleMode":"Default"})
+}
+
+async fn read_json(f: &Fixture, path: &str) -> Value {
+    let request = f.request(reqwest::Method::GET, path, &f.user, "web");
+    let response = request.send().await.unwrap().error_for_status().unwrap();
+    response.json().await.unwrap()
+}
+
+#[tokio::test]
+async fn saving_another_setting_does_not_change_which_views_home_shows() {
+    let f = hiding_backends(200).await;
+    let mut forwarded = backend_home();
+    forwarded["SubtitleMode"] = "Always".into();
+    Mock::given(method("POST"))
+        .and(path("/Users/backend-user-0/Configuration"))
+        .and(body_json(forwarded))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(4)
+        .mount(&f.upstreams[0])
+        .await;
+    let ids = async |path: &str| -> Vec<String> {
+        let views = read_json(&f, path).await;
+        let views = views["Items"].as_array().unwrap().iter();
+        views.map(|v| v["Id"].as_str().unwrap().into()).collect()
+    };
+    let configuration_path = format!("/Users/{}/Configuration", f.user.id);
+    let save = async |mut configuration: Value| {
+        configuration["SubtitleMode"] = "Always".into();
+        let request = f.request(reqwest::Method::POST, &configuration_path, &f.user, "web");
+        let response = request.json(&configuration).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    };
+    let home = ids("/UserViews").await;
+    let all = ids("/UserViews?IncludeHidden=true").await;
+    assert_eq!((home.len(), all.len()), (2, 4));
+
+    // The boxes in the Home settings match what Home shows, on every backend.
+    let mut shown = read_json(&f, "/Users/Me").await["Configuration"].take();
+    let excludes = shown["MyMediaExcludes"].as_array().unwrap();
+    assert_eq!(excludes.len(), 2);
+    for id in &all {
+        assert_eq!(excludes.contains(&json!(id)), !home.contains(id));
+    }
+
+    // Neither the profile nor the sign-in's copy of it is a choice of views.
+    for configuration in [shown.clone(), backend_home()] {
+        save(configuration).await;
+        let libraries = &f.state.virtual_library_service;
+        let saved = libraries.view_preferences(&f.user.id).await.unwrap();
+        assert!(saved.is_none());
+        assert_eq!(ids("/UserViews").await, home);
+    }
+
+    // A new order alone keeps them hidden. Then the backend's own list is a choice.
+    let reversed = |ids: &[String]| ids.iter().rev().cloned().collect::<Vec<_>>();
+    shown["OrderedViews"] = json!(reversed(&all));
+    save(shown.clone()).await;
+    let reordered = ids("/UserViews").await;
+    assert_eq!(reordered.len(), 2);
+    assert_eq!(reordered, reversed(&home));
+    shown["MyMediaExcludes"] = backend_home()["MyMediaExcludes"].take();
+    save(shown).await;
+    assert_eq!(ids("/UserViews").await, reversed(&all));
+}
+
+#[tokio::test]
+async fn views_of_a_failing_server_do_not_look_hidden() {
+    let f = hiding_backends(503).await;
+    let profile = read_json(&f, "/Users/Me").await;
+    assert_eq!(profile["Configuration"], backend_home());
+}
