@@ -117,12 +117,21 @@ fn routes() -> Router<ManagementState> {
         // Users
         .route("/users", get(admin::users::users_page))
         .route("/users", post(admin::users::add_user))
+        .route("/users/merge", post(admin::users::merge_create_user))
         .route("/users/list", get(admin::users::get_user_list))
         .route(
             "/users/discovered/{server_id}",
             get(admin::users::get_discovered_users),
         )
         .route("/users/{id}/delete", post(admin::users::delete_user))
+        .route(
+            "/users/{user_id}/account",
+            post(admin::users::update_user_account),
+        )
+        .route(
+            "/users/{user_id}/merge-from",
+            post(admin::users::merge_from_user),
+        )
         .route("/users/mappings", post(admin::users::add_mapping))
         .route(
             "/users/{user_id}/mappings/{mapping_id}",
