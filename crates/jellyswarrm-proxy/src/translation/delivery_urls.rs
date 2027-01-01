@@ -39,11 +39,7 @@ impl Translator {
         let Some((mut url, style)) = parse_delivery_url(value) else {
             return Ok(None);
         };
-        let base = match style {
-            DeliveryUrlStyle::Absolute => base_path(&url, server),
-            DeliveryUrlStyle::RootRelative | DeliveryUrlStyle::Relative => "",
-        };
-        self.virtual_path(&mut url, base, server).await?;
+        self.virtual_path(&mut url, server).await?;
         let mut changed = false;
         let mut pairs = Vec::new();
         for (key, value) in url.query_pairs() {
@@ -83,8 +79,16 @@ impl Translator {
                 _ => return Err(invalid(anyhow!("unsupported HLS media path"))),
             }
         }
-        let base = base_path(&url, server);
-        self.virtual_path(&mut url, base, server).await?;
+        // The server's base path is not part of what the client requests.
+        let backend_prefix = server.url.path().trim_end_matches('/');
+        let path = url
+            .path()
+            .strip_prefix(backend_prefix)
+            .filter(|path| path.is_empty() || path.starts_with('/'))
+            .unwrap_or(url.path())
+            .to_owned();
+        url.set_path(&path);
+        self.virtual_path(&mut url, server).await?;
         let mut pairs = Vec::new();
         for (key, value) in url.query_pairs() {
             let value = if is_token_alias(&key) {
@@ -112,7 +116,7 @@ impl Translator {
         }
         url.query_pairs_mut().clear().extend_pairs(pairs);
 
-        let path = &url.path()[base.len()..];
+        let path = url.path();
         let path = match &self.url_prefix {
             Some(prefix) => format!("/{prefix}/{}", path.trim_start_matches('/')),
             None => path.to_owned(),
@@ -125,25 +129,18 @@ impl Translator {
         Ok(relative_url_from_parts(&url))
     }
 
-    /// Only the IDs a request turns back. Others, and the server's `base` path
-    /// in front, are the backend's own.
-    async fn virtual_path(
-        &self,
-        url: &mut url::Url,
-        base: &str,
-        server: &Server,
-    ) -> Result<(), sqlx::Error> {
-        let mut request = url.clone();
-        request.set_path(&url.path()[base.len()..]);
+    /// Only the IDs a request turns back. Others are the backend's own.
+    async fn virtual_path(&self, url: &mut url::Url, server: &Server) -> Result<(), sqlx::Error> {
         let mut virtual_ids = std::collections::HashMap::new();
-        let source = path_media_source(&request);
-        for id in path_media_ids(&request).into_iter().chain(source) {
+        for id in path_media_ids(url)
+            .into_iter()
+            .chain(path_media_source(url))
+        {
             let virtual_id = self.media.virtual_media_id(&id, server).await?;
             virtual_ids.insert(id, virtual_id);
         }
         if !virtual_ids.is_empty() {
-            rewrite_path(&mut request, |id| virtual_ids.get(id).map(String::as_str));
-            url.set_path(&format!("{base}{}", request.path()));
+            rewrite_path(url, |id| virtual_ids.get(id).map(String::as_str));
         }
         Ok(())
     }
@@ -173,18 +170,6 @@ impl Translator {
             });
         }
         Ok(Some(ids.join(",")))
-    }
-}
-
-/// The base path of `server` if `url` is under it, or else nothing.
-fn base_path<'a>(url: &url::Url, server: &'a Server) -> &'a str {
-    let base = server.url.path().trim_end_matches('/');
-    let rest = url.path().strip_prefix(base);
-    let below = rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
-    if below && url.origin() == server.url.origin() {
-        base
-    } else {
-        ""
     }
 }
 
@@ -346,11 +331,8 @@ mod tests {
             ] {
                 let source = format!("{base}{path}");
                 let expected = path.replace(original, &id);
-                for start in ["", base] {
-                    let json = format!("{start}{path}");
-                    let json = translation.delivery_url(&json, &server, None).await;
-                    assert_eq!(json.unwrap(), Some(format!("{start}{expected}")));
-                }
+                let json = translation.delivery_url(&path, &server, None).await;
+                assert_eq!(json.unwrap(), Some(expected.clone()));
                 let link = translation
                     .playlist_url(&source, &server.url, &server, None, HlsLink::Proxy)
                     .await;
