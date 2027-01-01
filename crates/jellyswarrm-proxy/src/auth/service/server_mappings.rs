@@ -328,6 +328,114 @@ impl UserAuthorizationService {
         }
     }
 
+    pub(crate) async fn get_server_mapping_by_id(
+        &self,
+        mapping_id: i64,
+    ) -> Result<Option<ServerMapping>, sqlx::Error> {
+        let mapping = sqlx::query_as("SELECT * FROM server_mappings WHERE id = ?")
+            .bind(mapping_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        match mapping {
+            Some(mapping) => self.upgraded(mapping, None).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) async fn set_mapping_backend_admin(
+        &self,
+        mapping_id: i64,
+        is_backend_admin: bool,
+    ) -> Result<(), sqlx::Error> {
+        let _changed = super::AuthChange;
+        sqlx::query("UPDATE server_mappings SET is_backend_admin = ? WHERE id = ?")
+            .bind(is_backend_admin)
+            .bind(mapping_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn sync_backend_admin_flags(
+        &self,
+        server_id: ServerId,
+        admin_usernames: &[String],
+        non_admin_usernames: &[String],
+    ) -> Result<usize, sqlx::Error> {
+        let mut updated = 0usize;
+        let admin_set: std::collections::HashSet<String> = admin_usernames
+            .iter()
+            .map(|u| u.trim().to_ascii_lowercase())
+            .filter(|u| !u.is_empty())
+            .collect();
+        let non_admin_set: std::collections::HashSet<String> = non_admin_usernames
+            .iter()
+            .map(|u| u.trim().to_ascii_lowercase())
+            .filter(|u| !u.is_empty() && !admin_set.contains(u))
+            .collect();
+
+        for name in &admin_set {
+            let res = sqlx::query(
+                "UPDATE server_mappings SET is_backend_admin = TRUE \
+                 WHERE server_id = ? AND lower(trim(mapped_username)) = ? AND is_backend_admin = FALSE",
+            )
+            .bind(server_id.as_i64())
+            .bind(name)
+            .execute(&self.pool)
+            .await?;
+            updated += res.rows_affected() as usize;
+        }
+
+        for name in &non_admin_set {
+            let res = sqlx::query(
+                "UPDATE server_mappings SET is_backend_admin = FALSE \
+                 WHERE server_id = ? AND lower(trim(mapped_username)) = ? AND is_backend_admin = TRUE",
+            )
+            .bind(server_id.as_i64())
+            .bind(name)
+            .execute(&self.pool)
+            .await?;
+            updated += res.rows_affected() as usize;
+        }
+
+        if updated > 0 {
+            let _changed = super::AuthChange;
+        }
+        Ok(updated)
+    }
+
+    /// Constant-time offline check against a mapped backend administrator's
+    /// stored `SessionV1` password (used only when the backend server is
+    /// unreachable, never on HTTP 401).
+    pub(crate) async fn verify_backend_admin_mapping_password(
+        &self,
+        server_id: ServerId,
+        username: &str,
+        candidate: &str,
+    ) -> Result<bool, sqlx::Error> {
+        let wanted = username.trim();
+        for mapping in self.mappings_on(server_id).await? {
+            if !mapping.is_backend_admin
+                || mapping.credential_format != CredentialFormat::SessionV1
+                || !mapping.auth.username().trim().eq_ignore_ascii_case(wanted)
+            {
+                continue;
+            }
+            let Some(user) = self.get_user_by_id(&mapping.user_id).await? else {
+                continue;
+            };
+            if let Ok(saved) = self.decrypt_mapping(&user, &mapping, None) {
+                if crate::domain::security::constant_time_eq_secret(
+                    candidate,
+                    saved.secret.as_str(),
+                ) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     pub(crate) async fn list_server_mappings(
         &self,
         user_id: &str,

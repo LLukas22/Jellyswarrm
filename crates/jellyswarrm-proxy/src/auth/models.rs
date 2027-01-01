@@ -93,6 +93,7 @@ pub(crate) struct ServerMapping {
     pub(crate) server_id: ServerId,
     pub(crate) auth: MappingAuth,
     pub(crate) credential_format: CredentialFormat,
+    pub(crate) is_backend_admin: bool,
     pub(crate) updated_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -144,6 +145,7 @@ impl<'r> sqlx::FromRow<'r, SqliteRow> for ServerMapping {
             server_id: ServerId::new(row.try_get("server_id")?),
             auth,
             credential_format,
+            is_backend_admin: row.try_get("is_backend_admin")?,
             updated_at: row.try_get("updated_at")?,
         })
     }

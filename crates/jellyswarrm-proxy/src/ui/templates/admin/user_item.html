@@ -1,12 +1,41 @@
 <article id="user-{{ uwm.user.id }}" data-username="{{ uwm.user.original_username }}">
     <header style="display:flex; align-items:center; justify-content:space-between; gap:1rem;">
-        <h3 style="margin:0;">{{ uwm.user.original_username }} <span class="badge" title="Total sessions">{{ uwm.total_sessions }}</span></h3>
+        <h3 style="margin:0;">
+            {{ uwm.user.original_username }}
+            <span class="badge" title="Total sessions">{{ uwm.total_sessions }}</span>
+            {% if uwm.is_protected_admin %}
+            <span class="badge warning" title="Changes require verifying the linked backend administrator password(s)">Protected Admin</span>
+            {% endif %}
+        </h3>
         <small>Mappings: {{ uwm.mappings.len() }}</small>
     </header>
 
     {% if !uwm.user.supports_login_tile() %}
     <p>Manual login only. This username contains characters that clients may interpret as HTML or control characters.</p>
     {% else if let Some(shown) = uwm.show_on_login_screen %}
+    {% if uwm.is_protected_admin %}
+    <form
+        class="login-screen-toggle"
+        hx-patch="/{{ ui_route }}/users/{{ uwm.user.id }}/login-screen"
+        hx-target="#user-{{ uwm.user.id }}"
+        hx-swap="outerHTML"
+        hx-disabled-elt="find input"
+    >
+        <label>
+            <input type="checkbox" role="switch" name="show_on_login_screen" value="true" {% if shown %}checked{% endif %}>
+            Show on login screen
+        </label>
+        <div style="display:flex; flex-wrap:wrap; gap:0.5rem; align-items:end; margin-top:0.35rem;">
+            {% for pa in uwm.protected_admins %}
+            <label style="margin:0;">
+                <small>Admin password for '{{ pa.username }}' on {{ pa.server_name }}</small>
+                <input type="password" name="{{ pa.field_name }}" autocomplete="current-password" required style="margin-bottom:0;">
+            </label>
+            {% endfor %}
+            <button type="submit" class="outline" style="padding:0.3rem 0.75rem; font-size:0.85rem; margin-bottom:0;">Update Login Screen</button>
+        </div>
+    </form>
+    {% else %}
     <form
         class="login-screen-toggle"
         hx-patch="/{{ ui_route }}/users/{{ uwm.user.id }}/login-screen"
@@ -22,6 +51,7 @@
         </label>
         <small role="status"></small>
     </form>
+    {% endif %}
     {% else %}
     <p>Login screen visibility is unavailable. Reload to try again.</p>
     {% endif %}
@@ -29,23 +59,63 @@
     {% if !uwm.mappings.is_empty() %}
     <section>
         <h4 style="margin-bottom:.5rem;">Server mappings</h4>
-        {% for (mapping, server, scount) in uwm.mappings %}
-        <div class="mapping-card">
-            <div>
-                <strong title="{{ server.url }}">{{ server.name }}</strong>
-                <div><small>{{ server.url }}</small></div>
-                <div><small>Mapped user: {{ mapping.auth.username() }}</small></div>
-                <div><small>Authentication: {{ mapping.auth.label() }}</small></div>
-                <div><small>Sessions: {{ scount }}</small></div>
+        {% for mv in uwm.mappings %}
+        <div class="mapping-card" style="flex-direction:column; align-items:stretch; gap:0.65rem;">
+            <div style="display:flex; align-items:flex-start; justify-content:space-between; gap:1rem;">
+                <div>
+                    <strong title="{{ mv.server.url }}">{{ mv.server.name }}</strong>
+                    {% if mv.is_backend_admin %}
+                    <span class="badge warning">Server Admin (Protected)</span>
+                    {% endif %}
+                    <div><small>{{ mv.server.url }}</small></div>
+                    <div><small>Mapped user: {{ mv.mapping.auth.username() }}</small></div>
+                    <div><small>Authentication: {{ mv.mapping.auth.label() }}</small></div>
+                    <div><small>Sessions: {{ mv.session_count }}</small></div>
+                </div>
+                {% if !mv.action_password_prompts.is_empty() %}
+                <button
+                    type="button"
+                    class="outline"
+                    onclick="document.getElementById('remove-mapping-modal-{{ mv.mapping.id }}').showModal()"
+                    style="margin-bottom:0;"
+                >Remove</button>
+
+                <dialog id="remove-mapping-modal-{{ mv.mapping.id }}">
+                    <article>
+                        <header>
+                            <button type="button" aria-label="Close" rel="prev" onclick="this.closest('dialog').close()"></button>
+                            <h3>Remove Mapping '{{ mv.server.name }}'</h3>
+                        </header>
+                        <div id="remove-mapping-error-{{ mv.mapping.id }}"></div>
+                        <form id="remove-mapping-form-{{ mv.mapping.id }}"
+                              hx-post="/{{ ui_route }}/users/{{ uwm.user.id }}/mappings/{{ mv.mapping.id }}/delete"
+                              hx-target="#user-{{ uwm.user.id }}"
+                              hx-swap="outerHTML settle:300ms">
+                            <p><small>Confirm administrator password for '{{ mv.server.name }}' before removing it from '{{ uwm.user.original_username }}'.</small></p>
+                            {% for prompt in mv.action_password_prompts %}
+                            <label>
+                                {{ prompt.label }}
+                                <input type="password" name="{{ prompt.field_name }}" autocomplete="current-password" required>
+                            </label>
+                            {% endfor %}
+                        </form>
+                        <footer style="display:grid; grid-template-columns:1fr 1fr; gap:1rem;">
+                            <button type="button" class="secondary" onclick="this.closest('dialog').close()" style="margin-bottom:0;">Cancel</button>
+                            <button type="submit" form="remove-mapping-form-{{ mv.mapping.id }}" style="margin-bottom:0;">Confirm Remove</button>
+                        </footer>
+                    </article>
+                </dialog>
+                {% else %}
+                <button
+                    class="outline"
+                    hx-delete="/{{ ui_route }}/users/{{ uwm.user.id }}/mappings/{{ mv.mapping.id }}"
+                    hx-target="#user-{{ uwm.user.id }}"
+                    hx-swap="outerHTML settle:300ms"
+                    hx-confirm="Delete mapping '{{ mv.server.name }}' for user '{{ uwm.user.original_username }}'?"
+                    style="margin-bottom:0;"
+                >Remove</button>
+                {% endif %}
             </div>
-            <button
-                class="outline"
-                hx-delete="/{{ ui_route }}/users/{{ uwm.user.id }}/mappings/{{ mapping.id }}"
-                hx-target="#user-{{ uwm.user.id }}"
-                hx-swap="outerHTML settle:300ms"
-                hx-confirm="Delete mapping '{{ server.name }}' for user '{{ uwm.user.original_username }}'?"
-                style="margin-bottom:0;"
-            >Remove</button>
         </div>
         {% endfor %}
     </section>
@@ -84,12 +154,115 @@
                     <button type="submit" style="margin-bottom:0;">Add</button>
                 </label>
             </div>
+            {% if uwm.is_protected_admin %}
+            <div class="grid" style="--pico-grid-gap:0.75rem; margin-top:0.5rem;">
+                {% for pa in uwm.protected_admins %}
+                <label style="margin:0;">
+                    <small>Confirm admin password for '{{ pa.username }}' on {{ pa.server_name }}</small>
+                    <input type="password" name="{{ pa.field_name }}" autocomplete="current-password" required style="margin-bottom:0;">
+                </label>
+                {% endfor %}
+            </div>
+            {% endif %}
             <small style="display:block; margin-top:0.35rem;">Credentials are validated on the selected server before this mapping is saved. Leave password empty for passwordless users.</small>
         </form>
     </section>
     {% endif %}
 
+    <details style="margin-top:0.75rem;">
+        <summary>Edit Username / Jellyswarrm Password</summary>
+        <form hx-post="/{{ ui_route }}/users/{{ uwm.user.id }}/account" hx-target="#user-{{ uwm.user.id }}" hx-swap="outerHTML settle:300ms" hx-disabled-elt="this" style="margin-top:0.5rem;">
+            <div class="grid" style="--pico-grid-gap:0.75rem; align-items:end;">
+                <label>Jellyswarrm Username
+                    <input type="text" name="username" value="{{ uwm.user.original_username }}" required style="margin-bottom:0;">
+                </label>
+                <label>New Password (optional)
+                    <input type="password" name="new_password" placeholder="Leave blank to keep current" autocomplete="new-password" style="margin-bottom:0;">
+                </label>
+                <label>&nbsp;
+                    <button type="submit" style="margin-bottom:0;">Save Account</button>
+                </label>
+            </div>
+            {% if uwm.is_protected_admin %}
+            <div class="grid" style="--pico-grid-gap:0.75rem; margin-top:0.5rem;">
+                {% for pa in uwm.protected_admins %}
+                <label style="margin:0;">
+                    <small>Admin password for '{{ pa.username }}' on {{ pa.server_name }}</small>
+                    <input type="password" name="{{ pa.field_name }}" autocomplete="current-password" required style="margin-bottom:0;">
+                </label>
+                {% endfor %}
+            </div>
+            {% endif %}
+        </form>
+    </details>
+
+    {% if !uwm.other_users.is_empty() %}
+    <details style="margin-top:0.5rem;">
+        <summary>Merge Another User Into {{ uwm.user.original_username }}</summary>
+        <form hx-post="/{{ ui_route }}/users/{{ uwm.user.id }}/merge-from" hx-target="#user-list" hx-swap="innerHTML" hx-disabled-elt="this"
+              hx-confirm="Move non-conflicting server mappings from the selected user into '{{ uwm.user.original_username }}' and delete the source user?"
+              style="margin-top:0.5rem;">
+            <div class="grid" style="--pico-grid-gap:0.75rem; align-items:end;">
+                <label>Source User
+                    <select name="source_user_id" required style="margin-bottom:0;">
+                        <option value="" disabled selected>Select user to merge</option>
+                        {% for other in uwm.other_users %}
+                        <option value="{{ other.id }}">{{ other.username }}</option>
+                        {% endfor %}
+                    </select>
+                </label>
+                <label>&nbsp;
+                    <button type="submit" class="secondary" style="margin-bottom:0;">Merge Into {{ uwm.user.original_username }}</button>
+                </label>
+            </div>
+            {% if uwm.is_protected_admin %}
+            <div class="grid" style="--pico-grid-gap:0.75rem; margin-top:0.5rem;">
+                {% for pa in uwm.protected_admins %}
+                <label style="margin:0;">
+                    <small>Admin password for '{{ pa.username }}' on {{ pa.server_name }}</small>
+                    <input type="password" name="{{ pa.field_name }}" autocomplete="current-password" required style="margin-bottom:0;">
+                </label>
+                {% endfor %}
+            </div>
+            {% endif %}
+        </form>
+    </details>
+    {% endif %}
+
     <footer style="display:flex; flex-wrap:wrap; gap:1rem; align-items:center; justify-content:space-between;">
+        {% if uwm.is_protected_admin %}
+        <button
+            type="button"
+            class="outline"
+            onclick="document.getElementById('reset-sessions-modal-{{ uwm.user.id }}').showModal()"
+            style="margin-bottom:0;"
+        >Reset Sessions</button>
+
+        <dialog id="reset-sessions-modal-{{ uwm.user.id }}">
+            <article>
+                <header>
+                    <button type="button" aria-label="Close" rel="prev" onclick="this.closest('dialog').close()"></button>
+                    <h3>Reset Sessions for {{ uwm.user.original_username }}</h3>
+                </header>
+                <div id="reset-sessions-error-{{ uwm.user.id }}"></div>
+                <form id="reset-sessions-form-{{ uwm.user.id }}"
+                      hx-post="/{{ ui_route }}/users/{{ uwm.user.id }}/sessions/reset"
+                      hx-target="#user-{{ uwm.user.id }}"
+                      hx-swap="outerHTML settle:300ms">
+                    {% for pa in uwm.protected_admins %}
+                    <label>
+                        Admin password for '{{ pa.username }}' on {{ pa.server_name }}
+                        <input type="password" name="{{ pa.field_name }}" autocomplete="current-password" required>
+                    </label>
+                    {% endfor %}
+                </form>
+                <footer style="display:grid; grid-template-columns:1fr 1fr; gap:1rem;">
+                    <button type="button" class="secondary" onclick="this.closest('dialog').close()" style="margin-bottom:0;">Cancel</button>
+                    <button type="submit" form="reset-sessions-form-{{ uwm.user.id }}" style="margin-bottom:0;">Reset Sessions</button>
+                </footer>
+            </article>
+        </dialog>
+        {% else %}
         <button
             class="outline"
             hx-delete="/{{ ui_route }}/users/{{ uwm.user.id }}/sessions"
@@ -98,6 +271,7 @@
             hx-confirm="Reset all sessions for user '{{ uwm.user.original_username }}'?"
             style="margin-bottom:0;"
         >Reset Sessions</button>
+        {% endif %}
 
         <form
             hx-post="/{{ ui_route }}/users/{{ uwm.user.id }}/delete"
@@ -106,10 +280,22 @@
             hx-confirm="Delete user '{{ uwm.user.original_username }}'?"
             style="margin:0;"
         >
+            {% if uwm.is_protected_admin %}
+            <div style="margin-bottom:.5rem;">
+                <small style="display:block; opacity:0.8; margin-bottom:0.25rem;">Backend administrator accounts are never deleted on Jellyfin.</small>
+                {% for pa in uwm.protected_admins %}
+                <label style="margin-bottom:0.25rem;">
+                    <small>Admin password for '{{ pa.username }}' on {{ pa.server_name }}</small>
+                    <input type="password" name="{{ pa.field_name }}" autocomplete="current-password" required style="margin-bottom:0;">
+                </label>
+                {% endfor %}
+            </div>
+            {% else %}
             <label style="margin-bottom:.5rem;">
                 <input type="checkbox" name="delete_federated" value="true" checked>
                 Also delete on connected Jellyfin servers
             </label>
+            {% endif %}
             <button type="submit" class="secondary" style="margin-bottom:0;">Delete User</button>
         </form>
     </footer>

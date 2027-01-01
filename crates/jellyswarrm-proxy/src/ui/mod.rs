@@ -117,16 +117,29 @@ fn routes() -> Router<ManagementState> {
         // Users
         .route("/users", get(admin::users::users_page))
         .route("/users", post(admin::users::add_user))
+        .route("/users/merge", post(admin::users::merge_create_user))
         .route("/users/list", get(admin::users::get_user_list))
         .route(
             "/users/discovered/{server_id}",
             get(admin::users::get_discovered_users),
         )
         .route("/users/{id}/delete", post(admin::users::delete_user))
+        .route(
+            "/users/{user_id}/account",
+            post(admin::users::update_user_account),
+        )
+        .route(
+            "/users/{user_id}/merge-from",
+            post(admin::users::merge_from_user),
+        )
         .route("/users/mappings", post(admin::users::add_mapping))
         .route(
             "/users/{user_id}/mappings/{mapping_id}",
             axum::routing::delete(admin::users::delete_mapping),
+        )
+        .route(
+            "/users/{user_id}/mappings/{mapping_id}/delete",
+            post(admin::users::delete_mapping_confirmed),
         )
         .route(
             "/users/{user_id}/login-screen",
@@ -136,6 +149,10 @@ fn routes() -> Router<ManagementState> {
             "/users/{user_id}/sessions",
             axum::routing::delete(admin::users::delete_sessions),
         )
+        .route(
+            "/users/{user_id}/sessions/reset",
+            post(admin::users::delete_sessions_confirmed),
+        )
         .route("/servers", get(admin::servers::servers_page))
         .route("/servers", post(admin::servers::add_server))
         .route("/servers/list", get(admin::servers::get_server_list))
@@ -143,6 +160,14 @@ fn routes() -> Router<ManagementState> {
         .route(
             "/servers/{id}",
             axum::routing::delete(admin::servers::delete_server),
+        )
+        .route(
+            "/servers/{id}/delete",
+            post(admin::servers::delete_server_confirmed),
+        )
+        .route(
+            "/servers/{id}/settings",
+            post(admin::servers::update_server_settings),
         )
         .route(
             "/servers/{id}/priority",
@@ -159,6 +184,10 @@ fn routes() -> Router<ManagementState> {
         .route(
             "/servers/{id}/admin",
             axum::routing::delete(admin::servers::delete_server_admin),
+        )
+        .route(
+            "/servers/{id}/admin/delete",
+            post(admin::servers::delete_server_admin_confirmed),
         )
         .route("/libraries", get(admin::libraries::libraries_page))
         .route(

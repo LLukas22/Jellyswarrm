@@ -485,3 +485,106 @@ async fn only_changed_credentials_end_the_sessions_of_a_mapping() {
         assert_eq!(f.sessions().await.len(), kept, "{username} {password}");
     }
 }
+
+#[tokio::test]
+async fn admin_update_user_account_renames_and_resets_password_preserving_session_v1_mappings() {
+    let f = setup().await;
+    let dave = f.create_user("dave", &"old-local-pw".into()).await.unwrap();
+    let _other = f.create_user("alice", &"other-pw".into()).await.unwrap();
+    f.add_server_mapping(&dave.id, &f.server, "dave_backend", &"backend-pw".into())
+        .await
+        .unwrap();
+
+    let err = f
+        .admin_update_user_account(&dave.id, Some("Alice"), None)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AdminUpdateUserError::UsernameTaken));
+
+    let changed = f
+        .admin_update_user_account(&dave.id, Some("David"), Some(&"new-local-pw".into()))
+        .await
+        .unwrap();
+    assert!(changed);
+
+    assert!(f
+        .get_user_by_credentials("David", &"new-local-pw".into())
+        .await
+        .unwrap()
+        .is_some());
+    assert!(f
+        .get_user_by_credentials("David", &"old-local-pw".into())
+        .await
+        .unwrap()
+        .is_none());
+
+    let mappings = f.list_server_mappings(&dave.id).await.unwrap();
+    assert_eq!(mappings.len(), 1);
+    assert_eq!(mappings[0].auth.username(), "dave_backend");
+    assert_eq!(mappings[0].credential_format, CredentialFormat::SessionV1);
+}
+
+#[tokio::test]
+async fn merge_local_users_combines_distinct_usernames_across_three_servers() {
+    let f = setup().await;
+    let s2 = f.media.add_server("S2", "http://s2.local:8096", 90).await;
+    let s3 = f.media.add_server("S3", "http://s3.local:8096", 80).await;
+
+    let target = f.create_user("David", &"pw1".into()).await.unwrap();
+    let source = f.create_user("Dav", &"pw2".into()).await.unwrap();
+
+    f.add_server_mapping(&target.id, &f.server, "dave", &"p1".into())
+        .await
+        .unwrap();
+    f.add_server_mapping(&source.id, &f.server, "dup", &"px".into())
+        .await
+        .unwrap();
+    f.add_server_mapping(&source.id, &s2, "Dav", &"p2".into())
+        .await
+        .unwrap();
+    f.add_server_mapping(&source.id, &s3, "david3", &"p3".into())
+        .await
+        .unwrap();
+
+    // Source user has a library limit on S2; it must move with the mapping.
+    sqlx::query(
+        "INSERT INTO user_library_limits (user_id, server_id, library_ids) VALUES (?, ?, ?)",
+    )
+    .bind(&source.id)
+    .bind(s2.id.as_i64())
+    .bind(r#"["anime-s2"]"#)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    let report = f
+        .merge_local_users(&target.id, &source.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.moved_mappings, 2);
+    assert_eq!(report.skipped_conflicts, 1);
+
+    assert!(f.get_user_by_id(&source.id).await.unwrap().is_none());
+    let mappings = f.list_server_mappings(&target.id).await.unwrap();
+    assert_eq!(mappings.len(), 3);
+    assert!(mappings
+        .iter()
+        .any(|m| m.server_id == f.server.id && m.auth.username() == "dave"));
+    assert!(mappings
+        .iter()
+        .any(|m| m.server_id == s2.id && m.auth.username() == "Dav"));
+    assert!(mappings
+        .iter()
+        .any(|m| m.server_id == s3.id && m.auth.username() == "david3"));
+
+    let moved_libs: String = sqlx::query_scalar(
+        "SELECT library_ids FROM user_library_limits WHERE user_id = ? AND server_id = ?",
+    )
+    .bind(&target.id)
+    .bind(s2.id.as_i64())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(moved_libs, r#"["anime-s2"]"#);
+}

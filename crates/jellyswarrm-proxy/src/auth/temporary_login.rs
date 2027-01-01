@@ -117,6 +117,10 @@ impl AdminLogins {
         EncryptionKey::for_server_admins(session_key).expect("validated session key")
     }
 
+    pub(crate) fn encryption_key(&self) -> &EncryptionKey {
+        &self.key
+    }
+
     pub(crate) async fn open(
         &self,
         server: &Server,

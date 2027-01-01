@@ -10,6 +10,18 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+/// Constant-time secret equality check via SHA-256 digest comparison so
+/// timing does not leak secret length or shared prefixes.
+pub(crate) fn constant_time_eq_secret(a: &str, b: &str) -> bool {
+    let da = Sha256::digest(a.as_bytes());
+    let db = Sha256::digest(b.as_bytes());
+    let mut diff = 0u8;
+    for (x, y) in da.iter().zip(db.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 /// Generate the existing opaque UUID token representation without service state.
 pub(crate) fn generate_token() -> String {
     uuid::Uuid::new_v4().simple().to_string()
@@ -250,5 +262,25 @@ mod tests {
         let saved = |value: &str| EncryptedPassword::from_raw(value.into());
         assert!(saved("a short password").is_plaintext());
         assert!(!saved("0123456789abcdef0123456789abcdef01234567").is_plaintext());
+    }
+
+    #[test]
+    fn server_admin_key_is_purpose_separated_and_constant_time_eq_works() {
+        let secret = [9u8; 64];
+        let admin_key = EncryptionKey::for_server_admins(&secret).unwrap();
+        let mapping_key = EncryptionKey::for_mappings(&secret).unwrap();
+        let session_key = EncryptionKey::for_authorization_sessions(&secret).unwrap();
+
+        let ciphertext = admin_key.encrypt(&"admin-secret".into()).unwrap();
+        assert_eq!(
+            admin_key.decrypt(&ciphertext).unwrap().as_str(),
+            "admin-secret"
+        );
+        assert!(mapping_key.decrypt(&ciphertext).is_err());
+        assert!(session_key.decrypt(&ciphertext).is_err());
+
+        assert!(constant_time_eq_secret("hunter2", "hunter2"));
+        assert!(!constant_time_eq_secret("hunter2", "hunter3"));
+        assert!(!constant_time_eq_secret("hunter2", "hunter20"));
     }
 }

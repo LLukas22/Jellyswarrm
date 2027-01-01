@@ -76,6 +76,16 @@
                     <small>No libraries found yet. Refresh them under Virtual libraries.</small>
                     {% endfor %}
                 </div>
+                {% if !server.action_password_prompts.is_empty() %}
+                <div class="access-server-auth">
+                    {% for prompt in server.action_password_prompts %}
+                    <label>
+                        <small>{{ prompt.label }} (required only if changing {{ server.name }})</small>
+                        <input type="password" name="{{ prompt.field_name }}" placeholder="Enter password to confirm {{ server.name }} changes" autocomplete="current-password">
+                    </label>
+                    {% endfor %}
+                </div>
+                {% endif %}
             </section>
             {% endfor %}
             <footer class="access-save">
@@ -96,7 +106,9 @@
 
 <script>
     function libraryAccessChanged(event) {
+        if (event.target.type !== 'checkbox' && event.target.type !== 'radio') return;
         const server = event.target.closest('.access-server');
+        if (!server) return;
         const libraries = [...server.querySelectorAll('[type="checkbox"]')];
         // Hiding a library means choosing; "All libraries" selects every one again.
         if (event.target.type === 'checkbox') server.querySelector('[value="selected"]').checked = true;

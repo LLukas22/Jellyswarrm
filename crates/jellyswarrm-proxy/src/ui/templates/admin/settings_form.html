@@ -24,6 +24,9 @@
     </label>
     <small id="prefer-best-version-help" class="setting-help">Ranks video versions by resolution, HDR format and bitrate. Audio-only streams are ranked by bitrate. Starting an item without choosing a version, for example from the home screen, plays that best version unless you started another version of it before.</small>
   </fieldset>
+  <label>Confirm Jellyswarrm Admin Password
+    <input type="password" name="admin_password" placeholder="Enter Jellyswarrm admin password to save" autocomplete="current-password" required>
+  </label>
   <div style="display:flex; gap:.5rem;">
     <button type="submit">Save</button>
     <button type="button" hx-get="/{{ ui_route }}/settings/form" hx-target="#settings-form" class="secondary">Reset</button>
